@@ -1,5 +1,5 @@
 //! Bounded circular ring buffer and dynamic byte FIFO queue shared by
-//! `pty-holder` and `termcore`.
+//! `holder` and `termcore`.
 const std = @import("std");
 
 pub const RingBuf = struct {

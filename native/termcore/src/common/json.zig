@@ -1,5 +1,5 @@
 //! Lightweight JSON builder and `std.json.Value` helpers shared by
-//! `pty-holder` and `termcore`.
+//! `holder` and `termcore`.
 const std = @import("std");
 
 pub const Writer = struct {

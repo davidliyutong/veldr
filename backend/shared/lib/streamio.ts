@@ -38,11 +38,14 @@ export class Reader {
 
   readonly stream: Readable;
 
-  constructor(stream: Readable) {
+  private deferred: boolean;
+  constructor(stream: Readable, deferReadable = false) {
+    this.deferred = deferReadable;
     this.stream = stream;
     // A 'readable' listener puts the stream in paused mode by itself; an
     // explicit pause() first would keep Bun's process.stdin from reading.
-    stream.on('readable', this.wake).on('end', this.onEnd).on('close', this.onEnd).on('error', this.onError);
+    if (!deferReadable) stream.on('readable', this.wake);
+    stream.on('end', this.onEnd).on('close', this.onEnd).on('error', this.onError);
   }
 
   /** Whether the underlying stream already emitted `'end'` or `'close'`. */
@@ -104,7 +107,13 @@ export class Reader {
   }
 
   private waitMore(): Promise<void> {
-    return new Promise((r) => this.waiters.push(r));
+    return new Promise((r) => {
+      this.waiters.push(r);
+      if (this.deferred) {
+        this.deferred = false;
+        this.stream.on('readable', this.wake);
+      }
+    });
   }
 
   private takeHead(max: number): Buffer | null {

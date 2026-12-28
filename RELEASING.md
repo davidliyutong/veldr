@@ -6,10 +6,10 @@ The version comes from the git tag: `scripts/build.sh` injects `git describe --t
    For the [terminal core transition](#terminal-core-transition), run `bun backend/scripts/release-verify.ts --check-repo` and verify both live legacy adoption and drained migration before tagging. The Linux archive smoke check (`e2e/machines/payloads/machine-node/archive.sh`) exercises both a fresh instance and `--transition`.
 2. If the default code-server version or extensions changed, make sure the pinned digests in `plugins/vscode/hub/artifacts.ts` (`PINNED`) were updated from the upstream source ([release-manager](.claude/agents/release-manager.md)); the same for herdr-core (`backend/scripts/hcdist.ts`) and the pinned native submodules (`backend/scripts/deps.ts`).
    When changing price conversion or matching rules, update the pricing rules revision, run the pricing and Usage fixture tests and verify offline operation. Rates are fetched at runtime and require no release artifact.
-3. If the hub's npm packages changed, run `scripts/notices.sh` (CI checks it).
+3. After dependency changes regenerate Rust notices with `native/scripts/rust-notices.sh` and run `scripts/notices.sh`. Review the license files as well as the summary.
 4. Write the changelog. Feature and fix pull requests do not touch `CHANGELOG.md`; a `release-manager` subagent adds an entry to `[Unreleased]` for each user-visible change merged since the last tag, then renames `[Unreleased]` to `[X.Y.Z] - YYYY-MM-DD` and starts a new empty `[Unreleased]` section. Read its entries, commit as `release: vX.Y.Z` on `dev`, and merge the pull request into `main` once its CI is green (`main` takes no direct pushes).
 5. Update the local `main` to the merge and tag it: `git tag -a vX.Y.Z -m vX.Y.Z main && git push origin vX.Y.Z`.
-6. The `release` workflow (`.github/workflows/release.yml`) builds every platform's executable and archive, then the desktop installers, each on its own system; writes `SHA256SUMS` over them and the executables in the archives; attests build provenance (only while the repository is public: GitHub stores no attestations for private repositories outside Enterprise Cloud); and creates the GitHub release with the changelog section as notes. Nothing is published unless every build succeeds. The macOS app is signed with a Developer ID when the repository has the secrets `MACOS_SIGN_CERTIFICATE` (base64 of a Developer ID Application `.p12`) and `MACOS_SIGN_CERTIFICATE_PASSWORD`, and notarized when it also has `MACOS_NOTARY_APPLE_ID`, `MACOS_NOTARY_TEAM_ID` and `MACOS_NOTARY_PASSWORD` (an app-specific password); without them it is signed ad hoc. The Windows and Linux packages are not signed.
+6. The `release` workflow builds the archives and installers, writes `SHA256SUMS` over them and the archived executables, and creates the GitHub release with the changelog notes. Public repositories also attest build provenance. All targets must pass. macOS release builds require `MACOS_SIGN_CERTIFICATE` (base64 Developer ID Application `.p12`), `MACOS_SIGN_CERTIFICATE_PASSWORD`, `MACOS_NOTARY_APPLE_ID`, `MACOS_NOTARY_TEAM_ID` and `MACOS_NOTARY_PASSWORD` (an app-specific password). Ad hoc signing remains available for local verification. The Windows and Linux packages are unsigned.
 7. Smoke test the release: install the CLI with `curl -fsSL https://veldr.app/cli/install.sh | sh` (served from `site/`; it verifies `SHA256SUMS`), or verify a downloaded archive with `sha256sum -c --ignore-missing SHA256SUMS`, and check `veldr version`. Install the desktop app on each system ([deployment](docs/deployment.md#desktop-app)) and check that it starts its hub and loads the UI: on a Mac from the DMG (allowing it once if it is signed ad hoc), on Windows with the setup (adding an SSH machine with a key in the ssh agent), on Linux with the deb (and the AppImage where FUSE 2 is installed).
 
 Builds are reproducible for a given commit and toolchain, so a local `VERSION=vX.Y.Z TARGETS="…" scripts/build.sh` can be compared with the release.
@@ -22,13 +22,19 @@ For the upgrade from 0.8 or earlier to Hub API 6 (which removes the device and u
 
 ### Release sequence
 
-1. **Transition release.** The last dual-core release: fresh starts default to the built-in core with bundled `pty-holder`, while `herdr-core` remains carried for adoption and offline migration ([21](docs/features/21-terminal-core.md#offline-transition)). Keep its archives, `SHA256SUMS` and desktop installers published for offline and skipped-upgrade machines.
+1. **Transition release.** The last dual-core release: fresh starts default to the built-in core with bundled `veldr-holder`, while `herdr-core` remains carried for adoption and offline migration ([21](docs/features/21-terminal-core.md#offline-transition)). Keep its archives, `SHA256SUMS` and desktop installers published for offline and skipped-upgrade machines.
 2. **Field verification.** Verify live legacy upgrades, drained migrations and formal desktop packages in use before scheduling removal.
 3. **Post-transition removal release.** Strictly a later release cut only after the transition release is published and verified.
 
 ### Pre-release verification
 
 Run `bun backend/scripts/release-verify.ts` (see `--help` for checks and flags) locally before tagging (`--check-repo`) and automatically in `.github/workflows/release.yml` (Stage 1 archives, macOS desktop signing/notarization, and `publish` with `--expect-desktop`). Any failure blocks tagging or publishing until fixed and re-verified.
+
+Finalize the embedded host and helpers before signing the outer executable. Compute machine checksums over the final archive and its executable. The macOS desktop signature can change the app’s local core digest. Keep the original machine archives intact. Verify the signed helper’s embedded runtime against the staged runtime.
+
+Build installers on each target OS. The packaging step opens each final installer, checks the installed bytes against the packaged app, exercises the private desktop connection and tests both holder modes on the matching POSIX platform. Keep the generated `evidence/*.json` with the matching installers until `--expect-desktop` checks all nine against the six machine archives. A rebuilt installer needs fresh evidence. Never upload the evidence as a user download.
+
+Run the [isolated upgrade and performance checks](e2e/native/README.md) with both the previous release and the recorded baseline. On a signed, notarized Mac install, verify the stable holder path under **Settings › Terminal › Permissions**. Check denied access, grant it in System Settings, and check a fresh terminal after relaunch. Keep an existing terminal alive across the update.
 
 Before tagging, also verify the live scenarios manually: live `herdr-core` adoption across reconnect, drained migration (`veldr node migrate-terminal-core`), and upgrading a formal desktop package while a chat host is busy.
 
@@ -39,7 +45,7 @@ Halt cutover (do not advance to the removal release and pause further migrations
 - a live `herdr-core` session loses process identity, terminal address or continuous output on reconnect, or a parallel core starts on `hc.sock`;
 - drained migration (`veldr node migrate-terminal-core`) corrupts layout or address floor, duplicates addresses on retry, or stops `herdr-core` after a failed write or readback;
 - a busy chat host is interrupted mid-turn during upgrade, loses or duplicates replies on reconnect catch-up, or fails to cancel takeover when becoming busy again;
-- `pty-holder` fails on any supported platform or libc, or macOS signing, notarization or Full Disk Access regresses.
+- `veldr-holder` fails on any supported platform or libc, or macOS signing, notarization or Full Disk Access regresses.
 
 **Safe rollback.** Machines still running `herdr-core` remain adopted without migrating. Never downgrade a hub over forward-migrated databases ([upgrading](docs/deployment.md#upgrading)); pause further migrations and ship a patched dual-core transition release before retiring the legacy startup chain.
 

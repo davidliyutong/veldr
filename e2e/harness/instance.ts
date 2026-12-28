@@ -120,8 +120,8 @@ export class Instance {
    * hub added, as stored here, and nothing else: it shares their nodes
    * with this hub. exe is the hub's executable (a newer build's). Its
    * stop() stops it and removes its home. */
-  async peer(exe = paths.hub): Promise<Instance> {
-    const home = new TestHome(this.h.settings, this.name);
+  async peer(exe = paths.hub, settings?: Record<string, unknown>): Promise<Instance> {
+    const home = new TestHome({ ...this.h.settings, ...settings }, this.name);
     const data = (h: string) => join(h, `.${paths.slug}-${this.name}`);
     const stored = JSON.parse(readFileSync(join(data(this.home), 'machines.json'), 'utf8')) as { machines: { id: string; kind: string }[] };
     copyFileSync(join(data(this.home), 'machines.json'), join(data(home.dir), 'machines.json'));

@@ -1,3 +1,5 @@
+import { network } from '#shared/host/network.ts';
+import { installation } from '#shared/host/executable.ts';
 // The hub's remote publishing (docs/features/46-remote-mode.md): what the
 // `remote.*` settings (kernel/config/remote.ts) ask for, applied to the
 // hublink server as they change, the same for the desktop app's built-in hub
@@ -211,7 +213,7 @@ export class HubPublisher {
     const platform = o.system?.platform ?? process.platform;
     this.sys = {
       platform,
-      execPath: process.execPath,
+      execPath: installation(),
       env: process.env,
       interfaces: networkInterfaces,
       hostname,
@@ -377,6 +379,9 @@ export class HubPublisher {
     hublink.setPolicy({ relay: this.sshEnabled(d), pairingRequests: d.requests, pairingCode: d.code });
     await this.applySsh(d, strict);
     await this.applyWss(d, strict);
+    await network?.publishRtc(d.cloudPublish ? d.cloudUrl : undefined, (connection, _, remote) =>
+      hublink.acceptCore(connection, 'network', remote),
+    );
     await this.cloud.reconcile({
       url: d.cloudUrl,
       publish: d.cloudPublish,

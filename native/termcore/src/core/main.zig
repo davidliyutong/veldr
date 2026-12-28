@@ -1,6 +1,6 @@
 //! CLI entrypoint and daemon launcher for standalone `termcore`.
 //! Handles `--detach`, `--lock-fd` (inherited flock from node with immediate
-//! FD_CLOEXEC so `pty-holder` children never inherit the lock), `--lock`,
+//! FD_CLOEXEC so `holder` children never inherit the lock), `--lock`,
 //! `--stop-all`, readiness JSON, and `SIGTERM` clean detach.
 const std = @import("std");
 const c = std.c;
@@ -231,7 +231,7 @@ fn runDaemon(alloc: std.mem.Allocator, opts: *const CliOptions, initial_ready_fd
     var lock_fd = opts.lock_fd;
     var owns_lock_unlock = false;
 
-    // Immediately set FD_CLOEXEC on inherited lock_fd so spawned pty-holders NEVER inherit the lock!
+    // Immediately set FD_CLOEXEC on inherited lock_fd so spawned holders NEVER inherit the lock!
     // Never call flockUnlock on an inherited --lock-fd: closing the fd releases the flock only once
     // the last fd on the open file description closes, without unlocking the spawning parent on error.
     if (lock_fd >= 0) {
@@ -474,7 +474,7 @@ test "parseArgs supports daemon and stop-all modes" {
         "--db",
         "/tmp/termcore.db",
         "--holder-bin",
-        "/tmp/pty-holder",
+        "/tmp/holder",
         "--lock-fd",
         "7",
     };

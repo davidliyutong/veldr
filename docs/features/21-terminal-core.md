@@ -6,11 +6,13 @@ A machine's terminals must survive SSH loss, hub restarts and [node replacement]
 
 ## Decisions
 
-### Standalone termcore and a pty-holder per terminal
+### Standalone termcore and a veldr-holder per terminal
 
-The built-in terminal core runs as a standalone Zig daemon (`termcore`, in `native/termcore/`) serving `hc` Generation 1 on `<run>/hc.sock` with pure-Zig Ghostty VT and SQLite WAL persistence, over one detached [pty-holder](../../native/pty-holder/README.md) per terminal. Running `termcore` outside the node isolates terminal I/O and VT parsing from Bun's event loop, removes WebAssembly from the machine side, and lets terminals and live viewer connections survive same-version node restarts without disconnecting.
+The built-in terminal core runs as a standalone Zig daemon (`termcore`, in `native/termcore/`) serving `hc` Generation 1 on `<run>/hc.sock` with pure-Zig Ghostty VT and SQLite WAL persistence, over one detached [veldr-holder](../../native/veldr-holder/README.md) per terminal. Running `termcore` outside the node isolates terminal I/O and VT parsing from Bun's event loop, removes WebAssembly from the machine side, and lets terminals and live viewer connections survive same-version node restarts without disconnecting.
 
-Each detached `pty-holder` owns the PTY, its process group and the authoritative Ghostty terminal state. Programs can enter an alternate screen or enable mouse tracking once, long before they go quiet. A byte suffix cannot establish those modes, the cursor, or the state of a split control sequence. The holder consumes every write and answers queries exactly once, including while `termcore` is absent.
+The [same binary](../../native/veldr-holder/README.md) also supervises chat agents in Pipe mode. Only PTY instances have a terminal address or take part in core adoption.
+
+Each detached `veldr-holder` owns the PTY, its process group and the authoritative Ghostty terminal state. Programs can enter an alternate screen or enable mouse tracking once, long before they go quiet. A byte suffix cannot establish those modes, the cursor, or the state of a split control sequence. The holder consumes every write and answers queries exactly once, including while `termcore` is absent.
 
 Record ownership before spawning. If the database is full, refuse the launch. A live terminal can tolerate failed title or size updates. An unrecorded holder could be mistaken for an orphan on the next adoption. Give every terminal's program the core's socket and its own terminal id in its environment (`TERMINAL_VARS`): the shell integration, the product's command and the chat host find their terminal through them, and nothing fails visibly at spawn when they are missing.
 
@@ -20,12 +22,14 @@ Always adopt the core answering on `hc.sock`. A connection with an inconclusive 
 
 Three generations interoperate without losing user terminals:
 - A live `herdr-core` on `hc.sock` is always adopted and never displaced.
-- A running Generation-2 in-node TS server detaches on `--takeover`, releases `termcore.lock`, and the successor starts standalone `termcore` adopting all running `protocol.h` v1 `pty-holder` sockets and `termcore-<hostid>.db` v1.
-- A running standalone `termcore` matching the node's version and executable digests (checked via `<run>/termcore.meta`; its hello says that it is a daemon) is reused directly with zero client disconnect; a mismatched version is detached cleanly with `SIGTERM` (leaving all `pty-holder`s alive) before starting the replacement. On takeover by another build the outgoing node detaches it first, and on any takeover starts no core again: a hub that lost its terminals asks the old node before it moves.
+- A Generation-2 in-node TS server can release `node.lock` before it finishes detaching `hc.sock` on takeover. The successor waits for `termcore.lock` and checks again for holders before accepting clients. With holders left, standalone `termcore` adopts their `protocol.h` v1 sockets and `termcore-<hostid>.db` v1. A concurrent stop that removed the last holder stays in effect.
+- A standalone `termcore` matching the node's version and executable digests is reused without disconnecting viewers. On a change of build the outgoing node detaches it with `SIGTERM`, leaving its holders alive. The successor repeats the identity and version checks because the previous machine host may have died before detaching. A daemon still answering during its owner grace period needs a new owner or a verified replacement before clients arrive.
+
+A retiring node never starts another core. A hub can still request one from the old node before it learns of the handover.
 
 `termcore` runs for the nodes that own it, each by a connection it holds open, and detaches when it has had none for 10 s; the programs run on in their holders. A client's connection does not count. A node of an earlier release, after a rollback or for a hub that was not updated, waits 15 s for `termcore.lock`, then refuses a socket that still answers, and cannot stop what it does not serve: a daemon that outlived its nodes, killed ones included, would shut it out for good. A lock of its own for `termcore` would not help, since the socket is refused too.
 
-When no core is running, use the built-in implementation if holders survive or the [build](42-typescript-backend.md#the-machine-side) includes `pty-holder` and `termcore`. An older hub's preference cannot restart herdr-core after migration. Only a development build lacking the bundled helpers can select the fallback.
+When no core is running, use the built-in implementation if holders survive or the [build](42-typescript-backend.md#the-machine-side) includes `veldr-holder` and `termcore`. An older hub's preference cannot restart herdr-core after migration. Only a development build lacking the bundled helpers can select the fallback.
 
 ### Starting and stopping
 
@@ -35,6 +39,9 @@ Keep terminal programs separate from the launching user's own multiplexers and c
 
 ### Backpressure from the slowest hop
 
+The Rust node and hub bind each native terminal stream to its authenticated session. The workspace negotiates attachment and receives control events. Its temporary absence must leave already authorized viewers and their individual sequence numbers intact. A viewer that falls behind resumes from a checkpoint without stalling the PTY or other viewers.
+
+
 The holder drains the PTY independently of viewer credit. A successor `termcore` requests a contiguous suffix or receives a Ghostty checkpoint at a known position. A resize has its own position because output on either side belongs to different grids. `termcore`'s read-only replica serves reads and viewer checkpoints at the exact position it has forwarded. It never sends a second reply to a program.
 
 Each viewer tracks a cursor into the terminal’s shared bounded suffix. A stale cursor or a resize that can expose older rows requires a replacement checkpoint. Even when `termcore` has no history, a larger grid can pull a viewer’s private [prelude](36-terminal-history.md) into the live screen. No terminal byte stream is recorded to disk for reconnection.
@@ -43,7 +50,7 @@ Yield between complete holder frames so a busy PTY cannot starve control request
 
 Preserve output order through the final exit. Bound history by lines and bytes. Erasing scrollback must preserve visible cells and pending wrap. Reflow the primary screen on resize and clip the alternate screen. Background reads must omit history lines because herdr-core can scroll the alternate screen for every viewer.
 
-### Every pty-holder has an owner and ends without one
+### Every veldr-holder has an owner and ends without one
 
 A stalled node can reconnect. A holder whose launcher disappears before startup, whose socket becomes unreachable or whose terminal has no record must end its program. An explicit core stop covers holders of every protocol version. See [cleanup and retention](../deployment.md#remote-resources).
 
@@ -73,8 +80,8 @@ Keep new functionality on the built-in core. Bundling, installing and launching 
 
 ## Invariants
 
-Preserve hc generation 1 interoperability, the [holder wire protocol and exit format](../../native/pty-holder/protocol.h) and compatible database migrations. Keep the holder's stop frame stable even when other messages change. Hide the chat host only by its reserved name and label together.
+Preserve hc generation 1 interoperability, the [holder wire protocol and exit format](../../native/veldr-holder/protocol.h) and compatible database migrations. Keep the holder's stop frame stable even when other messages change. Hide the chat host only by its reserved name and label together.
 
 ## Security
 
-A core or holder socket gives access to the user's shell. Require private directories, owner-only sockets, checked peer identities and a bounded set of signals. Verify carried executables before launch. Install the holder as `veldr-pty` on every machine so the process is recognizable. Its path must stay stable for [macOS disk access](16-desktop-packaging.md#full-disk-access-macos). See [migration safeguards](../../SECURITY.md#embedded-herdr-core).
+A core or holder socket gives access to the user's shell. Require private directories, owner-only sockets, checked peer identities and a bounded set of signals. Verify carried executables before launch. Install the holder as `veldr-holder` on every machine so the process is recognizable. Its path must stay stable for [macOS disk access](16-desktop-packaging.md#full-disk-access-macos). See [migration safeguards](../../SECURITY.md#embedded-herdr-core).

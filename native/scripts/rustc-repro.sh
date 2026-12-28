@@ -82,6 +82,12 @@ if ((has_target == 0 || is_probe == 1)) || [[ -z "$crate_name" ]]; then
   exit $?
 fi
 
+# The same wrapper also serves as the C compiler. Only route final Rust
+# executable links through the Mach-O linker.
+if [[ "$target" == *-apple-darwin && "$crate_types" == bin, ]]; then
+  export RUST_MACH_EXECUTABLE=1
+fi
+
 # Sort cfg flags so flag order cannot perturb the deterministic metadata tag.
 sorted_cfgs=$(printf '%s' "$cfgs" | tr ';' '\n' | LC_ALL=C sort | tr '\n' ';')
 key="${CARGO_PKG_NAME:-}|${CARGO_PKG_VERSION:-}|${crate_name}|${target}|${crate_types}|${sorted_cfgs}"

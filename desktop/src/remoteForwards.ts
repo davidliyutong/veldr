@@ -6,7 +6,7 @@
 // device or revoked pairing retires both the listener and its saved record.
 // A disabled forward keeps its record and is made only when the user
 // enables it (one try: a failure leaves it disabled).
-import type { Socket } from 'node:net';
+import type { NativeSocketHandle } from '../../backend/shared/native/index';
 import { inUse } from '../../backend/shared/host/loopback';
 import { openHublinkForward } from '../../backend/shared/proto/hublink/bridge';
 import { FORWARD_CAPABILITY, type HublinkSession, type MuxStream } from '../../backend/shared/proto/hublink/index';
@@ -26,10 +26,8 @@ import {
   forwardKey,
   listenLocalLoopback,
   MAX_REMOTE_FORWARD_LABEL_LEN,
-  pipeSocketAndStream,
   RemoteForwardEntry,
   sanitizeForwardLabel,
-  temporaryListenError,
   type ForwardKey,
   type ListenLoopbackOptions,
   type LoopbackListening,
@@ -42,7 +40,6 @@ export { listenLocalLoopback, MAX_REMOTE_FORWARD_LABEL_LEN, sanitizeForwardLabel
 export { FORWARD_CAPABILITY };
 export const MAX_REMOTE_FORWARD_CONNS = 128;
 const DEFAULT_IDLE_MINUTES = 30;
-const DEFAULT_USE_EVERY_MS = 1_000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 /** When a kept forward that could not be made is tried again, after each
  * failure in turn; then it waits for its Hub to connect again or the user. */
@@ -79,7 +76,6 @@ export interface RemoteForwardsOptions {
   readonly now?: () => number;
   readonly maxForwards?: number;
   readonly maxConns?: number;
-  readonly useEveryMs?: number;
   readonly idleMs?: () => number;
   /** Keeps the manual forwards; without it nothing is kept. */
   readonly store?: RemoteForwardStore;
@@ -96,7 +92,6 @@ export class RemoteForwardsManager {
   private readonly now: () => number;
   private readonly maxForwards: number;
   private readonly maxConns: number;
-  private readonly useEveryMs: number;
   private lifecycle: Lifecycle = { phase: 'open' };
   /** The kept forwards, made or not, disabled or not, by forward key. */
   private readonly saved = new Map<string, SavedRemoteForward>();
@@ -107,7 +102,6 @@ export class RemoteForwardsManager {
     this.now = opts.now ?? Date.now;
     this.maxForwards = Math.min(opts.maxForwards ?? MAX_SAVED_REMOTE_FORWARDS, MAX_SAVED_REMOTE_FORWARDS);
     this.maxConns = opts.maxConns ?? MAX_REMOTE_FORWARD_CONNS;
-    this.useEveryMs = opts.useEveryMs ?? DEFAULT_USE_EVERY_MS;
     // The kept forwards wait for their Hub's connection (onHubReconnected).
     let recs: SavedRemoteForward[] = [];
     try {
@@ -452,9 +446,19 @@ export class RemoteForwardsManager {
 
   private attachServers(k: string, entry: RemoteForwardEntry): void {
     for (const srv of entry.servers) {
-      srv.on('connection', (sock) => this.accept(entry, sock));
-      srv.on('error', (err) => {
-        if (temporaryListenError(err) || this.entries.get(k) !== entry) return;
+      const accept = async () => {
+        for (;;) {
+          const socket = await srv.accept();
+          if (!socket) return;
+          if (this.entries.get(k) !== entry) {
+            socket.close();
+            return;
+          }
+          this.accept(entry, socket);
+        }
+      };
+      void accept().catch(() => {
+        if (this.entries.get(k) !== entry) return;
         this.entries.delete(k);
         this.inFlight.delete(k);
         entry.end('listener_error');
@@ -465,11 +469,10 @@ export class RemoteForwardsManager {
     }
   }
 
-  private accept(entry: RemoteForwardEntry, sock: Socket): void {
-    sock.on('error', () => {});
+  private accept(entry: RemoteForwardEntry, sock: NativeSocketHandle): void {
     // Transient disconnect keeps loopback listener open, refusing new connections cleanly.
-    if (!entry.active || entry.sockets.size >= this.maxConns || this.opts.getDeviceId(entry.hubId) !== entry.deviceId) {
-      sock.destroy();
+    if (!entry.active || entry.count >= this.maxConns || this.opts.getDeviceId(entry.hubId) !== entry.deviceId) {
+      sock.close();
       return;
     }
     const check = this.checkSessionForHub(entry.hubId);
@@ -477,30 +480,20 @@ export class RemoteForwardsManager {
       if (check.error === 'revoked') {
         this.onHubRevoked(entry.hubId);
       }
-      sock.destroy();
+      sock.close();
       return;
     }
     const session = check.session;
     entry.used = this.now();
     if (entry.mode === 'auto') this.scheduleReap();
-    entry.sockets.add(sock);
-    sock.once('close', () => {
-      entry.sockets.delete(sock);
-    });
-
     let stream: MuxStream;
     try {
       stream = openHublinkForward(session, entry.m, entry.port);
     } catch {
-      sock.destroy();
+      sock.close();
       return;
     }
-    entry.streams.add(stream);
-    pipeSocketAndStream(entry, sock, stream, {
-      now: this.now,
-      useEveryMs: this.useEveryMs,
-      onAutoUsed: () => this.scheduleReap(),
-    });
+    void entry.connect(sock, stream, this.now);
   }
 
   /** Explicitly stops one forward, closing its loopback listener. */
@@ -641,6 +634,7 @@ export class RemoteForwardsManager {
     let reaped = 0;
     for (const [k, entry] of [...this.entries]) {
       if (entry.mode === 'manual') continue;
+      entry.refresh(t);
       if (t - entry.used > idleMs) {
         this.entries.delete(k);
         this.inFlight.delete(k);

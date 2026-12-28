@@ -10,6 +10,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   readdirSync,
   readlinkSync,
   renameSync,
@@ -776,7 +777,7 @@ describe('saving', () => {
         if (failures <= 0) return copyUploadSource(fd, src);
         failures--;
         const buf = Buffer.alloc(src.size);
-        await src.read(buf, 0);
+        readSync(src.fd, buf, 0, buf.length, 0);
         writeFileSync(fd, buf.subarray(0, buf.length >> 1));
         throw new SysError(E(errno), 'write');
       },
@@ -1054,15 +1055,21 @@ describe('reveal', () => {
         // bound busy; a file manager left running holds no place.
         const release = join(t.home, 'release');
         const hang = join(t.home, 'hang');
+        const started = join(t.home, 'started');
         // It also ends once the home is gone (a test that timed out).
-        writeFileSync(hang, `#!/bin/sh\nwhile [ ! -e ${release} ] && [ -d ${t.home} ]; do sleep 0.02; done\n`, { mode: 0o755 });
+        writeFileSync(hang, `#!/bin/sh\necho $$ >> ${started}\nwhile [ ! -e ${release} ] && [ -d ${t.home} ]; do sleep 0.02; done\n`, {
+          mode: 0o755,
+        });
         const f3 = await files({ revealCommand: () => [hang], revealWaitMs: 100, maxRevealing: 2 });
         const start = Date.now();
         await f3.act('reveal', { path: '~' });
         expect(Date.now() - start).toBeLessThan(5000);
         const f4 = await files({ revealCommand: () => [hang], revealWaitMs: 30_000, maxRevealing: 2 });
         const waiting = [f4.act('reveal', { path: '~' }), f4.act('reveal', { path: '~' })];
-        await new Promise((r) => setTimeout(r, 1000));
+        await until(
+          () => existsSync(started) && readFileSync(started, 'utf8').trim().split('\n').length === 3,
+          'all reveal commands started',
+        );
         expect(await f4.code('reveal', { path: '~' })).toBe('busy');
         writeFileSync(release, '');
         await Promise.all(waiting);

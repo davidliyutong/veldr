@@ -5,7 +5,7 @@
 // back to the front; its buttons ask the shell, and what to restart comes
 // with the matching action after asking. The command opens System Settings
 // and the row.
-import { APP_NAME, APP_SLUG, PTY_HOLDER_BIN } from '@workspace/client-core/brand';
+import { APP_NAME, APP_SLUG, HOLDER_BIN } from '@workspace/client-core/brand';
 import { fillInput } from '@workspace/ui/testing/input';
 import { installMachineSidebar } from '../../../machines/ui/sidebar';
 import { beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -178,10 +178,10 @@ describe('Full Disk Access in the settings', () => {
 
   it('names the installed PTY holder when terminals use the built-in core', async () => {
     bridge.shell = mac;
-    privacy = { ...privacy, hc: `/Users/u/.${APP_SLUG}-desktop/hosts/mac-1/${PTY_HOLDER_BIN}`, kind: 'internal' };
+    privacy = { ...privacy, hc: `/Users/u/.${APP_SLUG}-desktop/hosts/mac-1/${HOLDER_BIN}`, kind: 'internal' };
     await open({ page: 'terminal' });
-    expect(qa('.fda-access code').map((c) => c.textContent)).toEqual([PTY_HOLDER_BIN, APP_NAME]);
-    expect(button(`Show ${PTY_HOLDER_BIN} in Finder`)).toBeDefined();
+    expect(qa('.fda-access code').map((c) => c.textContent)).toEqual([HOLDER_BIN, APP_NAME]);
+    expect(button(`Show ${HOLDER_BIN} in Finder`)).toBeDefined();
   });
 
   it('asks the shell to open System Settings and to show herdr-core in Finder', async () => {

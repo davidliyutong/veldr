@@ -3,7 +3,7 @@
 import { connect, type Socket } from 'node:net';
 import { PassThrough, type Readable, type Writable } from 'node:stream';
 import { Fail } from '#shared/lib/fail.ts';
-import { getLoadedNativeAddonSync, type NativeUnixSpliceHandle } from '#shared/native/index.ts';
+import { getLoadedNativeAddonSync, type NativeSocketHandle } from '#shared/native/index.ts';
 import { writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import type { NativeSpliceHandoff } from '#shared/proto/mux.ts';
 import { pipeSocket } from '#shared/proto/socketPipe.ts';
@@ -88,7 +88,7 @@ export async function pipeUnix(conn: Conn, path: string, opened?: () => void): P
   const st = conn.stream;
   const addon = st.takeNativeSpliceHandle && !st.destroyed ? getLoadedNativeAddonSync() : null;
   if (addon?.unixConnectSpliceHandle && st.takeNativeSpliceHandle) {
-    let unix: NativeUnixSpliceHandle;
+    let unix: NativeSocketHandle;
     try {
       unix = await addon.unixConnectSpliceHandle(path, 5000);
     } catch (e) {

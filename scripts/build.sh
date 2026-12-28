@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage 1: Builds the complete headless Bun executables (hub + machine side)
+# Stage 1: Builds the complete Rust executables (hub + machine side)
 # for every supported platform and packages them into dist/release/ with
 # SHA256SUMS.
 #
@@ -8,8 +8,8 @@
 # backend/scripts/fetch-hc.ts), builds the helpers of native/
 # (native/build.sh; SKIP_NATIVE=1 takes dist/native as it is, still checked
 # against its SHA256SUMS), builds the web UI and the VS Code bridge
-# extension, compiles full-featured Bun binaries with every payload
-# embedded (including both Linux video encoders in every hub binary), and
+# extension, embeds each compiled Bun host and its payloads
+# into the corresponding core (including both Linux video encoders in every hub binary), and
 # packages dist/release/<slug>-<platform>.tar.gz + dist/release/SHA256SUMS.
 #
 #   scripts/build.sh                       # all 6 POSIX platforms (+ windows/amd64 on Windows or WITH_WINDOWS=1)

@@ -313,6 +313,7 @@ export function selectSpecs(specs: Spec[], localMachineOnly: boolean, extraSSH: 
 }
 
 export interface ComposeOptions {
+  namespaceLock?: ReturnType<typeof lockHub>;
   /** The namespace of the machines' nodes, whose data directory on the
    * hub host holds the hub's files (settingsPath), shared with every hub
    * of the namespace. */
@@ -376,7 +377,7 @@ export function composeHub(o: ComposeOptions): Composed {
   } catch (e) {
     logger(`settings are not saved: ${(e as Error).message}`);
   }
-  const lock = settingsFile ? lockHub(settingsFile) : undefined;
+  const lock = o.namespaceLock ?? (settingsFile ? lockHub(settingsFile) : undefined);
   let stopSettingsPush: (() => void) | undefined;
   let stopNotifications: (() => void) | undefined;
   let ownHubDbPool: StateWorkerPool | undefined;
@@ -460,6 +461,8 @@ export function composeHub(o: ComposeOptions): Composed {
           return dialSSH(
             {
               target: spec.target ?? '',
+              machineKey: spec.id,
+              transport: settings.string(TRANSPORT, spec.id),
               controlDir,
               config: cfg?.args,
               configCwd: cfg?.cwd,

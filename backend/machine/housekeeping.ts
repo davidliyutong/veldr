@@ -12,11 +12,13 @@
 import type { Stats } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import { posix } from 'node:path';
-import { AGENT_DIR, DATA_DIR_NAME, PTY_HOLDER_BIN } from '#shared/lib/brand.ts';
+import { AGENT_DIR, DATA_DIR_NAME, HOLDER_BIN } from '#shared/lib/brand.ts';
 import * as hostid from '#shared/host/hostid.ts';
+import { HOLDER_PINS } from '#shared/host/holder.ts';
+import { pruneHolderPins } from './holder.ts';
 import { sweepPending } from './pending.ts';
 import { pruneTempSockets } from './sockets.ts';
-import { buildFile } from './self.ts';
+import { installation } from '#shared/host/executable.ts';
 import { HOSTS_DIR } from '#shared/host/hostdirs.ts';
 import type { Logger } from '#shared/lib/log.ts';
 
@@ -26,7 +28,8 @@ export const UPLOAD_RETENTION_MS = 7 * DAY;
 /** Other hosts' directories lose their files after this long unused,
  * except the terminal core's executable, which a core that ran all along
  * may still run from (removing it on NFS would end that core); the whole
- * directory goes after HOST_EXE_RETENTION_MS. */
+ * directory goes after HOST_EXE_RETENTION_MS. A host with Pipe leases
+ * can only be retired on the machine that owns those leases. */
 export const HOST_RETENTION_MS = 30 * DAY;
 export const HOST_EXE_RETENTION_MS = 180 * DAY;
 /** A build's file an install left behind (the hub's upload, the machine's
@@ -60,7 +63,7 @@ const touch = async (p: string, now: Date) => {
 /** The directory this build runs from, which housekeeping touches: the
  * build's directory under the agents' directory (<home>/<AGENT_DIR>/<v>),
  * when it runs from one. */
-export function ownDirs(file = buildFile()): string[] {
+export function ownDirs(file = installation()): string[] {
   const build = posix.dirname(file);
   return posix.basename(posix.dirname(build)) === 'agent' ? [build] : [];
 }
@@ -74,13 +77,24 @@ async function entries(dir: string): Promise<string[]> {
   }
 }
 
+// A Chat Host can live for months without a node. A PID, lock or
+// timestamp on another machine cannot prove that it has exited.
+async function hasForeignPins(host: string) {
+  try {
+    await fsp.lstat(posix.join(host, HOLDER_PINS));
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== 'ENOENT';
+  }
+}
+
 /** Entries of another host's directory kept as long as the directory. */
-const HOST_EXECUTABLES: ReadonlySet<string> = new Set(['hc', PTY_HOLDER_BIN, 'termcore', 'chat-host.mjs']);
+const HOST_EXECUTABLES: ReadonlySet<string> = new Set(['hc', HOLDER_BIN, 'termcore', 'chat-host.mjs']);
 
 /** The node's own terminal core's state (termcore/store.ts): one database
  * per host id beside the hosts' directories; another host's goes once it
  * has not been used for HOST_EXE_RETENTION_MS, as that host's directory:
- * its pty-holders may run on without a node, and a database gone would
+ * its veldr-holders may run on without a node, and a database gone would
  * leave them nameless (a hidden terminal among them). */
 const TERMCORE_DB = /^termcore-(.+)\.db(-wal|-shm)?$/;
 
@@ -96,6 +110,7 @@ export async function pruneTermcoreDBs(base: string, mine: string, now: Date, lo
     try {
       const st = await fsp.lstat(p);
       if (!st.isFile() || now.getTime() - st.mtimeMs < HOST_EXE_RETENTION_MS) continue;
+      if (!hostid.validKey(m[1]!) || (await hasForeignPins(posix.join(base, HOSTS_DIR, m[1]!)))) continue;
       await fsp.rm(p, { force: true });
     } catch (e) {
       logger(`prune ${name}: ${(e as Error).message}`);
@@ -121,6 +136,7 @@ export async function housekeepOnce(
   await pruneOlder(posix.join(base, 'uploads'), now.getTime() - UPLOAD_RETENTION_MS, logger);
   await pruneOlder(posix.join(host, 'cs-data', 'logs'), now.getTime() - UPLOAD_RETENTION_MS, logger);
   await pruneHosts(posix.join(base, HOSTS_DIR), posix.basename(host), now, logger);
+  await pruneHolderPins(host, now, logger);
   await pruneTermcoreDBs(base, hostid.id(), now, logger);
   // Uploads' temporary files a node that ended left beside their targets (respecting active leases).
   await sweepPending(host, logger, now.getTime(), { isUploadActive });
@@ -155,6 +171,7 @@ export async function pruneHosts(dir: string, mine: string, now: Date, logger: L
     if (name === mine || hostid.ofThisMachine(name) || ambiguous.has(hostid.legacyKeySuffix(name))) continue;
     const age = now.getTime() - st.mtimeMs;
     if (age < HOST_RETENTION_MS) continue;
+    if (await hasForeignPins(p)) continue;
     if (age >= HOST_EXE_RETENTION_MS) {
       try {
         await fsp.rm(p, { recursive: true, force: true });
@@ -164,7 +181,7 @@ export async function pruneHosts(dir: string, mine: string, now: Date, logger: L
       continue;
     }
     for (const f of await entries(p)) {
-      // The executables a host's terminals run from (its pty-holders, a
+      // The executables a host's terminals run from (its veldr-holders, a
       // herdr-core) stay with the host's directory: removing one under a
       // terminal would leave nothing to restart it from.
       if (HOST_EXECUTABLES.has(f)) continue;

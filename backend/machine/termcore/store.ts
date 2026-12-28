@@ -1,7 +1,7 @@
 // @state terminal-records | Instance and host | holder exit or adoption | reconcile holder sockets and exit records | retain allocation watermark and recoverable records | Terminal database and live holders
 // Persistent SQLite WAL state for the in-node InternalTerminalCore:
 // documents (`doc.get` / `doc.set` with optimistic version CAS), persistent
-// terminal metadata / kept records / pty-holder socket paths across node
+// terminal metadata / kept records / veldr-holder socket paths across node
 // restarts, and core identity / monotonic address allocation.
 import { randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';

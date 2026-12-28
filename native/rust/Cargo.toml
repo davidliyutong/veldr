@@ -1,10 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/host",
+    "crates/host-rpc",
     "crates/native-addon",
     "crates/net-hublink",
     "crates/net-rtc",
+    "crates/net-process",
     "crates/net-quic",
+    "crates/net-wss",
     "crates/net-yamux",
     "crates/net-splice",
     "crates/machine-sys",

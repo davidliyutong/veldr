@@ -177,6 +177,7 @@ export function batchedElectronPort(p: ElectronPort): Port {
   };
 
   return {
+    rendererEndpoint: p,
     post(m) {
       if (closed || peerClosed) return;
       flush();
@@ -237,6 +238,29 @@ export function nodePort(p: NodePort): Port {
  * When one side supports `listenRaw` and the other supports `postRaw`, frames
  * in that direction bypass UTF-8/JSON decoding. */
 export function pipePort(a: Port, b: Port): void {
+  if (a.rendererEndpoint && b.takeClientEndpoint && b.streamKind === 'channel') {
+    const target = a.rendererEndpoint;
+    let ended = false;
+    const claim = b.takeClientEndpoint();
+    target.on('close', () => {
+      ended = true;
+      void claim.then(
+        (endpoint) => endpoint.cancel(undefined, 'renderer_closed'),
+        () => {},
+      );
+    });
+    void claim
+      .then(async (endpoint) => {
+        if (ended) return;
+        target.on('message', endpoint.rendererEvent.bind(endpoint));
+        const delivery = endpoint.rendererChannel(target.postMessage.bind(target));
+        target.start();
+        await delivery;
+      })
+      .catch(() => b.cancel?.('renderer_unavailable'))
+      .finally(() => target.close());
+    return;
+  }
   let done = false;
   const endBoth = () => {
     if (done) return;

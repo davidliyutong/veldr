@@ -1,4 +1,4 @@
-//! Pure-Zig Ghostty VT wrapper for `pty-holder` (`HolderVt`) and shared
+//! Pure-Zig Ghostty VT wrapper for `holder` (`HolderVt`) and shared
 //! snapshot encoding. Imports Ghostty's `ghostty-vt` module directly (no C ABI
 //! archive, no WASM).
 const std = @import("std");
@@ -39,7 +39,7 @@ pub fn encodeSnapshot(
     return bytes;
 }
 
-/// Authoritative terminal emulator owned by `pty-holder --terminal`.
+/// Authoritative terminal emulator owned by `holder --terminal`.
 /// Installs ONLY the safe reply effects (`write_pty`, `size`, `color_scheme`,
 /// `device_attributes`); clipboard, notification, file, window, enquiry, and
 /// OSC 7501 `program_status` callbacks remain null.

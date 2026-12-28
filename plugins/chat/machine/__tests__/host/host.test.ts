@@ -934,14 +934,12 @@ describe('the chat host', () => {
     a.close();
   });
 
-  // The worker is held as long as a statement of 30 million rows takes.
   extended("a journal that waits holds the chats' stored events, not the host", async () => {
     const h = await host();
     const { c, s, a } = await attachedChat(h);
     await eventually('stored', () => h.chat(c.id).r.chat.seq === h.chat(c.id).madeSeq());
-    let held = true;
-    const holding = h.host.journal.holdForTests(30_000_000).then(() => (held = false));
-    s.say('m1', 'one');
+    // A second writer holds the real journal worker until the host has replied.
+    const db = open(h.host.journal.path, { migrations: MIGRATIONS });
     let told = false;
     const m1 = a
       .until((e) => e.item === 'm1')
@@ -949,12 +947,16 @@ describe('the chat host', () => {
         told = true;
         return e;
       });
-    // The host answers meanwhile, from what it has.
-    expect((await h.request({ op: chat.Op.Chats })).chats).toHaveLength(1);
-    expect((await h.request({ op: chat.Op.HostStatus })).hostStatus?.liveAgents).toBe(1);
-    expect(held).toBe(true);
-    expect(told).toBe(false);
-    await holding;
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      s.say('m1', 'one');
+      await eventually('pending write', () => h.host.journal.backlog > 0);
+      expect((await h.request({ op: chat.Op.Chats })).chats).toHaveLength(1);
+      expect((await h.request({ op: chat.Op.HostStatus })).hostStatus?.liveAgents).toBe(1);
+      expect(told).toBe(false);
+    } finally {
+      db.close();
+    }
     expect((await m1).seq).toBe(h.chat(c.id).r.chat.seq);
     a.close();
   });
@@ -2213,7 +2215,11 @@ describe('collaborating chats', () => {
       }));
       const bigRes = await h.request({ op: chat.Op.New, kind: FAKE_KIND, cwd: h.cwd, resume: 'sess-big', import: true });
       await h.fake.session();
-      await eventually('big batch stored', () => h.chat(bigRes.chat!.id).r.chat.seq >= 5);
+      const big = h.chat(bigRes.chat!.id);
+      await eventually('big batch stored', () => big.r.chat.seq >= 5 && big.r.chat.state === 'idle');
+      // The import's final info append must finish before the next chat
+      // consumes the journal-wide injected failure.
+      await big.flush();
       // Each 200 KiB event pairs to 400 KiB <= 512 KiB, so 5 events flush as [2, 2, 1].
       expect(HISTORY_BATCH_MAX_BYTES).toBe(512 << 10);
       expect(batchSizes.slice(0, 3)).toEqual([2, 2, 1]);

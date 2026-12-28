@@ -8,6 +8,8 @@
 #   - macOS: pins `macos.12.0` and drops conflicting `-arch` / `-mmacosx-version-min`
 #   - Linux glibc: links against Zig's `glibc 2.17` target
 #   - Linux musl: dynamic `cdylib` against `libc.musl-*.so.1`
+#   - Linux & Windows GNU: strips `-Wl,-O[0-9]` emitted by rustc at opt-level 2/3,
+#     which Zig 0.17 ignores with a deprecation warning surfaced by rustc
 #   - Windows GNU: strips `-lnode` (emitted by `napi`'s build.rs even when
 #     `dyn-symbols` resolves Node-API symbols dynamically from the host process);
 #     `SOURCE_DATE_EPOCH=0` zeroes the PE COFF header timestamp.
@@ -136,7 +138,7 @@ filter_generic_rsp() { # rsp_in rsp_out
       -target)
         skip=1
         ;;
-      --target=*)
+      --target=* | -Wl,-O[0-9])
         ;;
       *)
         printf '%s\n' "$raw" >> "$rsp_out"
@@ -161,12 +163,12 @@ case "$target" in
       fi
     done
 
-    # For Mach-O cdylibs (`.node` addons), link with rustc's bundled `ld64.lld`
+    # For Mach-O addons and the core, link with rustc's bundled `ld64.lld`
     # against Zig's pinned `libSystem.tbd`. Unlike `zig cc`'s Mach-O linker,
     # `ld64.lld` honors `-exported_symbols_list`, strips internal Rust symbols
     # (`-S -x`), and computes `LC_UUID` purely from output bytes so macOS and
     # Linux hosts produce byte-for-byte identical binaries.
-    if ((is_dylib)) && [[ -n "${RUST_LD64_LLD:-}" && -x "${RUST_LD64_LLD}" ]]; then
+    if [[ $is_dylib == 1 || ${RUST_MACH_EXECUTABLE:-} == 1 ]] && [[ -x "${RUST_LD64_LLD:-}" ]]; then
       zig_dir=$(cd "$(dirname "$zig")" && pwd)
       tbd=$(win_path "$zig_dir/lib/libc/darwin/libSystem.tbd")
       case "$target" in
@@ -177,11 +179,12 @@ case "$target" in
       lld_args=(
         -arch "$mach_arch"
         -platform_version macos 12.0 26.6
-        -dylib
-        -install_name "${RUST_DYLIB_INSTALL_NAME:-@rpath/native.node}"
         -S -x
         -adhoc_codesign
       )
+      if ((is_dylib)); then
+        lld_args+=(-dylib -install_name "${RUST_DYLIB_INSTALL_NAME:-@rpath/native.node}")
+      fi
       skip_next=0
       for arg in "$@"; do
         if ((skip_next)); then
@@ -264,7 +267,7 @@ case "$target" in
         -target)
           skip_next=1
           ;;
-        --target=* | -lnode | -Wl,-lnode | -l:libnode.dll | -l:libnode.dll.a | -Wl,-Bdynamic | -Wl,--disable-auto-image-base | -nodefaultlibs | -l:libpthread.a | -lmsvcrt | -lgcc | -lmingwex | -lmingw32)
+        --target=* | -Wl,-O[0-9] | -lnode | -Wl,-lnode | -l:libnode.dll | -l:libnode.dll.a | -Wl,-Bdynamic | -Wl,--disable-auto-image-base | -nodefaultlibs | -l:libpthread.a | -lmsvcrt | -lgcc | -lmingwex | -lmingw32)
           ;;
         -lgcc_eh)
           # Zig ships LLVM libunwind (with Windows SEH _GCC_specific_handler)
@@ -286,7 +289,7 @@ case "$target" in
             filtered=$(mktemp)
             tmp_rsp+=("$filtered")
             tr -d '\r' < "$rsp" \
-              | grep -vE '^"?(--target=.*|-lnode|-Wl,-lnode|-l:libnode\.dll(\.a)?|-Wl,-Bdynamic|-Wl,--disable-auto-image-base|-nodefaultlibs|-l:libpthread\.a|-lmsvcrt|-lgcc|-lmingwex|-lmingw32)"?$' \
+              | grep -vE '^"?(--target=.*|-Wl,-O[0-9]|-lnode|-Wl,-lnode|-l:libnode\.dll(\.a)?|-Wl,-Bdynamic|-Wl,--disable-auto-image-base|-nodefaultlibs|-l:libpthread\.a|-lmsvcrt|-lgcc|-lmingwex|-lmingw32)"?$' \
               | sed -E 's/^("-Wl,)(.*\.def")$/"\2/; s/^-Wl,(.*\.def)$/\1/; s/^("?)-lsynchronization("?)$/\1-lapi-ms-win-core-synch-l1-2-0\2/; s/^("?)-lgcc_eh("?)$/\1-lunwind\2/' > "$filtered" || true
             args+=("@$(win_path "$filtered")")
           else
@@ -312,7 +315,7 @@ case "$target" in
         -target)
           skip_next=1
           ;;
-        --target=*)
+        --target=* | -Wl,-O[0-9])
           ;;
         @*)
           rsp=${arg#@}

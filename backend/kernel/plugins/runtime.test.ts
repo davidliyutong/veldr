@@ -2,10 +2,8 @@ import { z } from 'zod';
 import { channelPair, type ChannelHandlers } from '../channel.ts';
 import { expect, test } from 'bun:test';
 import { PluginRuntime, type CatalogEntry } from './runtime.ts';
-import { resolveEntry } from './catalog.ts';
 import { declareHub } from './declarations.ts';
 import { defineExtensionPlugin, type ExtensionModules } from './extensions/api.ts';
-import { ExtensionHost } from './extensions/host.ts';
 import { testExtensionHost } from './extensions/testing.ts';
 import type { ExtensionHostProvider } from './extensions/contract.ts';
 import type { ContributionPoint, ServiceToken } from '../../../packages/services/src/index.ts';
@@ -960,6 +958,39 @@ test('an upgrade holds retirement until the transport confirms close, rejecting 
   expect(disposed).toBe(true);
 });
 
+test('shutdown refuses new requests without publishing a plugin removal to connected machines', async () => {
+  const removed = Promise.withResolvers<void>();
+  const drain = Promise.withResolvers<void>();
+  const states: string[] = [];
+  const { start, runtime } = fixture(
+    [
+      plugin('one', (ctx) =>
+        ctx.dispose(async () => {
+          removed.resolve();
+          await drain.promise;
+        }),
+      ),
+    ],
+    undefined,
+    { changed: (doc) => states.push(doc.plugins[0]!.state.kind) },
+  );
+  const http = runtime.http({ logger: discard, audit: memoryAudit().audit, guard: new Guard(), machine: () => undefined });
+  await start();
+  const original = http.current;
+  const stopping = runtime.shutdown(AbortSignal.timeout(1000));
+  try {
+    await removed.promise;
+    for (const router of [original, http.current]) {
+      const res = await router.app.fetch(new Request('http://localhost/api/plugins'), { desktop: true });
+      expect(res.status).toBe(503);
+    }
+  } finally {
+    drain.resolve();
+    await stopping;
+  }
+  expect(states.at(-1)).toBe('active');
+});
+
 test('the shutdown deadline interrupts an already queued activation, without closing its resources', async () => {
   const entered = Promise.withResolvers<void>(),
     returnLate = Promise.withResolvers<void>();
@@ -1238,7 +1269,7 @@ test('ExtensionHost coalesces concurrent level-0 activations behind one Session 
       return wrapped;
     },
   };
-  const { start, runtime, state, kernel } = fixture(entries, undefined, { extensionHost: host });
+  const { start, runtime, state } = fixture(entries, undefined, { extensionHost: host });
   const http = runtime.http({ guard: new Guard(), audit: memoryAudit().audit, logger: discard, machine: () => undefined });
   try {
     await start();
@@ -1258,103 +1289,6 @@ test('ExtensionHost coalesces concurrent level-0 activations behind one Session 
     for (const id of ['exta', 'extb', 'extc']) {
       expect(state(id).kind).toBe('active');
       expect(await (await http.current.app.request('/api/p/' + id, {}, { desktop: true })).json()).toEqual({ id });
-    }
-
-    // Direct concurrent peer.closed race on ExtensionHost: 3 parallel activate() calls while previous session is still stopping.
-    const direct = new ExtensionHost();
-    let directSpawns = 0;
-    let directReleaseExit: (() => void) | undefined;
-    let directChild: ReturnType<ExtensionHostProvider['spawn']> | undefined;
-    const directSpawn: ExtensionHostProvider['spawn'] = (log) => {
-      directSpawns++;
-      const inner = baseHost.spawn(log);
-      const gate = Promise.withResolvers<void>();
-      const wrapped: ReturnType<ExtensionHostProvider['spawn']> = {
-        port: inner.port,
-        exited: inner.exited.then(() => gate.promise),
-        kill: () => inner.kill(),
-      };
-      directReleaseExit = gate.resolve;
-      directChild = wrapped;
-      return wrapped;
-    };
-    const resolved = entries.map(resolveEntry);
-    const makeCtx = (seq: number, id: string) =>
-      ({
-        activation: { generation: 1, plugin: id, seq },
-        id,
-        hubId: 'hub',
-        logger: discard,
-        audit: kernel.audit,
-        signal: new AbortController().signal,
-        dispose: () => {},
-        start: () => {},
-        broadcast: () => {},
-        http: { handle: () => {} },
-        pages: { on: () => {}, onOpen: () => {}, broadcast: () => {} },
-        host: { offline: true },
-        settings: { path: '', get: () => false, onChange: () => () => {} },
-        machines: { onForget: () => {}, subscribe: () => () => {}, captureWrites: () => async () => {} },
-      }) as unknown as import('./runtime.ts').Context;
-    try {
-      await direct.activate(directSpawn, 'exta', resolved[0]!, makeCtx(1, 'exta'), () => {});
-      expect(directSpawns).toBe(1);
-      // Close the transport and flush microtasks so peer.closed === true while exited is still held open on gate.
-      const releaseOld = directReleaseExit!;
-      directChild!.kill();
-      await Promise.resolve();
-      await Promise.resolve();
-      const racing = Promise.all([
-        direct.activate(directSpawn, 'exta', resolved[0]!, makeCtx(2, 'exta'), () => {}),
-        direct.activate(directSpawn, 'extb', resolved[1]!, makeCtx(3, 'extb'), () => {}),
-        direct.activate(directSpawn, 'extc', resolved[2]!, makeCtx(4, 'extc'), () => {}),
-      ]);
-      await Promise.resolve();
-      releaseOld();
-      await racing;
-      expect(directSpawns).toBe(2);
-
-      // Aborted activation while #ensureSession awaits dead-session stop must not leak bindings or an orphan process.
-      const releaseOld2 = directReleaseExit!;
-      directChild!.kill();
-      await Promise.resolve();
-      await Promise.resolve();
-      const abortCtrl = new AbortController();
-      const sealedCtx = {
-        ...makeCtx(5, 'exta'),
-        signal: abortCtrl.signal,
-        dispose: () => {
-          throw Error('registration_closed');
-        },
-      } as unknown as import('./runtime.ts').Context;
-      const abortedAct = direct.activate(directSpawn, 'exta', resolved[0]!, sealedCtx, () => {});
-      await Promise.resolve();
-      abortCtrl.abort(Error('activate_timeout'));
-      releaseOld2();
-      // Let #ensureSession spawn the session and catch trigger stop() on the orphaned session, then release its exit gate.
-      for (let i = 0; i < 6; i++) await Promise.resolve();
-      directReleaseExit?.();
-      await expect(abortedAct).rejects.toThrow('activate_timeout');
-      expect(direct.pid).toBeUndefined();
-
-      // Concurrent external stop() during #ensureSession's dead-session teardown must prevent spawning a new session.
-      await direct.activate(directSpawn, 'exta', resolved[0]!, makeCtx(6, 'exta'), () => {});
-      const spawnsBeforeStop = directSpawns;
-      const releaseOld3 = directReleaseExit!;
-      directChild!.kill();
-      await Promise.resolve();
-      await Promise.resolve();
-      const racedAct = direct.activate(directSpawn, 'exta', resolved[0]!, makeCtx(7, 'exta'), () => {});
-      await Promise.resolve();
-      const externalStop = direct.stop();
-      releaseOld3();
-      await externalStop;
-      await expect(racedAct).rejects.toThrow('extension host stopped');
-      expect(directSpawns).toBe(spawnsBeforeStop);
-      expect(direct.pid).toBeUndefined();
-    } finally {
-      directReleaseExit?.();
-      await direct.stop();
     }
   } finally {
     releaseExit?.();

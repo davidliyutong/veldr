@@ -19,7 +19,7 @@ import { defineMachine, type ActionContext, type ActionStream, type Handlers } f
 import { Guard, codeOf, errCode, holds, within } from '../../../backend/machine/guard.ts';
 import { renameNoReplace } from '../../../backend/machine/sys/fs.ts';
 import { walkQueue } from '../../../backend/machine/sys/project.ts';
-import { LeasedUploadStore, receiveChunks, type UploadFill, type UploadSource } from '../../../backend/machine/uploads.ts';
+import { LeasedUploadStore, type UploadFill } from '../../../backend/machine/uploads.ts';
 import { MAX_UPLOAD, MAX_WRITE, filesProtocol, watchCommand, type Entry, type FindResult, type Result, type Usage } from '../protocol.ts';
 import { Revealer, revealCommand } from './reveal.ts';
 import { precondition, saveErr, target, writeFile } from './save.ts';
@@ -78,38 +78,6 @@ export interface FilesOptions {
 /** Bounds the event lines a watch stream holds while the hub does not
  * read them: past it the stream ends (the hub opens it again). */
 export { MAX_WATCH_BACKLOG };
-
-/** Exposes received chunks as a Source without allocating a contiguous copy
- * via Buffer.concat, keeping peak memory to 1x payload during in-place writes. */
-function chunksSource(parts: readonly Buffer[], size: number): UploadSource {
-  let idx = 0;
-  let base = 0;
-  return {
-    size,
-    async read(buf, pos) {
-      if (pos < 0 || pos >= size || buf.length === 0) return 0;
-      if (pos < base) {
-        idx = 0;
-        base = 0;
-      }
-      while (idx < parts.length && base + parts[idx]!.length <= pos) {
-        base += parts[idx]!.length;
-        idx++;
-      }
-      let written = 0;
-      let i = idx;
-      let b = base;
-      while (written < buf.length && i < parts.length) {
-        const part = parts[i]!;
-        const start = Math.max(0, pos + written - b);
-        written += part.copy(buf, written, start, Math.min(part.length, start + (buf.length - written)));
-        b += part.length;
-        i++;
-      }
-      return written;
-    },
-  };
-}
 
 /** A Result's paths, left out when there are none. */
 const made = (paths: string[], failed?: Record<string, string>): Result => ({
@@ -196,33 +164,31 @@ export const filesMachine = (o: FilesOptions = {}) =>
       writeLine(s.stream, r instanceof Fail ? refusal(r) : ({ ok: true, plugin: r } satisfies Reply));
 
     const write: Handlers<typeof filesProtocol>['write'] = async (p, ctx, s) => {
-      // The reply, then the text as chunks, then a line with the result.
-      // The file must be as the editor loaded it unless force; through a
-      // link its target is written (the link stays). Every chunk is
-      // received before the file is opened and written in place without a
-      // contiguous Buffer.concat copy.
       const g = guardOf(ctx);
       const abs = g.resolveSave(await target(g.resolveSave(p.path)));
       const w = { expect: p.expect, force: p.force };
       await precondition(abs, w);
-      s.stream.growWindow?.(BULK_STREAM_WINDOW);
-      await s.reply();
-      const parts: Buffer[] = [];
-      let size: number;
+      let replied = false;
       try {
-        size = await receiveChunks(new ChunkReader(s.reader), maxWrite, (b) => {
-          if (b.length > 0) parts.push(b);
+        const result = await uploadStore.receiveAndCommit({
+          path: abs,
+          mode: 'overwrite',
+          chunks: new ChunkReader(s.reader),
+          sendFile: s.stream.sendFile,
+          limit: maxWrite,
+          checkDir: (path) => void g.resolveSave(path),
+          onReady: async () => {
+            s.stream.growWindow?.(BULK_STREAM_WINDOW);
+            await s.reply();
+            replied = true;
+          },
+          save: (src) => writeFile(abs, src, w, o.fill),
         });
-      } catch (e) {
-        return answer(s, codeOf(e));
-      }
-      let e: Entry;
-      try {
-        e = await writeFile(abs, chunksSource(parts, size), w, o.fill);
+        return answer(s, { paths: [abs], entry: entryOf(abs, result.stat) });
       } catch (err) {
+        if (!replied) throw saveErr(err);
         return answer(s, saveErr(err));
       }
-      return answer(s, { paths: [abs], entry: e });
     };
 
     return {
@@ -387,7 +353,8 @@ export const filesMachine = (o: FilesOptions = {}) =>
               mode,
               chunks: new ChunkReader(s.reader),
               limit: maxUpload,
-              prefixCheckCancelled: p.verifyPrefix ? () => s.stream.destroyed : undefined,
+              sendFile: s.stream.sendFile,
+              verifyPrefix: p.verifyPrefix ? s.stream : undefined,
               onReady: async (lease) => {
                 s.stream.growWindow?.(BULK_STREAM_WINDOW);
                 await s.reply(lease ? { upload: lease } : undefined);

@@ -12,7 +12,9 @@ For a local window the built-in hub owns the loopback listener. A paired desktop
 
 The node connects only to its own loopback. Each connection gets a separate stream. Keep bytes intact because rewriting URLs under a proxy prefix can break absolute paths, WebSockets and Host checks. Prefer the original port when available and unprivileged. Check IPv4 and IPv6 loopback together because browsers can resolve `localhost` to either. Propagate EOF independently so a service can wait for the end of a request before replying. Bound a half-closed connection by the yamux close timeout on both transports so an abandoned peer cannot retain a forward indefinitely.
 
-Both paths depend on the same browser plugin activation at the hub. Disabling it ends active streams and retires pending dials. A late result cannot reopen a stopped forward, even if another request reused the port.
+Grant the Rust relay access only after checking the page, target, current authenticated session and audit. The listener stays local to the desktop. Retire a relay with its connection or authorizing plugin generation. Resuming a manual forward opens fresh streams, with no inherited bytes or permissions.
+
+Both paths depend on the same browser plugin activation at the hub. Disabling it ends active streams and retires pending dials. Closing the listener must release both loopback addresses before a caller can rebind. A pending accept may borrow the sockets only while polling. A late result cannot reopen a stopped forward, even if another request reused the port.
 
 ### Requests to open ports belong to the current page
 

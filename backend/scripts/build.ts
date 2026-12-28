@@ -1,5 +1,5 @@
-// Builds the hub's executable: hosts/bun/main.ts compiled by Bun with the
-// payloads (kernel/payloads.ts) embedded as one tar archive.
+// Build the multi-role runtime and its payload archive once, then link
+// that image into the target's Rust executable.
 //
 //   bun scripts/build.ts --out FILE [--target bun-linux-x64-baseline]
 //     [--version V] [--release-url URL] [--hc DIR] [--ext DIR]
@@ -15,7 +15,7 @@
 // embedded in every hub executable so any hub can provision remote Linux
 // machines, and read directly by a Linux machine's carriedEncoder()). From
 // --native (dist/native, built by native/build.sh and checked against its
-// SHA256SUMS) it carries its platform's pty-holder (`pty-holder.gz`),
+// SHA256SUMS) it carries its platform's veldr-holder (`veldr-holder.gz`),
 // standalone terminal core (`termcore.gz`), and core Rust N-API addon
 // (`native.node.gz` — in-process WebRTC, Hublink Noise IK + L1, QUIC, Yamux,
 // and byte splice), and a build for Linux carries the GUI helper of its
@@ -24,11 +24,14 @@
 // Every executable is compiled without autoloading a .env or bunfig.toml
 // of the directory it runs in, and reproducibly for one output path (what
 // it embeds is staged beside it).
+import { packHost, verifyHost } from './host-package.ts';
+import { HOLDER_BIN, SLUG } from '../shared/lib/brand.ts';
 import { openSigningKey } from '../hosts/bun/plugin-build.ts';
 import { iconFile, iconSource } from '../hosts/bun/workbench-icons.ts';
-import { archiveName, shippedArchive } from '../hosts/bun/distributions.ts';
+import { shippedArchiveName } from '../shared/plugins/archive.ts';
+import { shippedArchive } from '../hosts/bun/distributions.ts';
 import { distributedIds } from '../hosts/common/distributions.ts';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { gunzipSync, gzipSync } from 'node:zlib';
@@ -36,8 +39,8 @@ import { keyOfTarget } from '../kernel/machines/transport/builds.ts';
 import { writePayloadArchive } from './payload-archive.ts';
 import { MAX_EXECUTABLE } from './hcdist.ts';
 import { ENCODER_PLATFORMS } from './deps.ts';
-import { missingEmbeddedHelper, nativeFile, readNativeSums, verified } from './native.ts';
-import { buildChatHostBundle, CHAT_HOST_EMBED_NAME, SDK_MARKER } from './chat-host-bundle.ts';
+import { nativeFile, readNativeSums, verified } from './native.ts';
+import { buildChatHostBundle, CHAT_HOST_EMBED_NAME } from './chat-host-bundle.ts';
 import { EMBEDDED_DIGESTS_NAME } from '../shared/native/index.ts';
 import { sha256Hex } from './script-utils.ts';
 
@@ -71,6 +74,7 @@ const entries: Record<string, Uint8Array> = {};
 /** Files embedded beside the payload archive (Bun.embeddedFiles). */
 const extra: Record<string, Uint8Array> = {};
 const key = ownKey(o.target);
+const platform = key || 'windows-amd64';
 if (o.native && !key && !(o.target ? o.target.startsWith('bun-windows-') : process.platform === 'win32'))
   throw new Error('No machine platform for native helpers');
 // The platform, os-arch, of the herdr-core this build carries.
@@ -98,13 +102,13 @@ entries['machine/hc.json'] = Buffer.from(JSON.stringify(hcs));
 if (key && o.hc && !extra['herdr-core.gz']) throw new Error(`Missing herdr-core for ${ownPlatform} in ${o.hc}`);
 if (key && o.native) {
   const sums = readNativeSums(o.native);
-  // musl builds get the musl pty-holder, termcore, and native.node addon.
+  // musl builds get the musl veldr-holder, termcore, and native.node addon.
   const embedNative = (embedName: string, file: string) => {
     const raw = verified(o.native, file, sums);
     extra[embedName] = gzipSync(raw, { level: 9 });
     digests[embedName] = sha256Hex(raw);
   };
-  embedNative('pty-holder.gz', nativeFile('pty-holder', key));
+  embedNative(HOLDER_BIN + '.gz', nativeFile(HOLDER_BIN, key));
   embedNative('termcore.gz', nativeFile('termcore', key));
   embedNative('native.node.gz', nativeFile('native', key));
   if (ownPlatform.startsWith('linux-')) {
@@ -112,7 +116,15 @@ if (key && o.native) {
     embedNative('gui-helper.gz', nativeFile('gui-helper', `linux-${arch}`));
     extra['gpupick.so'] = verified(o.native, nativeFile('gpupick', `linux-${arch}`), sums);
   }
-} else if (key) console.warn(`${o.out}: no native helpers (--native): its node runs no terminal core of its own`);
+} else if (key) {
+  // The transition fixture has no internal terminal core. Even this
+  // build must use the same verified addon as a packaged node.
+  const dir = join(import.meta.dir, '../../dist/native');
+  const name = 'native.node.gz';
+  const raw = verified(dir, nativeFile('native', key));
+  extra[name] = gzipSync(raw, { level: 9 });
+  digests[name] = sha256Hex(raw);
+}
 if (key) {
   // Standalone ESM chat-host.mjs (node:* built-ins only, zero Agent SDK code),
   // staged to <hostDir>/chat-host.mjs at runtime when an external/managed JS runtime is used.
@@ -143,7 +155,7 @@ if (o['plugins-out']) mkdirSync(o['plugins-out'], { recursive: true });
 const packNative = o.native ? { nativeDir: o.native, requireAllNative: true, requireNativeSums: true } : { nativeDir: null };
 for (const id of distributedIds) {
   const bytes = await shippedArchive(id, signingKey, packNative);
-  extra[archiveName(id)] = bytes;
+  extra[shippedArchiveName(id)] = bytes;
   if (o['plugins-out']) {
     const name = id + '.zip';
     writeFileSync(join(o['plugins-out'], name), bytes);
@@ -172,6 +184,7 @@ try {
     writeFileSync(join(stage, name), b);
     files.push(join(stage, name));
   }
+  const runtime = join(stage, platform === 'windows-amd64' ? 'runtime.exe' : 'runtime');
   const args = [
     'build',
     '--compile',
@@ -180,6 +193,7 @@ try {
     '--no-compile-autoload-bunfig',
     '--entry-naming=[name].[ext]',
     '--asset-naming=[name].[ext]',
+    `--define=BUILD_PLATFORM=${JSON.stringify(platform)}`,
     `--define=BUILD_VERSION=${JSON.stringify(o.version)}`,
   ];
   if (o.target) args.push(`--target=${o.target}`);
@@ -187,37 +201,33 @@ try {
   args.push(
     o.main ? resolve(o.main) : join(hosts, 'main.ts'),
     join(hosts, 'state-worker.ts'),
+    join(hosts, 'workspace-io.ts'),
     join(hosts, '..', 'common', 'hub-state-worker.ts'),
+    join(hosts, '..', 'common', 'extension-main.ts'),
     ...files,
     '--outfile',
-    resolve(o.out),
+    runtime,
   );
   const p = Bun.spawnSync([process.execPath, ...args], { cwd: stage, stdout: 'inherit', stderr: 'inherit' });
   if (p.exitCode !== 0) process.exit(p.exitCode ?? 1);
   // Anthropic's Agent SDK is fetched by the machines that use it, never
   // shipped (features/chat/claudesdk.ts): an executable with its code in it
   // is not one to release.
-  const image = readFileSync(o.out);
-  if (key && o.native) {
-    const missing = missingEmbeddedHelper(image, key, extra);
-    if (missing) {
-      rmSync(o.out, { force: true });
-      throw new Error(`Compiled ${key} executable lacks the staged ${missing}`);
-    }
-  }
-  if (key && extra[CHAT_HOST_EMBED_NAME] && !image.includes(extra[CHAT_HOST_EMBED_NAME])) {
-    rmSync(o.out, { force: true });
-    throw new Error(`Compiled ${key} executable lacks the staged ${CHAT_HOST_EMBED_NAME}`);
-  }
-  if (key && extra[EMBEDDED_DIGESTS_NAME] && !image.includes(extra[EMBEDDED_DIGESTS_NAME])) {
-    rmSync(o.out, { force: true });
-    throw new Error(`Compiled ${key} executable lacks the staged ${EMBEDDED_DIGESTS_NAME}`);
-  }
-  if (image.includes(SDK_MARKER)) {
-    rmSync(o.out, { force: true });
-    console.error(`${o.out}: it holds @anthropic-ai/claude-agent-sdk's code (a value import of it outside the tests?); removed`);
-    process.exit(1);
-  }
+  const host = readFileSync(runtime);
+  const sha256 = sha256Hex(host);
+  const packed = join(stage, 'host.pack');
+  writeFileSync(packed, packHost(host, SLUG, platform, o.version, { ...extra, 'payload.tar': readFileSync(payload) }));
+  const core = join(stage, platform === 'windows-amd64' ? 'core.exe' : 'core');
+  const build = Bun.spawnSync(['bash', 'native/build.sh', 'core', platform, packed, core], {
+    cwd: join(import.meta.dir, '../..'),
+    env: { ...process.env, CORE_DIGEST: sha256 },
+    stdout: 'inherit',
+    stderr: 'inherit',
+  });
+  if (build.exitCode !== 0) throw new Error('native core build failed');
+  const image = readFileSync(core);
+  await verifyHost(image, SLUG, platform, Boolean(o.hc && o.native));
+  renameSync(core, resolve(o.out));
   console.log(`${o.out}: ${Object.keys(entries).length} payload files`);
 } finally {
   rmSync(stage, { recursive: true, force: true });

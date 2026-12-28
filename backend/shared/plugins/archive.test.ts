@@ -41,9 +41,9 @@ test('the archive has one unambiguous, bounded set of ordinary files', async () 
     [descriptor, entry, ['dist/ui.mjs', source] as typeof entry],
     [descriptor, entry, ['postinstall', source] as typeof entry],
   ])
-    await expect(readPackage(await archive(invalid))).rejects.toThrow();
-  await expect(readPackage(await archive([descriptor, [...entry, 0o120777]]))).rejects.toThrow('invalid plugin ZIP entry');
-  await expect(readPackage(await archive([['manifest.json', Buffer.alloc(MAX_MANIFEST + 1)], entry]))).rejects.toThrow('file size');
+    expect(await refusal(await archive(invalid))).not.toBe('');
+  expect(await refusal(await archive([descriptor, [...entry, 0o120777]]))).toContain('invalid plugin ZIP entry');
+  expect(await refusal(await archive([['manifest.json', Buffer.alloc(MAX_MANIFEST + 1)], entry]))).toContain('file size');
   const data = await archive([entry, descriptor]);
   const change = (name: string, replacement: string, all: boolean) => {
     const modified = Buffer.from(data);
@@ -52,10 +52,10 @@ test('the archive has one unambiguous, bounded set of ordinary files', async () 
     if (all) modified.write(replacement, modified.lastIndexOf(name));
     return modified;
   };
-  await expect(readPackage(change('dist/hub.mjs', '../x/hub.mjs', true))).rejects.toThrow();
-  await expect(readPackage(change('dist/hub.mjs', 'dist/bad.mjs', false))).rejects.toThrow('inconsistent');
-  await expect(readPackage(change('activate', 'modified', false))).rejects.toThrow('damaged');
-  await expect(readPackage(await archive([descriptor, [entry[0], Buffer.from('changed')]]))).rejects.toThrow('mismatched');
+  expect(await refusal(change('dist/hub.mjs', '../x/hub.mjs', true))).not.toBe('');
+  expect(await refusal(change('dist/hub.mjs', 'dist/bad.mjs', false))).toContain('inconsistent');
+  expect(await refusal(change('activate', 'modified', false))).toContain('damaged');
+  expect(await refusal(await archive([descriptor, [entry[0], Buffer.from('changed')]]))).toContain('mismatched');
 });
 
 test('source and distribution disagree only about compiled paths and integrity', () => {

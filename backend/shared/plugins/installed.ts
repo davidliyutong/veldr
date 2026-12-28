@@ -1,5 +1,6 @@
 import { join } from 'node:path';
 import { hostDir } from '../host/hostdirs.ts';
+import { INSTALLATIONS_DB } from '../store/service.ts';
 import { open, exists, type DB } from '../store/index.ts';
 import { digest, MAX_ZIP, readPackage, type CheckModule } from './archive.ts';
 import { requireCompatible } from './package.ts';
@@ -32,7 +33,7 @@ export interface RecordBytes extends Installed {
   archive: Uint8Array;
   machineState?: boolean;
 }
-export interface InstalledRecord extends Installed {
+export interface InstalledRecord extends Required<Installed> {
   archive: Uint8Array | null;
 }
 type Pending = { id: string; version: string | null; digest: string | null; signer: string | null; source: string | null };
@@ -47,7 +48,7 @@ export interface StoreSnapshot {
 export type PackageWrite = { id: string; record?: RecordBytes };
 
 export function installationStore(base: string) {
-  const path = join(hostDir(base), 'plugins.db');
+  const path = join(hostDir(base), INSTALLATIONS_DB);
   function use<T>(fn: (db: DB) => T) {
     const db = open(path, { migrations });
     try {
@@ -57,17 +58,38 @@ export function installationStore(base: string) {
       db.close();
     }
   }
+  // Even a single approved ZIP can exceed the control window. The archive
+  // and its metadata always belong to the same SQLite snapshot.
+  function records(db: DB, table: 'installed'): InstalledRecord[];
+  function records(db: DB, table: 'installed' | 'pending', id?: string): PendingRecord[];
+  function records(db: DB, table: 'installed' | 'pending', id?: string): PendingRecord[] {
+    const rows = db.all<Pending & { key: number | bigint; size: number | null }>(
+      'SELECT rowid AS key,id,version,digest,signer,source,length(archive) AS size FROM ' +
+        table +
+        (id === undefined ? ' ORDER BY id' : ' WHERE id=?'),
+      ...(id === undefined ? [] : [id]),
+    );
+    return rows.map(({ key, size, ...row }) => ({
+      ...row,
+      archive: row.digest !== null && size !== null && size <= MAX_ZIP ? db.readBlob(table, 'archive', key, size) : null,
+    }));
+  }
+  function recordBytes(row: PendingRecord): RecordBytes | undefined {
+    const { digest, version, archive } = row;
+    if (digest !== null && version !== null && archive !== null) return { ...row, digest, version, archive };
+  }
   function put(db: DB, { id, record }: PackageWrite) {
     if (record?.machineState) db.run('INSERT OR IGNORE INTO machine_owners VALUES (?)', id);
-    db.run(
-      'INSERT OR REPLACE INTO pending VALUES (?,?,?,?,?,?)',
+    const { lastInsertRowid } = db.run(
+      'INSERT OR REPLACE INTO pending VALUES (?,?,?,' + (record ? 'zeroblob(?)' : '?') + ',?,?)',
       id,
       record?.version ?? null,
       record?.digest ?? null,
-      record?.archive ?? null,
+      record?.archive.length ?? null,
       record?.signer ?? null,
       record?.source ?? null,
     );
+    if (record) db.writeBlob('pending', 'archive', lastInsertRowid, record.archive);
   }
   function publish(db: DB, id: string) {
     db.run('INSERT OR IGNORE INTO removed SELECT id FROM pending WHERE id=? AND digest IS NULL', id);
@@ -107,26 +129,21 @@ export function installationStore(base: string) {
     },
     snapshot(): StoreSnapshot {
       if (!exists(path)) return { active: [], pending: [], removed: new Set() };
-      return use((db) => ({
-        active: db.all<InstalledRecord>(
-          'SELECT id,version,digest,signer,source,CASE WHEN length(archive)<=? THEN archive ELSE NULL END AS archive FROM installed ORDER BY id',
-          MAX_ZIP,
-        ),
-        pending: db.all<PendingRecord>(
-          'SELECT id,version,digest,signer,source,CASE WHEN digest IS NOT NULL AND length(archive)<=? THEN archive ELSE NULL END AS archive FROM pending ORDER BY id',
-          MAX_ZIP,
-        ),
-        removed: new Set(db.all<{ id: string }>('SELECT id FROM removed').map((row) => row.id)),
-      }));
+      return use((db) =>
+        db.snapshot(() => ({
+          active: records(db, 'installed'),
+          pending: records(db, 'pending'),
+          removed: new Set(db.all<{ id: string }>('SELECT id FROM removed').map((row) => row.id)),
+        })),
+      );
     },
     read(id: string, pending = false) {
       if (!exists(path)) return;
       return use((db) =>
-        db.get<RecordBytes>(
-          'SELECT * FROM ' + (pending ? 'pending' : 'installed') + ' WHERE id=? AND digest IS NOT NULL AND length(archive)<=?',
-          id,
-          MAX_ZIP,
-        ),
+        db.snapshot(() => {
+          const row = records(db, pending ? 'pending' : 'installed', id)[0];
+          return row && recordBytes(row);
+        }),
       );
     },
     install(writes: readonly PackageWrite[]) {
@@ -147,8 +164,12 @@ export function installationStore(base: string) {
       use((db) =>
         db.update(() => {
           for (const change of writes) {
-            const row = db.get<RecordBytes>('SELECT * FROM pending WHERE id=?', change.id);
-            if (row) previous.push({ id: change.id, record: row.digest ? row : undefined });
+            const row = records(db, 'pending', change.id)[0];
+            if (row) {
+              const record = recordBytes(row);
+              if (row.digest !== null && !record) throw Error('damaged pending plugin: ' + change.id);
+              previous.push({ id: change.id, record });
+            }
             put(db, change);
           }
         }),

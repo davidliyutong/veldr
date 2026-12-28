@@ -732,7 +732,7 @@ extendedDescribe('the chat feature on a machine (host subprocess lifecycle)', ()
     const m = new FakeMachine(spawnHostChild);
     machines.push(m);
     m.env = { TEST_HOST_SILENT: '1' };
-    const p = open(m);
+    const p = open(m, { timing: { startMs: 500, stopGraceMs: 200 } });
     await eventually('the silent terminal', () => !!m.live(CHAT_HOST_NAME));
     const stuck = m.live(CHAT_HOST_NAME)!;
     m.env = {};

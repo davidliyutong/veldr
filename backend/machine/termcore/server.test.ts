@@ -11,6 +11,7 @@ import { HCCode } from '#shared/proto/agentproto/index.ts';
 import { Conn, HCError, type Terminal } from '#shared/proto/hc/index.ts';
 import { HOLDER_BUILD_TIMEOUT_MS, testHolder, testTermcore } from '#shared/testdata/ptyHolder.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
+import { until } from '../testing.ts';
 import * as coresocket from '../coresocket.ts';
 import { listenUnix } from '../sockets.ts';
 import { InternalCore } from './backend.ts';
@@ -281,11 +282,17 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
   }, 20_000);
 
   test('a command that ignores its end does not hold up the other clients', async () => {
-    const conn = await new Daemon('block').dial();
+    const daemon = new Daemon('block');
+    const conn = await daemon.dial();
+    const started = join(daemon.dir, 'started');
     const gone = new AbortController();
-    const exec = conn.call('machine.exec', { argv: ['/bin/sh', '-c', "trap '' TERM HUP; sleep 30"] }, { signal: gone.signal });
+    const exec = conn.call(
+      'machine.exec',
+      { argv: ['/bin/sh', '-c', 'trap \'\' TERM HUP; : > "$1"; exec sleep 30', 'sh', started] },
+      { signal: gone.signal },
+    );
     exec.catch(() => {});
-    await Bun.sleep(1000);
+    await until(() => existsSync(started), 'the command to ignore TERM');
     gone.abort();
     const from = performance.now();
     await conn.call('templates.list', {}, answer());

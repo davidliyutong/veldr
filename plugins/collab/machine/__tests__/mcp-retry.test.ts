@@ -1,7 +1,7 @@
 // Deterministic extended tests for the collaboration MCP server's socket
 // retry/backoff path (LIST_WAIT_MS, CALL_WAIT_MS, RETRY_MS in mcp.ts) against
 // a fault-injected local Unix socket server.
-import { afterEach, expect, setDefaultTimeout, test } from 'bun:test';
+import { afterEach, expect, jest, setDefaultTimeout, test } from 'bun:test';
 import { createServer, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { dialMcpSocket } from '../../../../backend/machine/mcp.ts';
@@ -10,7 +10,7 @@ import { Reader, end as endSocket, writeLine as writeSocketLine } from '../../..
 import { extendedDescribe } from '../../../../backend/shared/testdata/extended.ts';
 import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
 import { CALL_WAIT_MS, LIST_WAIT_MS, askReady } from '../mcp.ts';
-import { unanswered, type SocketRequest } from '../relay.ts';
+import { notSentTo, unanswered, type SocketRequest } from '../relay.ts';
 import { collabClients, listed as listReply, ok, TOOLS } from './mcpFixture.ts';
 
 setDefaultTimeout(20_000);
@@ -57,6 +57,33 @@ async function startFaultServer(sockPath: string, answer: (req: SocketRequest, a
   });
   return timestamps;
 }
+
+test('the last retry fits the budget even at the backoff ceiling', async () => {
+  jest.useFakeTimers();
+  try {
+    for (const [budget, attempts] of [
+      [750, [0, 100, 300, 700]],
+      [CALL_WAIT_MS, [0, 100, 300, 700, 1500, 2500, 3500, 4500]],
+    ] as const) {
+      const times: number[] = [];
+      const start = Date.now();
+      const dial = async () => {
+        times.push(Date.now() - start);
+        throw new Error('not listening');
+      };
+      const result = askReady({ dial, session: 'retry' }, 'tools/call', {}, new AbortController().signal, budget);
+      for (const _ of attempts.slice(1)) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        jest.advanceTimersToNextTimer();
+      }
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(times).toEqual([...attempts]);
+      expect(notSentTo(await result)).toBe(true);
+    }
+  } finally {
+    jest.useRealTimers();
+  }
+});
 
 extendedDescribe('collab MCP retry and backoff against fault-injected local Unix socket', () => {
   const { client, close } = collabClients();
@@ -136,46 +163,13 @@ extendedDescribe('collab MCP retry and backoff against fault-injected local Unix
     expect(attempts).toHaveLength(4);
   });
 
-  test('retry exhaustion stops before overshooting waitMs (custom listWaitMs and default CALL_WAIT_MS plateau)', async () => {
-    expect(LIST_WAIT_MS).toBe(15_000);
-    expect(CALL_WAIT_MS).toBe(5_000);
-
+  test('list and call respect their own wait budgets when no hub is connected', async () => {
     const sock = makeSock();
     const times = await startFaultServer(sock, (req) => unanswered(req.rpc, 'unavailable', 'no hub connected', true));
-
-    // Bounded listWaitMs = 750ms: retries 100 + 200 + 400 = 700ms (4 attempts) and
-    // stops cleanly before the next 800ms sleep would overshoot 750ms.
-    const cShort = await client(sock, 'chat_exhaust_list', { listWaitMs: 750 });
-
-    const tListStart = Date.now();
-    const listResp = await cShort.call('tools/list');
-    const listElapsed = Date.now() - tListStart;
-    expect(listResp.error?.message).toStartWith('unavailable: ');
-    expect(times.length).toBeGreaterThanOrEqual(3);
-    expect(times.length).toBeLessThanOrEqual(4);
-    expect(listElapsed).toBeGreaterThanOrEqual(550);
-    expect(listElapsed).toBeLessThan(1500);
-
-    // Default CALL_WAIT_MS (5000ms): exercises the full RETRY_MS ramp
-    // [100, 200, 400, 800, 1000] including repeated 1000ms plateau waits and
-    // exits cleanly before overshooting CALL_WAIT_MS.
-    const beforeCall = times.length;
-    const cDefault = await client(sock, 'chat_exhaust_call');
-
-    const tCallStart = Date.now();
-    const callResp = await cDefault.tool();
-    const callElapsed = Date.now() - tCallStart;
-    const callTimes = times.slice(beforeCall);
-    expect(callResp).toMatchObject({ isError: true, body: { error: 'unavailable' } });
-    // 100 + 200 + 400 + 800 + 1000 + 1000 + 1000 = 4500ms -> 8 attempts (or 7 under heavy jitter).
-    expect(callTimes.length).toBeGreaterThanOrEqual(6);
-    expect(callTimes.length).toBeLessThanOrEqual(8);
-    expect(callElapsed).toBeGreaterThanOrEqual(3400);
-    expect(callElapsed).toBeLessThan(CALL_WAIT_MS + 1000);
-    // Final retry step hits the 1000ms backoff cap.
-    const lastGap = callTimes[callTimes.length - 1]! - callTimes[callTimes.length - 2]!;
-    expect(lastGap).toBeGreaterThanOrEqual(850);
-    expect(lastGap).toBeLessThan(1600);
+    const c = await client(sock, 'chat_exhaust', { listWaitMs: 0, callWaitMs: 0 });
+    expect((await c.call('tools/list')).error?.message).toStartWith('unavailable: ');
+    expect(await c.tool()).toMatchObject({ isError: true, body: { error: 'unavailable' } });
+    expect(times).toHaveLength(2);
   });
 
   test('AbortSignal, notifications/cancelled, and server shutdown cancel cleanly during LIST_WAIT_MS backoff without hanging', async () => {

@@ -5,11 +5,12 @@
 // installs it where an ssh upload would put it (~/<AGENT_DIR>/<version>),
 // the executable from the hub's own copy, checked by its digest.
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { VERSION, type NodeInfo } from '#shared/proto/agentproto/index.ts';
+import { dialMachine } from './dial.ts';
 import { AGENT_DIR, HUB_BIN } from '#shared/lib/brand.ts';
-import { connectNode, nodeDirs } from '#shared/host/nodedial.ts';
+import { sha256File } from '#shared/host/checksum.ts';
+import { dirsFor } from '#shared/host/hostdirs.ts';
 import { withoutForeignRuntimeVars } from '#shared/lib/bunenv.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { CLIENT_ID, Session } from './session.ts';
@@ -31,11 +32,23 @@ export function localPlatform(): { os: string; arch: string } {
  * ssh upload runs (checked by its digest), from what the hub has (its own
  * executable, for its own platform). */
 export async function installBuild(b: MachineBuild, home: string, signal?: AbortSignal): Promise<{ exe: string; build: string }> {
+  signal?.throwIfAborted();
   const d = await b.digests(signal ? { signal } : {});
+  signal?.throwIfAborted();
   const dir = join(home, AGENT_DIR, buildVersion(d.exe));
   const exe = join(dir, HUB_BIN);
-  if (!existsSync(exe)) {
+  const valid = async () => {
+    const stat = lstatSync(exe, { throwIfNoEntry: false });
+    if (!stat) return false;
+    if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid!() || (stat.mode & 0o7777) !== 0o700)
+      throw new Error('unsafe local machine build');
+    return (await sha256File(exe, { noFollow: true, uid: process.getuid!() })) === d.exe;
+  };
+  if (!(await valid())) {
     const p = await b.load(d, signal);
+    // Archive loading is shared. A cancelled caller never launches its
+    // installer even if the other callers still need the download.
+    signal?.throwIfAborted();
     const script = installScript({
       dir: '$D',
       name: HUB_BIN,
@@ -43,15 +56,35 @@ export async function installBuild(b: MachineBuild, home: string, signal?: Abort
       ...(p.kind === 'archive' && d.archive ? { archive: { digest: d.archive, member: archiveMember(b.key) } } : {}),
     });
     const sh = spawn('/bin/sh', ['-c', script], {
-      env: { ...withoutForeignRuntimeVars(process.env), D: dir },
+      env: { ...withoutForeignRuntimeVars(process.env), HOME: home, D: dir },
+      // A shell alone defers TERM while it waits for tar or the staged
+      // host probe. Give the install a private process group.
+      detached: true,
       stdio: ['pipe', 'ignore', 'pipe'],
     });
     let err = '';
     sh.stderr!.setEncoding('utf8').on('data', (c: string) => (err = (err + c).slice(-4096)));
     sh.stdin!.on('error', () => {});
-    sh.stdin!.end(p.bytes);
-    const code = await new Promise<number | null>((resolve, reject) => sh.once('error', reject).once('close', resolve));
-    if (code !== 0) throw new Error(`install the machine build: ${err.trim() || `status ${code}`}`);
+    const stop = () => {
+      sh.stdin?.destroy();
+      if (sh.exitCode !== null || sh.signalCode !== null || !sh.pid || sh.pid <= 1) return;
+      try {
+        process.kill(-sh.pid, 'SIGTERM');
+      } catch {
+        sh.kill('SIGTERM');
+      }
+    };
+    signal?.addEventListener('abort', stop, { once: true });
+    try {
+      const finished = new Promise<number | null>((resolve, reject) => sh.once('error', reject).once('close', resolve));
+      sh.stdin!.end(p.bytes);
+      const code = await finished;
+      signal?.throwIfAborted();
+      if (code !== 0) throw new Error(`install the machine build: ${err.trim() || `status ${code}`}`);
+    } finally {
+      signal?.removeEventListener('abort', stop);
+    }
+    if (!(await valid())) throw new Error('invalid local machine build');
   }
   return { exe, build: nodeBuild(d) };
 }
@@ -65,26 +98,6 @@ function localLibc(): 'glibc' | 'musl' {
   }
 }
 
-/** Installs the machine build for this platform where an upload would put
- * it, unless it is there; its path and build. */
-export async function installLocal(builds: BuildSource, home: string, signal?: AbortSignal): Promise<{ exe: string; info: NodeInfo }> {
-  const { os, arch } = localPlatform();
-  const b = await builds({ os, arch, ...(os === 'linux' ? { libc: localLibc() } : {}) });
-  const { exe, build } = await installBuild(b, home, signal);
-  const file = exe;
-  return {
-    exe,
-    info: {
-      build,
-      version: VERSION,
-      // Unix nanoseconds, as the nodes write them (precise to about 256 ns
-      // as a double: enough to order two builds).
-      exe_time: Number(statSync(file, { bigint: true }).mtimeNs),
-      pid: process.pid,
-    },
-  };
-}
-
 /** Connects to the local machine's node of this build, starting it when
  * none answers, or taking over from an older one. */
 export async function dialNode(opts: {
@@ -96,11 +109,30 @@ export async function dialNode(opts: {
 }): Promise<Session> {
   if (!LOCAL_SUPPORTED) throw new Error('the local machine needs Linux or macOS');
   opts.signal?.throwIfAborted();
-  const dirs = nodeDirs(opts.instance);
-  const { exe, info } = await installLocal(opts.builds, dirs.home, opts.signal);
-  const conn = await connectNode(dirs, { ...opts, client: CLIENT_ID }, info, {
-    command: [exe],
-    env: withoutForeignRuntimeVars(process.env),
+  const { home } = dirsFor(opts.instance);
+  const { os, arch } = localPlatform();
+  const build = await opts.builds({ os, arch, ...(os === 'linux' ? { libc: localLibc() } : {}) }, opts.signal);
+  const { exe } = await installBuild(build, home, opts.signal);
+  opts.signal?.throwIfAborted();
+  const env = withoutForeignRuntimeVars(process.env);
+  if (opts.sshConnection) env.SSH_CONNECTION = opts.sshConnection;
+  else delete env.SSH_CONNECTION;
+  const { process: child, mux: conn } = dialMachine({
+    identity: JSON.stringify(['local', opts.instance, exe]),
+    executable: exe,
+    args: ['node', 'dial', '--instance', opts.instance, '--client', CLIENT_ID],
+    env,
+    cwd: home,
+    onStderr: opts.logger,
   });
-  return new Session(conn, () => conn.destroy());
+  try {
+    const cancel = () => session.close();
+    const session = new Session(conn, () => opts.signal?.removeEventListener('abort', cancel));
+    void child.exited().then((code) => session.finish(new Error(`node dial exited (${code})`)));
+    opts.signal?.addEventListener('abort', cancel, { once: true });
+    return session;
+  } catch (err) {
+    child.close();
+    throw err;
+  }
 }

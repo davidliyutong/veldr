@@ -1,4 +1,4 @@
-// Who owns a pty-holder and how it ends (AGENTS.md rule 6,
+// Who owns a veldr-holder and how it ends (AGENTS.md rule 6,
 // docs/deployment.md#remote-resources): no path leaves one running that no
 // node can reach or knows of.
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
@@ -42,7 +42,7 @@ function alive(pid: number): boolean {
   }
 }
 
-describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pty-holder & termcore ownership', () => {
+describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('veldr-holder & termcore ownership', () => {
   let tmpRoot = '';
   let holderBin = '';
   let coreBin = '';

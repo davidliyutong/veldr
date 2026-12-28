@@ -7,7 +7,7 @@ import type { StreamKind } from './frame';
 
 export type HttpStreamKind = Extract<StreamKind, 'request' | 'upload' | 'download'>;
 
-const UPLOAD_PATH_RE = /^\/api\/m\/[^/]+\/(?:upload|copy-from|p\/files\/(?:upload|write|copy-from))$/;
+const UPLOAD_PATH_RE = /^\/api\/m\/[^/]+\/(?:upload|p\/files\/(?:upload|write))$/;
 const DOWNLOAD_PATH_RE = /^\/api\/m\/[^/]+\/(?:download|file)$/;
 const CODE_PROXY_PATH_RE = /^\/m\/[^/]+\/code(?:\/|$)/;
 

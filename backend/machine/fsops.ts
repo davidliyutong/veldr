@@ -184,8 +184,10 @@ export async function serveFS(
         if (offset < 0 || offset > fi.size) return await writeLine(st, fail('offset out of range'));
         let length = h.length ?? 0;
         if (length <= 0 || offset + length > fi.size) length = fi.size - offset;
-        const digest = h.verify_prefix && offset > 0 ? await prefixSha256(fh.fd, offset, () => st.destroyed) : undefined;
+        const digest = h.verify_prefix && offset > 0 ? await prefixSha256(fh.fd, offset, st) : undefined;
+        st.sendFile?.(fh.fd, { offset, length });
         await writeLine(st, { ok: true, stat: statOf(path, fi, false), prefix_sha256: digest });
+        if (st.sendFile) return;
         if (length === 0) return;
         owned = false;
         await copyOut(fh.createReadStream({ start: offset, end: offset + length - 1, highWaterMark: 256 << 10 }), st);
@@ -227,6 +229,7 @@ async function serveFsWrite(conn: Conn, h: Header, path: string, pending?: strin
         offset: lease.offset,
         total_bytes: lease.totalBytes,
         lease_expires_at: lease.leaseExpiresAt,
+        commit: lease.commit,
       },
     });
   }
@@ -248,12 +251,13 @@ async function serveFsWrite(conn: Conn, h: Header, path: string, pending?: strin
       fileMode,
       mtimeMs: h.mtime_ms,
       chunks: new ChunkReader(conn.reader),
+      sendFile: st.sendFile,
       limit: MAX_FS_WRITE,
       uploadId: h.upload_id,
       offset: h.offset,
       totalBytes: h.total_bytes,
       sourceFingerprint: h.source_fingerprint,
-      prefixCheckCancelled: h.verify_prefix ? () => st.destroyed : undefined,
+      verifyPrefix: h.verify_prefix ? st : undefined,
       earlyReply: h.early_reply,
       pending,
       onReady: async (lease) => {

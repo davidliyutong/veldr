@@ -167,6 +167,12 @@ export class Conn {
     return { conn: new Conn(rw, hs.reader, hs.hello), hello: hs.hello };
   }
 
+  /** A sibling viewer can join only the machine connection that provided
+   * this terminal directory. Its handle expires with the connection. */
+  get serviceChannel(): number | undefined {
+    return (this.rw as Duplex & { serviceChannel?: number }).serviceChannel;
+  }
+
   /** Why the connection ended; null while it is open. */
   get err(): Error | null {
     return this.failure;

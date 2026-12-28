@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { afterAll, describe, expect, test } from 'bun:test';
 import { extended } from '#shared/testdata/extended.ts';
 import {
@@ -6,18 +8,22 @@ import {
   lutimesSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
   renameSync,
+  rmdirSync,
   statSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:net';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { Access } from '#shared/proto/agentproto/index.ts';
 import { dirsOf } from '#shared/host/hostdirs.ts';
-import { PTY_HOLDER_BIN } from '#shared/lib/brand.ts';
+import { HOLDER_PINS } from '#shared/host/holder.ts';
+import { HOLDER_BIN } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
+import { prepareHolder, pruneHolderPins } from './holder.ts';
 import { cleanEnv, hiddenEnv } from './env.ts';
 import { TerminalCore } from './core.ts';
 import { housekeepOnce, ownDirs, pruneHosts, pruneOlder, pruneStaged, pruneTermcoreDBs } from './housekeeping.ts';
@@ -71,24 +77,74 @@ describe('housekeeping', () => {
     expect(ownDirs('/home/u/src/machine/main.ts')).toEqual([]);
   });
 
+  extended('concurrent first users of a holder pin share one publication', async () => {
+    const host = join(h.home, 'concurrent');
+    const digest = createHash('sha256').update('holder').digest('hex');
+    const started = Promise.withResolvers<void>();
+    const first = prepareHolder(host, {
+      digest,
+      gz: async () => {
+        started.resolve();
+        await Bun.sleep(100);
+        return gzipSync('holder');
+      },
+    });
+    await Promise.race([started.promise, first]);
+    const second = prepareHolder(host, {
+      digest,
+      gz: async () => {
+        throw Error('the second caller tried to replace the pending publication');
+      },
+    });
+    const [a, b] = await Promise.all([first, second]);
+    expect(a.path).toBe(b.path);
+    expect(readFileSync(b.path, 'utf8')).toBe('holder');
+  });
+
+  test('a busy chat keeps its generation without replacing a newer macOS authorization path', async () => {
+    const host = join(h.home, 'upgrade');
+    mkdirSync(host, { mode: 0o700 });
+    const stable = join(host, HOLDER_BIN);
+    const build = (text: string) => ({ digest: createHash('sha256').update(text).digest('hex'), gz: gzipSync(text) });
+    writeFileSync(stable, 'v1', { mode: 0o700 });
+    const old = await prepareHolder(host, build('v1'));
+    expect(statSync(old.path).ino).toBe(statSync(stable).ino);
+    writeFileSync(stable + '.stage', 'v2', { mode: 0o700 });
+    renameSync(stable + '.stage', stable);
+    const next = await prepareHolder(host, build('v2'));
+    expect((await prepareHolder(host, build('v1'))).path).toBe(old.path);
+    expect(readFileSync(stable, 'utf8')).toBe('v2');
+    expect(readFileSync(old.path, 'utf8')).toBe('v1');
+    await pruneHolderPins(host, new Date(Date.now() + 20 * DAY), discard);
+    expect(existsSync(old.path)).toBe(true);
+    rmdirSync(join(dirname(old.path), 'use.' + process.pid));
+    await pruneHolderPins(host, new Date(Date.now() + 20 * DAY), discard);
+    expect(existsSync(old.path)).toBe(false);
+    expect(readFileSync(next.path, 'utf8')).toBe('v2');
+  });
+
   test("other hosts' files go after 30 days unused, but their terminal core's executable until 180", async () => {
     const dir = join(h.home, 'hosts');
     for (const name of ['me', 'idle', 'gone', 'recent']) mkdirSync(join(dir, name, 'hc'), { recursive: true });
     for (const name of ['idle', 'gone']) writeFileSync(join(dir, name, 'node.log'), '');
-    writeFileSync(join(dir, 'idle', PTY_HOLDER_BIN), '');
+    writeFileSync(join(dir, 'idle', HOLDER_BIN), '');
     writeFileSync(join(dir, 'idle', 'termcore'), '');
     writeFileSync(join(dir, 'idle', 'chat-host.mjs'), '');
     age(join(dir, 'idle'), 40 * DAY);
     age(join(dir, 'gone'), 200 * DAY);
+    const pin = join(dir, 'remote', HOLDER_PINS, 'a'.repeat(64), 'use.9876543');
+    mkdirSync(pin, { recursive: true });
+    age(join(dir, 'remote'), 200 * DAY);
     age(join(dir, 'me'), 400 * DAY);
     await pruneHosts(dir, 'me', new Date(), discard);
     expect(existsSync(join(dir, 'idle', 'hc'))).toBe(true);
-    expect(existsSync(join(dir, 'idle', PTY_HOLDER_BIN))).toBe(true);
+    expect(existsSync(join(dir, 'idle', HOLDER_BIN))).toBe(true);
     expect(existsSync(join(dir, 'idle', 'termcore'))).toBe(true);
     expect(existsSync(join(dir, 'idle', 'chat-host.mjs'))).toBe(true);
     expect(existsSync(join(dir, 'idle', 'node.log'))).toBe(false);
     expect(Date.now() - statSync(join(dir, 'idle')).mtimeMs).toBeGreaterThan(39 * DAY);
     expect(existsSync(join(dir, 'gone'))).toBe(false);
+    expect(existsSync(pin)).toBe(true);
     expect(existsSync(join(dir, 'me'))).toBe(true);
     expect(existsSync(join(dir, 'recent'))).toBe(true);
   });
@@ -131,11 +187,16 @@ test("another host's terminal core state goes with its directory, after 180 days
   for (const f of ['termcore-me.db', 'termcore-old.db', 'termcore-old.db-shm']) age(join(base, f), 200 * DAY);
   writeFileSync(join(base, 'termcore-idle.db'), '');
   age(join(base, 'termcore-idle.db'), 40 * DAY);
+  const remote = join(base, 'termcore-remote.db');
+  writeFileSync(remote, '');
+  age(remote, 200 * DAY);
+  mkdirSync(join(base, 'hosts', 'remote', HOLDER_PINS), { recursive: true });
   await pruneTermcoreDBs(base, 'me', new Date(), discard);
+  expect(existsSync(remote)).toBe(true);
   expect(existsSync(join(base, 'termcore-old.db'))).toBe(false);
   expect(existsSync(join(base, 'termcore-old.db-shm'))).toBe(false);
   expect(existsSync(join(base, 'termcore-new.db'))).toBe(true);
-  // 40 days: its host's pty-holders may still run.
+  // 40 days: its host's veldr-holders may still run.
   expect(existsSync(join(base, 'termcore-idle.db'))).toBe(true);
   expect(Date.now() - statSync(join(base, 'termcore-me.db')).mtimeMs).toBeLessThan(DAY);
 });

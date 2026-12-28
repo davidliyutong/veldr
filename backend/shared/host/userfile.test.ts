@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, jest, test } from 'bun:test';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import * as fs from 'node:fs';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { join } from 'node:path';
@@ -258,65 +258,38 @@ describe('watchFiles / watchFile', () => {
   });
 
   extended(
-    'real fs.watch shares one directory watcher across sibling files, detects atomic renames, and ignores unrelated files',
+    'real fs.watch observes successive atomic replacements of sibling files',
     async () => {
-      const waitUntil = async (cond: () => boolean, timeoutMs = 2000) => {
-        const deadline = Date.now() + timeoutMs;
-        while (!cond()) {
-          if (Date.now() > deadline) throw new Error('timed out waiting for watch event');
-          await new Promise((r) => setTimeout(r, 10));
-        }
-      };
       const dir = temp();
       const a = join(dir, 'a.json');
       const b = join(dir, 'b.json');
-      const unrelated = join(dir, 'other.json');
-      write(a, '{"v":1}');
-      write(b, '{"v":1}');
+      write(a, '1');
+      write(b, '1');
 
-      let opened = 0;
-      let closed = 0;
-      hooks.watch = (d, o, listener) => {
-        opened++;
-        const real = original.watch(d, o, listener);
-        const origClose = real.close.bind(real);
-        real.close = () => {
-          closed++;
-          return origClose();
+      // FSEvents can deliver the initial writes late, or coalesce multiple
+      // renames. Check the contents a subscriber sees. Filename filtering
+      // and disposal are covered with exact event sequences above.
+      const snapshots = new EventEmitter();
+      const done = watchFiles(ac.signal, [a, b], () => snapshots.emit('change', read(a).data?.toString(), read(b).data?.toString()), {
+        debounceMs: 15,
+        fallbackPollMs: 30_000,
+      });
+      try {
+        const signal = AbortSignal.timeout(10_000);
+        const replace = (file: string, value: string) => {
+          const next = once(snapshots, 'change', { signal });
+          write(file, value);
+          return next;
         };
-        return real;
-      };
-
-      let checks = 0;
-      const done = watchFiles(ac.signal, [a, b], () => checks++, { debounceMs: 15, fallbackPollMs: 5000 });
-      expect(opened).toBe(1);
-
-      // Wait briefly so any pre-watch macOS FSEvents from initial fixture writes settle.
-      await new Promise((r) => setTimeout(r, 80));
-      const beforeUnrelated = checks;
-
-      // Unrelated file changes in the same directory do not trigger check.
-      fs.writeFileSync(unrelated, 'noise');
-      await new Promise((r) => setTimeout(r, 60));
-      expect(checks).toBe(beforeUnrelated);
-
-      // Atomic rename replacement (userfile.write) on a triggers check.
-      write(a, '{"v":2}');
-      await waitUntil(() => checks > beforeUnrelated);
-      const afterA = checks;
-
-      // Atomic rename replacement on b triggers check too.
-      write(b, '{"v":2}');
-      await waitUntil(() => checks > afterA);
-
-      ac.abort();
-      await done;
-      expect(closed).toBe(1);
-      const afterAbort = checks;
-      write(a, '{"v":3}');
-      await new Promise((r) => setTimeout(r, 60));
-      expect(checks).toBe(afterAbort);
+        expect(await replace(a, '2')).toEqual(['2', '1']);
+        expect(await replace(b, '2')).toEqual(['2', '2']);
+        expect(await replace(a, '3')).toEqual(['3', '2']);
+      } finally {
+        ac.abort();
+        await done;
+      }
     },
+    15_000,
   );
 
   test('triggers check when platform emits null filename and coalesces bursts', async () => {

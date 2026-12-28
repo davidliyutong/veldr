@@ -1,4 +1,4 @@
-//! Unified Zig build for the terminal holder (`pty-holder`) and standalone
+//! Unified Zig build for the terminal holder (`holder`) and standalone
 //! terminal core daemon (`termcore`). Both binaries import Ghostty's pure-Zig
 //! `ghostty-vt` module directly from the pinned Ghostty source tree (shared
 //! with the browser WASM build), and `termcore` compiles the pinned official
@@ -18,12 +18,6 @@ const platforms = [_]Platform{
     .{ .name = "linux-arm64", .triple = "aarch64-linux-gnu.2.17" },
     .{ .name = "linux-amd64-musl", .triple = "x86_64-linux-musl", .static_link = true },
     .{ .name = "linux-arm64-musl", .triple = "aarch64-linux-musl", .static_link = true },
-};
-
-const Only = enum {
-    all,
-    @"pty-holder",
-    termcore,
 };
 
 const VtFeatures = struct {
@@ -183,6 +177,12 @@ fn resolvePlatform(b: *std.Build, p: Platform) std.Build.ResolvedTarget {
     return b.resolveTargetQuery(query);
 }
 
+fn addTerminal(b: *std.Build, mod: *std.Build.Module, vt: *std.Build.Module) void {
+    const common = b.createModule(.{ .root_source_file = b.path("src/common.zig") });
+    common.addImport("ghostty-vt", vt);
+    mod.addImport("terminal", common);
+}
+
 fn addBinary(
     b: *std.Build,
     name: []const u8,
@@ -208,7 +208,7 @@ fn addBinary(
         .omit_frame_pointer = if (target.result.os.tag.isDarwin()) false else strip,
     });
     mod.addImport("ghostty-vt", vt_mod);
-    if (sqlite_src) |s| addSqlite(b, mod, s);
+    if (sqlite_src) |s| addSqlite(b, mod, s) else addTerminal(b, mod, vt_mod);
     const exe = b.addExecutable(.{
         .name = name,
         .root_module = mod,
@@ -225,7 +225,9 @@ pub fn build(b: *std.Build) void {
         @panic("missing required -Dghostty-src=<path>");
     const sqlite_src = b.option([]const u8, "sqlite-src", "Path to pinned SQLite amalgamation directory");
     const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Optimization mode (default: small)") orelse .small;
-    const only = b.option(Only, "only", "Which binary to build (all, pty-holder, termcore)") orelse .all;
+    const holder = b.option([]const u8, "holder", "Name of the holder module and executable") orelse @panic("missing -Dholder");
+    const holder_src = b.fmt("../{s}/src/main.zig", .{holder});
+    const only = b.option([]const u8, "only", "Which binary to build") orelse "all";
     const host_only = b.option(bool, "host-only", "Build only for the current host platform") orelse false;
     const strip = b.option(bool, "strip", "Strip debug symbols (default: true)") orelse true;
 
@@ -235,8 +237,9 @@ pub fn build(b: *std.Build) void {
     }).namedLazyPath("tables.zig");
     const unicode_tables = UnicodeTables.init(b, ghostty_src, uucode_tables, uucode_config);
 
-    const build_holder = only == .all or only == .@"pty-holder";
-    const build_core = only == .all or only == .termcore;
+    const build_holder = std.mem.eql(u8, only, "all") or std.mem.eql(u8, only, holder);
+    const build_core = std.mem.eql(u8, only, "all") or std.mem.eql(u8, only, "termcore");
+    if (!build_core and !build_holder) @panic("unknown executable");
 
     const holder_features: VtFeatures = .{ .snapshot = true };
     const core_features: VtFeatures = .{ .snapshot = true, .formatter = true, .selection = true };
@@ -251,8 +254,8 @@ pub fn build(b: *std.Build) void {
         if (build_holder) {
             b.installArtifact(addBinary(
                 b,
-                "pty-holder",
-                "src/holder.zig",
+                holder,
+                holder_src,
                 host_target,
                 optimize,
                 strip,
@@ -289,8 +292,8 @@ pub fn build(b: *std.Build) void {
             if (build_holder) {
                 b.installArtifact(addBinary(
                     b,
-                    b.fmt("pty-holder-{s}", .{p.name}),
-                    "src/holder.zig",
+                    b.fmt("{s}-{s}", .{ holder, p.name }),
+                    holder_src,
                     target,
                     optimize,
                     strip,
@@ -324,16 +327,16 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    const test_step = b.step("test", "Run Zig unit tests for pty-holder and termcore");
+    const test_step = b.step("test", "Run Zig unit tests for holder and termcore");
     const host_vt = createVtModule(b, ghostty_src, b.graph.host, .debug, uucode_tables, uucode_config, unicode_tables, core_features);
 
     const holder_tests_mod = b.createModule(.{
-        .root_source_file = b.path("src/holder.zig"),
+        .root_source_file = b.path(holder_src),
         .target = b.graph.host,
         .optimize = .debug,
         .link_libc = true,
     });
-    holder_tests_mod.addImport("ghostty-vt", host_vt);
+    addTerminal(b, holder_tests_mod, host_vt);
     const holder_tests = b.addTest(.{ .root_module = holder_tests_mod });
     test_step.dependOn(&b.addRunArtifact(holder_tests).step);
 

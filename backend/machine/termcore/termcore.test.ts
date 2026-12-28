@@ -772,7 +772,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('St
     }
   }, 20_000);
 
-  test("5. the terminal's variables and machine.exec in a pty-holder of its own", async () => {
+  test("5. the terminal's variables and machine.exec in a veldr-holder of its own", async () => {
     const dirs = nextDirs('v');
     const core = newCore(dirs, 'sess-var');
     await core.start();
@@ -831,7 +831,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('St
     }
   }, 20_000);
 
-  test('6. which core: a running herdr-core is adopted, else the choice; standalone termcore survives detach & same-version ensure', async () => {
+  test('a running herdr-core takes precedence over the requested built-in core', async () => {
     const dirsH = nextDirs('lg');
     const herdr = new FakeCore();
     await herdr.listen(posix.join(dirsH.run, 'hc.sock'));
@@ -848,7 +848,9 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('St
     } finally {
       herdr.close();
     }
+  });
 
+  test('a matching daemon keeps its viewer, and surviving holders keep the core choice across detach and restart', async () => {
     const dirsI = nextDirs('in');
     const tc = new TerminalCore('test', dirsI, { ptyHolderBin: holderBin, termcoreBin: coreBin });
     cleanupTcs.push(tc);
@@ -874,8 +876,9 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('St
     // Live viewer connection remained open and responsive!
     const shellPid = (await liveViewer.conn.call<Terminal>('terminal.run', { argv: ['/bin/sh'], cwd: dirsI.home })).pid!;
     liveViewer.conn.close();
+    sameBuildNext.release();
 
-    // Detach closes termcore without ending shell; pty-holders force internal core on next start.
+    // Detach closes termcore without ending shell; veldr-holders force internal core on next start.
     await tc.handOver(true);
     expect(tc.internal.running).toBe(false);
     expect(() => process.kill(shellPid, 0)).not.toThrow();
@@ -895,13 +898,11 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('St
       }
     }
 
-    // Explicit restart replaces termcore daemon while preserving live terminals.
-    const held = await dialCore(next.socket);
-    const restarted = await callServeHC(next, { op: Op.HC, action: 'ensure', restart: true, core: 'herdr-core' });
-    expect([restarted.ok, restarted.error, restarted.hc?.kind, restarted.hc_action]).toEqual([true, undefined, 'internal', 'restart']);
-    held.conn.close();
-    const again = await callServeHC(next, { op: Op.HC, action: 'restart' });
-    expect([again.ok, again.error, again.hc?.kind]).toEqual([true, undefined, 'internal']);
+    const pid = next.internal.pid;
+    const restarted = await callServeHC(next, { op: Op.HC, action: 'restart', core: 'herdr-core' });
+    expect([restarted.ok, restarted.error, restarted.hc?.kind]).toEqual([true, undefined, 'internal']);
+    expect(next.internal.pid).not.toBeNull();
+    expect(next.internal.pid).not.toBe(pid);
     {
       const { conn } = await dialCore(next.socket);
       try {
@@ -950,7 +951,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('St
       (tc.internal as unknown as { o: { daemonArgs: string[] } }).o.daemonArgs = ['--owner-grace-ms', '600'];
       return tc;
     };
-    const past = 1500;
+    const past = 900;
     const first = node();
     await callServeHC(first, { op: Op.HC, action: 'ensure' });
     const pid = first.internal.pid!;
@@ -964,14 +965,12 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('St
     await second.adopt();
     expect(second.internal.pid).toBe(pid);
     first.release();
-    await Bun.sleep(past);
-    expect(viewer.conn.err).toBeNull();
+    await viewer.conn.call('templates.list', {}, { signal: AbortSignal.timeout(5000) });
 
     // A connection lost under a daemon that runs on is made again.
     (second.internal as unknown as { ownership: { conn: Conn } }).ownership.conn.close();
     await waitFor(() => second.internal.pid === pid, 5000, 'the node to own its daemon again');
-    await Bun.sleep(past);
-    expect(viewer.conn.err).toBeNull();
+    await viewer.conn.call('templates.list', {}, { signal: AbortSignal.timeout(5000) });
 
     // As when the node is killed: the viewer does not keep it running.
     second.release();
@@ -1014,7 +1013,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('St
 
   test('8. pre-registration SQLITE_FULL rejects terminal.run with no_space without spawning any holder, while runtime OSC persistence never crashes termcore', async () => {
     // 1. Genuine SQLITE_FULL via --max-db-pages rejects terminal.run with kind='no_space'
-    //    before spawning pty-holder.
+    //    before spawning veldr-holder.
     const dirsFull = nextDirs('full');
     const invokedMarker = posix.join(dirsFull.home, 'holder-invoked');
     const stubHolder = posix.join(dirsFull.home, 'never-invoked-holder');

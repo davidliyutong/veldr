@@ -207,6 +207,34 @@ test('the hub starts with what the main process holds for it, and answers the sh
   await host.stop();
 });
 
+test('only the current pause can restart the workspace, once and without replacing the hub', async () => {
+  const { s, children } = spawner(['ready']);
+  const actions: Array<(() => void) | undefined> = [];
+  const host = new HubHost({
+    spawner: s,
+    start: START,
+    lost: () => assert.fail('lost'),
+    workspaceChanged: (retry) => actions.push(retry),
+  });
+  await host.start();
+  const child = children[0];
+  child.emit('message', { t: 'workspacePaused', generation: 3 });
+  const stale = host.retryWorkspace;
+  assert.ok(stale);
+  child.emit('message', { t: 'ready' });
+  assert.equal(host.retryWorkspace, undefined);
+  child.emit('message', { t: 'workspacePaused', generation: 4 });
+  const restart = actions.at(-1);
+  assert.ok(restart);
+  stale();
+  restart();
+  restart();
+  assert.deepEqual(actions, [stale, undefined, restart, undefined]);
+  assert.deepEqual(child.got.slice(1), [{ t: 'restartWorkspace', generation: 4 }]);
+  assert.equal(children.length, 1);
+  await host.stop();
+});
+
 test("a window's request reaches the hub with the origin of the page that made it as its Origin, in place of its own", async () => {
   const { s } = spawner(['ready'], async (req) => Response.json({ origin: req.headers.get('origin') }));
   const host = new HubHost({ spawner: s, start: START, lost: () => assert.fail('lost') });
@@ -706,7 +734,7 @@ test('resolveNativeAddonSync follows ENV -> hub sibling -> dev dist/native prior
   );
   assert.equal(
     resolveNativeAddonSync({
-      env: { [nativeEnvKey]: '   ' },
+      env: { [nativeEnvKey]: '/untrusted/addon.node' },
       hubBin: `/opt/app/resources/bin/${SLUG}`,
       devDir: null,
       standalone: true,

@@ -1,3 +1,4 @@
+import { network } from '#shared/host/network.ts';
 import type { ExtensionHostProvider } from './extensions/contract.ts';
 import { ExtensionHost } from './extensions/host.ts';
 import type { HttpOptions } from '../http/app.ts';
@@ -143,7 +144,7 @@ export class PluginRuntime {
   readonly #observers = new Set<() => void>();
   readonly #registry = createServiceRegistry();
   readonly #extensions = new ExtensionHost();
-  #lastRecovery = -Infinity;
+  #recoveries: number[] = [];
 
   get extensionPid() {
     return this.#extensions.pid;
@@ -166,6 +167,7 @@ export class PluginRuntime {
 
   constructor(options: Options) {
     this.#options = options;
+    if (options.extensionHost) void this.#queue.run(() => this.#startHost());
     const { settings } = options.kernel;
     const guard = settings.beforeWrite((key, value) => {
       const id = this.#catalog.switches.get(key);
@@ -226,7 +228,7 @@ export class PluginRuntime {
     if (!owner) return;
     const slot = this.#states.get(owner)!;
     if (slot.kind !== 'active') return { owner, error: refusal(slot) };
-    return { owner, run: (serve) => slot.activation.run((signal) => serve(slot.forward!, signal)) };
+    return { owner, binding: slot.activation.id, run: (serve) => slot.activation.run((signal) => serve(slot.forward!, signal)) };
   }
 
   readonly serveAgent: StreamHandler = (machine, conn, header) => {
@@ -246,6 +248,10 @@ export class PluginRuntime {
       .run(() =>
         withMachine(slot.activation, this.#options.kernel.machines, machine, async (scope) => {
           ownStream(scope, conn);
+          if (network) {
+            await network.catalog({ op: 'dispatch', binding: slot.activation.id, endpoint: { kind: 'agent', name: header.op } });
+            slot.activation.assertActive();
+          }
           await slot.agents.get(header.op)!(machine, conn, header);
         }),
       )
@@ -296,6 +302,9 @@ export class PluginRuntime {
   }
 
   #publish() {
+    // Closing a workspace drops one session. It must not tell the
+    // machines or offline editors that the user disabled each plugin.
+    if (this.#closed) return;
     this.#revision++;
     try {
       this.#options.changed(this.document());
@@ -448,8 +457,11 @@ export class PluginRuntime {
       this.#restart = { id, phase: 'retiring', request: confirmed };
       this.#publish();
       await this.#stop('restart');
-      await this.#extensions.stop();
-      this.#lastRecovery = -Infinity;
+      this.#recoveries = [];
+      if (this.#options.extensionHost) {
+        await this.#extensions.stop();
+        await this.#startHost();
+      }
       this.#generation++;
       this.#applied = next;
       this.#restart = { id, phase: 'activating', request: confirmed };
@@ -517,6 +529,7 @@ export class PluginRuntime {
   shutdown(deadline: AbortSignal) {
     if (this.#closed) return this.idle();
     this.#closed = true;
+    this.#http?.close();
     this.#stopSettings?.();
     const end = () => this.#end.abort();
     if (deadline.aborted) end();
@@ -574,7 +587,7 @@ export class PluginRuntime {
   async #retire(id: string, reason: Retirement, deadline?: AbortSignal) {
     const current = this.#states.get(id);
     if (current?.kind !== 'active') return;
-    const publish = this.#http?.prepare(id);
+    const publish = this.#closed ? undefined : this.#http?.prepare(id);
     const notify = current.batch.withdraw();
     publish?.();
     this.#states.set(id, { kind: 'retiring', activation: current.activation.id });
@@ -582,27 +595,53 @@ export class PluginRuntime {
     current.detach();
     this.#publish();
     notify();
+    if (network) await network.catalog({ op: 'withdraw', binding: current.activation.id });
     await this.#drain(current.activation, reason, deadline);
     this.#states.set(id, this.#blocked.has(id) ? { kind: 'blocked', by: 'hubRestart' } : { kind: 'off' });
     this.#publish();
   }
 
+  #retry() {
+    const now = performance.now();
+    this.#recoveries = this.#recoveries.filter((when) => now - when < 60_000);
+    if (this.#recoveries.length >= 3) return false;
+    this.#recoveries.push(now);
+    return true;
+  }
+
+  async #startHost() {
+    const { extensionHost, kernel, report } = this.#options;
+    if (!extensionHost) return;
+    while (!this.#closed) {
+      try {
+        await this.#extensions.start(extensionHost.spawn, kernel.logger, this.#lost);
+        return;
+      } catch (error) {
+        report('host', error);
+        if (!this.#retry()) return;
+      }
+    }
+  }
+
   // Only the members of the failed child are affected. Wait for its exit
   // before retrying, and leave a crash loop stopped for an explicit retry.
-  readonly #lost = (ids: Context['activation'][]) => {
+  readonly #lost = (ids: Context['activation'][], exited?: Parameters<ExtensionHost['owns']>[0]) => {
     if (this.#closed) return;
     void this.#queue.run(async () => {
       const lost = ids.filter(({ plugin, seq }) => {
         const slot = this.#states.get(plugin);
         return slot?.kind === 'active' && slot.activation.id.seq === seq;
       });
-      if (!lost.length || this.#closed) return;
-      const now = performance.now();
-      const retry = now - this.#lastRecovery > 60000;
-      if (retry) this.#lastRecovery = now;
+      if (this.#closed || (exited ? !this.#extensions.owns(exited) : !lost.length)) return;
+      const retry = this.#retry();
       const owners = new Set(lost.map((activation) => activation.plugin));
       for (const plugin of owners) this.#options.report(plugin, 'extension host lost');
       for (const id of retirementOrder(this.#catalog, owners)) await this.#retire(id, 'restart');
+      if (exited) {
+        await this.#extensions.stop();
+        if (retry) await this.#startHost();
+        else this.#options.report('host', 'extension host restart limit reached');
+      }
       if (!retry) for (const id of owners) this.#fail(id);
       await this.#reconcile();
     });
@@ -823,8 +862,7 @@ export class PluginRuntime {
         const { implementation } = entry;
         if ('extension' in implementation) {
           const source = implementation.extension;
-          if (typeof source === 'string' || source.modules.hub)
-            await this.#extensions.activate(this.#options.extensionHost!.spawn, source, entry, context, this.#lost);
+          if (typeof source === 'string' || source.modules.hub) await this.#extensions.activate(source, entry, context);
         } else {
           const plugin = await implementation.load();
           check();
@@ -874,6 +912,7 @@ export class PluginRuntime {
     const { activation, declarations, hub, pending, subscriptions, contributions, tasks, handlers, staged, pages, report } = item;
     let publish: (() => void) | undefined;
     let registryBatch: PublicationBatch;
+    let registered = false;
     try {
       pages.validate();
       if (staged.agents.size !== (declarations.agentOps?.length ?? 0) || declarations.agentOps?.some((op) => !staged.agents.has(op)))
@@ -882,12 +921,28 @@ export class PluginRuntime {
       if (handlers.size !== declarations.routes.length) throw Error('unbound route');
       if (pending.size !== (hub.provides?.length ?? 0)) throw Error('incomplete publication');
       publish = batch ? undefined : this.#http?.prepare(id, { kind: 'active', activation, handlers });
+      if (network) {
+        await network.catalog({
+          op: 'register',
+          binding: activation.id,
+          digest: distributionOf(item.entry)?.digest,
+          endpoints: [
+            ...declarations.routes.map(({ method, path }) => ({ kind: 'route' as const, method, path })),
+            ...(declarations.wsEvents ?? []).filter((e) => e.direction === 'in').map((e) => ({ kind: 'event' as const, name: e.type })),
+            ...(declarations.agentOps ?? []).map((name) => ({ kind: 'agent' as const, name })),
+            ...(declarations.forward ? [{ kind: 'forward' as const }] : []),
+          ],
+        });
+        registered = true;
+        if (this.#closed) throw Error('plugin_unavailable');
+      }
       registryBatch = this.#registry.publish((tx) => {
         for (const stage of pending.values()) stage(tx);
         for (const stage of contributions.values()) stage(tx);
       });
     } catch (error) {
       activation.seal();
+      if (registered) await network!.catalog({ op: 'withdraw', binding: activation.id });
       this.#options.report(id, error);
       await this.#drain(activation, 'restart');
       this.#states.set(id, this.#blocked.has(id) ? { kind: 'blocked', by: 'hubRestart' } : { kind: 'failed', code: 'commit_invalid' });

@@ -1,3 +1,4 @@
+export { attachViewer, recoveredViewers, type ViewerStream } from '../shared/host/viewer.ts';
 export {
   type AttachParams,
   Conn,

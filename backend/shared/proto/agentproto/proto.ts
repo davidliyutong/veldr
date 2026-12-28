@@ -98,12 +98,14 @@ export const Op = {
   Plugin: 'plugin',
   /** Hub-owned inventory and verified machine-only modules, scoped to this connection. */
   PluginSync: 'plugin.sync',
+  PluginRefresh: 'plugin.refresh',
   /** Opened by the agent towards the hub for each vault MCP connection. */
   Vault: 'vault',
   /** Stages or drops a one-time environment for a new terminal. */
   TermEnv: 'term.env',
   /** Opened by a node towards each hub once another node took its socket. */
   NodeDrain: 'node.drain',
+  NodeProbe: 'node.probe',
   /** Opened by the agent towards a hub for one MCP request of an agent's
    * collaboration session it relays: the hub takes the node's identity from
    * the connection (plugins/collab/hub/index.ts). */
@@ -170,6 +172,7 @@ export function newer(n: NodeInfo, o: NodeInfo): boolean {
 /** The first line of every stream. */
 export interface Header {
   op: Op;
+  transfer?: import('../protocol.ts').Action['transfer'];
   // fs
   path?: string;
   offset?: number;
@@ -224,6 +227,7 @@ export interface Header {
 
 /** The first line written back by the acceptor. */
 export interface Reply {
+  node_generation?: string;
   prefix_sha256?: string;
   ok: boolean;
   error?: string;
@@ -265,6 +269,7 @@ export interface UploadLeaseReply {
   offset: number;
   total_bytes: number;
   lease_expires_at: number;
+  commit?: import('../../../../packages/hub-contract/src/machine.ts').UploadLeaseInfo['commit'];
 }
 
 export interface LogsReply {
@@ -309,7 +314,7 @@ export interface PrivacyStatus {
   files: string;
   terminals: string;
   /** The program the terminals' Full Disk Access is granted to: the
-   * pty-holder of the node's own core, or herdr-core's executable. */
+   * veldr-holder of the node's own core, or herdr-core's executable. */
   hc: string;
   /** The core it belongs to; absent from nodes of earlier releases
    * (herdr-core). */
@@ -379,7 +384,7 @@ export interface CSStatus {
   digest?: string;
 }
 
-/** The terminal cores a node runs: its own (one pty-holder per terminal,
+/** The terminal cores a node runs: its own (one veldr-holder per terminal,
  * the node serving the hc protocol) or herdr-core, kept as a fallback. */
 export type CoreKind = 'internal' | 'herdr-core';
 /** What the hub asks for when no core runs (terminals.core). */
@@ -444,7 +449,7 @@ export interface HCStatus {
   /** The core that runs, else the one a start would run; absent from nodes
    * of earlier releases (herdr-core). */
   kind?: CoreKind;
-  /** The node's pty-holder (internal core): installed and carried. */
+  /** The node's veldr-holder (internal core): installed and carried. */
   pty_holder?: { digest?: string; embedded?: string };
   /** herdr-core's executable whatever runs: installed and carried. */
   herdr_core?: { digest?: string; embedded?: string };
@@ -473,7 +478,7 @@ export const MAX_BODY = 64 << 20;
 export { writeLine };
 
 /** Reads one JSON line, leaving the bytes after it in the stream. */
-export async function readLine<T>(r: Reader): Promise<T> {
+export async function readLine<T>(r: Pick<Reader, 'line'>): Promise<T> {
   const line = await r.line(MAX_HEADER_LINE).catch((e) => {
     if (e instanceof Error && e.message === 'line too long') throw new Error('agentproto: line too long');
     throw e;

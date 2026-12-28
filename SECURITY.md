@@ -18,10 +18,10 @@ The trust boundary includes the hub host, its operating system account, its mach
 
 A hub opens no TCP port by default. Publish it explicitly in [Remote Access](docs/deployment.md#remote-mode-hublink) or with a startup flag. Keep SSH and firewall policy appropriate for the machines you expose.
 
-- [Noise IK](docs/features/46-remote-mode.md) authenticates the device and pins the hub's static key across SSH, WSS and WebRTC. Only a paired key can open a workspace session. The hub takes identity from the transport alone: Host, Origin, proxy headers, loopback addresses and device names cannot authenticate a peer. On the hub and desktop main process, WebRTC (`str0m`), Noise IK and the three-lane L1 multiplexer run in-process inside the core Rust N-API addon (`native.node`, SHA-256 verified before loading from embedded payloads) so plaintext session frames never cross an external helper pipe; authorized port-forward relays (`net-splice`) attach only after Noise IK authentication, machine lookup, target dial and audit logging, and cancel immediately on session close, revocation or plugin disable.
+- [Noise IK](docs/features/46-remote-mode.md) authenticates a device and pins the hub key across SSH, WSS and WebRTC. Only a paired key can open a workspace session. The hub takes identity from the transport alone. Host and Origin headers, proxies, loopback and device names cannot establish it. The hub and desktop use the same Rust implementation for Noise and multiplexing, linked into the hub and loaded by Electron. Session traffic keys stay in that implementation. The Mobile PWA remains an independent browser peer.
 - The built-in desktop uses private stdio (L1-only without Noise). On Linux and macOS, direct access to the private `client.sock` permits local pairing and device management. A restricted SSH command running `veldr dial` gets only the relay, and a pairing made through it still gives full access.
 - An unknown key can only ask to pair. The one-time code travels inside Noise and binds to the first device key that claims it. Check the fingerprint on both screens before approving: a device name or a familiar hub name proves nothing about the key.
-- Revoking a pairing disconnects the device. A phone must demonstrate liveness before replacing its older session, because a first Noise message can be replayed. Removing a hub on a phone revokes the phone at the hub first; only an explicit "forget on this phone only" after an unconfirmed revocation leaves the device registered there.
+- Revocation fences the device’s sessions before removing the pairing in the hub database. If confirmation is lost, query the pairing list before trying again. A phone must demonstrate liveness before replacing its older session, because a first Noise message can be replayed. Removing a hub on a phone revokes the phone at the hub first; only an explicit "forget on this phone only" after an unconfirmed revocation leaves the device registered there.
 - A corrupt or symlinked hub identity stops startup instead of being replaced.
 - Hub identity, WSS and Cloud credentials are private files. Desktop device keys are in the system credential store, a phone's are non-extractable WebCrypto keys. Compromise of the device, or of the origin serving the phone app, still lets an attacker use them.
 
@@ -53,7 +53,7 @@ Opening a blank child consumes a short-lived grant bound to the opener document 
 
 The child disallows scripts, embedded content and further popups. First-party UI checks reject embedded frames outside the playground. Content policy alone cannot prevent a blank subframe, and a navigation started by the main process can bypass cancellable events. An unexpected navigation in any child frame destroys the auxiliary window and the workbench takes its tab back.
 
-[Browser panes](docs/features/32-browser-and-ports.md) run without the app preload and cannot navigate to the app's origin. Web Apps use distinct profile partitions. A layout describes known objects and cannot create a partition or start a port forward. Forwards listen on loopback, where other processes on the desktop host may reach them. [VS Code](docs/features/05-vscode-panes.md) extensions and a workspace's tools can execute code on the machine.
+[Browser panes](docs/features/32-browser-and-ports.md) run without the app preload and cannot navigate to the app's origin. Web Apps use distinct profile partitions. A layout describes known objects and cannot create a partition or start a port forward. Forwards listen on loopback, where other processes on the desktop host may reach them. Revoking the device retires its listeners on both address families, including any pending accepts. [VS Code](docs/features/05-vscode-panes.md) extensions and a workspace's tools can execute code on the machine.
 
 Treat Markdown, terminal links, output and filenames as untrusted. Rendering sanitizes active content, and displaying a target never opens it or copies it. Review a paste before sending it to a shell.
 
@@ -73,9 +73,13 @@ A hub can already run programs under the account of each machine it reaches. Its
 
 ### Machines, files and downloads
 
+The [packaged core](docs/features/42-typescript-backend.md) checks its embedded host before launch and rechecks cached code on reuse. The parent supplies the build, role and paths over a private pipe. Extension hosts ignore project startup files and runtime injection options. These checks cannot protect against a publisher or account that can replace the core itself. A trusted plugin retains the rights of that account.
+
 Private directories and sockets use modes `0700` and `0600` where supported. A process that can open a terminal core socket can execute commands as its owner. SSH uses the hub's own known-host file. Verify new fingerprints independently: a trusted key affects all later connections to that machine.
 
 File routes keep hub credentials out of reads, downloads and archives; the same filter covers staged copies of those files. This limits accidental disclosure only, since a paired device can run programs as the account. Uploaded files, archives and build inputs are untrusted.
+
+A native file grant belongs to one authenticated connection and an opened descriptor. The node verifies file identity and the accepted prefix before extending a staged upload. On a lost acknowledgement, clients consult the upload receipt. A running download may finish across a workspace restart. New grants and conditional commits require live business checks. Port relays require the page, target, plugin binding and audited connection. Loss of that authorization closes both ends.
 
 The node verifies the recorded identity of a staged upload before resuming or reclaiming it. [Inspect unverified leftovers](docs/deployment.md#remote-resources) before removing them.
 
@@ -87,6 +91,8 @@ Each [remote resource](docs/deployment.md#remote-resources) has an owner and an 
 
 ### Terminals and program windows
 
+Before detaching a standalone terminal core, the node rechecks the socket peer's process start identity. A missing or changed identity prevents signalling. The successor must still acquire the core lock and check the socket before starting a replacement.
+
 The hub exposes a subset of terminal methods and checks the addressed terminal. Restoring a layout never executes text stored in it: a restored agent command needs a matching machine-side record. Text matches and timestamps can only suggest a session. Choosing one requires a current candidate list for that process.
 
 Live terminal checkpoints are in-memory data. The holder answers terminal queries without access to a client clipboard. Restoring a checkpoint or replaying missed changes cannot write to the clipboard. The viewer parses saved output in a separate emulator and imports only history rows.
@@ -96,6 +102,8 @@ Terminal history capture is opt-in and can record secrets. The private node data
 ### Agents and chats
 
 A coding agent runs with the machine account's rights. Treat prompts, tools, transcripts and output as sensitive. Every paired client can read chats and answer pending requests. Project hooks and MCP servers can execute code when an agent trusts the folder.
+
+Every chat agent runs under a separate Pipe holder. The agent cannot inherit the chat host’s private ownership channel. On owner loss the holder stops the group. Recovery checks the recorded process identity before signalling any survivor. A Pipe holder has no terminal history. Tool calls, protocol input and approval answers are never replayed into a replacement process.
 
 The chat host checks the agent's actual mode and outstanding request before passing an answer on, and masks answers marked secret in its journal. Full mode requires the per-machine `chat.allowFullAccess` switch, checked again on every reply. [Agent modes](docs/features/37-agent-chats.md) belong to the adapters.
 

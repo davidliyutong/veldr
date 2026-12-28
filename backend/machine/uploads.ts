@@ -1,3 +1,4 @@
+import type { UploadLeaseInfo } from '../../packages/hub-contract/src/machine.ts';
 // @state upload-operations | Node and upload ID | new transfer, cancellation or commit | resume from the verified offset or reject a mismatch | release the staging descriptor and active claim | Live transfer and persisted lease
 // @state-input upload-leases | An expired or replaced stage cannot be resumed
 // Op.FsWrite and files.upload receive into the same private 0600 staging
@@ -16,7 +17,6 @@ import {
   fsync,
   ftruncate,
   futimes,
-  read,
   renameSync,
   write,
   type Stats,
@@ -25,11 +25,13 @@ import { lstat, mkdir, realpath } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { promisify } from 'node:util';
 import { Fail } from '#shared/lib/fail.ts';
+import { EOFError } from '#shared/lib/streamio.ts';
 import { discard, type Logger } from '#shared/lib/log.ts';
 import { classifySystemError } from '#shared/lib/syserr.ts';
 import { ChunkReader } from '#shared/proto/agentproto/index.ts';
 import { codeOf, errCode } from './guard.ts';
 import {
+  claimUpload,
   DEFAULT_UPLOAD_LEASE_MS,
   MAX_STAGED_UPLOAD_BYTES,
   UPLOAD_ID_RE,
@@ -47,13 +49,14 @@ import {
 } from './pending.ts';
 import { isOwnPath, notRegular, removeOwn, withFileWrite } from './sys/file-identity.ts';
 import { fileStamp } from './sys/file-stamp.ts';
-import { openNoLinks, renameNoReplace } from './sys/fs.ts';
+import { requireNativeAddon, rethrowSysError } from './sys/libc.ts';
+import type { MuxStream } from '#shared/proto/mux.ts';
+import { openNoLinks, renameNoReplace, tryLock } from './sys/fs.ts';
 
 const { basename, dirname, join } = posix;
 const writeAsync = promisify(write);
 const syncAsync = promisify(fsync);
 const dataSyncAsync = promisify(fdatasync);
-const readAsync = promisify(read);
 const fstatAsync = promisify(fstat);
 const fchmodAsync = promisify(fchmod);
 const truncateAsync = promisify(ftruncate);
@@ -63,28 +66,22 @@ const closeAsync = promisify(close);
 /** How often a long leased upload refreshes its on-disk note (8 MiB). */
 const LEASE_SYNC_INTERVAL_BYTES = 8 << 20;
 
-interface UploadLeaseState {
+interface UploadLeaseState extends UploadLeaseInfo {
   readonly prefixSha256?: string;
-  readonly uploadId: string;
-  readonly offset: number;
-  readonly totalBytes: number;
-  readonly leaseExpiresAt: number;
 }
 
 export interface UploadSource {
   readonly size: number;
-  read(buf: Buffer, pos: number): Promise<number>;
+  readonly fd: number;
 }
 
 export type UploadFill = (fd: number, src: UploadSource) => Promise<void>;
 
 export const copyUploadSource: UploadFill = async (fd, src) => {
-  const buf = Buffer.allocUnsafe(Math.min(1 << 20, Math.max(src.size, 1)));
-  for (let pos = 0; pos < src.size;) {
-    const n = await src.read(buf, pos);
-    if (n <= 0) throw new Error('the upload ended early');
-    await writeChunk(fd, buf.subarray(0, n), pos);
-    pos += n;
+  try {
+    await requireNativeAddon().ioCopyDescriptors(src.fd, fd, src.size);
+  } catch (error) {
+    rethrowSysError(error, 'copy');
   }
 };
 
@@ -101,6 +98,7 @@ interface ReceiveUploadOptions {
   readonly mtimeMs?: number;
   /** Incoming framed byte chunks. */
   readonly chunks: ChunkReader;
+  readonly sendFile?: MuxStream['sendFile'];
   /** Maximum permitted total file size in bytes. */
   readonly limit: number;
   /** Resumable upload token; when present, staged bytes are kept under a lease on disconnect. */
@@ -112,7 +110,9 @@ interface ReceiveUploadOptions {
   /** Client-computed source fingerprint validated across resume attempts. */
   readonly sourceFingerprint?: string;
   /** Request a digest of the open staging descriptor, cancellable on disconnect. */
-  readonly prefixCheckCancelled?: () => boolean;
+  readonly verifyPrefix?: MuxStream;
+  /** Editor saves commit the same stage under their own inode preconditions. */
+  readonly save?: (src: UploadSource) => Promise<Stats>;
   /** When true (hub supports concurrent reply reading), stop reading chunks immediately on error. */
   readonly earlyReply?: boolean;
   /** Host dir holding `pending/` notes (defaults to store's hostDir). */
@@ -155,24 +155,26 @@ export const lstatOrNull = async (p: string): Promise<Stats | null> => {
 };
 
 /** Positional reads leave the descriptor ready for the actual transfer. */
-export async function prefixSha256(fd: number, length: number, cancelled: () => boolean): Promise<string> {
-  const hash = createHash('sha256');
-  const buf = Buffer.allocUnsafe(Math.min(256 << 10, length));
-  for (let pos = 0; pos < length;) {
-    if (cancelled()) throw new Fail('cancelled', 499, 'prefix verification cancelled');
-    const { bytesRead } = await readAsync(fd, buf, 0, Math.min(buf.length, length - pos), pos);
-    if (!bytesRead) throw new Fail('upload_mismatch', 409, 'file shortened during prefix verification');
-    hash.update(buf.subarray(0, bytesRead));
-    pos += bytesRead;
+export async function prefixSha256(fd: number, length: number, stream?: MuxStream): Promise<string> {
+  if (length === 0) return createHash('sha256').digest('hex');
+  const native = requireNativeAddon();
+  const token = new native.NativeCancelToken();
+  const cancel = () => token.cancel();
+  if (stream?.destroyed) cancel();
+  stream?.once('close', cancel);
+  try {
+    // Transfer proofs cover every byte, even above the log reader's
+    // threshold for sampled prefixes.
+    const proof = await native.ioComputeFilePrefixFd(fd, length, { maxFullPrefixBytes: length }, token);
+    if (proof?.mode !== 'full') throw new Fail('upload_mismatch', 409, 'file shortened during prefix verification');
+    return proof.sha256;
+  } catch (e) {
+    if (stream?.destroyed) throw new Fail('cancelled', 499, 'prefix verification cancelled');
+    if (e instanceof Fail) throw e;
+    rethrowSysError(e, 'pread');
+  } finally {
+    stream?.off('close', cancel);
   }
-  return hash.digest('hex');
-}
-
-function fileSource(fd: number, size: number): UploadSource {
-  return {
-    size,
-    read: async (buf, pos) => (await readAsync(fd, buf, 0, Math.min(buf.length, size - pos), pos)).bytesRead,
-  };
 }
 
 /** p for i 0, else p with -i before its extension (.env keeps -i at end). */
@@ -401,15 +403,19 @@ async function commitStaged(
   size: number,
   dir: string,
   opts: ReceiveUploadOptions,
-  beginCommit: () => Promise<void>,
+  beginCommit: (destination: string) => Promise<void>,
 ): Promise<UploadCommitResult> {
   const { path: tmp, fd } = stage;
   const { path, mode = 'rename' } = opts;
   const target = join(dir, basename(path));
-  const src = fileSource(fd, size);
+  const src = { fd, size };
+  if (opts.save) {
+    await beginCommit(path);
+    return { path, stat: await opts.save(src) };
+  }
 
   const create = async (dest: string): Promise<Stats> => {
-    await beginCommit();
+    await beginCommit(dest);
     const staged = fstatSync(fd, { bigint: true });
     if (staged.nlink !== 1n || !isOwnPath(tmp, staged)) throw conflictFail(path, await lstatOrNull(dest));
     try {
@@ -454,7 +460,7 @@ async function commitStaged(
   const dest = opened;
   try {
     return await withFileWrite(path, dest, async () => {
-      await beginCommit();
+      await beginCommit(target);
       const current = fstatSync(dest, { bigint: true });
       const staged = fstatSync(fd, { bigint: true });
       if (staged.nlink !== 1n || !isOwnPath(tmp, staged) || !isOwnPath(target, current))
@@ -529,23 +535,42 @@ export class LeasedUploadStore {
     if (!hostDir || !UPLOAD_ID_RE.test(uploadId)) return null;
     return this.ordered(uploadId, async (op) => {
       if (op.phase === 'cancelled' || op.phase === 'committing') return null;
-      const note = await readLeaseNote(hostDir, uploadId);
-      if (!note) return null;
-      if (op.phase === 'idle' && this.now() >= note.leaseUntil) {
-        await this.destroyLease(hostDir, note);
-        return null;
+      const release = op.phase === 'idle' ? claimUpload(hostDir, uploadId) : undefined;
+      try {
+        const note = await readLeaseNote(hostDir, uploadId);
+        if (!note) return null;
+        if (release && this.now() >= note.leaseUntil) {
+          await this.destroyLease(hostDir, note);
+          return null;
+        }
+        if (note.commit) {
+          // Publication by rename can be proven even if the writer died
+          // between rename and receipt. Never infer an in-place result by size.
+          const { state, path } = note.commit;
+          const stat = state === 'pending' ? await lstat(path, { bigint: true }).catch(() => null) : null;
+          const published = state === 'committed' || (stat && ownsUploadTemp(note, stat) && stat.size === BigInt(note.stagedBytes));
+          return {
+            uploadId,
+            offset: note.stagedBytes,
+            totalBytes: note.stagedBytes,
+            leaseExpiresAt: note.leaseUntil,
+            commit: published ? { state: 'committed', path } : { state: 'unknown' },
+          };
+        }
+        const file = await uploadTemp(note);
+        if (!file) {
+          if (release) await removeLeaseNote(hostDir, note);
+          return null;
+        }
+        return {
+          uploadId,
+          offset: Number(file.size),
+          totalBytes: note.totalBytes ?? 0,
+          leaseExpiresAt: note.leaseUntil,
+        };
+      } finally {
+        release?.();
       }
-      const file = await uploadTemp(note);
-      if (!file) {
-        if (op.phase === 'idle') await removeLeaseNote(hostDir, note);
-        return null;
-      }
-      return {
-        uploadId,
-        offset: Number(file.size),
-        totalBytes: note.totalBytes ?? 0,
-        leaseExpiresAt: note.leaseUntil,
-      };
     });
   }
 
@@ -553,11 +578,18 @@ export class LeasedUploadStore {
     if (!hostDir || !UPLOAD_ID_RE.test(uploadId)) return false;
     return this.ordered(uploadId, async (op) => {
       if (op.phase === 'committing') return false;
-      if (op.phase === 'receiving') op.phase = 'cancelled';
-      const note = await readLeaseNote(hostDir, uploadId);
-      if (!note) return op.phase === 'cancelled';
-      await this.destroyLease(hostDir, note);
-      return true;
+      const release = op.phase === 'idle' ? claimUpload(hostDir, uploadId) : undefined;
+      if (op.phase === 'idle' && !release) throw new Fail('busy', 409, 'upload owned by another node');
+      try {
+        if (op.phase === 'receiving') op.phase = 'cancelled';
+        const note = await readLeaseNote(hostDir, uploadId);
+        if (!note) return op.phase === 'cancelled';
+        if (note.commit) return false;
+        await this.destroyLease(hostDir, note);
+        return true;
+      } finally {
+        release?.();
+      }
     });
   }
 
@@ -587,9 +619,14 @@ export class LeasedUploadStore {
       if (totalBytes > opts.limit) throw new Fail('too_large', 413, 'invalid totalBytes');
     }
 
+    let release: (() => void) | undefined;
     const operation = uploadId
       ? await this.ordered(uploadId, (op) => {
           if (op.phase !== 'idle') throw new Fail('busy', 409, `upload ${uploadId} is already in progress`);
+          if (host) {
+            release = claimUpload(host, uploadId);
+            if (!release) throw new Fail('busy', 409, 'upload owned by another node');
+          }
           op.phase = 'receiving';
           return op;
         })
@@ -620,12 +657,13 @@ export class LeasedUploadStore {
       opts.checkDir?.(join(dir, basename(path)));
       let existing: LeaseNote | null = null;
       if (host && uploadId) {
-        existing = await readLeaseNote(host, uploadId);
+        existing = await readLeaseNote(host, uploadId, true);
         if (existing && this.now() >= existing.leaseUntil) {
           await this.destroyLease(host, existing);
           existing = null;
         }
         if (existing) {
+          if (existing.commit) throw new Fail('upload_committed', 409, 'check the upload result');
           if (existing.targetPath !== path) throw new Fail('upload_mismatch', 409, 'upload target path mismatch');
           if (existing.mode !== mode) throw new Fail('upload_mismatch', 409, 'upload conflict mode mismatch');
           if ((existing.sourceFingerprint ?? '') !== (opts.sourceFingerprint ?? '')) {
@@ -640,6 +678,9 @@ export class LeasedUploadStore {
           }
           const fd = openNoLinks(existing.path, constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NOCTTY | constants.O_NONBLOCK);
           try {
+            // The Rust writer holds the same open file description through
+            // SCM_RIGHTS. No successor may resume while a write can still land.
+            if (!tryLock(fd)) throw new Fail('busy', 409, 'upload still in progress');
             const fi = fstatSync(fd, { bigint: true });
             if (!ownsUploadTemp(existing, fi)) throw new Fail('upload_mismatch', 409, 'staged upload changed');
             if (offset !== Number(fi.size)) throw offsetMismatchFail(Number(fi.size), offset);
@@ -666,6 +707,7 @@ export class LeasedUploadStore {
       if (stage.private) note.private = true;
       const total = totalBytes ?? existing?.totalBytes;
       if (host && uploadId) {
+        if (!existing && !tryLock(fd)) throw new Fail('busy', 409, 'upload still in progress');
         lease = {
           ...note,
           uploadId,
@@ -688,8 +730,9 @@ export class LeasedUploadStore {
 
       let size = offset;
       if (lease) {
-        const prefixSha256Hex = opts.prefixCheckCancelled && size > 0 ? await prefixSha256(fd, size, opts.prefixCheckCancelled) : undefined;
+        const prefixSha256Hex = opts.verifyPrefix && size > 0 ? await prefixSha256(fd, size, opts.verifyPrefix) : undefined;
         check();
+        opts.sendFile?.(fd, { offset, limit: opts.limit });
         await opts.onReady?.({
           uploadId: lease.uploadId,
           offset,
@@ -697,7 +740,10 @@ export class LeasedUploadStore {
           leaseExpiresAt: lease.leaseUntil,
           ...(prefixSha256Hex ? { prefixSha256: prefixSha256Hex } : {}),
         });
-      } else await opts.onReady?.();
+      } else {
+        opts.sendFile?.(fd, { offset, limit: opts.limit });
+        await opts.onReady?.();
+      }
       check();
 
       const refresh = async () => {
@@ -710,17 +756,29 @@ export class LeasedUploadStore {
         });
       };
       try {
-        await receiveChunks(
-          opts.chunks,
-          opts.limit,
-          async (b) => {
+        if (opts.sendFile) {
+          for (;;) {
+            const report = JSON.parse(await opts.chunks.r.line(1024));
+            if (!Number.isSafeInteger(report.size) || report.size < size || report.size > opts.limit) throw new Fail('bad_params', 400);
+            size = report.size;
             check();
-            await writeChunk(fd, b, size);
-            size += b.length;
-            if (lease && size - lease.stagedBytes >= LEASE_SYNC_INTERVAL_BYTES) await refresh();
-          },
-          { initialSize: size, earlyStop: opts.earlyReply },
-        );
+            if (report.error === 'interrupted') throw new EOFError(true);
+            if (report.error) throw new Fail(report.error, report.error === 'no_space' ? 507 : 409, 'upload interrupted');
+            if (report.done) break;
+            await refresh();
+          }
+        } else
+          await receiveChunks(
+            opts.chunks,
+            opts.limit,
+            async (b) => {
+              check();
+              await writeChunk(fd, b, size);
+              size += b.length;
+              if (lease && size - lease.stagedBytes >= LEASE_SYNC_INTERVAL_BYTES) await refresh();
+            },
+            { initialSize: size, earlyStop: opts.earlyReply },
+          );
         check();
         if (total !== undefined && size !== total) {
           throw new Fail('incomplete', 409, `upload incomplete: received ${size} of ${total} bytes`);
@@ -740,7 +798,7 @@ export class LeasedUploadStore {
       await setMtime(fd, mtimeMs);
       check();
       if (!isOwnPath(stage.path, fd)) throw conflictFail(path, await lstatOrNull(path));
-      return await commitStaged(stage, size, dir, { ...opts, mtimeMs }, async () => {
+      const result = await commitStaged(stage, size, dir, { ...opts, mtimeMs }, async (destination) => {
         // A writer waiting for an inode may still be cancelled. Once a
         // rename or truncate can start, cancellation cannot roll it back.
         if (uploadId && operation?.phase !== 'committing')
@@ -748,16 +806,28 @@ export class LeasedUploadStore {
             check();
             op.phase = 'committing';
           });
+        if (lease && host) {
+          lease.stagedBytes = size;
+          lease.leaseUntil = this.now() + this.leaseMs;
+          lease.commit = { state: 'pending', path: destination };
+          await writeLeaseNote(host, lease);
+        }
       });
+      if (lease && host) {
+        lease.commit = { state: 'committed', path: result.path };
+        await writeLeaseNote(host, lease);
+      }
+      return result;
     } finally {
       if (stage) {
         if (!keep) removeOwn(stage.path, stage.fd);
         await closeAsync(stage.fd).catch(() => {});
       }
       unnote?.();
-      if (lease && host && !keep) await removeLeaseNote(host, lease);
+      if (lease && host && !keep && !lease.commit) await removeLeaseNote(host, lease);
       if (uploadId)
         await this.ordered(uploadId, (op) => {
+          release?.();
           op.phase = 'idle';
         });
       // Only after releasing active status can the interrupted file count for eviction.

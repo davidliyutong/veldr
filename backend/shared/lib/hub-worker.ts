@@ -1,3 +1,4 @@
+import { workerStore } from '../store/service.ts';
 import { Worker } from 'node:worker_threads';
 
 /** What a hub's state worker thread starts with: the kind of store it
@@ -11,5 +12,9 @@ export interface HubWorkerData {
 export function hubWorker<D extends HubWorkerData>(data: D): Worker {
   const runtime = globalThis as { Bun?: { isStandaloneExecutable?: boolean } };
   const filename = runtime.Bun?.isStandaloneExecutable ? './hub-state-worker.ts' : '../../hosts/common/source-state-worker.ts';
-  return new Worker(new URL(filename, import.meta.url), { workerData: data });
+  const store = workerStore();
+  return new Worker(
+    new URL(filename, import.meta.url),
+    store ? { workerData: { ...data, store }, transferList: [store.port] } : { workerData: data },
+  );
 }

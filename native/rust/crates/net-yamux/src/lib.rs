@@ -53,6 +53,28 @@ mod tests {
         (client, server)
     }
 
+    #[tokio::test]
+    async fn cancelled_accept_does_not_consume_a_delivered_syn() {
+        let (client, server) = duplex_pair(Config::default(), Config::default());
+        let mut accept = Box::pin(server.accept_stream());
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(accept.as_mut(), cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let mut outgoing = client.open_stream().await.unwrap();
+        outgoing.write_all(b"one").await.unwrap();
+        client.ping().await.unwrap();
+        drop(accept);
+        let mut incoming = tokio::time::timeout(Duration::from_secs(1), server.accept_stream())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut bytes = [0; 3];
+        incoming.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"one");
+    }
+
     #[test]
     fn wire_header_roundtrip_and_validation() {
         let hdr = FrameHeader::new(

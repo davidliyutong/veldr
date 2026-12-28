@@ -35,6 +35,10 @@ export interface FusedRtcClientOptions {
   readonly mux?: SessionMuxOptions;
 }
 
+export type ServiceRtc = Omit<NativeFusedRtcServer, 'nextDeviceLookup' | 'waitSession'> & {
+  connect(hooks?: NativeMuxCallbacks): Promise<HublinkSession>;
+};
+
 export interface FusedRtcServerOptions {
   readonly hello: Hello;
   readonly staticKeyPair: X25519KeyPair;
@@ -260,13 +264,13 @@ export class FusedRtcClient extends FusedRtcEventsBase {
 
 /** Answerer handle for a fused Rust WebRTC + Noise IK + 3-lane L1 session. */
 export class FusedRtcServer extends FusedRtcEventsBase {
-  private readonly native: NativeFusedRtcServer;
+  private readonly native: NativeFusedRtcServer | ServiceRtc;
 
-  constructor(native: NativeFusedRtcServer, lookupDevice: LookupDevice) {
+  constructor(native: NativeFusedRtcServer | ServiceRtc, lookupDevice: LookupDevice) {
     super();
     this.native = native;
     void this.pumpEvents();
-    void this.pumpDeviceLookup(lookupDevice);
+    if ('nextDeviceLookup' in native) void this.pumpDeviceLookup(native, lookupDevice);
   }
 
   async createAnswer(): Promise<RtcSessionDescription> {
@@ -304,6 +308,7 @@ export class FusedRtcServer extends FusedRtcEventsBase {
    * authenticated `HublinkSession` backed directly by Rust L1 Mux. */
   async waitSession(callbacks?: NativeMuxCallbacks): Promise<HublinkSession> {
     try {
+      if ('connect' in this.native) return await this.native.connect(callbacks);
       const nativeSession = await this.native.waitSession();
       return wrapNativeHublinkSession(nativeSession, callbacks);
     } catch (err) {
@@ -330,16 +335,16 @@ export class FusedRtcServer extends FusedRtcEventsBase {
     }
   }
 
-  private async pumpDeviceLookup(lookupDevice: LookupDevice): Promise<void> {
+  private async pumpDeviceLookup(native: NativeFusedRtcServer, lookupDevice: LookupDevice): Promise<void> {
     let req;
     try {
-      req = await this.native.nextDeviceLookup();
+      req = await native.nextDeviceLookup();
     } catch {
       return;
     }
     if (!req) return;
     try {
-      const res: DeviceLookupResult = await lookupDevice(req.pubkey, req.hello);
+      const res: DeviceLookupResult = await lookupDevice(Uint8Array.from(req.pubkey), req.hello);
       switch (res.status) {
         case 'ok':
           req.resolveOk(res.deviceId);
@@ -392,7 +397,12 @@ export async function startFusedRtcServer(
   rtcOpts: Omit<RtcSessionOptions, 'role'>,
   serverOpts: FusedRtcServerOptions,
   addonOpts?: { addon?: NativeAddon } & LoadNativeAddonOptions,
+  start?: (options: ReturnType<typeof toNativeRtcConfig>, server: FusedRtcServerOptions) => Promise<ServiceRtc>,
 ): Promise<FusedRtcServer> {
+  if (start) {
+    const native = await start(toNativeRtcConfig({ ...rtcOpts, role: 'answerer' }), serverOpts);
+    return new FusedRtcServer(native, serverOpts.lookupDevice);
+  }
   const addon = await resolveRtcAddon(addonOpts);
   try {
     const native = await addon.rtcStartFusedServer(toNativeRtcConfig({ ...rtcOpts, role: 'answerer' }), {

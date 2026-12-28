@@ -1,4 +1,4 @@
-// What the node installs at a fixed path of its own (pty-holder, the QUIC
+// What the node installs at a fixed path of its own (veldr-holder, the QUIC
 // helper, herdr-core): only a file that unpacks to the expected digest is
 // renamed into place, a link at the path is replaced rather than followed,
 // the staging file is the node's alone and goes after an hour.

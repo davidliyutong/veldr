@@ -156,7 +156,7 @@ async fn send_control_handshake_msg(
                         lane: LaneClass::Control,
                     }) => continue,
                     Some(L0Event::Drain { .. }) => continue,
-                    Some(L0Event::Message { lane, payload }) => {
+                    Some(L0Event::Message { lane, payload, .. }) => {
                         if pre_queued[lane.index()].push(payload).is_err() {
                             l0.sender.close("pre_handler_overflow");
                             return Err(HandshakeError::new(
@@ -228,8 +228,9 @@ async fn recv_first_control_with_queue(
                 Some(L0Event::Message {
                     lane: LaneClass::Control,
                     payload,
+                    ..
                 }) => return Ok((payload, pre_queued)),
-                Some(L0Event::Message { lane, payload }) => {
+                Some(L0Event::Message { lane, payload, .. }) => {
                     if pre_queued[lane.index()].push(payload).is_err() {
                         l0.sender.close("pre_handler_overflow");
                         return Err(HandshakeError::new(

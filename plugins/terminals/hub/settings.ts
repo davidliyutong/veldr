@@ -9,7 +9,7 @@ import { bool, defineModule, enumOf } from '../../../backend/plugin-api/settings
 export const SSH_ENV = 'terminal.sshEnv';
 
 /** Which terminal core a machine starts when none runs (docs/features/21):
- * auto is the node's own wherever its build has a pty-holder. A core that
+ * auto is the node's own wherever its build has a veldr-holder. A core that
  * runs is kept whatever this says; stopping it ends its terminals. */
 export const TERMINAL_CORE = 'machines.terminalCore';
 export const TERMINAL_CORES = ['auto', 'internal'] as const;
@@ -29,7 +29,7 @@ const core = enumOf(TERMINAL_CORES, {
   effect: 'coreStart',
   advanced: true,
   usage:
-    'a running terminal service stays in use. Packaged builds start the built-in service when none runs. Automatic also supports development builds without a pty-holder',
+    'a running terminal service stays in use. Packaged builds start the built-in service when none runs. Automatic also supports development builds without a bundled process holder',
 });
 
 export const settings = defineModule({

@@ -1,19 +1,14 @@
+// Compose the workspace side of the desktop service. The shell's private
+// transport establishes the local identity. A published endpoint always
+// authenticates its device separately.
+import { claimNamespace } from './supervisor.ts';
 import { distributions } from './distributions.ts';
 import { checkModule } from './plugin-build.ts';
 import { builtins } from '#hosts/common/builtins.ts';
-// `desktop`: the desktop app's hub, run directly from the Stage 1 compiled
-// Bun executable (`<slug> desktop`) as a child of Electron's main process.
-// It speaks the binary multiplex protocol (hosts/desktop/mux.ts) over
-// stdin/stdout and listens on nothing until an administrator publishes it
-// (the remote.* settings: client.sock for SSH, the WSS endpoint;
-// kernel/hublink/publisher.ts, as for `serve`), using the same runtime, pty
-// and remote deployment pipeline as `serve`. Its windows stay the only
-// callers it serves as the desktop app. It records
-// security-relevant events in <data dir>/audit.log, rotated at 5 MiB with
-// one earlier file kept.
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { dirsFor, userHomeDir } from '#shared/host/hostdirs.ts';
+import { network } from '#shared/host/network.ts';
+import { userHomeDir } from '#shared/host/hostdirs.ts';
 import { HUB_BIN } from '#shared/lib/brand.ts';
 import { stderrLogger, type Logger } from '#shared/lib/log.ts';
 import { preloadNativeAddon } from '#shared/native/index.ts';
@@ -63,10 +58,8 @@ async function startDesktopHub(s: HubStart, logger: Logger, desktopControl?: Des
     logger,
   });
   const audit = await desktopAudit(s.nodeInstance, logger);
-  await preloadNativeAddon({ hostDir: dirsFor(s.nodeInstance).host }).catch((e) => {
-    logger(`native addon: ${(e as Error).message}`);
-  });
   const composed = composeHub({
+    namespaceLock: await claimNamespace(s.nodeInstance),
     checkModule,
     distributions,
     nodeInstance: s.nodeInstance,
@@ -121,11 +114,12 @@ export async function desktopServe(): Promise<void> {
   for (const sig of ['SIGINT', 'SIGTERM'] as const) process.once(sig, () => stop.abort());
 
   let started = false;
-  const parent = muxChild(process.stdin, process.stdout, () => {
+  if (!network && !(await preloadNativeAddon())) throw Error('native desktop transport required');
+  const parent = muxChild('stdio', undefined, (reason) => {
+    if (!stop.signal.aborted && reason && reason !== 'eof') logger('desktop transport closed: ' + reason);
     if (!started) process.exit(0);
     stop.abort();
   });
-  process.stdin.resume();
 
   serveParent<Port>(parent, {
     start: (s, desktopControl) => {

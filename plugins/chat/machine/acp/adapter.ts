@@ -144,7 +144,7 @@ export function acpAdapter(o: AcpAdapterOptions = {}): Adapter {
     checkRun(p.argv, p.cwd);
     let proc: AgentProcess;
     try {
-      proc = await p.procs.spawn(p.argv, { cwd: p.cwd, env: p.env });
+      proc = await p.procs.spawn(p.argv, { cwd: p.cwd, env: p.env, signal, drain: t.drain });
     } catch (e) {
       throw new ChatProtoError({ code: Code.StartFailed, message: (e as Error).message });
     }
@@ -189,7 +189,7 @@ export function acpAdapter(o: AcpAdapterOptions = {}): Adapter {
       const s = new AcpSession(p.kind, logger(p.logger), sink, t, itemPrefix());
       let proc: AgentProcess;
       try {
-        proc = await p.procs.spawn(p.argv, { cwd: p.cwd, env: p.env });
+        proc = await p.procs.spawn(p.argv, { cwd: p.cwd, env: p.env, signal, drain: t.drain });
       } catch (e) {
         throw new ChatProtoError({ code: Code.StartFailed, message: (e as Error).message });
       }

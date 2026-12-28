@@ -1,4 +1,4 @@
-//! Wire protocol constants and framing matching `native/pty-holder/protocol.h` v1.
+//! Wire protocol constants and framing matching `the holder's protocol.h` v1.
 const std = @import("std");
 
 pub const PROTO_VERSION: u32 = 1;

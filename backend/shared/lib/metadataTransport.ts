@@ -64,7 +64,10 @@ export async function metadataGet(target: string, address: string, o: Connection
         }
         const length = res.headers['content-length'];
         resolve(
-          new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>, { status, headers: length ? { 'content-length': length } : {} }),
+          new Response(Readable.toWeb(res) as unknown as ReadableStream<Uint8Array>, {
+            status,
+            headers: length ? { 'content-length': length } : {},
+          }),
         );
       },
     );

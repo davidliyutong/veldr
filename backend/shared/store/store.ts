@@ -30,7 +30,8 @@
 // A DB has one connection, no pool: node:sqlite's calls are synchronous,
 // so no two statements of a process ever run on it at once.
 import * as fs from 'node:fs';
-import { DatabaseSync, type SQLInputValue, type SQLOutputValue, type StatementResultingChanges, type StatementSync } from 'node:sqlite';
+import { hubConnection, type Connection, type Statement } from './service.ts';
+import { DatabaseSync, type SQLInputValue, type SQLOutputValue, type StatementResultingChanges } from 'node:sqlite';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { markUsed } from './host.ts';
 import { MODE_BITS, NO_FOLLOW, owned } from './owner.ts';
@@ -89,13 +90,13 @@ export type Row = Record<string, SQLOutputValue>;
 
 /** A connection and what the handles of it share. */
 export interface Conn {
-  sqlite: DatabaseSync;
+  sqlite: Connection;
   newer?: NewerError;
   version: number;
   /** Transactions open on the connection: the outermost is BEGIN
    * IMMEDIATE, the ones inside it savepoints. */
   depth: number;
-  statements: Map<string, StatementSync>;
+  statements: Map<string, Statement>;
 }
 
 /** Prepared statements kept per connection at most. */
@@ -159,7 +160,7 @@ export class DB {
   }
 
   /** The connection; it fails once this handle is closed. */
-  get sqlite(): DatabaseSync {
+  get sqlite(): Connection {
     if (this.#closed) throw new Error('store: the database is closed');
     return this.conn.sqlite;
   }
@@ -181,8 +182,8 @@ export class DB {
   /** A new prepared statement of sql, the caller's (to iterate, or to set
    * its options). When backed by a shared pool, wraps execution and iteration
    * so poisoning SQLite errors never park a broken connection in the idle pool. */
-  prepare(sql: string): StatementSync {
-    let st: StatementSync;
+  prepare(sql: string): Statement {
+    let st: Statement;
     try {
       st = this.sqlite.prepare(sql);
     } catch (e) {
@@ -190,8 +191,8 @@ export class DB {
     }
     if (!this.pool) return st;
     const note: (e: unknown) => never = (e) => this.#noteError(e);
-    const wrapIter = (iter: NodeJS.Iterator<Record<string, unknown>>): IterableIterator<Record<string, unknown>> => {
-      const wrapped: IterableIterator<Record<string, unknown>> = {
+    const wrapIter = (iter: IterableIterator<Row>): IterableIterator<Row> => {
+      const wrapped: IterableIterator<Row> = {
         [Symbol.iterator]() {
           return wrapped;
         },
@@ -234,7 +235,7 @@ export class DB {
         if (prop === 'iterate') {
           return (...args: SQLInputValue[]) => {
             try {
-              return wrapIter(target.iterate(...args) as NodeJS.Iterator<Record<string, unknown>>);
+              return wrapIter(target.iterate(...args));
             } catch (e) {
               return note(e);
             }
@@ -248,7 +249,7 @@ export class DB {
 
   /** The prepared statement of sql that run, get and all share, kept for
    * the next call with the same text. */
-  private cached(sql: string): StatementSync {
+  private cached(sql: string): Statement {
     const db = this.sqlite;
     let st = this.conn.statements.get(sql);
     if (!st) {
@@ -288,6 +289,40 @@ export class DB {
     } catch (e) {
       this.#noteError(e);
     }
+  }
+
+  /** Incremental blob I/O stays in the transaction that selected or
+   * allocated the row. Direct SQLite clients bind the whole value. */
+  readBlob(table: string, column: string, id: number | bigint, length: number): Uint8Array {
+    const blob = this.#blob(table, column, id);
+    try {
+      if (this.sqlite.readBlob) return this.sqlite.readBlob(blob, length);
+      const data = this.get<{ data: Uint8Array }>('SELECT ' + column + ' AS data FROM ' + table + ' WHERE rowid=?', id)?.data;
+      if (data?.length !== length) throw Error('store: incomplete blob');
+      return data;
+    } catch (e) {
+      this.#noteError(e);
+    }
+  }
+  writeBlob(table: string, column: string, id: number | bigint, data: Uint8Array) {
+    const blob = this.#blob(table, column, id);
+    try {
+      if (this.sqlite.writeBlob) return this.sqlite.writeBlob(blob, data);
+      const result = this.run(
+        'UPDATE ' + table + ' SET ' + column + '=? WHERE rowid=? AND length(' + column + ')=?',
+        data,
+        id,
+        data.length,
+      );
+      if (Number(result.changes) !== 1) throw Error('store: incomplete blob');
+    } catch (e) {
+      this.#noteError(e);
+    }
+  }
+  #blob(table: string, column: string, id: number | bigint) {
+    if (this.conn.depth === 0 || ![table, column].every((name) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)))
+      throw Error('store: invalid blob access');
+    return { table, column, id: String(id) };
   }
 
   /** Runs fn in a transaction, which takes the database's write lock when
@@ -447,12 +482,12 @@ export function closeConn(c: Conn): void {
  * until timeout. A read-only connection is query_only: it takes SQLite's
  * locks as a writer's does, which a connection opened read-only of a
  * database in write-ahead logging could not. */
-function connect(path: string, timeout: number, readOnly: boolean): DatabaseSync {
+function connect(path: string, timeout: number, readOnly: boolean): Connection {
   const deadline = Date.now() + timeout;
   for (;;) {
-    let db: DatabaseSync | undefined;
+    let db: Connection | undefined;
     try {
-      db = new DatabaseSync(path, { timeout, enableForeignKeyConstraints: true });
+      db = hubConnection(path, timeout) ?? new DatabaseSync(path, { timeout, enableForeignKeyConstraints: true });
       db.exec('PRAGMA foreign_keys = ON');
       db.exec('PRAGMA synchronous = NORMAL');
       // A database created here gives the pages its rows freed back when
@@ -487,14 +522,14 @@ function sleep(ms: number): void {
 }
 
 /** The database's user_version. */
-export function userVersion(db: DatabaseSync): number {
+export function userVersion(db: Connection): number {
   return Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
 }
 
 /** Brings the database to the version of migrations in one transaction
  * and returns its version; NewerError, with the database's version, for
  * one above it. */
-function migrate(db: DatabaseSync, migrations: readonly string[]): number {
+function migrate(db: Connection, migrations: readonly string[]): number {
   const n = migrations.length;
   let version = userVersion(db);
   if (version > n) throw new NewerError(`${version}, the code knows ${n}`, version);

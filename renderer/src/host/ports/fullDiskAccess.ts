@@ -5,7 +5,7 @@ export interface FullDiskAccessPort {
   readonly available: boolean;
   /** Opens System Settings at Privacy & Security > Full Disk Access. */
   openFullDiskAccess(): void;
-  /** Reveals the local terminal core's program in Finder: the pty-holder of
+  /** Reveals the local terminal core's program in Finder: the veldr-holder of
    * the node's own core, or herdr-core. */
   revealTerminalCore(kind: 'internal' | 'herdr-core'): void;
   /** Quits and relaunches the desktop app so new grants apply. */

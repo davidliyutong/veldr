@@ -8,6 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use socket2::SockRef;
 use str0m::net::{Protocol, Receive, Transmit};
 use str0m::Candidate;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -103,6 +104,16 @@ pub async fn bind_local_sockets(include_loopback: bool) -> std::io::Result<Vec<B
         });
     }
 
+    // SCTP can deliver several fragmented messages before the reader is
+    // scheduled. Leave room for a burst in the kernel as well as the bounded
+    // channel. Keep larger defaults and respect the system's socket limit.
+    const RX_BURST: usize = 1 << 20;
+    for bound in &sockets {
+        let socket = SockRef::from(bound.socket.as_ref());
+        if socket.recv_buffer_size().is_ok_and(|size| size < RX_BURST) {
+            let _ = socket.set_recv_buffer_size(RX_BURST);
+        }
+    }
     Ok(sockets)
 }
 

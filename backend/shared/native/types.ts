@@ -3,7 +3,7 @@
 // Pure TypeScript types and runtime type guards: safe for Bun, Node, and Electron Main.
 
 /** Current native addon ABI version verified at load time. */
-export const NATIVE_ABI_VERSION = 3;
+export const NATIVE_ABI_VERSION = 5;
 
 // ---------------------------------------------------------------------------
 // QUIC (`net-quic`)
@@ -162,7 +162,8 @@ export interface NativeStreamEvent {
   readonly reason?: string;
 }
 
-export interface NativeHublinkStream {
+import type { ClientEndpoint } from '../proto/hublink/bridgewire';
+export interface NativeHublinkStream extends ClientEndpoint {
   readonly id: number;
   readonly kind: string;
   readonly sendLane: string;
@@ -321,6 +322,66 @@ export interface NativeHublinkMessageBridge {
   pullOutbound(): Promise<Buffer[] | null>;
   waitClosed(): Promise<string>;
   close(reason?: string | null): void;
+}
+
+export interface NativeTransportProcess {
+  readonly pid: number;
+  desktop(options: NativeMuxOptions): NativeHublinkSession;
+  close(): void;
+  diagnostic(): Promise<string | null>;
+  stderrTail(): string;
+  exited(): Promise<number>;
+  relay(maxMessage: number): NativeLink;
+  yamux(options: NativeYamuxConfig): NativeYamuxSession;
+}
+
+export interface NativeWireLimits {
+  maxMessage: number;
+  high: number;
+  low: number;
+  timeoutMs: number;
+}
+
+export interface NativeLink {
+  readonly remoteAddress: string;
+  readonly remotePort: number;
+  close(reason: string): void;
+  waitClosed(): Promise<string>;
+  send(data: Uint8Array): boolean;
+  recv(): Promise<{ data?: Buffer; drain: boolean } | null>;
+}
+
+export interface NativeSocketRequest {
+  readonly relayed: boolean;
+  readonly ownerMessage: Buffer | null;
+  respond(bytes: Uint8Array): Promise<void>;
+  attach(): NativeLink;
+  close(): void;
+}
+
+export interface NativeSocketListener {
+  accept(): Promise<NativeSocketRequest | null>;
+  close(): void;
+}
+
+export interface NativeWssServer {
+  readonly port: number;
+  accept(): Promise<NativeLink | null>;
+  close(): Promise<void>;
+}
+
+export interface NativeDial {
+  cancel(): void;
+  wss(options: {
+    url: string;
+    pinned: boolean;
+    pin?: Uint8Array;
+    roots?: string[];
+    serverName?: string;
+    ignoreDates: boolean;
+    headers: Readonly<Record<string, string>>;
+    limits: NativeWireLimits;
+  }): Promise<NativeLink>;
 }
 
 export interface NativeHublinkByteStreamBridgeOptions {
@@ -500,7 +561,13 @@ export interface NativeStreamReadStats {
   readonly wastedCapBytes: number;
 }
 
-export interface NativeUnixSpliceHandle {
+export interface NativeLoopbackListener {
+  readonly port: number;
+  accept(): Promise<NativeSocketHandle | null>;
+  close(): void;
+}
+
+export interface NativeSocketHandle {
   readonly handle: number;
   close(): void;
 }
@@ -515,6 +582,7 @@ export interface NativeSpliceReport {
 }
 
 export interface NativeSpliceSession {
+  idleMs(): number;
   cancel(): void;
   wait(): Promise<NativeSpliceReport>;
 }
@@ -817,6 +885,26 @@ export interface NativeSqliteReaderConstructor {
 
 /** Exports of the core native N-API addon. */
 export interface NativeAddon {
+  desktopStdio(options: NativeMuxOptions): NativeHublinkSession;
+  readonly NativeDial: new () => NativeDial;
+  readonly NativeTransportProcess: new (options: {
+    executable: string;
+    args: readonly string[];
+    cwd?: string;
+    env: Record<string, string>;
+    graceMs?: number;
+  }) => NativeTransportProcess;
+  /** The local management socket is available only on POSIX. */
+  listenHubSocket?(path: string, maxPending: number): Promise<NativeSocketListener>;
+  wssListen(options: {
+    host: string;
+    port: number;
+    path: string;
+    cert: string;
+    key: string;
+    maxConnections: number;
+    limits: NativeWireLimits;
+  }): Promise<NativeWssServer>;
   /** Minimal liveness probe for cross-runtime addon verification; returns `"pong"`. */
   ping(): string;
   /** Numeric ABI version implemented by this native addon binary. */
@@ -827,16 +915,17 @@ export interface NativeAddon {
   hublinkCreateMessageBridge?(opts: NativeHublinkMessageBridgeOptions): NativeHublinkMessageBridge;
   hublinkCreateByteStreamBridge?(opts: NativeHublinkByteStreamBridgeOptions): NativeHublinkByteStreamBridge;
   hublinkOpenClientOnBridge?(
-    bridge: NativeHublinkMessageBridge | NativeHublinkByteStreamBridge,
+    bridge: NativeHublinkMessageBridge | NativeHublinkByteStreamBridge | NativeLink,
     clientOpts: NativeHublinkClientOptions,
   ): Promise<NativeHublinkSession>;
   hublinkAcceptServerOnBridge?(
-    bridge: NativeHublinkMessageBridge | NativeHublinkByteStreamBridge,
+    bridge: NativeHublinkMessageBridge | NativeHublinkByteStreamBridge | NativeLink,
     serverOpts: NativeHublinkServerOptions,
   ): NativeHublinkServerAcceptor;
   rtcCreatePeer(cfg: NativeRtcSessionConfig): Promise<NativeRtcPeer>;
   rtcStartFusedClient(rtcCfg: NativeRtcSessionConfig, clientOpts: NativeFusedClientOptions): Promise<NativeFusedRtcClient>;
   rtcStartFusedServer(rtcCfg: NativeRtcSessionConfig, serverOpts: NativeFusedServerOptions): Promise<NativeFusedRtcServer>;
+  listenLoopback(port: number): Promise<NativeLoopbackListener>;
   spliceStreams(
     handleA: number,
     handleB: number,
@@ -844,7 +933,7 @@ export interface NativeAddon {
     chunkSize?: number | null,
     halfCloseTimeoutMs?: number | null,
   ): NativeSpliceSession;
-  unixConnectSpliceHandle?(path: string, timeoutMs?: number | null): Promise<NativeUnixSpliceHandle>;
+  unixConnectSpliceHandle?(path: string, timeoutMs?: number | null): Promise<NativeSocketHandle>;
   streamReadStats?(): NativeStreamReadStats;
   resetStreamReadStats?(): void;
 
@@ -857,6 +946,7 @@ export interface NativeAddon {
   sysFunlock(fd: number): void;
   sysPeerCred(fd: number): NativePeerCred;
   sysSocketPair(): number[];
+  sysSendDescriptor(socket: number, fd: number): void;
   sysExecReplace(argv: string[], envEntries: NativeEnvEntry[]): never;
   sysIsWatchableFs(path: string): boolean;
   sysIsWatchableFsAsync(path: string, timeoutMs: number): Promise<NativeWatchableFs>;
@@ -884,6 +974,7 @@ export interface NativeAddon {
   ioWalkDir(opts: NativeWalkOptions, cancel?: NativeCancelToken | null): Promise<NativeWalkResult>;
   ioMeasureDiskUsage(opts: NativeDiskUsageOptions, cancel?: NativeCancelToken | null): Promise<NativeDiskUsageResult>;
   ioRemoveTree(path: string, cancel?: NativeCancelToken | null): Promise<void>;
+  ioCopyDescriptors(src: number, dst: number, length: number): Promise<void>;
   ioCopyFile(src: string, dst: string, mode: number, cancel?: NativeCancelToken | null): Promise<void>;
   ioCopyTree(src: string, dst: string, cancel?: NativeCancelToken | null): Promise<NativeCopyTreeOutcome>;
   ioMoveNoReplace(src: string, dst: string, cancel?: NativeCancelToken | null): Promise<void>;
@@ -953,12 +1044,18 @@ export function isNativeAddon(value: unknown): value is NativeAddon {
   return (
     typeof candidate.ping === 'function' &&
     typeof candidate.abiVersion === 'function' &&
+    typeof candidate.NativeDial === 'function' &&
+    typeof candidate.NativeTransportProcess === 'function' &&
+    typeof candidate.sysSendDescriptor === 'function' &&
+    typeof candidate.desktopStdio === 'function' &&
+    typeof candidate.wssListen === 'function' &&
     typeof candidate.NativeQuicPeer === 'function' &&
     typeof candidate.NativeYamuxSession === 'function' &&
     typeof candidate.NativeStdioL1Mux === 'function' &&
     typeof candidate.rtcCreatePeer === 'function' &&
     typeof candidate.rtcStartFusedClient === 'function' &&
     typeof candidate.rtcStartFusedServer === 'function' &&
+    typeof candidate.listenLoopback === 'function' &&
     typeof candidate.spliceStreams === 'function' &&
     typeof candidate.sysOpenNoLinks === 'function' &&
     typeof candidate.NativeDirReader === 'function' &&

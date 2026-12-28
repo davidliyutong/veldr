@@ -10,12 +10,12 @@
 // host's old database of its instance, and the old databases other hosts
 // of a shared home left go after the retention, as other hosts' hub
 // databases do (pruneHostFiles).
+import { HUB_DB } from './service.ts';
 import * as fs from 'node:fs';
 import { basename, dirname, extname, join } from 'node:path';
 import { hostFile, hostFileName, JOURNALS, machineFiles, pruneHostFiles, removeFiles, removeUnheld, thisHost } from './host.ts';
 
-/** The stem of the hub's database names. */
-export const HUB_DB = 'hub';
+export { HUB_DB };
 
 /** The stem releases before the rename gave the hub's database. */
 export const OLD_HUB_DB = 'core';

@@ -1,6 +1,6 @@
-// Minimal test-only `native/pty-holder/protocol.h` v1 wire helper used to
-// verify Zig `pty-holder` wire compatibility and rollback safety (an older
-// Generation-2 TS node speaking protocol.h v1 can adopt or stop Zig pty-holder).
+// Minimal test-only `native/veldr-holder/protocol.h` v1 wire helper used to
+// verify Zig `veldr-holder` wire compatibility and rollback safety (an older
+// Generation-2 TS node speaking protocol.h v1 can adopt or stop Zig veldr-holder).
 import { spawn } from 'node:child_process';
 import { constants as osConstants } from 'node:os';
 import { lstatSync, mkdirSync } from 'node:fs';
@@ -53,7 +53,7 @@ export class PtyHolderStartupError extends Error {
   readonly errnum?: number;
   readonly code?: string;
   constructor(stage: string, msg: string, errno?: string, errnum?: number) {
-    super(stage ? `pty-holder (${stage}): ${msg}` : `pty-holder: ${msg}`);
+    super(stage ? `veldr-holder (${stage}): ${msg}` : `veldr-holder: ${msg}`);
     this.stage = stage;
     this.errno = errno;
     this.errnum = errnum;
@@ -95,7 +95,7 @@ export async function readExitRecord(sockPath: string): Promise<{ exit_code: num
 
 function parseHello(payload: Buffer): PtyHolderInfo {
   const raw = JSON.parse(payload.toString('utf8')) as Record<string, unknown>;
-  if (raw.v !== PTY_HOLDER_PROTO_VERSION) throw new Error(`pty-holder: unsupported protocol version ${raw.v}`);
+  if (raw.v !== PTY_HOLDER_PROTO_VERSION) throw new Error(`veldr-holder: unsupported protocol version ${raw.v}`);
   return {
     v: Number(raw.v),
     snapshot: Boolean(raw.snapshot),
@@ -241,7 +241,7 @@ export function attachHolderV1(sockPath: string, opts: { timeoutMs?: number; hol
       if (done) return;
       done = true;
       socket.destroy();
-      reject(new Error(`pty-holder: timed out waiting for HELLO on ${sockPath}`));
+      reject(new Error(`veldr-holder: timed out waiting for HELLO on ${sockPath}`));
     }, timeoutMs);
     timer.unref?.();
     const fail = (err: Error) => {
@@ -252,14 +252,14 @@ export function attachHolderV1(sockPath: string, opts: { timeoutMs?: number; hol
       reject(err);
     };
     socket.once('error', fail);
-    socket.once('close', () => fail(new Error(`pty-holder: socket closed before HELLO (${sockPath})`)));
+    socket.once('close', () => fail(new Error(`veldr-holder: socket closed before HELLO (${sockPath})`)));
     socket.once('connect', () => {
       if (opts.holderPid !== undefined) {
         try {
           const cred = peerCred(socketFd(socket));
-          if (cred.pid !== opts.holderPid) return fail(new Error('pty-holder: listener changed'));
+          if (cred.pid !== opts.holderPid) return fail(new Error('veldr-holder: listener changed'));
         } catch {
-          return fail(new Error('pty-holder: listener changed'));
+          return fail(new Error('veldr-holder: listener changed'));
         }
       }
     });
@@ -270,7 +270,7 @@ export function attachHolderV1(sockPath: string, opts: { timeoutMs?: number; hol
       const len = buf.readUInt32BE(1);
       if (buf.length < 5 + len) return;
       socket.off('data', onData);
-      if (kind !== PtyMsgKind.Hello) return fail(new Error(`pty-holder: expected HELLO, got 0x${kind.toString(16)}`));
+      if (kind !== PtyMsgKind.Hello) return fail(new Error(`veldr-holder: expected HELLO, got 0x${kind.toString(16)}`));
       try {
         const info = parseHello(buf.subarray(5, 5 + len));
         const rest = buf.subarray(5 + len);
@@ -303,7 +303,7 @@ export async function spawnHolderV1(
 ): Promise<HolderV1Client> {
   mkdirSync(posix.dirname(opts.sockPath), { recursive: true, mode: 0o700 });
   if (lstatSync(opts.sockPath, { throwIfNoEntry: false })) {
-    throw new Error('pty-holder: socket path occupied');
+    throw new Error('veldr-holder: socket path occupied');
   }
   const args = ['--detach', '--sock', opts.sockPath, '--cols', String(opts.cols ?? 80), '--rows', String(opts.rows ?? 24)];
   if (opts.terminal) args.push('--terminal');
@@ -335,7 +335,7 @@ export async function spawnHolderV1(
     if (parsed && parsed.ok === false) {
       throw new PtyHolderStartupError(parsed.stage ?? '', parsed.error ?? trimmed, parsed.errno, parsed.errnum);
     }
-    throw new Error(`pty-holder: startup failed (${out.stderr.trim() || trimmed})`);
+    throw new Error(`veldr-holder: startup failed (${out.stderr.trim() || trimmed})`);
   }
   return attachHolderV1(opts.sockPath, { holderPid: parsed.holder_pid });
 }

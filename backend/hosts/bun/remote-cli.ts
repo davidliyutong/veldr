@@ -1,11 +1,5 @@
 // Hub remote-mode CLI subcommands (PLAN.md §6.3, §6.5, §7):
 //
-//   <slug> dial [--instance X]
-//     Pipes stdin/stdout to the local account Hub's `client.sock`, sending
-//     DIAL_RELAY_MAGIC first so the connection NEVER receives `socket-owner`
-//     and can only establish a Noise IK session. Safe for OpenSSH
-//     authorized_keys `command="<slug> dial --instance X",restrict`.
-//
 //   <slug> pair [--instance X] [--pubkey KEY --name NAME [--device-class C]]
 //     Registers a device's X25519 public key and name via `client.sock`
 //     (`socket-owner`), returning `{hubId, pubkey, device}` as JSON.
@@ -20,10 +14,8 @@
 //   2  invalid CLI usage or arguments
 //   3  hub not running (`hub_not_running`)
 //   4  unsupported platform (`unsupported_platform`, e.g. Windows)
-import { createConnection } from 'node:net';
 import { parseArgs } from 'node:util';
 import { HUB_BIN, validInstance } from '#shared/lib/brand.ts';
-import { DIAL_RELAY_MAGIC } from '#shared/proto/hublink/socket.ts';
 import { isDeviceClass, type DeviceClass } from '#kernel/access/index.ts';
 import { createInterface } from 'node:readline';
 import { sleep } from '#shared/lib/wait.ts';
@@ -74,109 +66,6 @@ async function readAllUtf8(stream: NodeJS.ReadableStream, limitBytes = 16 * 1024
     chunks.push(buf);
   }
   return Buffer.concat(chunks, total).toString('utf8');
-}
-
-/** `<slug> dial [--instance X]` */
-export async function dialCommand(argv: string[], io: CliIO = {}): Promise<number> {
-  const platform = io.platform ?? process.platform;
-  if (platform === 'win32') {
-    writeErr(io, 'unsupported_platform', `${HUB_BIN} dial is supported on Linux and macOS only`);
-    return EXIT_UNSUPPORTED;
-  }
-
-  let parsed: { values: { instance: string }; positionals: string[] };
-  try {
-    parsed = parseArgs({
-      args: argv,
-      options: {
-        instance: { type: 'string', default: '' },
-      },
-      strict: true,
-      allowPositionals: false,
-    }) as { values: { instance: string }; positionals: string[] };
-  } catch (err) {
-    writeErr(io, 'invalid_args', `${(err as Error).message}; usage: ${HUB_BIN} dial [--instance NAME]`);
-    return EXIT_USAGE;
-  }
-
-  const instance = parsed.values.instance;
-  if (!validInstance(instance)) {
-    writeErr(io, 'invalid_instance', '--instance must be lowercase letters, digits and dashes');
-    return EXIT_USAGE;
-  }
-
-  let sockPath: string;
-  try {
-    sockPath = resolveSocketPath(instance, io);
-  } catch (err) {
-    writeErr(io, 'invalid_env', (err as Error).message);
-    return EXIT_ERR;
-  }
-
-  const stdin: NodeJS.ReadableStream = io.stdin ?? process.stdin;
-  const stdout: NodeJS.WritableStream = io.stdout ?? process.stdout;
-  if (io.stdin === undefined) {
-    process.on('SIGPIPE', () => {});
-    stdout.on('error', () => {});
-  }
-
-  return new Promise<number>((resolve) => {
-    let settled = false;
-    let connected = false;
-    const sock = createConnection(sockPath);
-
-    const finish = (code: number) => {
-      if (settled) return;
-      settled = true;
-      if (io.stdin === undefined) {
-        process.off('SIGINT', onSignal);
-        process.off('SIGTERM', onSignal);
-        process.off('SIGHUP', onSignal);
-      }
-      stdin.unpipe?.(sock);
-      sock.unpipe(stdout);
-      if (!sock.destroyed) sock.destroy();
-      resolve(code);
-    };
-
-    const onSignal = () => finish(EXIT_OK);
-
-    sock.once('error', (err) => {
-      if (!connected) {
-        if (isHubUnavailableError(err)) {
-          writeErr(
-            io,
-            'hub_not_running',
-            `no running ${HUB_BIN} hub found${instance ? ` for instance ${JSON.stringify(instance)}` : ''} (${sockPath})`,
-          );
-          finish(EXIT_HUB_NOT_RUNNING);
-          return;
-        }
-        writeErr(io, 'connect_failed', err.message);
-        finish(EXIT_ERR);
-        return;
-      }
-      finish(EXIT_OK);
-    });
-
-    sock.once('connect', () => {
-      connected = true;
-      if (io.stdin === undefined) {
-        process.once('SIGINT', onSignal);
-        process.once('SIGTERM', onSignal);
-        process.once('SIGHUP', onSignal);
-      }
-      // Always send DIAL_RELAY_MAGIC before forwarding any client bytes so
-      // the Hub strips socket-owner privileges and requires Noise IK.
-      sock.write(DIAL_RELAY_MAGIC);
-      sock.pipe(stdout, { end: false });
-      stdin.pipe(sock);
-    });
-
-    sock.once('end', () => finish(EXIT_OK));
-    sock.once('close', () => finish(connected ? EXIT_OK : EXIT_ERR));
-    stdin.once('error', () => finish(EXIT_OK));
-  });
 }
 
 /** `<slug> pair [--instance X] [--pubkey KEY --name NAME [--device-class C]]` */

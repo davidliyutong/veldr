@@ -5,6 +5,16 @@
 /** The id of the machine the hub runs on. */
 export const LOCAL_ID = 'local';
 
+/** A receipt outlives the staging file so a lost final response never
+ * authorizes another write. An uncertain in-place commit needs inspection. */
+export interface UploadLeaseInfo {
+  readonly uploadId: string;
+  readonly offset: number;
+  readonly totalBytes: number;
+  readonly leaseExpiresAt: number;
+  readonly commit?: { state: 'committed'; path: string } | { state: 'unknown' };
+}
+
 export type MachineKind = 'local' | 'ssh';
 
 /** One machine: the record the hub keeps in its machines file. */

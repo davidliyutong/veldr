@@ -520,6 +520,10 @@ export function RowsGrid({
     [wrap, scroll.ref],
   );
 
+  useLayoutEffect(() => {
+    if (wrap.current) wrap.current.scrollTop = 0;
+  }, [result?.page, result?.pageSize, wrap]);
+
   // Virtualized visible window: only rows in viewport + overscan mount into <tbody>.
   const totalRows = preparedRows.length;
   const clampedTop = Math.min(scroll.top, Math.max(0, totalRows * rowH - scroll.height));

@@ -163,6 +163,10 @@ export function createHub(o: HubOptions): Hub {
         await new Promise<void>((resolve) =>
           signal.aborted ? resolve() : signal.addEventListener('abort', () => resolve(), { once: true }),
         );
+        // An immediate stop may race the host handshake and catalog restore.
+        // Leave startup errors visible to ready's callers and join the last
+        // registration before tearing down its resources.
+        await ready.catch(() => {});
         // Ending the hub is a disconnect, not a change to the user's
         // switches. Keep the last live bindings in offline editors.
         pages.shutdown();

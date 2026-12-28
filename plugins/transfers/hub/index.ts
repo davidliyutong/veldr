@@ -254,6 +254,7 @@ export const transfersPlugin = (o: FileTransfersOptions = {}) =>
         offset: rep.upload.offset,
         totalBytes: rep.upload.total_bytes,
         leaseExpiresAt: rep.upload.lease_expires_at,
+        commit: rep.upload.commit,
       });
     });
 

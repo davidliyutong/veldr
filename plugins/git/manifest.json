@@ -15,7 +15,7 @@
     ]
   },
   "operation": "git",
-  "machine": true,
+  "machine": "lazy",
   "machineOrder": 120,
   "shortcutSection": {
     "id": "git",

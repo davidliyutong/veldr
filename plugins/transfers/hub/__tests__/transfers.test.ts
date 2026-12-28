@@ -14,6 +14,7 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
@@ -37,7 +38,7 @@ import { ERROR_CODE_HEADER, offline } from '../../../../backend/kernel/fail.ts';
 import { filesPlugin } from '../../../files/hub/index.ts';
 import { transfersPlugin } from '../index.ts';
 import { serveFile, TransferFail } from '../serve.ts';
-import { fsAgent } from '../../../files/tests/fixtures/testdata/agent.ts';
+import { fsAgent, statOf } from '../../../files/tests/fixtures/testdata/agent.ts';
 import { filesHub, testPage, type FilesHub } from '../../../files/tests/fixtures/testdata/hub.ts';
 
 // Machines speak POSIX paths even when the hub runs on Windows; fsAgent maps
@@ -953,21 +954,16 @@ describe('downloads panel', () => {
             const cut = cutNextReadAt;
             cutNextReadAt = -1;
             const targetStages = ++cutStageCount;
-            const buf = readFileSync(srcFile);
-            const fi = (await import('node:fs')).statSync(srcFile);
-            await writeLine(conn.stream, {
-              ok: true,
-              stat: {
-                name: 'same-size.bin',
-                path: `${REMOTE}/src/same-size.bin`,
-                size: buf.length,
-                mode: fi.mode & 0o777,
-                mtime: Math.floor(fi.mtimeMs),
-                ino: fi.ino,
-                is_dir: false,
-              },
-            });
-            await write(conn.stream, buf.subarray(0, cut));
+            // Interrupt the bytes only. The resumed read must see the same
+            // file identity even when the inode exceeds JS integer precision.
+            const file = await open(srcFile);
+            try {
+              const fi = await file.stat();
+              await writeLine(conn.stream, { ok: true, stat: statOf(h.path!, fi) });
+              await write(conn.stream, (await file.readFile()).subarray(0, cut));
+            } finally {
+              await file.close();
+            }
             await waitFor(
               'dst staged cut bytes',
               () =>

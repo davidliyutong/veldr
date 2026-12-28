@@ -1,12 +1,12 @@
 // L0 SSH transport: spawns system `ssh` executing `<slug> dial [--instance X]`
 // over stdio, reusing the SSH ControlMaster and option conventions of
 // backend/kernel/machines/transport/ssh.ts without importing kernel modules.
-import { spawn, type ChildProcess } from 'node:child_process';
+import { startDial } from '../../native/dial';
+import { nativeTransport } from '../hublink-transports/native';
 import { join } from 'node:path';
 import { HUB_BIN, validInstance } from '../../lib/brand';
 import { UNSET_FOREIGN_RUNTIME_VARS } from '../../lib/bunenv';
-import { byteStreamTransport } from './framing';
-import type { Transport } from './transport';
+import { MIN_MAX_MESSAGE, type Transport } from './transport';
 
 export interface SshDialOptions {
   /** SSH destination (e.g. `host`, `user@host`, or an ~/.ssh/config alias). */
@@ -39,12 +39,9 @@ export interface SshTransportOptions extends SshDialOptions {
 }
 
 export interface SshTransport extends Transport {
-  readonly child: ChildProcess;
   /** Trailing stderr output collected from ssh/remote dial (capped to 4 KiB). */
   stderrTail(): string;
 }
-
-const MAX_STDERR_TAIL = 4096;
 
 /** Single-quotes s for POSIX /bin/sh. */
 export function shQuote(s: string): string {
@@ -101,81 +98,13 @@ export function sshHubArgs(subcommand: RemoteHubSubcommand, opts: SshDialOptions
  * stdin/stdout as a single-pipe hublink L0 Transport. */
 export function sshTransport(opts: SshTransportOptions): SshTransport {
   const args = sshHubArgs('dial', opts);
-  const proc = spawn(opts.sshBin ?? 'ssh', args, {
-    stdio: ['pipe', 'pipe', 'pipe'],
-    windowsHide: true,
-    ...(opts.env ? { env: opts.env } : {}),
-  });
-
-  let stderrBuf = '';
-  let stderrLineBuf = '';
-  proc.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
-    stderrBuf = (stderrBuf + chunk).slice(-MAX_STDERR_TAIL);
-    if (opts.onStderr) {
-      stderrLineBuf += chunk;
-      for (let i = stderrLineBuf.indexOf('\n'); i >= 0; i = stderrLineBuf.indexOf('\n')) {
-        const line = stderrLineBuf.slice(0, i).replace(/\r+$/, '');
-        stderrLineBuf = stderrLineBuf.slice(i + 1);
-        if (line) opts.onStderr(line);
-      }
-    }
-  });
-
-  const killGraceMs = opts.killGraceMs ?? 3000;
-  let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
-
-  const terminateChild = () => {
-    if (proc.exitCode !== null || proc.signalCode !== null) return;
-    try {
-      proc.stdin?.end();
-    } catch {
-      // already ended
-    }
-    try {
-      proc.kill('SIGINT');
-    } catch {
-      // already exited
-    }
-    if (killGraceMs > 0 && forceKillTimer === undefined) {
-      forceKillTimer = setTimeout(() => {
-        if (proc.exitCode === null && proc.signalCode === null) {
-          try {
-            proc.kill('SIGKILL');
-          } catch {
-            // already exited
-          }
-        }
-      }, killGraceMs);
-      (forceKillTimer as { unref?: () => void }).unref?.();
-    }
-  };
-
-  const base = byteStreamTransport(proc.stdout!, proc.stdin!, {
-    kind: 'ssh',
-    maxMessage: opts.maxMessage,
-    endWritableOnClose: true,
-    onDestroy: terminateChild,
-  });
-
-  proc.once('error', (err) => {
-    if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
-    base.close(`ssh spawn error: ${err.message}`);
-  });
-
-  proc.once('close', (code, signal) => {
-    if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
-    if (stderrLineBuf && opts.onStderr) {
-      opts.onStderr(stderrLineBuf.replace(/\r+$/, ''));
-      stderrLineBuf = '';
-    }
-    const tail = stderrBuf.trim();
-    const detail = code !== null ? `ssh exit ${code}` : `ssh signal ${signal ?? 'unknown'}`;
-    base.close(tail ? `${detail}: ${tail}` : detail);
-  });
-
-  return {
-    ...base,
-    child: proc,
-    stderrTail: () => stderrBuf.trim(),
-  };
+  const maxMessage = opts.maxMessage ?? MIN_MAX_MESSAGE;
+  const process = startDial({ executable: opts.sshBin ?? 'ssh', args, env: opts.env, graceMs: opts.killGraceMs, onStderr: opts.onStderr });
+  try {
+    const transport = nativeTransport(process.relay(maxMessage), 'ssh', maxMessage);
+    return { ...transport, stderrTail: () => process.stderrTail() };
+  } catch (e) {
+    process.close();
+    throw e;
+  }
 }

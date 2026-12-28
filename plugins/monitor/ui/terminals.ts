@@ -1,6 +1,6 @@
 // Which terminal a process runs in, so that the Task Manager can show its
 // pane. A terminal's program leads its own session and owns its terminal
-// (pty-holder makes it so), so the terminal (tty) of the process whose pid
+// (veldr-holder makes it so), so the terminal (tty) of the process whose pid
 // is a terminal record's is that terminal's, and every process on that tty
 // runs in it; a process without one is found through its parents.
 

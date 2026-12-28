@@ -156,7 +156,7 @@ async function send(
   }
   let rep: Reply;
   try {
-    rep = await sendChunks(conn, body, limit, { earlyReply: opts.earlyReply });
+    rep = await sendChunks(conn, body, limit, { earlyReply: opts.earlyReply, signal });
   } catch (e) {
     if (e instanceof Fail) throw e;
     throw new Fail('transport', 502, (e as Error).message);

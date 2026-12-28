@@ -305,16 +305,15 @@ describe('page', () => {
     pg.send({ op: 'attach', sub: 's1', m: 'gpu', chat: id });
     await pg.expect('attached');
     await waitFor('the page', () => r.board.pages.size === 1);
-    const page = [...r.board.pages][0]! as unknown as { blockedTimer?: unknown };
+    const page = [...r.board.pages][0]!;
     jest.useFakeTimers();
     pg.pause(true);
-    await r.host.emit(id, { seq: 1, t: 'turn', state: 'start' });
-    await r.host.emit(id, { seq: 2, t: 'turn', state: 'end' });
-    for (let i = 0; i < 50 && page.blockedTimer === undefined; i++) {
-      await new Promise<void>((res) => setImmediate(res));
-    }
-    expect(page.blockedTimer).toBeDefined();
-    jest.advanceTimersByTime(60_000);
+    // The first reply fills the channel. The next needs the page to drain.
+    page.ack('first');
+    page.ack('second');
+    jest.advanceTimersByTime(59_999);
+    expect(page.closed).toBe(false);
+    jest.advanceTimersByTime(1);
     jest.useRealTimers();
     expect(await pg.closed()).toBe(1013);
     await attachedN(r, 0);

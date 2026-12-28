@@ -1,3 +1,4 @@
+import { executable } from '#shared/host/executable.ts';
 // The command line's payloads (kernel/payloads.ts): a tar archive embedded
 // in the executable at build time (`bun build --compile … payload.tar`,
 // found among Bun.embeddedFiles), laid out as payloads() reads it; the
@@ -55,7 +56,7 @@ export async function releaseRecord(): Promise<ReleaseInfo | null> {
  * put there since, by an upgrade in place, is not it). */
 let ownFd: number | undefined;
 function ownExecutable(): number {
-  ownFd ??= openSync(process.platform === 'linux' ? '/proc/self/exe' : process.execPath, 'r');
+  ownFd ??= openSync(executable(), 'r');
   return ownFd;
 }
 

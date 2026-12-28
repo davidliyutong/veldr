@@ -13,6 +13,10 @@ trap 'rm -rf "$work"' EXIT
 mkdir "$work/exe"
 cp "$here/run.sh" "$work/"
 bun build "$here/driver.ts" --target=bun --outdir "$work"
+driver=exe/driver-${key#linux-}
+cp "$(command -v bun)" "$work/$driver"
+cp "dist/native/native-$key.node" "$work/$driver.node"
+bun -p 'require("./backend/shared/lib/brand.ts").env("NATIVE_ADDON")' > "$work/exe/addon-var"
 release=$PWD/dist/release
 cd "$work"
 verify_member() {
@@ -24,4 +28,4 @@ tar -xzf "$archive" "$name/$slug"
 verify_member "$name/$slug"
 mv "$name/$slug" "exe/$name"
 sh run.sh
-bun --no-env-file --no-install --config=/dev/null ./driver.js --transition "$PWD/exe/$name"
+env "$(cat exe/addon-var)=$PWD/$driver.node" bun --no-env-file --no-install --config=/dev/null ./driver.js --transition "$PWD/exe/$name"

@@ -1,3 +1,4 @@
+import { network } from '#shared/host/network.ts';
 import type { z } from 'zod';
 import type { Inbound, Page, Pages, PageRoutes } from '../pages.ts';
 import type { Activation } from './activation.ts';
@@ -176,6 +177,15 @@ export class PageBindings {
 
   receive(raw: Page, msg: Inbound) {
     const p = this.#connections.get(raw)?.page;
-    if (p) void this.#owner.run(() => this.#handlers.get(msg.t)!(p, msg)).catch(this.#report);
+    if (p)
+      void this.#owner
+        .run(async () => {
+          if (network) {
+            await network.catalog({ op: 'dispatch', binding: this.#owner.id, endpoint: { kind: 'event', name: msg.t } });
+            if (!this.#owner.active || this.#connections.get(raw)?.page !== p) return;
+          }
+          await this.#handlers.get(msg.t)!(p, msg);
+        })
+        .catch(this.#report);
   }
 }

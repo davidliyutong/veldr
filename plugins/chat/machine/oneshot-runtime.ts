@@ -6,7 +6,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { userHomeDir } from '../../../backend/shared/host/hostdirs.ts';
+import { runDir, userHomeDir } from '../../../backend/shared/host/hostdirs.ts';
 import { lookPath } from '../../../backend/shared/host/path.ts';
 import { readRegular } from '../../../backend/shared/host/regular.ts';
 import type { Logger } from '../../../backend/shared/lib/log.ts';
@@ -14,6 +14,7 @@ import { Fail } from '../../../backend/shared/lib/fail.ts';
 import type { ClaudeSdkPin, SubscriptionExecutionRuntime } from '../../../backend/shared/contracts/oneshot.ts';
 import { CLAUDE_SDK, MAX_SDK_TARBALL, NPM_REGISTRY, integrityRefusal, tarballURL, type NpmTarball } from '../shared/claudesdk.ts';
 import { AcpWarmPool, listAcpModels, runAcpOneshot } from './acp/oneshot.ts';
+import { GROUPS_DIR, GroupLedger } from './groups.ts';
 import { AgentProcesses } from './agentproc.ts';
 import type { SdkSource } from './claude/load.ts';
 import { listClaudeModels, runClaudeOneshot } from './claude/oneshot.ts';
@@ -27,6 +28,7 @@ export type { Env, SdkSource };
 const DEFAULT_ACP_WARM_IDLE_MS = 60_000;
 
 export interface ChatOneshotRuntimeOptions {
+  holder?: () => Promise<string>;
   baseDir: string;
   installedSdk: (base: string, pin: NpmTarball) => SdkSource;
   logger: Logger;
@@ -60,7 +62,10 @@ function pinCacheKey(pin: NpmTarball): string {
 
 export function createChatOneshotRuntime(o: ChatOneshotRuntimeOptions): SubscriptionExecutionRuntime {
   const home = o.home ?? userHomeDir();
-  const procs = new AgentProcesses();
+  const procs = new AgentProcesses({
+    holder: o.holder,
+    ledger: new GroupLedger({ dir: join(runDir(o.baseDir), GROUPS_DIR), logger: o.logger, lookMs: 30000 }),
+  });
   const hostEnv: Env = Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => typeof e[1] === 'string'));
   const envCache = new Environment({ logger: o.logger, procs, hostEnv, home, lookup: o.environ });
   let resolvePin: () => NpmTarball = o.resolveClaudeSdk ?? (() => CLAUDE_SDK);
@@ -205,14 +210,7 @@ export function createChatOneshotRuntime(o: ChatOneshotRuntimeOptions): Subscrip
     },
 
     async drainProcesses(termWaitMs = 2000): Promise<void> {
-      if (procs.size > 0) {
-        procs.signal('SIGTERM');
-        const deadline = Date.now() + termWaitMs;
-        while (procs.size > 0 && Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 25));
-        }
-        if (procs.size > 0) procs.signal('SIGKILL');
-      }
+      await procs.close(1000, { grace: 0, term: termWaitMs });
     },
   };
 }

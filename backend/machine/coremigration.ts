@@ -10,7 +10,7 @@ import { TerminalCore, type TerminalCoreOptions } from './core.ts';
 import { withDrainedNodes } from './corelease.ts';
 import { socketIdentity } from './coretakeover.ts';
 import { dialUnix } from './sockets.ts';
-import { peerCred, socketFd, startToken } from './sys/proc.ts';
+import { daemonRunning, peerCred, socketFd, startToken } from './sys/proc.ts';
 import { TermcoreStore, termcoreDbPath } from './termcore/store.ts';
 
 export type MigrateStage = 'locked' | 'before-import' | 'after-import' | 'after-verify' | 'before-stop';
@@ -35,7 +35,7 @@ export interface MigrateResult {
 export interface ConfirmExitDeps {
   wait?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readStartToken?: (pid: number) => string | null;
-  probePid?: (pid: number) => void;
+  probePid?: (pid: number) => boolean | void;
 }
 
 function identity(socket: string) {
@@ -99,7 +99,7 @@ function requireNoHolders(dir: string) {
   }
 }
 
-// Failing to read a start token (null) never proves the process exited; only a distinct non-null token or ESRCH does.
+// Failing to read a start token (null) never proves the process exited; require a different start token or proof the process ended.
 export async function confirmExit(
   pid: number,
   token: string | null,
@@ -109,7 +109,7 @@ export async function confirmExit(
 ): Promise<void> {
   const wait = deps.wait ?? waitMs;
   const readToken = deps.readStartToken ?? startToken;
-  const probe = deps.probePid ?? ((p: number) => process.kill(p, 0));
+  const probe = deps.probePid ?? daemonRunning;
   const sig = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
   for (;;) {
     let exited = false;
@@ -121,7 +121,7 @@ export async function confirmExit(
     }
     if (!exited) {
       try {
-        probe(pid);
+        exited = probe(pid) === false;
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== 'ESRCH') throw e;
         exited = true;

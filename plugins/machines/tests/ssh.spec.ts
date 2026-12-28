@@ -12,7 +12,7 @@ import { waitFor } from '../../../e2e/harness/wait';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { PTY_HOLDER_BIN } from '../../../backend/shared/lib/brand.ts';
+import { HOLDER_BIN } from '../../../backend/shared/lib/brand.ts';
 import { paths } from '../../../e2e/harness/paths';
 
 /** The SSH machine of the hub, once its state is `status`. */
@@ -55,10 +55,10 @@ async function pidOf(sshd: SSHMachine, re: RegExp): Promise<string[]> {
   return (await sshd.processes()).filter((p) => re.test(p));
 }
 
-/** A terminal of the node's own terminal core, the default: its pty-holder;
+/** A terminal of the node's own terminal core, the default: its veldr-holder;
  * not the chat host's, the product's own hidden terminal, which the page
  * starts whenever the machine is ready. */
-const HOLDER = new RegExp(String.raw`/${PTY_HOLDER_BIN} (?!.*(?:\schat-host\s|/chat-host\.mjs\s)).*--sock `);
+const HOLDER = new RegExp(String.raw`/${HOLDER_BIN} (?!.*(?:\schat-host\s|/chat-host\.mjs\s)).*--sock `);
 
 test('an SSH machine added from the sidebar runs terminals and shows its files', async ({ app, instance, sshd }) => {
   // The sidebar head's Add Machine opens its dialog, which offers the alias
@@ -85,7 +85,7 @@ test('an SSH machine added from the sidebar runs terminals and shows its files',
   try {
     const addr = await remoteTerminal(app, term);
     await run(app, term, addr, 'echo "$(uname -s) $(hostname) $(whoami) $((6*7))"', new RegExp(`^Linux ${sshd.hostname} ${USER} 42$`, 'm'));
-    // The node's own core: a pty-holder per terminal, no herdr-core.
+    // The node's own core: a veldr-holder per terminal, no herdr-core.
     expect((await pidOf(sshd, HOLDER)).length).toBeGreaterThanOrEqual(1);
     expect(await pidOf(sshd, /herdr-core serve/)).toEqual([]);
     expect((await remote(instance)).hc?.kind).toBe('internal');
@@ -123,7 +123,7 @@ test('an SSH machine that drops shows offline, then comes back with its terminal
     await expect(body.locator('.machine-status.ms-error')).toContainText('Error');
     await remote(instance, 'error', 5_000);
 
-    // Back: the same terminals' pty-holders, the terminal and workspace as they were.
+    // Back: the same terminals' veldr-holders, the terminal and workspace as they were.
     await sshd.online();
     await expect(head.locator('.mstatus.ms-ready')).toBeVisible({ timeout: 60_000 });
     await expect(body.locator('.ws-item.selected')).toBeVisible({ timeout: 30_000 });
@@ -309,7 +309,10 @@ test('a chat on an SSH machine shows it offline and goes on, and nothing stays w
   await send(pane, 'hello remote');
   await expect(log(pane)).toContainText('Echo #1: hello remote');
   // The agent runs on the machine, its session in the machine's home.
-  expect(await pidOf(sshd, /kimi acp/)).toHaveLength(1);
+  const agents = await pidOf(sshd, /\bkimi acp\b/);
+  const holder = new RegExp('/' + HOLDER_BIN + ' --pipe -- ');
+  expect(agents.filter((p) => holder.test(p))).toHaveLength(1);
+  expect(agents.filter((p) => !holder.test(p))).toHaveLength(1);
   await sshd.user('ls .fakeacp | grep -q .');
 
   // A turn that keeps working while the machine is away.
@@ -332,7 +335,7 @@ test('a chat on an SSH machine shows it offline and goes on, and nothing stays w
   // terminals, the chat host and the agents it ran; the hub stopped, its
   // `node dial` on the machine ends with the ssh session, and the node
   // without a client after NodeIdle (15 s).
-  const terminals = new RegExp(`${PTY_HOLDER_BIN}|termcore|herdr-core|chat-host|kimi`);
+  const terminals = new RegExp(`${HOLDER_BIN}|termcore|herdr-core|chat-host|kimi`);
   const mine = new RegExp(`${terminals.source}|node --instance|node dial`);
   expect(await pidOf(sshd, /node dial/)).toHaveLength(1);
   expect(await pidOf(sshd, /node --instance/)).toHaveLength(1);

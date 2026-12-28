@@ -7,7 +7,7 @@
 
 import * as nodeFs from 'node:fs';
 import { posix } from 'node:path';
-import { PTY_HOLDER_BIN, SLUG } from '../../backend/shared/lib/brand';
+import { HOLDER_BIN, SLUG } from '../../backend/shared/lib/brand';
 import type { Platform } from './platform';
 
 const { join, resolve } = posix;
@@ -20,7 +20,7 @@ export type TerminalCoreKind = 'internal' | 'herdr-core';
 
 /** The program the terminals' Full Disk Access is granted to, of an
  * instance on this computer, for the kind of core the hub reports: the node's
- * own core's pty-holder, ~/.<slug>[-<instance>]/hosts/<host>/<slug>-pty, or
+ * own core's veldr-holder, ~/.<slug>[-<instance>]/hosts/<host>/<slug>-holder, or
  * herdr-core's executable, hosts/<host>/hc/herdr-core, the fallback
  * (backend/shared/lib/brand.ts dataDir, shared/host/hostdirs.ts,
  * machine/core.ts): of the instance's hosts' the most recently changed (a
@@ -42,7 +42,7 @@ export function terminalCoreExecutable(
     return '';
   }
   for (const name of names) {
-    const p = kind === 'internal' ? join(hosts, name, PTY_HOLDER_BIN) : join(hosts, name, 'hc', 'herdr-core');
+    const p = kind === 'internal' ? join(hosts, name, HOLDER_BIN) : join(hosts, name, 'hc', 'herdr-core');
     try {
       const st = fs.statSync(p);
       if (st.isFile() && st.mtimeMs > at) [best, at] = [p, st.mtimeMs];

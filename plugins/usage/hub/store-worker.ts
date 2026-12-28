@@ -11,8 +11,10 @@ export class WorkerStore implements UsageStore {
   private readonly worker?: Worker;
   readonly file: string;
   private readonly log: Logger;
+  private readonly lifetime?: AbortSignal;
 
-  constructor(file: string, log: Logger, pool?: StateWorkerPool) {
+  constructor(file: string, log: Logger, pool?: StateWorkerPool, lifetime?: AbortSignal) {
+    this.lifetime = lifetime;
     this.file = file;
     this.log = log;
     if (file) {
@@ -23,17 +25,18 @@ export class WorkerStore implements UsageStore {
     }
   }
 
-  private async use<T>(f: (worker: Worker, signal: AbortSignal) => Promise<T>): Promise<T | undefined> {
+  private async use<T>(f: (worker: Worker, signal: AbortSignal) => Promise<T>, cancel?: AbortSignal): Promise<T | undefined> {
     if (!this.worker) return;
     try {
-      return await f(this.worker, AbortSignal.timeout(15_000));
+      const timeout = AbortSignal.timeout(15_000);
+      return await f(this.worker, cancel ? AbortSignal.any([cancel, timeout]) : timeout);
     } catch (e) {
-      this.log(`usage: ${(e as Error).message}`);
+      if (!cancel?.aborted) this.log((e as Error).message);
     }
   }
 
   readHistory() {
-    return this.use((worker, signal) => worker.request('readHistory', signal));
+    return this.use((worker, signal) => worker.request('readHistory', signal), this.lifetime);
   }
 
   writeHistory(history: HistoryRecords, accounts: Iterable<Kept>) {
@@ -43,7 +46,7 @@ export class WorkerStore implements UsageStore {
   }
 
   readMachineCosts() {
-    return this.use((worker, signal) => worker.request('readMachineCosts', signal));
+    return this.use((worker, signal) => worker.request('readMachineCosts', signal), this.lifetime);
   }
 
   saveMachineCost(key: string, machine: string, entry: unknown, evicted: readonly string[]) {

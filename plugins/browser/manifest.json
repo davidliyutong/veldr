@@ -4,7 +4,7 @@
   "ui": "lazy",
   "hub": { "machineState": true, "reload": false },
   "operation": "forward",
-  "machine": true,
+  "machine": "lazy",
   "machineOrder": 130,
   "shortcuts": [
     {

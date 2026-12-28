@@ -410,10 +410,11 @@ async function dragHandle(app: Page, selector: string, offsets: readonly number[
   await expect(wsRows).toHaveCount(2);
 
   const tabs = app.getByRole('tablist', { name: 'Tabs' }).getByRole('tab');
-  for (let attempts = 0; attempts < 10 && (await tabs.count()) > 0; attempts++) {
-    await app.keyboard.press(`${mod}+w`);
-    await app.waitForTimeout(100);
-  }
+  // The application's Close Tab shortcut also works with focus inside a
+  // terminal, where Ctrl+W deletes a word on Linux.
+  await expect(tabs).toHaveCount(1);
+  await focusTerminal(app);
+  await app.keyboard.press(`${mod}+Shift+w`);
   await expect(tabs).toHaveCount(0);
   await expect(app.locator('.workspace-empty[data-empty="tabs"]')).toBeVisible();
   await wsRows.nth(0).click();

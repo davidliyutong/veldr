@@ -45,6 +45,9 @@ export class AgentError extends Error {
 export class Session {
   private readonly mux: StreamMux;
   readonly transport: TransportKind;
+  get transportIdentity(): string {
+    return 'identity' in this.mux && typeof this.mux.identity === 'string' ? this.mux.identity : '';
+  }
   private ended = false;
   private readonly retirement = new AbortController();
   /** Operations tied to the current peer must stop on replacement, even
@@ -190,9 +193,9 @@ export class Session {
           },
         );
       });
-      const reader = new Reader(opened);
+      const reader = new Reader(opened, !!opened.readControlLine);
       const failed = (e: unknown): never => {
-        reader.release();
+        reader.releaseRaw();
         closeStream(opened);
         if (signal?.aborted) throw signal.reason;
         if (timedOut) throw new AgentError(`agent ${h.op}: no reply in time`);
@@ -202,9 +205,9 @@ export class Session {
       if (timedOut) failed(new Error('timeout'));
       await writeLine(opened, h).catch(failed);
       if (opts.body?.length) await write(opened, opts.body).catch(failed);
-      const rep = await readLine<Reply>(reader).catch(failed);
+      const rep = await readLine<Reply>(opened.readControlLine ? { line: (max) => opened.readControlLine!(max) } : reader).catch(failed);
       if (!rep.ok) {
-        reader.release();
+        reader.releaseRaw();
         closeStream(opened);
         throw new AgentError(`agent ${h.op}: ${rep.error ?? ''}`, rep);
       }
@@ -225,7 +228,7 @@ export class Session {
   /** Opens a stream, returns the reply and closes the stream. */
   async request(h: Header, opts: { signal?: AbortSignal; timeoutMs?: number; body?: Uint8Array } = {}): Promise<Reply> {
     const { conn, reply } = await this.open(h, opts);
-    conn.reader.release();
+    conn.reader.releaseRaw();
     closeStream(conn.stream);
     return reply;
   }

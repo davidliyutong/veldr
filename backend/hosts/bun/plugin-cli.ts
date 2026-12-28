@@ -8,7 +8,8 @@ import { readRegular } from '#shared/host/regular.ts';
 import { write } from '#shared/host/userfile.ts';
 import { digest, MAX_ZIP, readPackage } from '#shared/plugins/archive.ts';
 import { compatible, HOST_API, sourceManifest } from '#shared/plugins/package.ts';
-import { HubLocked, lockHub } from '#kernel/config/hublock.ts';
+import { claimNamespace, commandOutput } from './supervisor.ts';
+import { HubLocked } from '#kernel/config/hublock.ts';
 import { settingsPath } from '#kernel/config/paths.ts';
 import { distributions, shippedArchive } from './distributions.ts';
 import { builtins } from '../common/builtins.ts';
@@ -196,7 +197,7 @@ async function command(argv: string[]) {
   const base = dirname(file);
   let lock;
   try {
-    lock = lockHub(file);
+    lock = await claimNamespace(instance);
   } catch (error) {
     if (!(error instanceof HubLocked)) throw error;
     return requestPackages(base, request, archive);
@@ -211,7 +212,7 @@ async function command(argv: string[]) {
 export async function pluginCommand(argv: string[]) {
   try {
     const result = await command(argv);
-    console.log(typeof result === 'string' ? result : JSON.stringify(result, null, 2));
+    await commandOutput((typeof result === 'string' ? result : JSON.stringify(result, null, 2)) + '\n');
     return 0;
   } catch (error) {
     console.error(HUB_BIN + ' plugin: ' + (error instanceof Error ? error.message : String(error)));

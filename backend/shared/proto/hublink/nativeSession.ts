@@ -6,6 +6,7 @@
 import {
   getLoadedNativeAddonSync,
   type NativeAddon,
+  type NativeLink,
   type NativeHublinkByteStreamBridge,
   type NativeHublinkMessageBridge,
   type NativeHublinkServerAcceptor,
@@ -236,6 +237,11 @@ export class NativeHublinkStreamAdapter implements MuxStream {
     this.events.onCancel(fn);
   }
 
+  async takeClientEndpoint() {
+    if (!(await this.takeNativeSpliceHandle())) throw Error('stream unavailable');
+    return this.native;
+  }
+
   /** Transfers ownership of this unattached stream directly to Rust `net-splice`
    * without popping any message from the Rust receive queue. Half-open remote
    * `FIN` is still spliceable because `MuxStreamIo::poll_read`
@@ -409,7 +415,7 @@ export function wrapNativeHublinkSession(native: NativeHublinkSession, callbacks
     api: native.api,
     caps: native.caps,
     peerBuild: native.peerBuild,
-    ...(native.peerStaticPubKey ? { peerStaticPubKey: native.peerStaticPubKey } : {}),
+    ...(native.peerStaticPubKey ? { peerStaticPubKey: Uint8Array.from(native.peerStaticPubKey) } : {}),
     ...(native.deviceId ? { deviceId: native.deviceId } : {}),
     ...(native.handshakeHash ? { handshakeHash: native.handshakeHash } : {}),
     ...(native.verifyKey ? { verifyKey: native.verifyKey } : {}),
@@ -455,7 +461,7 @@ export function tryGetBridgeNativeAddon(): BridgeNativeAddon | null {
 }
 
 interface WiredBridge {
-  readonly bridge: NativeHublinkMessageBridge | NativeHublinkByteStreamBridge;
+  readonly bridge: NativeHublinkMessageBridge | NativeHublinkByteStreamBridge | NativeLink;
   /** Stops receiving further inbound data immediately (keeps EOF/close detection
    * when server is waiting on `rejectCloseDelayMs`). */
   stopInboundData(): void;
@@ -756,6 +762,14 @@ function wireMessageBridge(addon: BridgeNativeAddon, transport: Transport): Wire
 }
 
 function wireBridgeForTransport(addon: BridgeNativeAddon, transport: Transport): WiredBridge {
+  const link = (transport as Transport & { nativeLink?: NativeLink }).nativeLink;
+  if (link)
+    return {
+      bridge: link,
+      abortNow: (reason) => link.close(reason),
+      // The native acceptor owns the reject and final close once attached.
+      stopInboundData() {},
+    };
   const detached = detachRawByteStream(transport);
   if (detached) return wireByteStreamBridge(addon, detached);
   return wireMessageBridge(addon, transport);
@@ -813,7 +827,7 @@ async function pumpAcceptorDeviceLookup(
   }
   if (!req) return;
   try {
-    const res: DeviceLookupResult = await lookupDevice(req.pubkey, req.hello);
+    const res: DeviceLookupResult = await lookupDevice(Uint8Array.from(req.pubkey), req.hello);
     switch (res.status) {
       case 'ok':
         req.resolveOk(res.deviceId);

@@ -81,7 +81,7 @@ const descriptor = pluginManifest.extend({
     .max(64)
     .default([]),
   editorExtensions: z.array(z.string().regex(/^[a-z0-9]+$/)).optional(),
-  machine: z.union([z.boolean(), z.literal('options')]).optional(),
+  machine: z.union([z.boolean(), z.enum(['options', 'lazy'])]).optional(),
   machineOrder: z.int().nonnegative().optional(),
   exports: sides(z.string().regex(/^(?:protocol|hub\/contract|shared\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+)\.ts$/)),
   contracts: sides(z.string()),
@@ -896,17 +896,23 @@ export async function generate(root: string, check: boolean) {
   ].join('\n');
   const args = nodes.filter((e) => e.machine === 'options').map(({ id }) => `${id}: NonNullable<Parameters<typeof ${id}Machine>[0]>`);
   outputs['backend/hosts/machine/builtins.ts'] = [
-    ...nodes.map(({ id }) => `import { ${id}Machine } from '../../../plugins/${id}/machine/index.ts';`),
-    `export function builtins(${args.length ? `options: { ${args.join(',')} }` : ''}) {`,
-    'const out = [];',
-    ...nodes.map(
-      ({ id, machine }) => `{
-      const feature = ${id}Machine(${machine === 'options' ? 'options.' + id : ''});
-      if (feature.protocol.id !== '${id}') throw new Error('invalid builtin ${id}');
-      out.push(feature);
-    }`,
+    ...(nodes.some((e) => e.machine === 'lazy') ? ["import { onDemand } from '#machine/feature.ts';"] : []),
+    ...nodes.flatMap(({ id, machine }) =>
+      machine === 'lazy'
+        ? [`import { ${id}Protocol } from '../../../plugins/${id}/protocol.ts';`]
+        : machine === 'options'
+          ? [`import type { ${id}Machine } from '../../../plugins/${id}/machine/index.ts';`]
+          : [],
     ),
-    'return out; }',
+    `export async function builtins(${args.length ? `options: { ${args.join(',')} }` : ''}) {`,
+    'return Promise.all([',
+    ...nodes.map(({ id, machine }) => {
+      const load = `import('../../../plugins/${id}/machine/index.ts').then(m => m.${id}Machine(${machine === 'options' ? 'options.' + id : ''}))`;
+      return machine === 'lazy'
+        ? `onDemand(${id}Protocol, () => ${load}),`
+        : `${load}.then(feature => {if (feature.protocol.id !== '${id}') throw new Error('invalid builtin ${id}');return feature;}),`;
+    }),
+    ']); }',
   ].join('\n');
   // Workers must never import the hub composition root or its injected services.
   const workers = linked.filter((e) => e.hub?.stateWorker).map((e) => e.id);

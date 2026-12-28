@@ -11,7 +11,8 @@ use tokio::sync::{mpsc, Notify};
 
 use crate::error::FramingError;
 use crate::transport::{
-    L0Event, L0Sender, L0Transport, LaneClass, SendOutcome, TransportKind, MIN_MAX_MESSAGE,
+    InputBudget, L0Event, L0Sender, L0Transport, LaneClass, SendOutcome, TransportKind,
+    MIN_MAX_MESSAGE,
 };
 
 /// 4-byte big-endian length prefix size.
@@ -85,34 +86,32 @@ impl ByteStreamFramer {
         if !chunk.is_empty() {
             self.buf.extend_from_slice(chunk);
         }
-        loop {
-            let needed = match self.expected_len {
-                Some(n) => n,
-                None => {
-                    if self.buf.len() < LENGTH_PREFIX_BYTES {
-                        return Ok(());
-                    }
-                    let size =
-                        u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]])
-                            as usize;
-                    if size > self.max_message {
-                        return Err(FramingError::FrameTooLarge {
-                            len: size,
-                            max_message: self.max_message,
-                        });
-                    }
-                    self.buf.advance(LENGTH_PREFIX_BYTES);
-                    self.expected_len = Some(size);
-                    size
-                }
-            };
-            if self.buf.len() < needed {
-                return Ok(());
-            }
-            let body = self.buf.split_to(needed).freeze();
-            self.expected_len = None;
+        while let Some(body) = self.next_frame()? {
             on_frame(body);
         }
+        Ok(())
+    }
+
+    fn next_frame(&mut self) -> Result<Option<Bytes>, FramingError> {
+        if self.expected_len.is_none() {
+            if self.buf.len() < LENGTH_PREFIX_BYTES {
+                return Ok(None);
+            }
+            let size = self.buf.get_u32() as usize;
+            if size > self.max_message {
+                return Err(FramingError::FrameTooLarge {
+                    len: size,
+                    max_message: self.max_message,
+                });
+            }
+            self.expected_len = Some(size);
+        }
+        let needed = self.expected_len.unwrap();
+        if self.buf.len() < needed {
+            return Ok(None);
+        }
+        self.expected_len = None;
+        Ok(Some(self.buf.split_to(needed).freeze()))
     }
 }
 
@@ -283,6 +282,9 @@ impl L0Sender for ByteStreamSender {
         if self.closed.load(Ordering::Acquire) {
             return SendOutcome::Closed;
         }
+        if self.paused.load(Ordering::Acquire) {
+            return SendOutcome::WouldBlock;
+        }
         let Ok(framed) = encode_length_prefixed(&msg, Some(self.max_message)) else {
             self.close("message_too_large");
             return SendOutcome::Closed;
@@ -384,55 +386,37 @@ where
     // Reader task
     let r_sender = sender.clone();
     let r_event_tx = event_tx.clone();
-    let r_closed = closed.clone();
-    let r_close_notify = close_notify.clone();
+    let read_end = close_handle.clone();
     let initial = opts.initial_bytes;
     tokio::spawn(async move {
-        if !initial.is_empty() {
-            if let Err(err) = framer.push(&initial, |msg| {
-                let _ = r_event_tx.send(L0Event::Message {
-                    lane: LaneClass::Control,
-                    payload: msg,
-                });
-            }) {
-                r_sender.close(&err.to_string());
-                return;
-            }
-        }
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let close_notified = r_close_notify.notified();
-            tokio::pin!(close_notified);
-            close_notified.as_mut().enable();
-            if r_closed.load(Ordering::Acquire) {
-                break;
-            }
-            let read_res = tokio::select! {
-                biased;
-                _ = &mut close_notified => break,
-                res = reader.read(&mut buf) => res,
-            };
-            match read_res {
-                Ok(0) => {
-                    r_sender.close("eof");
-                    break;
-                }
-                Ok(n) => {
-                    if let Err(err) = framer.push(&buf[..n], |msg| {
-                        let _ = r_event_tx.send(L0Event::Message {
-                            lane: LaneClass::Control,
-                            payload: msg,
-                        });
-                    }) {
-                        r_sender.close(&err.to_string());
-                        break;
+        let input = async {
+            let budget = InputBudget::default();
+            framer.buf.extend_from_slice(&initial);
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match framer.next_frame() {
+                    Ok(Some(bytes)) => {
+                        let Ok(event) = budget.receive(bytes).await else {
+                            return "receive_overflow".to_string();
+                        };
+                        if r_event_tx.send(event).is_err() {
+                            return "receiver_closed".to_string();
+                        }
                     }
-                }
-                Err(err) => {
-                    r_sender.close(&err.to_string());
-                    break;
+                    Ok(None) => match reader.read(&mut buf).await {
+                        Ok(0) => return "eof".to_string(),
+                        Ok(n) => framer.buf.extend_from_slice(&buf[..n]),
+                        Err(err) => return err.to_string(),
+                    },
+                    Err(err) => return err.to_string(),
                 }
             }
+        };
+        tokio::select! {
+            biased;
+            _ = read_end.wait_closed()=> {},
+            _ = r_event_tx.closed()=>r_sender.close("receiver_closed"),
+            reason = input => r_sender.close(&reason),
         }
     });
 

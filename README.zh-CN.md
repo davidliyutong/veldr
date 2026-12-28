@@ -294,6 +294,10 @@ curl -fsSL https://veldr.app/cli/install.sh | sh
 veldr
 ```
 
+[一个可执行文件](docs/features/42-typescript-backend.md)就包含了 Hub、机器服务和随附插件需要的运行时。
+可以直接复制给同平台的另一台机器，无需安装 Node.js 或 Bun。
+首次运行时会校验并缓存内嵌程序，主目录需允许执行文件并留有可用空间。
+
 用 `veldr update` 更新到最新版本。
 它不开放任何 TCP 端口：桌面应用通过 SSH 连接它，其他发布方式见[远程访问](#远程访问)。
 在「设置 › 远程访问 › 配对设备」中配对设备，这里会显示一次性配对码及其二维码；有该主机 SSH 登录权限的桌面应用也可以通过 SSH（`veldr pair`）配对。

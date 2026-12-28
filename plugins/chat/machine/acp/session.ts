@@ -119,9 +119,6 @@ export const MAX_QUEUE = 16;
 /** The most permissions of a session that wait for the user; an agent
  * that asks more is answered that they were cancelled. */
 export const MAX_PENDING = 64;
-/** The most kinds of unknown updates and requests a session logs (once
- * each). */
-const MAX_UNKNOWN = 64;
 /** The longest title a chat takes from its agent. */
 export const TITLE_RUNES = 200;
 
@@ -435,7 +432,7 @@ export class AcpSession implements Session {
 
   /** Logs what the session passes over, once for each kind. */
   private once(what: string): void {
-    if (this.unknown.has(what) || this.unknown.size >= MAX_UNKNOWN) return;
+    if (this.unknown.has(what)) return;
     this.unknown.add(what);
     this.logf(`passed over ${what}`);
   }
@@ -704,7 +701,7 @@ export class AcpSession implements Session {
    * output. */
   notification(method: string, params: unknown): void {
     if (method !== METHOD_UPDATE) {
-      this.once(`notification ${method}`);
+      this.once('notification');
       return;
     }
     const u = isObj(params) ? params.update : undefined;
@@ -723,7 +720,7 @@ export class AcpSession implements Session {
     if (contentUpdate(kind)) {
       if (this.state.phase === 'replaying') return;
       if (kind === UPDATE_USER) {
-        this.once(`update ${kind}`);
+        this.once('update');
         return; // the host states the user's prompts
       }
       if (this.observer?.onToolUpdate && (kind === UPDATE_TOOL_CALL || kind === UPDATE_TOOL)) {
@@ -807,7 +804,7 @@ export class AcpSession implements Session {
         return;
       }
     }
-    this.once(`update ${kind}`);
+    this.once('update');
   }
 
   /** A request of the agent (rpc.Handler): a permission, which waits for
@@ -815,7 +812,7 @@ export class AcpSession implements Session {
    * method is one this client does not serve. */
   async request(method: string, params: unknown, signal: AbortSignal): Promise<unknown> {
     if (method !== METHOD_PERMISSION) {
-      this.once(`request ${method}`);
+      this.once('request');
       throw RequestError.methodNotFound(method);
     }
     const req = permissionParams(params);

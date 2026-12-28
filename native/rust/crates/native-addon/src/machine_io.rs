@@ -251,6 +251,28 @@ pub async fn io_remove_tree(path: String, cancel: Option<&NativeCancelToken>) ->
 }
 
 #[napi]
+pub fn io_copy_descriptors(
+    env: &napi::Env,
+    src: i32,
+    dst: i32,
+    length: f64,
+) -> Result<napi::bindgen_prelude::PromiseRaw<'_, ()>> {
+    if !(0.0..=MAX_SAFE_INT as f64).contains(&length) || length.fract() != 0.0 {
+        return Err(Error::new(Status::InvalidArg, "invalid copy length"));
+    }
+    let input = machine_io::dup_fd_cloexec(src).map_err(sys_error)?;
+    let output = machine_io::dup_fd_cloexec(dst).map_err(sys_error)?;
+    env.spawn_future(async move {
+        tokio::task::spawn_blocking(move || {
+            machine_io::tree::copy_descriptors(input, output, length as u64)
+        })
+        .await
+        .map_err(|_| Error::new(Status::GenericFailure, "copy task failed"))?
+        .map_err(sys_error)
+    })
+}
+
+#[napi]
 pub async fn io_copy_file(
     src: String,
     dst: String,

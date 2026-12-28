@@ -154,7 +154,7 @@ export async function loginEnv(
   } catch {
     // the root, then
   }
-  const p = await o.procs.spawn(argv, { cwd, env: o.env });
+  const p = await o.procs.spawn(argv, { cwd, env: o.env, signal: o.signal, drain: t.pipesMs });
   p.closeInput();
   const chunks: Buffer[] = [];
   let n = 0;

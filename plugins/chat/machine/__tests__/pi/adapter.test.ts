@@ -1,3 +1,4 @@
+import { fake } from './testdata/fake.ts';
 import { expect, test } from 'bun:test';
 import { existsSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -184,24 +185,6 @@ test('in-process Pi turn lifecycle: streaming replacement, max_tokens stopReason
   }
   expect(await s.done).toBeUndefined();
 });
-
-const fake = String.raw`
-const send=f=>console.log(JSON.stringify(f))
-const sessionFile=process.argv.at(-1);const sessionId=sessionFile.split('/').at(-1).slice(0,-6);
-for await(const line of console){
- const req=JSON.parse(line);
- const reply=data=>send({type:'response',command:req.type,id:req.id,success:true,data});
- if(req.type==='get_state')reply({sessionId,sessionFile,messageCount:0,isStreaming:false});
- if(req.type==='prompt'){
-   send({type:'message_start'});
-   send({type:'message_update',assistantMessageEvent:{type:'text_delta',delta:'first',contentIndex:0}});
-   send({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'first result'}],stopReason:'stop'}});
-   if(req.message==='finish')send({type:'agent_end'});
-   reply({disposition:'started'});
- }
- if(req.type==='abort'){send({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'late'}],stopReason:'stop'}});send({type:'agent_end'});reply({})}
-}
-`;
 
 extended(
   'Pi process lifecycle, streaming replacement, cancellation and graceful EOF',

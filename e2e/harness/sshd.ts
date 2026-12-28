@@ -94,15 +94,16 @@ export class SSHMachine {
   /** Whether the hub's own known hosts have the key (an administrator
    * trusted it), as for every test but those of trusting it. */
   private readonly trusted: boolean;
+  private readonly inst: SshHome;
+  private readonly image: string;
+  readonly alias: string;
   port = 0;
   private removed = false;
 
-  private constructor(
-    private inst: SshHome,
-    private image = IMAGE,
-    trusted = true,
-    readonly alias = ALIAS,
-  ) {
+  private constructor(inst: SshHome, image = IMAGE, trusted = true, alias = ALIAS) {
+    this.inst = inst;
+    this.image = image;
+    this.alias = alias;
     this.trusted = trusted;
     const id = randomBytes(4).toString('hex');
     this.container = `${paths.slug}-e2e-${id}`;

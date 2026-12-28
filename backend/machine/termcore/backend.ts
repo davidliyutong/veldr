@@ -2,9 +2,9 @@
 // @state-input terminal-records | An adopted process keeps its original address and recorded stop intent
 // The node's own terminal core (docs/features/21-terminal-core.md): a
 // standalone native daemon (`termcore`, built in `native/termcore/`) serving
-// `hc` Generation 1 on `<run>/hc.sock` over one detached `pty-holder` per
+// `hc` Generation 1 on `<run>/hc.sock` over one detached `veldr-holder` per
 // terminal. Both executables are carried by compiled builds (`termcore.gz` and
-// `pty-holder.gz`, backend/scripts/build.ts), installed at fixed per-host paths
+// `veldr-holder.gz`, backend/scripts/build.ts), installed at fixed per-host paths
 // `<hostDir>/termcore` and `<hostDir>/<holder>` via atomic rename so running
 // holders keep their inode and macOS Full Disk Access path. `<run>/termcore.lock`
 // (flock, handed off atomically to `termcore` via `--lock-fd`) keeps one daemon
@@ -21,7 +21,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from '
 import { lstat, readdir, readFile, stat } from 'node:fs/promises';
 import { connect, type Socket } from 'node:net';
 import { join } from 'node:path';
-import { env as brandEnv, ENV_PREFIX, PTY_HOLDER_BIN } from '#shared/lib/brand.ts';
+import { env as brandEnv, ENV_PREFIX, HOLDER_BIN } from '#shared/lib/brand.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { makeRun, type Dirs } from '#shared/host/hostdirs.ts';
@@ -34,7 +34,7 @@ import { probeCoreTakeover, type CoreTakeoverState } from '../coretakeover.ts';
 import { carriedFile, ExecutableFile, type Carried } from '../exefile.ts';
 import { dialUnix } from '../sockets.ts';
 import { tryLock } from '../sys/fs.ts';
-import { peerCred, socketFd, startToken } from '../sys/proc.ts';
+import { daemonRunning, peerCred, socketFd, startToken } from '../sys/proc.ts';
 import { termcoreDbPath } from './store.ts';
 
 export const TERMCORE_BIN = 'termcore';
@@ -68,12 +68,12 @@ export interface InternalCoreOptions {
   session: string;
   socket: string;
   logger: Logger;
-  /** Gives the pty-holder this build carries (tests give another). */
+  /** Gives the veldr-holder this build carries (tests give another). */
   carry?: () => Carried | null;
   /** Gives the termcore daemon this build carries (tests give another). */
   carryCore?: () => Carried | null;
-  /** A pty-holder to run instead of the installed one (tests, runs from
-   * the sources): <ENV_PREFIX>PTY_HOLDER_BIN. */
+  /** A veldr-holder to run instead of the installed one (tests, runs from
+   * the sources): <ENV_PREFIX>HOLDER_BIN. */
   holderBin?: string;
   /** A termcore daemon to run instead of the installed one (tests, runs from
    * the sources): <ENV_PREFIX>TERMCORE_BIN. */
@@ -96,10 +96,9 @@ type Ownership =
 function pidAlive(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 1) return false;
   try {
-    process.kill(pid, 0);
+    return daemonRunning(pid);
+  } catch {
     return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === 'EPERM';
   }
 }
 
@@ -205,9 +204,9 @@ export class InternalCore {
   constructor(o: InternalCoreOptions) {
     this.o = o;
     const env = o.env ?? process.env;
-    this.holder = new ExecutableFile(join(o.dirs.host, PTY_HOLDER_BIN));
+    this.holder = new ExecutableFile(join(o.dirs.host, HOLDER_BIN));
     this.core = new ExecutableFile(join(o.dirs.host, TERMCORE_BIN));
-    this.explicitBin = o.holderBin || env[brandEnv('PTY_HOLDER_BIN')] || undefined;
+    this.explicitBin = o.holderBin || env[brandEnv('HOLDER_BIN')] || undefined;
     this.explicitCoreBin = o.coreBin || env[brandEnv('TERMCORE_BIN')] || undefined;
   }
 
@@ -240,9 +239,9 @@ export class InternalCore {
     return this.o.version ?? `internal-${VERSION}`;
   }
 
-  /** The pty-holder this build carries; null without one. */
+  /** The veldr-holder this build carries; null without one. */
   embedded(): Promise<Carried | null> {
-    this.carried ??= this.o.carry ? Promise.resolve(this.o.carry()) : carriedFile('pty-holder.gz');
+    this.carried ??= this.o.carry ? Promise.resolve(this.o.carry()) : carriedFile(HOLDER_BIN + '.gz');
     return this.carried;
   }
 
@@ -252,7 +251,12 @@ export class InternalCore {
     return this.carriedCore;
   }
 
-  /** The pty-holder to run: the explicit one, else the installed one,
+  /** Diagnostics must never install a different build over a live core. */
+  get holderPath(): string {
+    return this.explicitBin ?? this.holder.path;
+  }
+
+  /** The veldr-holder to run: the explicit one, else the installed one,
    * brought to the carried build and hashed again (refused when it is not
    * that build); in a run from the sources, which carries none, the
    * installed one as it is; null without any. */
@@ -265,7 +269,7 @@ export class InternalCore {
     if (!carried) return (await this.holder.digest()) ? this.holder.path : null;
     await this.holder.ensure(carried);
     if ((await this.holder.digest(true)) !== carried.digest)
-      throw new Fail(HCCode.BadDigest, 409, `${this.holder.path} is not the pty-holder this build carries`);
+      throw new Fail(HCCode.BadDigest, 409, `${this.holder.path} is not the ${HOLDER_BIN} this build carries`);
     return this.holder.path;
   }
 
@@ -283,7 +287,7 @@ export class InternalCore {
     return this.core.path;
   }
 
-  /** Whether both pty-holder and termcore are available without installing anything the build lacks. */
+  /** Whether both veldr-holder and termcore are available without installing anything the build lacks. */
   async available(): Promise<boolean> {
     const hasHolder = this.explicitBin
       ? (await this.binary()) !== null
@@ -294,7 +298,7 @@ export class InternalCore {
       : (await this.embeddedCore()) !== null || (await this.core.digest()) !== '';
   }
 
-  /** Whether pty-holders of this instance (terminal or orphan machine.exec)
+  /** Whether veldr-holders of this instance (terminal or orphan machine.exec)
    * are alive or left their sockets: a start adopts them, a stop ends them.
    * Only looks at the files: connecting would take a holder from the server
    * attached to it. */
@@ -394,30 +398,27 @@ export class InternalCore {
     return 'match';
   }
 
-  /** Ensures that a daemon of this build runs and that this node owns it;
-   * what it did, undefined when one ran already. */
-  async ensureRunning(state: CoreTakeoverState, forceRestart = false, signal?: AbortSignal): Promise<'start' | 'restart' | undefined> {
-    switch (state.phase) {
-      case 'adopted-internal': {
-        if (!forceRestart && (await this.adopt(state, signal))) return undefined;
-        signal?.throwIfAborted();
-        if (!state.standalone) {
-          // The earlier release's node lets go of its lock when it hands over.
-          await this.start(signal);
-          return 'start';
-        }
-        await this.detachVerified(state.pid, state.startToken, state.socketId, signal);
-        signal?.throwIfAborted();
-        await this.start(signal);
-        return 'restart';
-      }
-      case 'absent':
-        this.release();
-        await this.start(signal);
-        return 'start';
-      default:
-        throw new Fail(HCCode.StartFailed, 409, 'terminal core socket is occupied');
+  /** Reuse a matching daemon or detach the previous build before taking
+   * ownership. A handover can observe the old socket mid-detach, so it
+   * waits for the core lock and checks the socket again under that lock. */
+  async ensureRunning(
+    state: CoreTakeoverState,
+    intent: 'ensure' | 'restart' | 'handover',
+    signal?: AbortSignal,
+  ): Promise<'start' | 'restart' | undefined> {
+    if (state.phase === 'adopted-legacy' || (state.phase === 'occupied-unknown' && intent !== 'handover')) {
+      throw new Fail(HCCode.StartFailed, 409, 'terminal core socket is occupied');
     }
+    if (state.phase === 'absent') this.release();
+    let action: 'start' | 'restart' = 'start';
+    if (state.phase === 'adopted-internal') {
+      if (intent !== 'restart' && (await this.adopt(state, signal))) return;
+      if (state.standalone) {
+        await this.detachVerified(state.pid, state.startToken, state.socketId, signal);
+        action = 'restart';
+      }
+    }
+    if (await this.start(signal, intent === 'handover' ? 'handover' : 'start')) return action;
   }
 
   /** Owns the daemon that runs when it is of this build; whether it does. */
@@ -481,25 +482,23 @@ export class InternalCore {
   }
 
   /** Starts the standalone Zig `termcore` daemon on `hc.sock`, adopting live
-   * `pty-holder`s (both C11 v1 and Zig v1). Acquires `<run>/termcore.lock`
+   * `veldr-holder`s (both C11 v1 and Zig v1). Acquires `<run>/termcore.lock`
    * and hands the open locked FD atomically to `termcore --lock-fd 3`. */
-  async start(signal?: AbortSignal): Promise<void> {
+  async start(signal?: AbortSignal, purpose: 'start' | 'handover' = 'start'): Promise<boolean> {
     signal?.throwIfAborted();
-    if (this.running) return;
+    if (this.running) return false;
     makeRun(this.o.dirs.run);
     const lockFd = await this.acquireLock(signal);
-    let closed = false;
-    const closeLockFd = () => {
-      if (closed) return;
-      closed = true;
-      closeSync(lockFd);
-    };
+    let pid: number;
     try {
+      // A concurrent explicit stop can have removed the last holder while
+      // we waited for the retiring core. It must stay stopped in that case.
+      if (purpose === 'handover' && !(await this.hasHolders())) return false;
       // Reject an occupied socket (live core or inconclusive occupant) before
-      // touching pty-holder / termcore binaries or spawning anything.
+      // touching veldr-holder / termcore binaries or spawning anything.
       await prepareCoreSocket(this.o.socket);
       const holderBin = await this.binary();
-      if (!holderBin) throw new Fail(HCCode.NotInstalled, 400, 'pty-holder is not installed');
+      if (!holderBin) throw new Fail(HCCode.NotInstalled, 400, `${HOLDER_BIN} is not installed`);
       const coreBin = await this.coreBinary();
       if (!coreBin) throw new Fail(HCCode.NotInstalled, 400, 'termcore is not installed');
 
@@ -543,18 +542,14 @@ export class InternalCore {
         ...(this.o.daemonArgs ?? []),
       ];
 
-      const ready = await this.spawnDetached(coreBin, args, lockFd, signal);
-      // Hand off the flock atomically: close parent's fd WITHOUT calling flock(LOCK_UN),
-      // so the detached termcore daemon keeps the open file description locked.
-      closeLockFd();
-      await this.own(ready.pid, startToken(ready.pid), signal);
-    } catch (e) {
-      // Never call flock(LOCK_UN): closing lockFd releases the flock automatically
-      // if no detached grandchild kept it open, while preserving the lock if a
-      // detached grandchild survived past an abort/timeout.
-      closeLockFd();
-      throw e;
+      pid = (await this.spawnDetached(coreBin, args, lockFd, signal)).pid;
+    } finally {
+      // LOCK_UN would also release the detached daemon's inherited lock.
+      // Close only our descriptor, including when the ready reply was lost.
+      closeSync(lockFd);
     }
+    await this.own(pid, startToken(pid), signal);
+    return true;
   }
 
   private spawnDetached(
@@ -761,7 +756,7 @@ export class InternalCore {
 
   /** Lets go of the standalone termcore daemon without ending its terminals
    * (clean `SIGTERM`, closing `hc.sock` and releasing `termcore.lock`, leaving
-   * every `pty-holder` alive for the successor core to adopt). */
+   * every `veldr-holder` alive for the successor core to adopt). */
   async detach(signal?: AbortSignal): Promise<void> {
     if (signal?.aborted) return;
     const own = this.ownership;
@@ -781,13 +776,8 @@ export class InternalCore {
   private async detachVerified(pid: number, token: string | null, socketId: string | null, signal?: AbortSignal): Promise<void> {
     if (signal?.aborted) return;
     if (this.ownership.kind === 'owner' && this.ownership.pid === pid) this.release();
-    if (token !== null) {
-      const cur = startToken(pid);
-      if (cur !== token) {
-        // Either PID was recycled (cur !== null) or process exited / token unreadable: never blind-signal.
-        return;
-      }
-    }
+    // The peer may have exited between its hello and this handover.
+    if (token === null || startToken(pid) !== token) return;
     if (signal?.aborted) return;
     try {
       process.kill(pid, 'SIGTERM');

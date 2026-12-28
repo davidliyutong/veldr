@@ -631,14 +631,12 @@ function matchesWatchEvent(filename: string | Buffer | null | undefined, targets
   return false;
 }
 
-async function waitForTranscriptGrowth(
+function watchTranscriptGrowth(
   targets: readonly WatchTarget[],
   remainingMs: number,
   signal?: AbortSignal,
   watchFn: typeof fsWatch = fsWatch,
-): Promise<void> {
-  if (remainingMs <= 0 || signal?.aborted) return;
-
+) {
   const byDir = new Map<string, WatchTarget[]>();
   for (const t of targets) {
     if (!t.dir || !t.dir.startsWith('/')) continue;
@@ -647,65 +645,45 @@ async function waitForTranscriptGrowth(
     byDir.set(t.dir, list);
   }
 
+  const { promise, resolve } = Promise.withResolvers<void>();
   const watchers: FSWatcher[] = [];
-  let settled = false;
+  let closed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let resolveWait: (() => void) | undefined;
-
-  const cleanup = () => {
-    if (settled) return;
-    settled = true;
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      timer = undefined;
-    }
-    if (signal) signal.removeEventListener('abort', cleanup);
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', close);
     for (const w of watchers.splice(0)) {
       try {
         w.close();
       } catch {
-        // ignore watcher close errors
+        // A failed close must not strand the other directories.
       }
     }
-    resolveWait?.();
+    resolve();
   };
-
-  try {
-    await new Promise<void>((resolve) => {
-      resolveWait = resolve;
-      if (signal?.aborted) {
-        cleanup();
-        return;
+  signal?.addEventListener('abort', close, { once: true });
+  for (const [dir, dirTargets] of byDir) {
+    if (closed) break;
+    try {
+      const w = watchFn(dir, { persistent: false }, (_event, filename) => {
+        if (matchesWatchEvent(filename, dirTargets)) close();
+      });
+      if (closed) w.close();
+      else {
+        watchers.push(w);
+        w.on('error', close);
       }
-      if (signal) signal.addEventListener('abort', cleanup, { once: true });
-
-      for (const [dir, dirTargets] of byDir) {
-        try {
-          const w = watchFn(dir, { persistent: false }, (_event, filename) => {
-            if (matchesWatchEvent(filename, dirTargets)) cleanup();
-          });
-          w.on('error', cleanup);
-          if (settled) {
-            try {
-              w.close();
-            } catch {
-              // ignore
-            }
-            break;
-          }
-          watchers.push(w);
-        } catch {
-          // Directory missing or fs.watch failed: fall back to timer.
-        }
-      }
-
-      if (settled) return;
-      const cap = watchers.length > 0 ? WATCH_TIMEOUT_CAP_MS : WATCH_FALLBACK_MS;
-      timer = setTimeout(cleanup, Math.max(1, Math.min(cap, remainingMs)));
-    });
-  } finally {
-    cleanup();
+    } catch {
+      // A missing directory still gets the fallback timer.
+    }
   }
+  if (!closed) {
+    const cap = watchers.length > 0 ? WATCH_TIMEOUT_CAP_MS : WATCH_FALLBACK_MS;
+    timer = setTimeout(close, Math.max(1, Math.min(cap, remainingMs)));
+  }
+  return { changed: promise, close };
 }
 
 /** Reads one or more transcripts; when waitMs > 0 and every ref is a forward
@@ -725,44 +703,56 @@ export async function tailTranscripts(
   const anyBack = cappedRefs.some((x) => x.back === true);
   let lastReadAt = 0;
 
-  for (;;) {
-    if (lastReadAt > 0 && !opts.signal?.aborted) {
-      const sinceLast = Date.now() - lastReadAt;
-      const remBeforeRead = deadline - Date.now();
-      if (sinceLast < MIN_RECHECK_GAP_MS && remBeforeRead > 0) {
-        try {
-          await delay(Math.min(MIN_RECHECK_GAP_MS - sinceLast, remBeforeRead), undefined, { signal: opts.signal });
-        } catch {
-          // aborted; read loop below will check opts.signal.aborted
+  let watch: ReturnType<typeof watchTranscriptGrowth> | undefined;
+  try {
+    for (;;) {
+      if (lastReadAt > 0 && !opts.signal?.aborted) {
+        const sinceLast = Date.now() - lastReadAt;
+        const remBeforeRead = deadline - Date.now();
+        if (sinceLast < MIN_RECHECK_GAP_MS && remBeforeRead > 0) {
+          try {
+            await delay(Math.min(MIN_RECHECK_GAP_MS - sinceLast, remBeforeRead), undefined, { signal: opts.signal });
+          } catch {
+            // aborted; read loop below will check opts.signal.aborted
+          }
         }
       }
-    }
-    lastReadAt = Date.now();
+      lastReadAt = Date.now();
 
-    const results: InternalTailResult[] = [];
-    const out: TranscriptTail[] = [];
-    let hasUpdate = false;
-    for (const ref of cappedRefs) {
-      if (opts.signal?.aborted) break;
-      const res = await tailOneInternal(r, ref, { ...opts, maxBytes: perRefBudget });
-      results.push(res);
-      const tail = res.tail;
-      out.push(tail);
-      if (
-        tail.events.length > 0 ||
-        tail.next !== ref.from ||
-        (!ref.back && ref.from > 0 && tail.first !== ref.from) ||
-        (tail.code && tail.code !== TranscriptCode.NotFound)
-      ) {
-        hasUpdate = true;
+      const results: InternalTailResult[] = [];
+      const out: TranscriptTail[] = [];
+      let hasUpdate = false;
+      for (const ref of cappedRefs) {
+        if (opts.signal?.aborted) break;
+        const res = await tailOneInternal(r, ref, { ...opts, maxBytes: perRefBudget });
+        results.push(res);
+        const tail = res.tail;
+        out.push(tail);
+        if (
+          tail.events.length > 0 ||
+          tail.next !== ref.from ||
+          (!ref.back && ref.from > 0 && tail.first !== ref.from) ||
+          (tail.code && tail.code !== TranscriptCode.NotFound)
+        ) {
+          hasUpdate = true;
+        }
       }
+      if (hasUpdate || anyBack || deadline === 0 || opts.signal?.aborted) return out;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return out;
+      if (watch) {
+        await watch.changed;
+        watch = undefined;
+        continue;
+      }
+      const targets = await resolveWatchTargets(r, cappedRefs, results);
+      const remAfterResolve = deadline - Date.now();
+      if (remAfterResolve <= 0 || opts.signal?.aborted) return out;
+      // A file can appear between the read and the directory subscription.
+      // Read once more with the same watchers armed before blocking on them.
+      watch = watchTranscriptGrowth(targets, remAfterResolve, opts.signal, opts.watchDir);
     }
-    if (hasUpdate || anyBack || deadline === 0 || opts.signal?.aborted) return out;
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) return out;
-    const targets = await resolveWatchTargets(r, cappedRefs, results);
-    const remAfterResolve = deadline - Date.now();
-    if (remAfterResolve <= 0 || opts.signal?.aborted) return out;
-    await waitForTranscriptGrowth(targets, remAfterResolve, opts.signal, opts.watchDir);
+  } finally {
+    watch?.close();
   }
 }

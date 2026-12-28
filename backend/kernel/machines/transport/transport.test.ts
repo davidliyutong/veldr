@@ -351,7 +351,7 @@ cmd=""
 for a in "$@"; do cmd="$a"; done
 case "$cmd" in
   *@os=*) echo "@os=Linux"; echo "@arch=x86_64"; echo "@home=/home/u"; echo "@gnulibc=glibc 2.39"; echo "@libs=yes"; echo "@sse42=yes"; exit 0 ;;
-  *'"@build='*) echo "@build=aaaaaaaaaaaaaaaa"; exit 0 ;;
+  *'"@build='*) echo "@build=aaaaaaaaaaaaaaaa ${'a'.repeat(64)}"; exit 0 ;;
   *"node dial"*) exec sleep 10 ;;
 esac
 exit 0

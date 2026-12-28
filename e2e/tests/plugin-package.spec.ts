@@ -151,6 +151,11 @@ test.describe('workspace and device ownership', () => {
       .filter((dir) => JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')).defaultInstall === true);
     expect(shipped.map((p) => p.id)).toEqual(projects.map((file) => basename(file)).sort());
     const releases = new Map<string, string>();
+    const panels: string[] = [];
+    const loadPanels = async () => {
+      // Panel-only packages install their CSS on the first open.
+      for (const title of panels) await showPanel(win, title);
+    };
     const readViews = () =>
       win.evaluate(
         (ids) => {
@@ -171,9 +176,14 @@ test.describe('workspace and device ownership', () => {
       const row = change('update', zip).find((p) => p.id === id);
       expect(row).toMatchObject({ id, version: manifest.version, digest: sha256 });
       expect(['active', 'off']).toContain(row?.state);
+      if (manifest.panel) {
+        expect(row?.title?.en).toBeTruthy();
+        panels.push(row!.title!.en);
+      }
       releases.set(id, zip);
     }
     const ids = [...releases.keys()];
+    await loadPanels();
     await expect.poll(readViews).toEqual(ids);
     await newTerminalTab(win);
     const note = join(home.work, 'note.txt');
@@ -197,6 +207,7 @@ test.describe('workspace and device ownership', () => {
     await expect(preview).toHaveCount(0);
     await expect(win.getByRole('navigation', { name: 'Panels' }).getByRole('button', { name: 'Task Manager' })).toHaveCount(0);
     for (const { id } of installOrder) change('install', releases.get(id)!);
+    await loadPanels();
     await expect.poll(readViews).toEqual(ids);
     await expect(preview).toContainText('private preview');
     await showPanel(win, 'Search');

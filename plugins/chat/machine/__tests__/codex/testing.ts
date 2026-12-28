@@ -20,7 +20,9 @@ import { REPO_ROOT } from '../../../../../backend/shared/lib/repo.ts';
 import * as chat from '../../../../../backend/shared/proto/chatproto/index.ts';
 import { defaultHostSettings, type Event } from '../../../../../backend/shared/proto/chatproto/index.ts';
 import { logs, RecordingSink, tempDir } from '../adapterFixture.ts';
-import { AgentProcesses, type AgentProcess } from '../../agentproc.ts';
+import { AgentProcesses } from '../../agentproc.ts';
+import { ScriptedAgents } from '../scriptedAgent.ts';
+import { playCodex } from './testdata/fakeappserver.ts';
 import type { PermissionAnswer, QuestionAnswer, StartParams } from '../../adapter.ts';
 import { codexAdapter } from '../../codex/adapter.ts';
 import type { CodexSession, CodexTiming } from '../../codex/session.ts';
@@ -98,7 +100,15 @@ export const fixture = (name: string): string => join(VECTORS, name);
 export const HANDSHAKE = fixture('01-handshake.jsonl');
 
 /** The fakes' times: a fake ends at once, or never. */
-export const TEST_TIMING: CodexTiming = { start: 10_000, interruptGrace: 200, usageEvery: 0, grace: 1000, term: 500, drain: 100 };
+export const TEST_TIMING: CodexTiming = {
+  start: 10_000,
+  interruptGrace: 200,
+  usageEvery: 0,
+  backgroundPollMs: 100,
+  grace: 1000,
+  term: 500,
+  drain: 100,
+};
 
 export { tempDir };
 
@@ -280,61 +290,15 @@ export class Script {
 
 export const agentMessage = (id: string, text: string): Msg => ({ type: 'agentMessage', id, text, phase: 'final_answer' });
 
-interface ScriptLine {
-  dir: string;
-  sleep?: number;
-  gate?: string;
-  msg?: Wire;
-  raw?: string;
-  big?: number;
-  exit?: number;
-}
-
-type Wire = { id?: unknown; method?: string; params?: unknown; [k: string]: unknown };
-type ScriptStep = { send: ScriptLine } | { await: string };
-interface ScriptSegment {
-  method: string;
-  id: string;
-  params: Record<string, unknown>;
-  steps: ScriptStep[];
-  used: boolean;
-}
-
-const wireHasID = (w: Wire) => w.id !== undefined && w.id !== null;
-
-function loadScript(path: string): { head: ScriptStep[]; segs: ScriptSegment[] } {
-  const head: ScriptStep[] = [];
-  const segs: ScriptSegment[] = [];
-  let cur: ScriptSegment | null = null;
-  for (const l of readFileSync(path, 'utf8').split('\n')) {
-    if (l.trim() === '') continue;
-    const sl = JSON.parse(l) as ScriptLine;
-    const add = (st: ScriptStep) => (cur ? cur.steps.push(st) : head.push(st));
-    if (sl.dir !== 'out') {
-      add({ send: sl });
-      continue;
-    }
-    const w = sl.msg;
-    if (!w) continue;
-    if (typeof w.method === 'string' && w.method !== '' && wireHasID(w)) {
-      cur = { method: w.method, id: JSON.stringify(w.id), params: (w.params ?? {}) as Record<string, unknown>, steps: [], used: false };
-      segs.push(cur);
-    } else if (wireHasID(w) && w.method === undefined) {
-      add({ await: JSON.stringify(w.id) });
-    }
-  }
-  return { head, segs };
-}
-
 interface InProcessRunRecord {
-  received: Msg[];
+  received: string[];
   events: string[];
 }
 
 /** Fake app-servers playing scripts (the first process the first, and so
  * on), with fallback's answers for what they lack, and their records. Runs
  * in-process by default so standard tests spawn no child processes; pass
- * realProcess: true (or a non-empty mode / FAKE_CHILD) to spawn the OS
+ * realProcess: true (or a non-empty mode) to spawn the OS
  * subprocess fixture. */
 export class FakeRun {
   readonly dir = tempDir('codex-fake-');
@@ -342,13 +306,8 @@ export class FakeRun {
   env: Record<string, string>;
   readonly procs: AgentProcesses;
   readonly log = logs();
-  private readonly mode: string;
-  private readonly realProcess: boolean;
-  private readonly fallback: string;
-  private readonly scripts: string[];
   private readonly inProcRuns: InProcessRunRecord[] = [];
-  private readonly gates = new Map<string, { opened: boolean; waiters: Array<() => void> }>();
-  private nextPid = 90_000;
+  private readonly gates = new Map<string, PromiseWithResolvers<void>>();
 
   constructor(mode: string, fallback: string, ...scripts: string[]);
   constructor(mode: string, fallback: string, opts: { realProcess?: boolean }, ...scripts: string[]);
@@ -361,10 +320,6 @@ export class FakeRun {
     } else {
       scripts = rest as string[];
     }
-    this.mode = mode;
-    this.realProcess = realProcess;
-    this.fallback = fallback;
-    this.scripts = scripts;
     this.env = {
       FAKE_DIR: this.dir,
       FAKE_SCRIPTS: scripts.join(':'),
@@ -373,268 +328,41 @@ export class FakeRun {
       PATH: '/usr/bin:/bin',
       ...(fallback ? { FAKE_FALLBACK: fallback } : {}),
     };
-    const realProcs = new AgentProcesses();
-    this.procs = {
-      spawn: (argv: string[], opts: { cwd: string; env: Record<string, string> }) => {
-        if (this.realProcess || this.mode !== '' || opts.env.FAKE_CHILD) {
-          return realProcs.spawn(argv, opts);
-        }
-        return Promise.resolve(this.spawnInProcess());
-      },
-      close: () => realProcs.close(),
-      get size() {
-        return realProcs.size;
-      },
-    } as unknown as AgentProcesses;
+    this.procs = realProcess
+      ? new AgentProcesses()
+      : new ScriptedAgents((io) => {
+          const script = scripts[Math.min(this.inProcRuns.length, scripts.length - 1)]!;
+          const rec: InProcessRunRecord = { received: [], events: [] };
+          this.inProcRuns.push(rec);
+          return playCodex(io, script, fallback, {
+            record: (line) => rec.received.push(line),
+            event: (name) => rec.events.push(name),
+            gate: (name) => this.gate(name).promise,
+          });
+        });
   }
 
-  /** Releases a named Script.gate() for deterministic in-process sequencing. */
+  private gate(name: string) {
+    let gate = this.gates.get(name);
+    if (!gate) this.gates.set(name, (gate = Promise.withResolvers<void>()));
+    return gate;
+  }
+
   release(name: string): void {
-    let g = this.gates.get(name);
-    if (!g) {
-      g = { opened: true, waiters: [] };
-      this.gates.set(name, g);
-      return;
-    }
-    g.opened = true;
-    for (const w of g.waiters.splice(0)) w();
-  }
-
-  private waitGate(name: string, signal: AbortSignal): Promise<void> {
-    if (signal.aborted) return Promise.resolve();
-    let g = this.gates.get(name);
-    if (!g) {
-      g = { opened: false, waiters: [] };
-      this.gates.set(name, g);
-    }
-    if (g.opened) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      const done = () => {
-        signal.removeEventListener('abort', done);
-        resolve();
-      };
-      g!.waiters.push(done);
-      signal.addEventListener('abort', done, { once: true });
-    });
-  }
-
-  private spawnInProcess(): AgentProcess {
-    const idx = this.inProcRuns.length;
-    const rec: InProcessRunRecord = { received: [], events: [] };
-    this.inProcRuns.push(rec);
-    const scriptPath = this.scripts[Math.min(idx, this.scripts.length - 1)]!;
-    const { head, segs } = loadScript(scriptPath);
-    const fall: ScriptSegment[] = [];
-    for (const f of this.fallback.split(':')) if (f) fall.push(...loadScript(f).segs);
-
-    const pid = ++this.nextPid;
-    const ac = new AbortController();
-    const encoder = new TextEncoder();
-    const decoder = new TextDecoder();
-    let stdoutCtrl!: ReadableStreamDefaultController<Uint8Array>;
-    const stdout = new ReadableStream<Uint8Array>({
-      start(c) {
-        stdoutCtrl = c;
-      },
-    });
-
-    let gone = false;
-    let exitCode: number | null = null;
-    let exitSignal: NodeJS.Signals | null = null;
-    let resolveExited!: () => void;
-    const exited = new Promise<void>((r) => (resolveExited = r));
-
-    const finish = (code: number | null, sig: NodeJS.Signals | null = null) => {
-      if (gone) return;
-      gone = true;
-      exitCode = code;
-      exitSignal = sig;
-      ac.abort();
-      try {
-        stdoutCtrl.close();
-      } catch {
-        // already closed
-      }
-      resolveExited();
-    };
-
-    const writeOut = (s: string) => {
-      if (gone) return;
-      try {
-        stdoutCtrl.enqueue(encoder.encode(s + '\n'));
-      } catch {
-        // closed
-      }
-    };
-
-    const input: Wire[] = [];
-    let wake: (() => void) | null = null;
-    let eof = false;
-    const later: Wire[] = [];
-    let stdinBuf = '';
-
-    const onEof = () => {
-      if (eof) return;
-      eof = true;
-      rec.events.push('eof');
-      const w = wake;
-      wake = null;
-      w?.();
-      finish(0);
-    };
-
-    const stdin = new WritableStream<Uint8Array>({
-      write(chunk) {
-        stdinBuf += decoder.decode(chunk, { stream: true });
-        for (let nl = stdinBuf.indexOf('\n'); nl >= 0; nl = stdinBuf.indexOf('\n')) {
-          const line = stdinBuf.slice(0, nl);
-          stdinBuf = stdinBuf.slice(nl + 1);
-          if (line.trim() === '') continue;
-          try {
-            const parsed = JSON.parse(line) as Wire;
-            rec.received.push(parsed as Msg);
-            input.push(parsed);
-          } catch {
-            // not JSON: ignored
-          }
-          const w = wake;
-          wake = null;
-          w?.();
-        }
-      },
-      close() {
-        onEof();
-      },
-      abort() {
-        onEof();
-      },
-    });
-
-    const next = (): Promise<Wire | null> =>
-      new Promise((resolve) => {
-        const take = () => {
-          if (input.length > 0) return resolve(input.shift()!);
-          if (eof || gone) return resolve(null);
-          wake = take;
-        };
-        take();
-      });
-
-    const match = (w: Wire): ScriptSegment | null => {
-      const params = (typeof w.params === 'object' && w.params !== null ? w.params : {}) as Record<string, unknown>;
-      const pick = (list: ScriptSegment[], use: boolean): ScriptSegment | null => {
-        let best: ScriptSegment | null = null;
-        let score = -1;
-        for (const s of list) {
-          if (s.method !== w.method || (use && s.used)) continue;
-          let k = 0;
-          for (const [key, v] of Object.entries(s.params)) if (key in params && canonical(v) === canonical(params[key])) k++;
-          if (k > score) {
-            best = s;
-            score = k;
-          }
-        }
-        if (best && use) best.used = true;
-        return best;
-      };
-      return pick(segs, true) ?? pick(fall, false);
-    };
-
-    const awaitAnswer = async (id: string): Promise<boolean> => {
-      for (;;) {
-        const w = await next();
-        if (w === null) return false;
-        if (w.method === undefined && JSON.stringify(w.id) === id) return true;
-        if (typeof w.method === 'string' && wireHasID(w)) later.push(w);
-      }
-    };
-
-    const ids = new Map<string, unknown>();
-    const play = async (steps: ScriptStep[]): Promise<number | null> => {
-      for (const st of steps) {
-        if (gone) return null;
-        if ('await' in st) {
-          if (!(await awaitAnswer(st.await))) return 1;
-          continue;
-        }
-        const l = st.send;
-        if (l.exit !== undefined) {
-          rec.events.push('exit');
-          return l.exit;
-        }
-        if (l.gate !== undefined) await this.waitGate(l.gate, ac.signal);
-        else if (l.sleep) await new Promise((r) => setTimeout(r, l.sleep));
-        else if (l.raw !== undefined) writeOut(l.raw);
-        else if (l.big) writeOut('x'.repeat(l.big));
-        else if (l.msg) {
-          const w = l.msg;
-          if (w.method === undefined && wireHasID(w)) {
-            const key = JSON.stringify(w.id);
-            if (!ids.has(key)) continue;
-            writeOut(JSON.stringify({ ...w, id: ids.get(key) }));
-            continue;
-          }
-          writeOut(JSON.stringify(w));
-        }
-      }
-      return null;
-    };
-
-    void (async () => {
-      const c = await play(head);
-      if (c !== null) return finish(c);
-      for (;;) {
-        const w = later.length > 0 ? later.shift()! : await next();
-        if (w === null || gone) return;
-        if (!w || typeof w.method !== 'string' || !wireHasID(w)) continue;
-        const seg = match(w);
-        if (!seg) {
-          writeOut(JSON.stringify({ id: w.id, error: { code: -32600, message: 'fake: no recording of ' + w.method } }));
-          continue;
-        }
-        ids.set(seg.id, w.id);
-        const rc = await play(seg.steps);
-        if (rc !== null) return finish(rc);
-      }
-    })();
-
-    return {
-      pid,
-      stdout,
-      stdin,
-      exited,
-      get gone() {
-        return gone;
-      },
-      stderr: () => '',
-      status: () => {
-        if (!gone) return '';
-        if (exitSignal) return `signal: ${exitSignal}`;
-        return `exit status ${exitCode ?? 0}`;
-      },
-      closeInput: () => onEof(),
-      signal: (sig: NodeJS.Signals) => {
-        if (sig === 'SIGTERM') rec.events.push('term');
-        finish(null, sig);
-      },
-      stop: async () => {
-        onEof();
-        await exited;
-      },
-    } as unknown as AgentProcess;
+    this.gate(name).resolve();
   }
 
   /** What the client sent the n-th process, line by line. */
   received(n: number): Msg[] {
-    if (this.inProcRuns[n - 1]) return this.inProcRuns[n - 1]!.received;
-    let text = '';
-    try {
-      text = readFileSync(join(this.dir, `recv-${n}.jsonl`), 'utf8');
-    } catch {
-      return [];
+    let lines = this.inProcRuns[n - 1]?.received;
+    if (!lines) {
+      try {
+        lines = readFileSync(join(this.dir, `recv-${n}.jsonl`), 'utf8').split('\n');
+      } catch {
+        return [];
+      }
     }
-    return text
-      .split('\n')
+    return lines
       .filter((l) => l.trim() !== '')
       .flatMap((l) => {
         try {

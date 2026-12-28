@@ -66,10 +66,11 @@ test('classifyHttpStreamKind classifies bulk upload, download, code proxy, and c
   const cases: Array<[string, string, 'request' | 'upload' | 'download']> = [
     ['POST', '/api/m/box/upload', 'upload'],
     ['POST', '/api/m/box/upload?name=a.bin&dir=/tmp', 'upload'],
-    ['POST', '/api/m/box/copy-from', 'upload'],
+    // A copy exchanges paths and progress with the desktop. Its body stays between machines.
+    ['POST', '/api/m/box/copy-from', 'request'],
     ['POST', '/api/m/box/p/files/upload', 'upload'],
     ['POST', '/api/m/box/p/files/write', 'upload'],
-    ['POST', '/api/m/box/p/files/copy-from', 'upload'],
+    ['POST', '/api/m/box/p/files/copy-from', 'request'],
     ['GET', '/api/m/box/download', 'download'],
     ['GET', '/api/m/box/download?path=/tmp/a', 'download'],
     ['GET', '/api/m/box/file', 'download'],

@@ -1,5 +1,5 @@
 //! Cross-platform POSIX (Linux glibc/musl + macOS) libc wrappers shared by
-//! `pty-holder` and `termcore`. Uses `std.c` for ABI-accurate platform structs
+//! `holder` and `termcore`. Uses `std.c` for ABI-accurate platform structs
 //! and minimal `extern "c"` declarations for symbols outside `std.c` (no Apple
 //! SDK headers, no Linux `libutil`).
 const std = @import("std");
@@ -523,7 +523,7 @@ pub fn closeExtraFds(keep_fd: c_int) void {
     }
 }
 
-/// The 10-signal allowlist enforced by both `pty-holder` and `termcore`.
+/// The 10-signal allowlist enforced by both `holder` and `termcore`.
 pub fn isAllowedSignal(signo: c_int) bool {
     return signo == @as(c_int, @intCast(@backingInt(c.SIG.HUP))) or
         signo == @as(c_int, @intCast(@backingInt(c.SIG.INT))) or

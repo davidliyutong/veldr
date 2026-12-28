@@ -73,6 +73,7 @@ const script = (lines: ScriptLine[], o: Partial<Script> = {}): Script => {
 };
 
 interface StartOpts {
+  realProcess?: boolean;
   silent?: string[];
   full?: Script;
   rewind?: Script;
@@ -83,7 +84,7 @@ interface StartOpts {
 
 /** Starts a session with the fake playing lines. */
 async function start(lines: ScriptLine[], o: StartOpts = {}): Promise<{ r: FakeRun; s?: ClaudeSession; err?: ChatProtoError }> {
-  const r = new FakeRun(script(lines, { silent: o.silent }), o.full, { rewind: o.rewind, fresh: o.fresh });
+  const r = new FakeRun(script(lines, { silent: o.silent }), o.full, { rewind: o.rewind, fresh: o.fresh, realProcess: o.realProcess });
   runs.push(r);
   const p = r.params();
   o.edit?.(p, r);
@@ -154,9 +155,8 @@ function pids(r: FakeRun): { runs: number[]; children: number[] } {
   return { runs: recs.filter((x) => x.pid).map((x) => Number(x.pid)), children: recs.filter((x) => x.child).map((x) => Number(x.child)) };
 }
 
-async function waitRuns(r: FakeRun, n: number): Promise<number[]> {
+async function waitRuns(r: FakeRun, n: number): Promise<void> {
   await waitFor(`${n} runs`, () => pids(r).runs.length >= n, 20_000);
-  return pids(r).runs;
 }
 
 describe('the program', () => {
@@ -457,11 +457,11 @@ describe('full access', () => {
       () => null,
       (e: unknown) => e,
     );
-    const runs = await waitRuns(r, 2);
+    await waitRuns(r, 2);
     await s.close(sig(5000));
     expect(await within(set, 5000, 'the restart did not end')).not.toBeNull();
     expect(await within(s.done, 1000, 'the session did not end')).toBeUndefined();
-    await gonePid(runs[1]!);
+    expect(r.procs.size).toBe(0);
   }, 30_000);
 
   test('close while the restarted program is set up ends it and the session', async () => {
@@ -471,7 +471,7 @@ describe('full access', () => {
       () => null,
       (e: unknown) => e,
     );
-    const runs = await waitRuns(r, 2);
+    await waitRuns(r, 2);
     // The new program answered initialize; its get_context_usage waits.
     await waitFor(
       'second run get_context_usage',
@@ -486,7 +486,7 @@ describe('full access', () => {
     expect(codeOf(await within(set, 5000, 'the restart did not end'))).toBe(Code.Ended);
     expect(await within(s.done, 1000, 'the session did not end')).toBeUndefined();
     expect(s.pid).toBe(0);
-    await gonePid(runs[1]!);
+    expect(r.procs.size).toBe(0);
   }, 30_000);
 
   test('with allowFull at start, switches to Full mid-turn without restart and restores Full as primary choice after ExitPlanMode', async () => {
@@ -554,8 +554,17 @@ describe('full access', () => {
       request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'echo ok' }, tool_use_id: 'tu_bash' },
     });
     let allowFull = false;
+    const switched = Promise.withResolvers<void>();
     const { r, s } = await started(
-      [...initLines(), userIn('go'), stateOut('running'), textOut('msg_1', 'step'), bashReq, resultOut(), stateOut('idle')],
+      [
+        ...initLines(),
+        userIn('go'),
+        stateOut('running'),
+        textOut('msg_1', 'step'),
+        { ...bashReq, after: switched.promise },
+        resultOut(),
+        stateOut('idle'),
+      ],
       {
         edit: (_p, run) => {
           run.host.allowFull = () => allowFull;
@@ -564,23 +573,32 @@ describe('full access', () => {
     );
     await r.until(s, 2);
     expect(r.argvs()[0]!).not.toContain('dangerously');
-    await s.prompt({ content: text('go'), message: '', clientId: '', recorded: true }, sig());
-    // Enable allowFull live while the turn runs and switch to Full immediately.
-    allowFull = true;
-    await s.setConfig(OPTION_MODE, chat.Mode.Full, sig());
-    expect(config(r)[OPTION_MODE]).toBe(chat.Mode.Full);
+    try {
+      await s.prompt({ content: text('go'), message: '', clientId: '', recorded: true }, sig());
+      await r.host.wait('the first assistant message', (host) => host.events.some((e) => e.item === 'msg_1/0'));
+      allowFull = true;
+      await s.setConfig(OPTION_MODE, chat.Mode.Full, sig());
+      expect(config(r)[OPTION_MODE]).toBe(chat.Mode.Full);
+    } finally {
+      switched.resolve();
+    }
     await r.until(s, -1);
     // Subsequent Bash tool call in the same turn was auto-allowed without prompting or restarting.
     expect(r.host.perms).toHaveLength(0);
     expect(r.argvs()).toHaveLength(1);
-    const bashResp = r.wrote().find((w) => (w.response as Msg | undefined)?.request_id === 'req_bash');
-    expect((bashResp?.response as Msg | undefined)?.response).toMatchObject({ behavior: 'allow', updatedInput: { command: 'echo ok' } });
+    const bashResponse = () => r.wrote().find((w) => (w.response as Msg | undefined)?.request_id === 'req_bash');
+    await waitFor('the Bash approval response', () => !!bashResponse(), 5000);
+    expect((bashResponse()?.response as Msg | undefined)?.response).toMatchObject({
+      behavior: 'allow',
+      updatedInput: { command: 'echo ok' },
+    });
   }, 30_000);
 });
 
 extendedDescribe('the end', () => {
   test("a program that exits leaves a process in its group that ignores SIGTERM: the group is swept, the session ends with the program's error", async () => {
     const { r, s } = await started([...initLines(), { dir: 'spawn', text: 'stubborn' }, { dir: 'exit', code: 2, text: 'boom\n' }], {
+      realProcess: true,
       timing: { grace: 5000, term: 300 },
     });
     const t0 = Date.now();
@@ -595,7 +613,10 @@ extendedDescribe('the end', () => {
   }, 30_000);
 
   test('close ends a program whose group holds on: what it left goes once it exits, without the grace', async () => {
-    const { r, s } = await started([...initLines(), { dir: 'spawn', text: 'stubborn' }], { timing: { grace: 5000, term: 300 } });
+    const { r, s } = await started([...initLines(), { dir: 'spawn', text: 'stubborn' }], {
+      realProcess: true,
+      timing: { grace: 5000, term: 300 },
+    });
     await r.until(s, -1);
     const t0 = Date.now();
     await s.close(sig(10_000));
@@ -615,7 +636,7 @@ extendedDescribe('the end', () => {
         outL({ type: 'control_response', response: { subtype: 'success', request_id: 'req_g', response: usage } }),
         { dir: 'sleep', n: 60_000 },
       ],
-      { timing: { grace: 200, term: 200 } },
+      { realProcess: true, timing: { grace: 200, term: 200 } },
     );
     const t0 = Date.now();
     await s.close(sig(10_000));
@@ -629,6 +650,7 @@ extendedDescribe('the end', () => {
     'a run whose program exited tells no process while its group is being ended',
     async () => {
       const { r, s } = await started([...initLines(), { dir: 'spawn', text: 'stubborn' }, userIn('go'), { dir: 'exit', code: 1 }], {
+        realProcess: true,
         timing: { grace: 5000, term: 2000 },
       });
       await r.until(s, 3);
@@ -650,8 +672,10 @@ extendedDescribe('the end', () => {
 
 describe('requests', () => {
   test("the program's requests the adapter does not serve are answered: an elicitation declined, others refused; a cancelled one ends its question", async () => {
+    const asked = Promise.withResolvers<void>();
     const { r, s } = await started([
       ...initLines(),
+      userIn('go'),
       outL({ type: 'control_request', request_id: 'cli-1', request: { subtype: 'elicitation', mcp_server_name: 'x', message: 'token?' } }),
       inL({ type: 'control_response', response: { subtype: 'success', request_id: 'cli-1', response: { action: 'decline' } } }),
       outL({ type: 'control_request', request_id: 'cli-2', request: { subtype: 'hook_callback', callback_id: 'h' } }),
@@ -661,10 +685,14 @@ describe('requests', () => {
         request_id: 'cli-3',
         request: { subtype: 'can_use_tool', tool_name: 'Bash', tool_use_id: 'toolu_x', input: { command: 'rm -rf /' } },
       }),
-      { dir: 'sleep', n: 100 },
-      outL({ type: 'control_cancel_request', request_id: 'cli-3' }),
-      { dir: 'sleep', n: 50 },
+      { ...outL({ type: 'control_cancel_request', request_id: 'cli-3' }), after: asked.promise },
     ]);
+    try {
+      await s.prompt({ content: text('go'), message: '', clientId: '', recorded: true }, sig());
+      await r.host.wait('pending command permission', (host) => host.perms.length === 1);
+    } finally {
+      asked.resolve();
+    }
     await r.until(s, -1);
     await waitFor(
       'control_response answers written',
@@ -802,26 +830,34 @@ describe('another Claude Code', () => {
     expect(r.log().trim()).toBe('');
   }, 30_000);
 
-  test("the adapter's own program's record is no other Claude Code's", async () => {
-    const a = claudeAdapter({ sdk: devSdk, timing: { titles: [] } });
-    const r = new FakeRun(script(initLines()));
-    runs.push(r);
-    const p = r.params();
-    const s = (await a.start(p, r.host, sig())) as ClaudeSession;
-    sessions.push(s);
-    await r.until(s, -1);
-    const dir = join(r.home, '.claude', 'sessions');
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    writeFileSync(join(dir, `${s.pid}.json`), JSON.stringify({ pid: s.pid, sessionId: TEST_SESSION, cwd: r.dir, startedAt: Date.now() }), {
-      mode: 0o600,
-    });
-    expect(
-      await a.inTerminal!(
-        { kind: 'claude', argv: [], env: p.env, cwd: r.dir, procs: p.procs, logger: () => {}, sessionId: TEST_SESSION, after: '' },
-        sig(),
-      ),
-    ).toBeNull();
-  }, 30_000);
+  extended(
+    "the adapter's own program's record is no other Claude Code's",
+    async () => {
+      const a = claudeAdapter({ sdk: devSdk, timing: { titles: [] } });
+      const r = new FakeRun(script(initLines()), undefined, { realProcess: true });
+      runs.push(r);
+      const p = r.params();
+      const s = (await a.start(p, r.host, sig())) as ClaudeSession;
+      sessions.push(s);
+      await r.until(s, -1);
+      const dir = join(r.home, '.claude', 'sessions');
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeFileSync(
+        join(dir, `${s.pid}.json`),
+        JSON.stringify({ pid: s.pid, sessionId: TEST_SESSION, cwd: r.dir, startedAt: Date.now() }),
+        {
+          mode: 0o600,
+        },
+      );
+      expect(
+        await a.inTerminal!(
+          { kind: 'claude', argv: [], env: p.env, cwd: r.dir, procs: p.procs, logger: () => {}, sessionId: TEST_SESSION, after: '' },
+          sig(),
+        ),
+      ).toBeNull();
+    },
+    30_000,
+  );
 });
 
 test("the session's title, its transcript's, is the chat's once a turn ended", async () => {
@@ -868,8 +904,7 @@ describe('models refresh (#3)', () => {
     const haiku45 = list.find((m) => m.value === 'claude-haiku-4-5-20251001');
     expect(haiku45?.efforts).toBeUndefined();
     expect(r.argvs()[0]).toContain('--no-session-persistence');
-    const probePid = pids(r).runs[0]!;
-    await gonePid(probePid);
+    expect(r.procs.size).toBe(0);
   }, 30_000);
 
   test('models() reuses a live session when one is running without spawning another process', async () => {

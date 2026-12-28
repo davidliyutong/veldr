@@ -39,6 +39,13 @@ impl OwnedDupFd {
     pub fn as_raw_fd(&self) -> i32 {
         self.0
     }
+
+    #[cfg(unix)]
+    pub(crate) fn into_file(mut self) -> std::fs::File {
+        use std::os::fd::FromRawFd;
+        // The duplicate is exclusively owned. Only File now closes it.
+        unsafe { std::fs::File::from_raw_fd(std::mem::replace(&mut self.0, -1)) }
+    }
 }
 
 impl Drop for OwnedDupFd {

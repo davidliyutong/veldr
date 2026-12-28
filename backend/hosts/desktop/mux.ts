@@ -1,9 +1,5 @@
-// Multiplexes the desktop bridge's control messages (ToHub, FromHub) and
-// bridged stream ports over a pair of byte streams (the spawned Stage 1 Bun
-// hub executable's stdin and stdout), backed by Rust `net-hublink` L1-only
-// (`NativeStdioL1Mux`, Stage 2B-2) with automatic pure-TS `Multiplexer` fallback
-// when `native.node` is not staged.
-//
+// The desktop process and its hub hand the stdio endpoints to net-hublink.
+// Explicit streams are used by in-process harnesses.
 // Mapping onto hublink L1:
 //   - Session control messages (`start`, `stop`, `ready`, `failed`, `rpc*`):
 //     hublink SESSION_MSG frames (streamId = 0, control lane).
@@ -15,16 +11,18 @@
 import {
   getLoadedNativeAddonSync,
   type NativeAddon,
+  type NativeTransportProcess,
   type NativeStdioInbound,
   type NativeStdioL1Mux,
   type NativeStdioOutbound,
   type NativeStdioStreamInfo,
 } from '../../shared/native/index';
+import { network } from '../../shared/host/network';
 import { MAX_MESSAGE, type Port } from '../../shared/proto/hublink/bridgewire';
 import { MAX_WIRE_FRAME, type CancelCodeValue, type StreamKind } from '../../shared/proto/hublink/frame';
 import { classifyHttpStreamKind } from '../../shared/proto/hublink/lanes';
 import { Multiplexer, type MuxStats, type MuxStream, type OpenStreamOptions, type StreamSendOptions } from '../../shared/proto/hublink/mux';
-import { NativeStreamEvents, acceptNativeStream } from '../../shared/proto/hublink/nativeSession';
+import { NativeStreamEvents, acceptNativeStream, NativeHublinkMuxAdapter } from '../../shared/proto/hublink/nativeSession';
 import { stdioTransport } from '../../shared/proto/hublink/stdio';
 import { HublinkStreamPort } from '../../shared/proto/hublink/streamport';
 import type { LaneClass } from '../../shared/proto/hublink/transport';
@@ -37,7 +35,7 @@ import type { FromHub, ToHub } from './control';
 export const MAX_MUX_FRAME = 128 << 20;
 
 export interface MuxOptions {
-  onDisconnect?: () => void;
+  onDisconnect?: (reason?: string) => void;
   maxMessage?: number;
   maxFrame?: number;
 }
@@ -377,8 +375,8 @@ function makeNativeStdioMux(
 
 function makeMux(
   role: 'initiator' | 'responder',
-  readable: NodeJS.ReadableStream,
-  writable: NodeJS.WritableStream,
+  readable: NodeJS.ReadableStream | NativeTransportProcess | 'stdio',
+  writable: NodeJS.WritableStream | undefined,
   opts: MuxOptions,
   handlers: {
     onStream?: (s: MuxStream) => void;
@@ -389,13 +387,33 @@ function makeMux(
   const maxFrame = opts.maxFrame ?? MAX_MUX_FRAME;
   const ceiling = Math.max(maxMessage, MAX_MESSAGE);
   let disconnectNotified = false;
-  const notifyDisconnect = () => {
+  const notifyDisconnect = (reason?: string) => {
     if (disconnectNotified) return;
     disconnectNotified = true;
-    opts.onDisconnect?.();
+    opts.onDisconnect?.(reason);
   };
 
+  if (readable === 'stdio' && network) {
+    return { mux: network.desktop(ceiling, { ...handlers, onClose: notifyDisconnect }), maxMessage, maxFrame };
+  }
   const addon = getLoadedNativeAddonSync();
+  if (readable === 'stdio' || 'desktop' in readable) {
+    if (!addon) throw Error('native desktop transport required');
+    const config = {
+      maxFrameBytes: MAX_WIRE_FRAME,
+      maxMessageBytes: ceiling,
+      initialStreamWindow: 4 << 20,
+      bulkStreamWindow: 8 << 20,
+      singlePipeBulkBurst: 1,
+      maxStreamRecvBytes: ceiling,
+      maxSessionReassemblyBytes: ceiling,
+      maxSessionRecvBytes: ceiling * 2,
+    };
+    const session = readable === 'stdio' ? addon.desktopStdio(config) : readable.desktop(config);
+    const mux = new NativeHublinkMuxAdapter(session, { ...handlers, onClose: notifyDisconnect });
+    return { mux, maxMessage, maxFrame };
+  }
+  if (!writable) throw Error('missing output stream');
   if (addon) {
     const mux = makeNativeStdioMux(addon, role, readable, writable, ceiling, notifyDisconnect, handlers);
     return { mux, maxMessage, maxFrame };
@@ -448,7 +466,11 @@ export function createStdioMux(
 }
 
 /** Main process side of the hublink stdio multiplex to the spawned hub binary. */
-export function muxParent(readable: NodeJS.ReadableStream, writable: NodeJS.WritableStream, opts: MuxOptions = {}) {
+export function muxParent(
+  readable: NodeJS.ReadableStream | NativeTransportProcess,
+  writable: NodeJS.WritableStream | undefined,
+  opts: MuxOptions = {},
+) {
   const listeners: Array<(m: FromHub) => void> = [];
   const { mux, maxMessage, maxFrame } = makeMux('initiator', readable, writable, opts, {
     onSessionMessage(payload) {
@@ -493,9 +515,9 @@ export function muxParent(readable: NodeJS.ReadableStream, writable: NodeJS.Writ
 /** Hub child process side of the hublink stdio multiplex (`<slug> desktop`),
  * implementing serve.ts's Parent<Port>. */
 export function muxChild(
-  readable: NodeJS.ReadableStream,
-  writable: NodeJS.WritableStream,
-  onDisconnect?: () => void,
+  readable: NodeJS.ReadableStream | 'stdio',
+  writable: NodeJS.WritableStream | undefined,
+  onDisconnect?: (reason?: string) => void,
   opts: Omit<MuxOptions, 'onDisconnect'> = {},
 ) {
   const listeners: Array<(e: { data: unknown; ports: readonly Port[] }) => void> = [];

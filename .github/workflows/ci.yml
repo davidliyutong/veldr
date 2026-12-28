@@ -40,6 +40,12 @@ jobs:
           ELECTRON_SKIP_BINARY_DOWNLOAD: 1
       - run: bun backend/scripts/external-sources.ts --check
       - run: bun scripts/check-all.ts --only typecheck
+      - name: Select grammar and database checks for dependency updates
+        run: git diff --no-renames --name-only -z HEAD^ HEAD | bun scripts/test-inputs.ts >> "$GITHUB_ENV"
+      - if: env.ALL_GRAMMARS == '1'
+        run: make test-grammars
+      - if: env.RUN_DATABASE_TESTS == '1'
+        run: make test-databases
       - name: Verify changed SSH fixture
         run: |
           if ! git diff --quiet HEAD^ HEAD -- e2e/sshd/Dockerfile; then
@@ -57,6 +63,9 @@ jobs:
         with:
           path: .toolchains
           key: native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/scripts/toolchains.env', 'native/rust/Cargo.lock', 'plugins/*/native/Cargo.lock') }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
       - run: native/build.sh test
       - run: native/build.sh release
       - run: native/scripts/rust-notices.sh --check
@@ -130,6 +139,14 @@ jobs:
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: 1
           SKIP_AI_RUNTIME: 1
+      - name: Select full grammar and database checks
+        shell: bash
+        run: |
+          if git rev-parse --verify --quiet HEAD^ >/dev/null; then
+            git diff --no-renames --name-only -z HEAD^ HEAD
+          else
+            git ls-files -z
+          fi | bun scripts/test-inputs.ts >> "$GITHUB_ENV"
       - name: Static checks, typecheck and formatting (all packages)
         id: checks
         env:
@@ -149,6 +166,9 @@ jobs:
           --retry 1
           --report-dir dist/test-reports/linux
           --summary-title "Linux Test Summary (all suites)"
+      - name: Live database drivers
+        if: env.RUN_DATABASE_TESTS == '1'
+        run: make test-databases
       - name: Upload Linux check and test reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -390,6 +410,8 @@ jobs:
           SKIP_NATIVE: 1
       - name: Run the packaged Linux node and terminal
         run: bash e2e/machines/payloads/machine-node/archive.sh
+      - name: Check packaged service ownership and recovery
+        run: bash e2e/native/smoke.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-packages

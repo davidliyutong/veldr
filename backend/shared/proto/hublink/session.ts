@@ -223,7 +223,13 @@ export async function openClientSession(transport: Transport, opts: ClientSessio
   }
   if (transport.kind !== 'memory' && !opts.ephemeralKeyPair && isSinglePipe(transport)) {
     const addon = tryGetBridgeNativeAddon();
-    if (addon) return openNativeClientSession(addon, transport, opts);
+    if (!addon)
+      throw abortHandshake(
+        transport,
+        'native session unavailable',
+        new HublinkHandshakeError('handshake_failed', 'native session unavailable'),
+      );
+    return openNativeClientSession(addon, transport, opts);
   }
   const clientHelloBytes = encodeHello(opts.hello);
 
@@ -314,7 +320,13 @@ export async function acceptServerSession(transport: Transport, opts: ServerSess
   }
   if (transport.kind !== 'memory' && !opts.ephemeralKeyPair && isSinglePipe(transport)) {
     const addon = tryGetBridgeNativeAddon();
-    if (addon) return acceptNativeServerSession(addon, transport, opts);
+    if (!addon)
+      throw abortHandshake(
+        transport,
+        'native session unavailable',
+        new HublinkHandshakeError('handshake_failed', 'native session unavailable'),
+      );
+    return acceptNativeServerSession(addon, transport, opts);
   }
 
   const noise = new NoiseIKResponder({

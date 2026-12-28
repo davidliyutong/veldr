@@ -233,16 +233,16 @@ struct SessionState {
     streams: HashMap<u32, StreamEntry>,
     detached: HashMap<u32, DetachedStream>,
     inflight_syns: HashSet<u32>,
-    syn_waiters: VecDeque<oneshot::Sender<()>>,
+    syn_waiters: Arc<Notify>,
     accept_queue: VecDeque<u32>,
-    accept_waiters: VecDeque<oneshot::Sender<Result<u32, YamuxError>>>,
+    accept_waiters: Arc<Notify>,
     waiting_data: VecDeque<WaitingDataFrame>,
     wire_queue: VecDeque<OutboundItem>,
     ledbat: LedbatController,
     pings: HashMap<u32, PingKind>,
     next_ping_id: u32,
     last_frame_recv_ms: f64,
-    close_waiters: Vec<oneshot::Sender<Option<YamuxError>>>,
+    close_waiters: Arc<Notify>,
     background_tasks: Vec<AbortHandle>,
     writer_task: Option<AbortHandle>,
 }
@@ -286,9 +286,7 @@ impl SessionCore {
 
     fn establish_locked(st: &mut SessionState, id: u32) {
         if st.inflight_syns.remove(&id) {
-            if let Some(waiter) = st.syn_waiters.pop_front() {
-                let _ = waiter.send(());
-            }
+            st.syn_waiters.notify_waiters();
         }
     }
 
@@ -487,20 +485,14 @@ impl SessionCore {
 
         st.accept_queue.clear();
         let reject_err = err.clone().unwrap_or(YamuxError::SessionShutdown);
-        while let Some(tx) = st.accept_waiters.pop_front() {
-            let _ = tx.send(Err(reject_err.clone()));
-        }
+        st.accept_waiters.notify_waiters();
         for (_, ping) in st.pings.drain() {
             if let PingKind::User { tx, .. } = ping {
                 let _ = tx.send(Err(reject_err.clone()));
             }
         }
-        while let Some(w) = st.syn_waiters.pop_front() {
-            let _ = w.send(());
-        }
-        for tx in st.close_waiters.drain(..) {
-            let _ = tx.send(err.clone());
-        }
+        st.syn_waiters.notify_waiters();
+        st.close_waiters.notify_waiters();
         for handle in st.background_tasks.drain(..) {
             handle.abort();
         }
@@ -612,16 +604,16 @@ impl YamuxSession {
                 streams: HashMap::new(),
                 detached: HashMap::new(),
                 inflight_syns: HashSet::new(),
-                syn_waiters: VecDeque::new(),
+                syn_waiters: Arc::default(),
                 accept_queue: VecDeque::new(),
-                accept_waiters: VecDeque::new(),
+                accept_waiters: Arc::default(),
                 waiting_data: VecDeque::new(),
                 wire_queue: VecDeque::new(),
                 ledbat: LedbatController::new(),
                 pings: HashMap::new(),
                 next_ping_id: 0,
                 last_frame_recv_ms: now_ms,
-                close_waiters: Vec::new(),
+                close_waiters: Arc::default(),
                 background_tasks: Vec::new(),
                 writer_task: None,
             }),
@@ -706,9 +698,7 @@ impl YamuxSession {
                     self.core.send_window_update_locked(&mut st, id);
                     return Ok(YamuxStream::new(self.core.clone(), id));
                 }
-                let (tx, rx) = oneshot::channel();
-                st.syn_waiters.push_back(tx);
-                rx
+                st.syn_waiters.clone().notified_owned()
             };
 
             let _ = wait_rx.await;
@@ -718,26 +708,23 @@ impl YamuxSession {
     /// Accepts the next peer-initiated bidirectional stream and sends `ACK`
     /// with the initial window update.
     pub async fn accept_stream(&self) -> Result<YamuxStream, YamuxError> {
-        let rx = {
-            let mut st = self.core.state.lock().expect("yamux state poisoned");
-            if let Some(id) = st.accept_queue.pop_front() {
-                self.core.send_window_update_locked(&mut st, id);
-                return Ok(YamuxStream::new(self.core.clone(), id));
-            }
-            if st.closed {
-                return Err(st.close_err.clone().unwrap_or(YamuxError::SessionShutdown));
-            }
-            let (tx, rx) = oneshot::channel();
-            st.accept_waiters.push_back(tx);
-            rx
-        };
-
-        let id = rx.await.unwrap_or(Err(YamuxError::SessionShutdown))?;
-        {
-            let mut st = self.core.state.lock().expect("yamux state poisoned");
-            self.core.send_window_update_locked(&mut st, id);
+        // The queue owns every SYN until an acceptor *takes* the stream.
+        // Delivering the id to a waiter would lose it if another select arm
+        // won after wakeup but before this future was polled again.
+        loop {
+            let wait = {
+                let mut st = self.core.state.lock().expect("yamux state poisoned");
+                if let Some(id) = st.accept_queue.pop_front() {
+                    self.core.send_window_update_locked(&mut st, id);
+                    return Ok(YamuxStream::new(self.core.clone(), id));
+                }
+                if st.closed {
+                    return Err(st.close_err.clone().unwrap_or(YamuxError::SessionShutdown));
+                }
+                st.accept_waiters.clone().notified_owned()
+            };
+            wait.await;
         }
-        Ok(YamuxStream::new(self.core.clone(), id))
     }
 
     /// Sends a yamux `T_PING | SYN` and waits up to `config.write_timeout` for
@@ -788,15 +775,19 @@ impl YamuxSession {
     /// Awaits session closure and returns the close error, if abnormal.
     pub async fn closed(&self) -> Option<YamuxError> {
         let rx = {
-            let mut st = self.core.state.lock().expect("yamux state poisoned");
+            let st = self.core.state.lock().expect("yamux state poisoned");
             if st.closed {
                 return st.close_err.clone();
             }
-            let (tx, rx) = oneshot::channel();
-            st.close_waiters.push(tx);
-            rx
+            st.close_waiters.clone().notified_owned()
         };
-        rx.await.ok().flatten()
+        rx.await;
+        self.core
+            .state
+            .lock()
+            .expect("yamux state poisoned")
+            .close_err
+            .clone()
     }
 
     /// Closes the session and all active streams. Data the streams had accepted is
@@ -1019,12 +1010,6 @@ fn handle_incoming_syn(
     let entry = StreamEntry::new(StreamPhase::SynReceived);
     st.streams.insert(id, entry);
 
-    while let Some(waiter) = st.accept_waiters.pop_front() {
-        if waiter.send(Ok(id)).is_ok() {
-            return Ok(());
-        }
-    }
-
     if st.accept_queue.len() >= core.config.accept_backlog {
         st.streams.remove(&id);
         let rst = FrameHeader::new(FrameType::WindowUpdate, flags::RST, id, 0).encode();
@@ -1033,6 +1018,7 @@ fn handle_incoming_syn(
     }
 
     st.accept_queue.push_back(id);
+    st.accept_waiters.notify_waiters();
     Ok(())
 }
 

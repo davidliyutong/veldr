@@ -52,6 +52,10 @@ test('a Node keeps its acknowledged release during a retry and a request can fin
     reject = false;
     await packages.ready('sample', next.code.get('sample')!.digest);
     expect(packages.status(node)).toMatchObject({ status: 'synced', installed: [{ version: '2.0.0' }] });
+    packages.invalidate();
+    expect(packages.status(node)).toMatchObject({ status: 'syncing', installed: [] });
+    await packages.ready('sample', next.code.get('sample')!.digest);
+    expect(packages.status(node)).toMatchObject({ status: 'synced', installed: [{ version: '2.0.0' }] });
   } finally {
     session.close();
   }

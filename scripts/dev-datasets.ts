@@ -204,8 +204,8 @@ const resolveVersion = new Map<string, () => Promise<{ version: string | null; c
   ],
 ]);
 
-export async function describeDatasets(id?: string) {
-  const rows = scanDatasets();
+export async function describeDatasets(id?: string, root = REPO_ROOT) {
+  const rows = scanDatasets(root);
   for (const name of resolveVersion.keys()) if (!rows.some((row) => row.id === name)) throw Error('Missing dataset ' + name);
   if (id !== undefined && !resolveVersion.has(id)) throw Error('Unknown reference dataset');
   const result = [];

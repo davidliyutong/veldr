@@ -290,7 +290,19 @@ fn sqlite_fingerprint_sync(
             }
             "-shm" => {
                 let shm = read_at_most_fd(fd, 0, (st.size as usize).min(SHM_HEADER_BYTES))?;
-                hex::encode(Sha256::digest(&shm))[..32].to_string()
+                // Rebuilding a WAL-index resets iChange and the header checksum
+                // without changing the committed snapshot. For two identical
+                // SQLite WalIndexHdr copies use isInit through aSalt, including
+                // mxFrame and its checksum. Keep torn or unfamiliar headers whole.
+                let snapshot = if shm.len() == SHM_HEADER_BYTES
+                    && shm.starts_with(&3_007_000u32.to_ne_bytes())
+                    && shm[..48] == shm[48..]
+                {
+                    &shm[12..40]
+                } else {
+                    &shm[..]
+                };
+                hex::encode(Sha256::digest(snapshot))[..32].to_string()
             }
             "-journal" => {
                 let jrn = read_at_most_fd(fd, 0, (st.size as usize).min(JOURNAL_HEADER_BYTES))?;
@@ -298,7 +310,15 @@ fn sqlite_fingerprint_sync(
             }
             _ => String::new(),
         };
-        parts.push(format!("{}#{sig}", st.stamp));
+        // SQLite readers update the read marks after the two WAL-index
+        // headers. Those writes can change the shm timestamps even when
+        // the snapshot is unchanged. Keep its identity, size and headers.
+        let proof = if suffix == "-shm" {
+            format!("{}:{}", st.identity, st.size)
+        } else {
+            st.stamp
+        };
+        parts.push(format!("{proof}#{sig}"));
     }
 
     Ok(SqliteFingerprint {

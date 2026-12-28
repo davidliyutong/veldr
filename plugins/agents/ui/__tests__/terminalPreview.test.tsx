@@ -29,7 +29,6 @@ import type { MachineState } from '@host/machine';
 import { terminalComposerId } from '@workspace/session-views/terminalPreview/terminalComposer';
 import { t } from '@host/i18n';
 import { useStore } from '../../../../renderer/src/state/store';
-import { extended } from '@test/extended';
 import { readyMachine, settle } from '@test/hub';
 import { withPlugins } from '@test/plugins';
 import { tooltipText } from '@workspace/ui/testing';
@@ -417,7 +416,7 @@ describe('TerminalPreviewCurtain component behavior', () => {
   });
 
   // As the transcript grows: live events wait for the view's next frame.
-  extended('drops a message the agent takes while the preview follows the transcript', async () => {
+  it('drops a message the agent takes while the preview follows the transcript', async () => {
     let live: ((v: TailResponse) => void) | undefined;
     await openComposer(async (url) => {
       if (url.includes('~0~b')) return tail(0, 4, held);
@@ -431,18 +430,22 @@ describe('TerminalPreviewCurtain component behavior', () => {
     await vi.waitFor(() => expect(live).toBeDefined());
     // One taken into the running turn; then the first of the queue (the
     // program's own entry) and the next, each as a turn's prompt.
-    await act(async () =>
-      live!(
-        tail(4, 8, [
-          { seq: 4, t: 'queue', state: 'remove', key: 'bbbbbbbbbbbbbbbb' },
-          { seq: 5, t: 'user', content: [{ type: 'text', text: 'and the docs' }] },
-          { seq: 6, t: 'queue', state: 'dequeue' },
-          { seq: 7, t: 'queue', state: 'dequeue' },
-        ]),
-      ),
-    );
-    // The view takes live events at its next frame (FRAME_WAIT_MS at the latest).
-    await act(async () => void (await new Promise((r) => setTimeout(r, 1000))));
+    vi.useFakeTimers();
+    try {
+      await act(async () =>
+        live!(
+          tail(4, 8, [
+            { seq: 4, t: 'queue', state: 'remove', key: 'bbbbbbbbbbbbbbbb' },
+            { seq: 5, t: 'user', content: [{ type: 'text', text: 'and the docs' }] },
+            { seq: 6, t: 'queue', state: 'dequeue' },
+            { seq: 7, t: 'queue', state: 'dequeue' },
+          ]),
+        ),
+      );
+      await act(async () => void (await vi.advanceTimersByTimeAsync(1000)));
+    } finally {
+      vi.useRealTimers();
+    }
     expect(heldTexts()).toEqual([]);
   });
   it('sends to the terminal at once while the agent works, and keeps the draft when the write fails', async () => {

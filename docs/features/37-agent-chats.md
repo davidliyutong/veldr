@@ -10,7 +10,7 @@ A chat runs a coding agent headless on the machine that holds its files and sign
 
 One [host per machine and namespace](42-typescript-backend.md#the-chat-host) runs in a hidden terminal so it survives the page, SSH connection, node and hub. It uses the interactive login environment because shell startup files often supply the agent's executable path. The node reaches it through a private socket. Recovery may stop a recorded process group only while a recorded member still belongs to it. Group IDs can be reused.
 
-The host is bundled as standalone ESM (`<host>/chat-host.mjs`, staged `0600` via atomic rename) using only `node:*` built-ins so it runs identically on Node (`>= 22.13`) and Bun (`>= 1.4`) while keeping `@anthropic-ai/claude-agent-sdk` strictly excluded and dynamically loaded from `<base>/claude-agent-sdk/`. Launch resolves across three tiers: (1) an existing `node >= 22.13` or `bun >= 1.4` (`VELDR_JS_RUNTIME`, `PATH`, common user installs) verified to load `node:sqlite` and `node:worker_threads`, (2) a verified managed `js-runtime` provisioned through the unified dependency lifecycle (`<base>/deps/js-runtime/<version>/`, official Bun archives across all six POSIX glibc/musl targets), or (3) the transitional built-in `chat-host`. Hidden-terminal matching spans built-in and standalone command shapes for the same `--base` and `--run`, so hot upgrades and stuck-host recovery stay seamless across tiers.
+The host is bundled as standalone ESM (`<host>/chat-host.mjs`, staged `0600` via atomic rename) using only `node:*` built-ins so it runs identically on Node (`>= 22.13`) and Bun (`>= 1.4`) while keeping `@anthropic-ai/claude-agent-sdk` strictly excluded and dynamically loaded from `<base>/claude-agent-sdk/`. Launch resolves across three tiers: (1) an existing `node >= 22.13` or `bun >= 1.4` (`VELDR_JS_RUNTIME`, `PATH`, common user installs) verified to load `node:sqlite` and `node:worker_threads`, (2) a verified managed `js-runtime` provisioned through the unified dependency lifecycle (`<base>/deps/js-runtime/<version>/`, official Bun archives across all six POSIX glibc/musl targets), or (3) the built-in `chat-host` from the same executable. Hidden-terminal matching spans built-in and standalone command shapes for the same `--base` and `--run`, so hot upgrades and stuck-host recovery stay seamless across tiers.
 
 No request waits for a runtime. A host that finds none starts as the built-in one, and the hub fetches the managed runtime in the background for the next start. Waiting would hold a chat behind a download that a slow or blocked network may never finish. A runtime with which no host comes to serve gives way to the built-in host at once and is left out for an hour.
 
@@ -19,6 +19,14 @@ A runtime must not run code or settings of the directory it starts in, nor of th
 Require both reserved name and label to hide the host from [terminal clients](22-terminal-protocol.md), [detection](25-agent-detection.md) and [history](36-terminal-history.md). Any program can change a label.
 
 The [SQLite journal](38-sqlite-state.md) supports transactional updates and [bounded retention](../deployment.md#remote-resources). Token increments are transient. Store a complete item before publishing its durable event so reattaching clients can recover without a token log. A failed append fails the chat to prevent a gap. A malformed snapshot cannot establish deletion. Keep the last complete state until a fresh snapshot covers the missing revision.
+
+### Process ownership
+
+The hidden terminal keeps the chat host alive. Each agent, including a one-shot invocation, gets a separate [Pipe holder](../../native/veldr-holder/README.md#pipe) and private process group. Keep the holder executable pinned for this host’s lifetime. An upgrade of the terminal service can change the binary at its stable permission path while a chat is busy.
+
+Register the group and process start identities before allowing the agent to execute. Report the agent’s PID and exit status. Keep stderr in a bounded diagnostic tail. SIGTERM and SIGKILL follow the adapter’s graceful shutdown deadlines. The holder owns those signals until its own exit is confirmed.
+
+Closing a page or replacing a service leaves the run alone. Losing the chat host closes the ownership channel and ends the group. A successor checks the ledger, marks incomplete turns interrupted and discards unanswered approvals. Resume from a persisted session only on a new user message. Never reconstruct a session by replaying protocol input. An uncertain group identity blocks a duplicate launch.
 
 ### Host upgrades
 

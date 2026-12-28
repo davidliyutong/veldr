@@ -5,6 +5,7 @@
 import { buildIceServers } from '#shared/cloud/ice.ts';
 import type { CloudHttpClient } from '#shared/cloud/http.ts';
 import type { Logger } from '#shared/lib/log.ts';
+import { network } from '#shared/host/network.ts';
 import { hasPreloadedNativeAddon, resolveNativeAddonSync, type LoadNativeAddonOptions } from '#shared/native/index.ts';
 import type { FusedRtcServer } from '#shared/proto/hublink/rtcSession.ts';
 import type { RtcIceCandidate, RtcIceServer, RtcSessionOptions, RtcTransport } from '#shared/proto/hublink-transports/rtc.ts';
@@ -71,7 +72,7 @@ export class CloudRtcBridge {
   }
 
   get isAvailable(): boolean {
-    if (this.rtcHelper) return true;
+    if (this.rtcHelper || network) return true;
     const addonOpts = this.addonResolveOpts();
     const usesHostDefaults =
       !addonOpts.addonPath &&

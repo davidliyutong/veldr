@@ -441,27 +441,27 @@ describe('TypeScript to TypeScript', () => {
     60_000,
   );
 
-  extended('a sender stops at the window until the reader reads', async () => {
-    const [client, server] = await pair();
-    const s = await client.open();
-    const accepted = await server.accept();
-    accepted.pause();
-    let written = 0;
-    const chunk = Buffer.alloc(64 * 1024);
-    const writing = (async () => {
-      for (let i = 0; i < 64; i++) {
-        if (!s.write(chunk)) await new Promise((r) => s.once('drain', r));
-        written += chunk.length;
-      }
-    })();
-    await Bun.sleep(1000);
-    // the window the server grew to (1 MiB) plus what the writable buffers
-    expect(written).toBeLessThan(4 << 20);
-    expect(written).toBeGreaterThanOrEqual(INITIAL_WINDOW);
-    accepted.resume();
-    await writing;
-    expect(written).toBe(4 << 20);
-    client.close();
+  test('a sender stops at the window until the reader reads', async () => {
+    const [client, server] = await pair({ maxStreamWindow: INITIAL_WINDOW });
+    try {
+      const s = await client.open();
+      const accepted = await server.accept();
+      accepted.pause();
+      await new Promise<void>((resolve) => s.write(Buffer.alloc(INITIAL_WINDOW), () => resolve()));
+      let sent = false;
+      const extra = new Promise<void>((resolve) =>
+        s.write('x', () => {
+          sent = true;
+          resolve();
+        }),
+      );
+      await client.ping(); // The peer has processed the entire window.
+      expect(sent).toBe(false);
+      accepted.resume();
+      await extra;
+    } finally {
+      client.close();
+    }
   });
 
   test('a destroyed stream resets the other end', async () => {
@@ -484,7 +484,7 @@ describe('TypeScript to TypeScript', () => {
     client.close();
   });
 
-  extended('destroy, reset and half-close before ACK keep the session open', async () => {
+  test('destroy, reset and half-close before ACK keep the session open', async () => {
     const [client, server] = await pair({ acceptBacklog: 1 }, { streamOpenTimeoutMs: 500 });
     try {
       const cancelled = await client.open();
@@ -499,9 +499,15 @@ describe('TypeScript to TypeScript', () => {
       expect((await server.accept()).id).toBe(waiting.id);
       await client.ping(); // the ACK reached the remaining stream
 
-      const halfClosed = await client.open();
-      halfClosed.end('request'); // the peer never accepts or acknowledges it
-      await Bun.sleep(600);
+      jest.useFakeTimers();
+      try {
+        const halfClosed = await client.open();
+        halfClosed.end('request'); // the peer never accepts or acknowledges it
+        await client.ping();
+        jest.advanceTimersByTime(600);
+      } finally {
+        jest.useRealTimers();
+      }
       expect(await client.ping()).toBeGreaterThanOrEqual(0);
       expect(server.numStreams).toBe(2);
     } finally {

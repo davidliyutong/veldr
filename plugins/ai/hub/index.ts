@@ -308,8 +308,13 @@ export function aiPlugin(options: AiOptions = {}) {
       subscriptions = o.createRunner
         ? o.createRunner()
         : host
-          ? createSubscriptionRunner({ scratchRoot: host.scratchRoot, runtime: host.create() })
+          ? createSubscriptionRunner({ scratchRoot: host.scratchRoot, runtime: await host.create() })
           : undefined;
+      if (signal.aborted) {
+        await subscriptions?.close();
+        subscriptions = undefined;
+        return;
+      }
       subscriptions?.setAllowOptIn?.(allowOptIn);
       if (resolveSubscriptionGates) subscriptions?.setGate?.(resolveSubscriptionGates);
       if (resolveClaudeSdk) subscriptions?.setClaudeSdkPin?.(resolveClaudeSdk, claudeSdkExtraSeedDirs);

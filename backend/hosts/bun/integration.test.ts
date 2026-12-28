@@ -3,7 +3,7 @@ import { terminalEnv } from '../../../plugins/terminals/tests/fixtures/testing.t
 // the local machine's node of the machine build (AGENT_TEST_BIN, else built
 // here with backend/scripts/build.ts): herdr-core (HC_TEST_BIN), which the
 // hub installs on the machine, or with IT_CORE=internal the node's own core,
-// whose pty-holder the build carries from dist/native. The hub starts the
+// whose veldr-holder the build carries from dist/native. The hub starts the
 // terminal core and the client runs shells in it. Everything runs in a
 // temporary home under the integration-test instance `it` (session
 // `<slug>-it-<host id>`), whose node and terminal core are stopped at the
@@ -11,15 +11,18 @@ import { terminalEnv } from '../../../plugins/terminals/tests/fixtures/testing.t
 // with dist/native).
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createServer, type AddressInfo } from 'node:net';
+import { once } from 'node:events';
+import { browserProtocol } from '../../../plugins/browser/protocol.ts';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { CHAT_HOST_NAME, HIDDEN_CHAT_HOST, HIDDEN_LABEL, Op } from '#shared/proto/agentproto/index.ts';
+import { ChunkWriter, readLine, type Reply, CHAT_HOST_NAME, HIDDEN_CHAT_HOST, HIDDEN_LABEL, Op } from '#shared/proto/agentproto/index.ts';
 import { dataDir, env as brandEnv } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
-import { call } from '#kernel/agent.ts';
+import { call, open } from '#kernel/agent.ts';
 import { dialNode, localPlatform } from '#kernel/machines/transport/local.ts';
 import { bareName, machineKey, type MachineBuild } from '#kernel/machines/transport/builds.ts';
 import { localSpec, running, testHub, testMachines, waitFor, type TestHub } from '#kernel/testing.ts';
@@ -39,7 +42,7 @@ import { phoneNotifications } from '#hosts/common/compose.ts';
 
 const HC = process.env.HC_TEST_BIN || '';
 // Which core the machine runs: herdr-core (uploaded by the hub), or the
-// node's own (IT_CORE=internal: the build carries dist/native's pty-holder).
+// node's own (IT_CORE=internal: the build carries dist/native's veldr-holder).
 const CORE = process.env.IT_CORE === 'internal' ? 'internal' : 'herdr-core';
 const NATIVE = join(REPO_ROOT, 'dist', 'native');
 const INSTANCE = 'it';
@@ -51,6 +54,7 @@ describe.skipIf(!RUN)(`a real terminal core (${CORE})`, () => {
   let agentBin = '';
   const saved: Record<string, string | undefined> = {};
   let tc: TestHub;
+  const idleMs = 600;
   let feature: TerminalsPlugin;
   let machines: Machines;
   let stop: () => Promise<void>;
@@ -120,6 +124,7 @@ describe.skipIf(!RUN)(`a real terminal core (${CORE})`, () => {
       }),
     });
     feature = terminalsPlugin({
+      timing: { idleMs },
       ...(hc ? { hc: async () => hc } : {}),
     });
     tc = testHub({
@@ -162,6 +167,62 @@ describe.skipIf(!RUN)(`a real terminal core (${CORE})`, () => {
     expect(m.error).toBeUndefined();
     return (m.result as { address: string }).address;
   };
+
+  test('a loopback grant preserves response bytes sent after request EOF', async () => {
+    const server = createServer({ allowHalfOpen: true }, (socket) => {
+      const received: Buffer[] = [];
+      socket.on('data', (chunk) => received.push(Buffer.from(chunk)));
+      socket.once('end', () => socket.end(Buffer.concat(received)));
+    });
+    server.listen(0, '127.0.0.1');
+    try {
+      await once(server, 'listening');
+      const { port } = server.address() as AddressInfo;
+      const { conn } = await open(machines.get(M)!, browserProtocol, 'dial', { port });
+      const body = Buffer.alloc(300000, 0x73);
+      try {
+        conn.stream.end(body);
+        expect((await conn.reader.exactly(body.length)).equals(body)).toBe(true);
+      } finally {
+        conn.stream.destroy();
+      }
+    } finally {
+      server.close();
+    }
+  }, 20000);
+
+  test('a leased machine upload commits once and a ranged read verifies the opened prefix', async () => {
+    const m = machines.get(M)!;
+    const path = join(home, 'binary.dat');
+    const bytes = Buffer.alloc((9 << 20) + 13);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 31 + 17) & 255;
+    const { conn } = await m.open({
+      op: Op.FsWrite,
+      path,
+      total_bytes: bytes.length,
+      upload_id: '0123456789abcdef0123456789abcdef',
+      early_reply: true,
+      chunked: true,
+    });
+    try {
+      const writer = new ChunkWriter(conn.stream);
+      await writer.write(bytes);
+      await writer.finish();
+      expect(await readLine<Reply>(conn.reader)).toMatchObject({ ok: true, stat: { size: bytes.length } });
+    } finally {
+      conn.stream.end();
+    }
+    expect(readFileSync(path).equals(bytes)).toBe(true);
+    const offset = 777;
+    const { conn: read, reply } = await m.open({ op: Op.FsRead, path, offset, verify_prefix: true });
+    try {
+      expect(reply.prefix_sha256).toBe(createHash('sha256').update(bytes.subarray(0, offset)).digest('hex'));
+      expect((await read.reader.exactly(bytes.length - offset)).equals(bytes.subarray(offset))).toBe(true);
+    } finally {
+      read.stream.end();
+    }
+    await expect(m.request({ op: Op.FsRead, path, max_size: 1 })).rejects.toMatchObject({ reply: { code: 'too_large' } });
+  }, 30000);
 
   test('the compiled node serves history and persists usage from its embedded workers', async () => {
     const m = machines.get(M)!;
@@ -251,7 +312,7 @@ describe.skipIf(!RUN)(`a real terminal core (${CORE})`, () => {
     const c = await client();
     await c.ready(M);
     const events = tc.audit.records().map((x) => x.event);
-    // herdr-core is uploaded; the node's own core's pty-holder comes with the build.
+    // herdr-core is uploaded; the node's own core's veldr-holder comes with the build.
     if (CORE === 'herdr-core') expect(events).toContain('term.install');
     expect(machines.get(M)!.state().hc?.kind).toBe(CORE);
     expect(events).toContain('term.start');
@@ -478,6 +539,7 @@ d=$(dirname "$0")
 printf '\\033[2J\\033[H\\342\\234\\273 Thinking\\342\\200\\246 (3s \\302\\267 esc to interrupt)\\n'
 while [ ! -e "$d/block" ]; do sleep 0.1; done
 printf '\\033[2J\\033[H Do you want to proceed?\\n \\342\\235\\257 1. Yes\\n   2. No\\n'
+: > "$d/shown"
 while :; do sleep 1; done
 `,
     );
@@ -515,14 +577,15 @@ while :; do sleep 1; done
       await c.ready(M);
       // Kept, as the layout's terminals are: it outlives its clients.
       const addr = await run(c, 1, { argv: ['/bin/sh', script], cwd: dir, keep: true });
-      c.close();
       await waitFor('the agent working on /ws', () => ws.some((x) => x.terminal === addr && x.agent_status === 'working'), 30_000);
+      c.close();
       // Nothing needs it observed: its connection ends (idleMs after the
       // client left), and what the agent does is nobody's to know, nor is it
       // told as gone.
       await waitFor('the connection closes', () => feature.existing(M)!.connection() === null, 30_000);
       writeFileSync(join(dir, 'block'), '');
-      await Bun.sleep(5_000);
+      await waitFor('the unobserved agent to print its prompt', () => existsSync(join(dir, 'shown')), 10_000);
+      expect(feature.existing(M)!.connection()).toBeNull();
       expect(ws.filter((x) => x.terminal === addr).map((x) => x.agent_status)).toEqual(['unknown', 'working']);
       expect(relayed).toEqual([]);
       // The phone's target is enabled: the hub follows the machine itself,
@@ -532,7 +595,9 @@ while :; do sleep 1; done
       await waitFor('the block on /ws', () => ws.some((x) => x.terminal === addr && x.agent_status === 'blocked'), 30_000);
       await waitFor('the notification to the relay', () => relayed.length === 1, 15_000);
       // Past the time a connection without subscribers lasts, it stays.
-      await Bun.sleep(11_000);
+      const held = feature.existing(M)!.connection();
+      await Bun.sleep(idleMs * 2);
+      expect(feature.existing(M)!.connection()).toBe(held);
       expect(feature.existing(M)!.connection()).not.toBeNull();
       expect(ws.some((x) => x.terminal === addr && x.agent === null)).toBe(false);
 
@@ -731,7 +796,7 @@ while :; do sleep 1; done
 
       if (CORE === 'internal') {
         // The node's own core does not restart a program that ended; a
-        // restart of the core adopts the pty-holder and writes nothing new.
+        // restart of the core adopts the veldr-holder and writes nothing new.
         workspaceEnvHook = undefined;
         expect((await tc.request('POST', `/api/m/${M}/hc/restart`)).status).toBe(200);
         while ((await c.until('backend', 15_000)).state !== 'ready');

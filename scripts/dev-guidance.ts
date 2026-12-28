@@ -4,6 +4,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pluginClientSource, pluginScenario, rendererBuild } from './lib/workspace.mts';
 import { datasetDeclarations, datasetInputs } from '../backend/scripts/datasets.ts';
+import { databaseInput, grammarInput } from './test-inputs.ts';
 import { REPO_ROOT } from './lib/runner-utils.ts';
 
 function pluginId(path: string) {
@@ -103,7 +104,9 @@ export function guidance(files: string[], root = REPO_ROOT, plugins = pluginImpa
   };
   for (const file of files) {
     if (pluginScenario(file)) continue;
-    if (file.startsWith('native/pty-holder/') || file.startsWith('native/termcore/') || file.startsWith('backend/machine/termcore/'))
+    if (grammarInput(file)) add(file, 'make test-grammars', 'Verify every grammar with the highlighter used by the clients.');
+    if (databaseInput(file)) add(file, 'make test-databases', 'Exercise the database drivers against disposable Docker servers.');
+    if (file.startsWith('native/veldr-holder/') || file.startsWith('native/termcore/') || file.startsWith('backend/machine/termcore/'))
       add(
         file,
         'cd backend && EXTENDED_TESTS=1 bun test machine/termcore',
@@ -287,6 +290,8 @@ export function guidance(files: string[], root = REPO_ROOT, plugins = pluginImpa
     for (const dataset of datasets) {
       if (datasetInputs(dataset).has(file)) add(file, 'bun scripts/dev.ts dataset ' + dataset.id, dataset.comparison);
     }
+    if (file.startsWith('backend/kernel/machines/transport/') || file === 'backend/scripts/build.ts')
+      add(file, 'make it', 'Check the packaged host over SSH, including takeover and launch environment isolation.');
     if (file.startsWith('backend/shared/artifacts/') || file.startsWith('plugins/ai/shared/models/') || file.startsWith('plugins/deps/'))
       add(
         file,
@@ -303,7 +308,9 @@ export function guidance(files: string[], root = REPO_ROOT, plugins = pluginImpa
         if (plugin.scenarios.includes(path)) addScenario(path, path);
         continue;
       }
-      if (plugin.integration && !pluginClientSource(path))
+      if (path === 'plugins/gui/hub/__tests__/latency.test.ts')
+        add(path, 'make test-gui-latency', 'Run the optional display latency scenarios in Docker.');
+      else if (plugin.integration && !databaseInput(plugin.integration) && !pluginClientSource(path))
         add(
           path,
           'make it',

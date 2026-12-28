@@ -1,3 +1,4 @@
+import { prepareHolder } from '#machine/holder.ts';
 // The chat-host command of the command line (hosts/bun/main.ts):
 //
 //	<slug> chat-host --base DIR --run DIR
@@ -5,7 +6,7 @@
 // The process of a machine that runs coding agents headless for the chat
 // feature (features/chat/machine/host): it serves the socket of the
 // instance's run directory --run, keeps its journal in the instance's data
-// directory --base, logs to its log file there and to standard error, and
+// directory --base, logs to its private file there, and
 // ends on SIGHUP, SIGTERM or SIGINT (the terminal core's stop), when told
 // to, or when it has nothing left to do; one that has not ended 30 s after it
 // began to stop exits with status 1, its agents killed. Status 2 is a wrong
@@ -20,7 +21,7 @@ import { preloadNativeAddon } from '#shared/native/index.ts';
 import { chatSpec } from '#shared/agents/kinds.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { RunningError, serveHost } from '../../../plugins/chat/machine/host/host.ts';
-import { LogFile, teeLogger } from '../../../plugins/chat/machine/host/log.ts';
+import { LogFile, hostLogger } from '../../../plugins/chat/machine/host/log.ts';
 import { collabMcpServer } from './collabmcp.ts';
 import { chatAdapters } from './chat-adapters.ts';
 
@@ -50,19 +51,14 @@ export async function chatHostCommand(argv: string[]): Promise<number> {
     process.stderr.write(USAGE);
     return 2;
   }
-  let log: LogFile | null = null;
-  let logErr: Error | null = null;
-  try {
-    log = await LogFile.open(base);
-  } catch (e) {
-    logErr = e as Error;
-  }
-  const logger = teeLogger(`${HUB_BIN} chat-host: `, (t) => process.stderr.write(t), ...(log ? [(t: string) => log.write(t)] : []));
-  if (logErr) logger(`no log file: ${logErr.message}`);
+  const log = await LogFile.open(base).catch(() => null);
+  const logger = hostLogger(`${HUB_BIN} chat-host: `, log);
+
   await preloadNativeAddon({ hostDir: hostDir(base) }).catch((e) => logger(`native addon: ${(e as Error).message}`));
   let code = 0;
   try {
     await serveHost({
+      holder: async () => (await prepareHolder(hostDir(base))).path,
       base,
       run,
       logger,

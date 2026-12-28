@@ -190,8 +190,8 @@ export class ApprovalBridge {
             ? this.askQuestions(r, p)
             : this.askApproval(r, p, r.method === M.CommandApproval ? chat.PermissionKind.Command : chat.PermissionKind.File);
         void ask
-          .catch((e: unknown) => {
-            this.host.logf(`answering ${r.method}: ${(e as Error).message}`);
+          .catch(() => {
+            this.host.logf('failed to answer a request');
             if (!p.resolved) refuse(r);
           })
           .finally(() => {
@@ -363,7 +363,7 @@ export class ApprovalBridge {
         await this.host.startTurn([{ type: 'text', text: IMPLEMENT_PLAN, text_elements: [] }], '', this.host.signal);
       } catch (e) {
         const message = callError(e).message;
-        this.host.logf(`carrying out the plan: ${message}`);
+        this.host.logf('failed to carry out the plan');
         this.host.emit(noticeEvent(Notice.Error, '', { message }));
       }
     } finally {
@@ -418,7 +418,7 @@ export class ApprovalBridge {
       await this.host.startTurn(input, msg.message, this.host.signal);
     } catch (e) {
       const message = callError(e).message;
-      this.host.logf(`sending async question answer: ${message}`);
+      this.host.logf('failed to send async question answer');
       this.host.emit(noticeEvent(Notice.Error, '', { message }));
     } finally {
       this.host.lock.release();

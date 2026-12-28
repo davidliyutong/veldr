@@ -8,6 +8,7 @@
 //! per-viewer credit accounting, focus tracking, or vault credential staging.
 
 pub mod duplex;
+pub mod loopback;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -24,11 +25,41 @@ pub use duplex::{
 /// Default bounded copy chunk size (32 KiB, matching `hublink/forward.ts`).
 pub const DEFAULT_CHUNK_BYTES: usize = 32 * 1024;
 
+/// Read only at idle expiry or completion. No per-chunk notifications.
+#[derive(Clone, Debug)]
+pub struct Activity {
+    start: std::time::Instant,
+    last: std::sync::Arc<AtomicU64>,
+}
+
+impl Default for Activity {
+    fn default() -> Self {
+        Self {
+            start: std::time::Instant::now(),
+            last: Default::default(),
+        }
+    }
+}
+
+impl Activity {
+    fn elapsed(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+    pub fn idle_ms(&self) -> u64 {
+        self.elapsed()
+            .saturating_sub(self.last.load(Ordering::Relaxed))
+    }
+    fn touch(&self) {
+        self.last.fetch_max(self.elapsed(), Ordering::Relaxed);
+    }
+}
+
 /// Configuration for a bidirectional raw byte splice.
 #[derive(Debug, Clone)]
 pub struct SpliceConfig {
     /// Maximum bytes read/written per pump iteration (defaults to 32 KiB).
     pub chunk_size: usize,
+    pub activity: Option<Activity>,
     /// Cancellation token whose firing immediately aborts both relay directions.
     pub cancel: CancellationToken,
     /// Optional timeout (ms) after one direction reaches clean EOF before
@@ -40,6 +71,7 @@ impl Default for SpliceConfig {
     fn default() -> Self {
         Self {
             chunk_size: DEFAULT_CHUNK_BYTES,
+            activity: None,
             cancel: CancellationToken::new(),
             half_close_timeout_ms: None,
         }
@@ -172,6 +204,7 @@ where
         &tracker,
         &abort,
         &half_close_notify,
+        config.activity.as_ref(),
         &a_to_b_bytes,
         &a_to_b_chunks,
     );
@@ -183,6 +216,7 @@ where
         &tracker,
         &abort,
         &half_close_notify,
+        config.activity.as_ref(),
         &b_to_a_bytes,
         &b_to_a_chunks,
     );
@@ -259,6 +293,7 @@ async fn pump_direction<R, W>(
     tracker: &DuplexEndTracker,
     abort: &CancellationToken,
     half_close_notify: &Notify,
+    activity: Option<&Activity>,
     bytes_counter: &AtomicU64,
     chunks_counter: &AtomicU64,
 ) where
@@ -346,6 +381,9 @@ async fn pump_direction<R, W>(
                 Ok(written) => {
                     off += written;
                     bytes_counter.fetch_add(written as u64, Ordering::Relaxed);
+                    if let Some(activity) = activity {
+                        activity.touch();
+                    }
                 }
                 Err(err) => {
                     tracker.cancel(SpliceCancelReason::WriteError {

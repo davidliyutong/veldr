@@ -288,10 +288,14 @@ describe.skipIf(!hasNative)('in-process Rust QuicMux loopback', () => {
           next();
           (await incoming).on('error', () => {});
         }
-        for (let before = -1; before !== accepted;) {
+        // Let writes reach flow control on the unread streams.
+        const deadline = AbortSignal.timeout(10_000);
+        let before: number;
+        do {
+          deadline.throwIfAborted();
           before = accepted;
-          await Bun.sleep(1_000);
-        }
+          await Bun.sleep(100);
+        } while (accepted === 0 || before !== accepted);
 
         const incoming = server.accept();
         const terminal = await client.open();

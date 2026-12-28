@@ -1,5 +1,7 @@
 // Hublink owns stream flow control. The plugin that dials the target
 // owns the connection, including cancellation on disable.
+import { ServiceStream } from '#shared/host/network.ts';
+import type { ActivationId } from '../../../packages/hub-contract/src/plugins.ts';
 import type { Readable, Writable } from 'node:stream';
 import { z } from 'zod';
 import { getLoadedNativeAddonSync } from '#shared/native/index.ts';
@@ -53,7 +55,7 @@ export function parseForwardOpen(payload: Uint8Array): ForwardOpenParams | null 
 
 export type ForwardProvider = { readonly owner: string } & (
   | { error: 'plugin_disabled' | 'plugin_unavailable' | 'plugin_failed' }
-  | { run(serve: (dial: ForwardDialer, signal: AbortSignal) => Promise<void>): Promise<void> }
+  | { binding?: ActivationId; run(serve: (dial: ForwardDialer, signal: AbortSignal) => Promise<void>): Promise<void> }
 );
 
 export interface ServeForwardDeps {
@@ -83,6 +85,15 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
     return;
   }
 
+  if (stream instanceof ServiceStream) {
+    try {
+      if (!provider.binding) throw Error('missing forward owner');
+      await stream.grant(provider.binding, { kind: 'forward' });
+    } catch {
+      stream.cancel(CancelCode.REFUSED, 'forward_unavailable');
+      return;
+    }
+  }
   await provider.run((dial, signal) => relay(stream, deps, target, provider.owner, dial, signal));
 }
 
@@ -174,6 +185,24 @@ async function relay(
 
   const conn = remoteConn;
 
+  if (stream.spliceMachine) {
+    let channel: NativeSpliceHandoff | null | undefined;
+    try {
+      channel = await conn.takeNativeSplice?.();
+      if (channel?.owner !== 'service' || channel.initialReadBytes?.length || tracker.finished || abort.signal.aborted)
+        throw Error('invalid splice');
+      await stream.spliceMachine(channel.handle, abort.signal);
+    } catch {
+      channel?.abort?.();
+      tracker.cancel({ cancelStream: true, reason: 'splice_handoff_failed' });
+    } finally {
+      signal.removeEventListener('abort', onRetire);
+      deps.sessionSignal.removeEventListener('abort', onSessionAbort);
+      abort.abort();
+    }
+    return;
+  }
+
   // Strictly scoped authorized raw byte splice (`net-splice`): runs ONLY after
   // hublink Noise IK auth, bulk-lane check, forward payload parse, provider
   // check, machine dial, and audit logging, and cancels immediately on session
@@ -185,6 +214,11 @@ async function relay(
     try {
       targetHandoff = await conn.takeNativeSplice();
     } catch {
+      tracker.cancel({ cancelStream: true, code: CancelCode.CANCELLED, reason: 'splice_handoff_failed' });
+      return;
+    }
+    if (targetHandoff?.owner === 'service') {
+      targetHandoff.abort?.();
       tracker.cancel({ cancelStream: true, code: CancelCode.CANCELLED, reason: 'splice_handoff_failed' });
       return;
     }

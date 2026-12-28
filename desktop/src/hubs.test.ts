@@ -27,6 +27,7 @@ import {
   type Transport,
   type X25519KeyPair,
 } from '../../backend/shared/proto/hublink/index';
+import { WssEndpointServer, connectWssTransport } from '../../backend/shared/proto/hublink-transports/wss';
 import { writeAtomic, type SafeStorage } from './unlockStore';
 import {
   DEVICE_KEY_FILE,
@@ -223,6 +224,7 @@ function createMockRemoteHub(hubId: string): MockRemoteHub {
                 opts.onForward(stream, meta.m, meta.port);
                 return;
               }
+              stream.onEnd(() => stream.end());
               stream.onMessage((payload) => {
                 const prefix = Buffer.from(`[${hubId}]`);
                 stream.trySend(Buffer.concat([prefix, Buffer.from(payload)]));
@@ -324,18 +326,18 @@ function tcpExchange(port: number, payload: string): Promise<string> {
     const sock = createConnection({ host: '127.0.0.1', port });
     const chunks: Buffer[] = [];
     sock.on('connect', () => {
-      sock.write(payload);
+      sock.end(payload);
     });
+    sock.setTimeout(5000, () => sock.destroy(Error('forward did not close')));
     sock.on('data', (d) => {
       chunks.push(typeof d === 'string' ? Buffer.from(d) : d);
-      sock.end();
-      resolve(Buffer.concat(chunks).toString('utf8'));
     });
     sock.on('error', (err) => {
       reject(err);
     });
     sock.on('close', () => {
       if (chunks.length === 0) reject(new Error('closed_without_data'));
+      else resolve(Buffer.concat(chunks).toString('utf8'));
     });
   });
 }
@@ -1821,13 +1823,25 @@ test('createIpcRouter enforces remote-mode port gating for folderQueue, fullDisk
 //    disconnect keeps listener / rejects conns / resumes on reconnect,
 //    revoke & stop close listeners immediately, idle expiry, port_in_use)
 // ---------------------------------------------------------------------------
-test('RemoteForwardsManager binds loopback, isolates listeners by hub, preserves listener across disconnect/reconnect, and closes on revoke/stop', async () => {
+test('RemoteForwardsManager binds loopback, isolates listeners by hub, preserves listener across disconnect/reconnect, and closes on revoke/stop', async (t) => {
   const hubA = createMockRemoteHub('hub-a');
   const hubB = createMockRemoteHub('hub-b');
   const devKey = generateX25519KeyPair();
 
   const connectHub = async (hub: MockRemoteHub, caps: string[] = ['forward.stream']) => {
-    const { client, server } = createMemoryTransportPair();
+    // Both halves must support transfer of a native stream handle.
+    const accepted = Promise.withResolvers<Transport>();
+    const endpoint = new WssEndpointServer({
+      enabled: true,
+      host: '127.0.0.1',
+      port: 0,
+      tls: { mode: 'self-signed' },
+      onConnection: (link) => accepted.resolve(link),
+    });
+    t.after(() => endpoint.close());
+    const { url, spkiPin } = await endpoint.start();
+    const client = await connectWssTransport({ url, tls: { mode: 'pinned', pinnedSpkiSha256: spkiPin! } });
+    const server = await accepted.promise;
     const [cSession] = await Promise.all([
       openClientSession(client, {
         hello: makeServerHello({ caps }),
@@ -1859,11 +1873,20 @@ test('RemoteForwardsManager binds loopback, isolates listeners by hub, preserves
   });
 
   try {
-    // The same machine and port on two hubs need independent listeners.
-    const openA = await mgr.open('hub-a', { m: 'local', port: 8080 });
-    const openB = await mgr.open('hub-b', { m: 'local', port: 8080 });
-    assert.equal(openA.ok, true);
+    // Advance the fake clock before any native splice can report real-time activity.
+    const target = { m: 'local', port: 8080 };
+    assert.ok((await mgr.open('hub-a', target)).ok);
+    const openB = await mgr.open('hub-b', target);
     assert.equal(openB.ok, true);
+    assert.ok((await mgr.set('hub-b', { ...target, mode: 'manual' })).ok);
+    nowMs += 120_000;
+    mgr.reap(60_000);
+    assert.equal(mgr.list('hub-a').forwards.length, 0, 'auto forward should expire after idle timeout');
+    assert.equal(mgr.list('hub-b').forwards.length, 1, 'manual forward must NOT expire on idle');
+
+    // The same machine and port on two hubs need independent listeners.
+    const openA = await mgr.open('hub-a', target);
+    assert.equal(openA.ok, true);
     if (!openA.ok || !openB.ok) throw new Error('unreachable');
 
     assert.notEqual(openA.forward.local, openB.forward.local);
@@ -1908,14 +1931,6 @@ test('RemoteForwardsManager binds loopback, isolates listeners by hub, preserves
     mgr.onHubReconnected('hub-a', sessionA);
     assert.equal(mgr.list('hub-a').forwards[0]?.suspended, undefined);
     assert.equal(await tcpExchange(savedPort, 'after-reconnect'), '[hub-a]after-reconnect');
-
-    // Auto vs manual idle expiry: switch hub-b to manual, advance clock past 1 minute.
-    const setManual = await mgr.set('hub-b', { m: 'local', port: 8080, mode: 'manual' });
-    assert.equal(setManual.ok, true);
-    nowMs += 120_000;
-    mgr.reap(60_000);
-    assert.equal(mgr.list('hub-a').forwards.length, 0, 'auto forward should expire after idle timeout');
-    assert.equal(mgr.list('hub-b').forwards.length, 1, 'manual forward must NOT expire on idle');
 
     // Revocation closes the loopback listener immediately.
     const portB = openB.forward.local;

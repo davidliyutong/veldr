@@ -2,6 +2,7 @@ export const en = {
   'command.transfers.show': 'Show Transfers',
   'plugins.transfers.title': 'Uploads and Downloads',
   'plugins.transfers.description': 'Files dropped onto panes and files downloaded from machines, with their progress in the status bar.',
+  'transfers.uploadUnknown': 'The upload result is unknown. Check the destination before uploading again.',
   'transfers.uploadFailed': 'Upload failed: {error}',
   'transfers.uploadDirFailed': 'Could not save into {dir}: {error} Uploading to the upload folder instead.',
   'transfers.panel': 'Transfers',

@@ -126,6 +126,32 @@ test('a newer build takes the node over: the other hub moves to it and stays rea
   }
 });
 
+test('node upgrade leaves an explicitly stopped terminal core stopped', async ({ instance, sshd }) => {
+  await instance.api('POST', '/api/machines', {
+    target: sshd.alias,
+    label: '',
+  });
+  const id = await remote(instance);
+  const route = `/api/m/${id}/hc`;
+  const running = async (hub: Instance) => (await hub.api<{ running: boolean }>('GET', route)).running;
+  await instance.api('POST', route + '/start');
+  expect(await running(instance)).toBe(true);
+  await instance.api('POST', route + '/stop');
+  expect(await running(instance)).toBe(false);
+  const newer = await instance.peer(paths.hubNewer);
+  try {
+    for (const hub of [newer, instance]) {
+      await waitFor(async () => (await machineOf(hub, id))?.info?.version === paths.newerVersion, {
+        what: 'the upgraded node without a terminal viewer',
+        timeout: 60_000,
+      });
+      expect(await running(hub)).toBe(false);
+    }
+  } finally {
+    await newer.stop();
+  }
+});
+
 test('one hub of a namespace runs on a host: a second in its home does not start until the first stopped', async ({ instance }) => {
   await expect(instance.again()).rejects.toThrow(/the hub exited \(1\)[\s\S]*another hub of this namespace runs on this host/);
   await instance.stopHub();

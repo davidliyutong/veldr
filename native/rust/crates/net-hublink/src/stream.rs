@@ -23,6 +23,9 @@ pub const MAX_BYPASS_CONTROL_BYTES: usize = 256;
 
 /// Bridge wire `aux` value tagging JSON control messages.
 pub const AUX_JSON: u32 = 0;
+pub const AUX_CHUNK: u32 = 3;
+pub const BRIDGE_WINDOW: usize = 8;
+pub const BRIDGE_BULK_WINDOW: usize = 64;
 
 /// Predicate deciding whether a single-frame message may bypass a paused stream.
 pub type BypassPredicate = Arc<dyn Fn(&[u8], u32) -> bool + Send + Sync>;

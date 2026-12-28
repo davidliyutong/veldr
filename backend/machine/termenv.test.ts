@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { Reader } from '#shared/lib/streamio.ts';
 import { MAX_INLINE, Op, readLine, writeLine } from '#shared/proto/agentproto/index.ts';
 import { extended } from '#shared/testdata/extended.ts';
+import { listenUnix } from './sockets.ts';
 import { TermEnvStore, TERM_ENV_SOCK, type TermEnvReply } from './termenv.ts';
 import { rig, until, type Rig } from './testing.ts';
 
@@ -185,21 +186,19 @@ describe('ephemeral terminal environment staging', () => {
     expect(okStage.ok).toBe(true);
     await r.session.request({ op: Op.TermEnv, action: 'drop', params: { token: okStage.termenv!.token } });
 
-    // Simulate a newer node taking over env.sock by replacing the socket inode.
-    const replacement = join(r.dirs.run, '.replacement-env');
-    writeFileSync(replacement, '');
-    const { renameSync } = await import('node:fs');
-    renameSync(replacement, sock);
-
-    // Draining node refuses staging immediately with unavailable rather than
-    // staging a token that term-env would fail to fetch from the new node.
-    const err = await r.session
-      .request({
-        op: Op.TermEnv,
-        action: 'stage',
-        params: { env: { A: '2' } },
-      })
-      .catch((e) => e);
-    expect(err.reply?.code).toBe('unavailable');
+    // A dead path would legitimately be reclaimed by the old listener.
+    const replacement = await listenUnix(sock, (client) => client.end());
+    try {
+      const err = await r.session
+        .request({
+          op: Op.TermEnv,
+          action: 'stage',
+          params: { env: { A: '2' } },
+        })
+        .catch((e) => e);
+      expect(err.reply?.code).toBe('unavailable');
+    } finally {
+      replacement.server.close();
+    }
   });
 });

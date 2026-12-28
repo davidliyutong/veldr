@@ -13,6 +13,9 @@ export const shellEn = {
   'desktop.hubExited': 'The server exited while starting.',
   'desktop.hubFailed': 'The server could not start.',
   'desktop.hubLost': 'The server stopped unexpectedly, again after each restart.',
+  'desktop.workspacePaused': 'The built-in workspace stopped repeatedly.',
+  'desktop.workspaceRecovery': 'Connections are still open. Restart now or choose Restart Built-in Workspace from the Window menu later.',
+  'desktop.menu.restartWorkspace': 'Restart Built-in Workspace',
   'desktop.uiMissing': 'The interface files of the app are missing; reinstall the app (in development, build the web UI).',
   'desktop.rendererGone': 'The window’s page stopped.',
   // The desktop app's menu (desktop/src/menu.ts).

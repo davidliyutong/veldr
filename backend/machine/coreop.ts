@@ -56,7 +56,7 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
         if (kind === 'internal') {
           try {
             if (h.action === 'restart') await core.internal.restart(signal);
-            else await core.internal.ensureRunning(state, false, signal);
+            else await core.internal.ensureRunning(state, 'ensure', signal);
           } catch (e) {
             return failed(codeOf(e, HCCode.StartFailed), e);
           }
@@ -134,7 +134,7 @@ async function ensure(conn: Conn, h: Header, core: TerminalCore, signal: AbortSi
     let action: 'start' | 'restart' | undefined;
     try {
       signal.throwIfAborted();
-      action = await core.internal.ensureRunning(state, h.restart === true, signal);
+      action = await core.internal.ensureRunning(state, h.restart === true ? 'restart' : 'ensure', signal);
     } catch (e) {
       const sys = classifySystemError(e);
       return failed(e instanceof Fail ? e.code : (sys?.code ?? HCCode.StartFailed), e, { hc_installed: false });

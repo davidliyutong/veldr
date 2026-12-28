@@ -10,17 +10,18 @@
 #   native/build.sh --print-matrix        "<helper> <platform> <file>" lines
 #
 # zig and rust are the pinned ones of scripts/toolchains.env, from PATH or
-# fetched by scripts/toolchain.sh. Outputs carry no product name: the hub's
-# build and the desktop packaging name them.
+# fetched by scripts/toolchain.sh. The holder name follows the brand in the hub.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 out=${NATIVE_OUT:-$root/dist/native}
 
-HELPERS=(pty-holder termcore vt native gui-helper gpupick)
+slug=$(sed -n "s/^export const SLUG = '\(.*\)';$/\1/p" "$root/backend/shared/lib/brand.ts")
+holder="${slug:?missing product slug}-holder"
+HELPERS=("$holder" termcore vt native gui-helper gpupick)
 
-# platform:zig target (pty-holder and termcore)
+# platform:zig target ($holder and termcore)
 PTY_TARGETS=(
   darwin-arm64:aarch64-macos
   darwin-amd64:x86_64-macos
@@ -50,6 +51,16 @@ is_windows_host() {
     *) return 1 ;;
   esac
 }
+
+# A Windows subprocess converts inherited MSYS paths back to drive
+# letters. Normalize before extending PATH, where ':' separates entries.
+if is_windows_host; then
+  here=$(cygpath -u "$here")
+  root=$(cygpath -u "$root")
+  out=$(cygpath -u "$out")
+  if [[ -n "${NATIVE_TOOLCHAINS:-}" ]]; then NATIVE_TOOLCHAINS=$(cygpath -u "$NATIVE_TOOLCHAINS"); fi
+  if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then CARGO_TARGET_DIR=$(cygpath -u "$CARGO_TARGET_DIR"); fi
+fi
 
 to_win_mixed() {
   if is_windows_host && command -v cygpath >/dev/null 2>&1; then
@@ -115,7 +126,7 @@ all_helpers() {
 
 file_of() { # helper platform
   case "$1" in
-    pty-holder) echo "pty-holder-$2" ;;
+    "$holder") echo "${holder}-$2" ;;
     termcore) echo "termcore-$2" ;;
     vt) echo "ghostty-vt.wasm" ;;
     gui-helper) echo "gui-helper-$2" ;;
@@ -134,7 +145,7 @@ file_of() { # helper platform
 platforms_of() {
   local targets t p
   case "$1" in
-    pty-holder | termcore) for t in "${PTY_TARGETS[@]}"; do echo "${t%%:*}"; done ;;
+    "$holder" | termcore) for t in "${PTY_TARGETS[@]}"; do echo "${t%%:*}"; done ;;
     vt) echo "wasm32-freestanding" ;;
     gui-helper | gpupick) printf '%s\n' "${LINUX_TARGETS[@]}" ;;
     native) for t in "${RUST_TARGETS[@]}"; do echo "${t%%:*}"; done ;;
@@ -294,7 +305,7 @@ PY
   return $rc
 }
 
-build_rust_cdylib_target() { # manifest pkg lib_stem install_name platform rust_triple zig_target dest
+build_rust_target() { # manifest pkg lib_stem install_name platform rust_triple zig_target dest
   local manifest=$1 pkg=$2 lib_stem=$3 install_name=$4 platform=$5 triple=$6 zig_target=$7 dest=$8
   local zig_bin sysroot linker_dir linker_script
   zig_bin=$(command -v zig)
@@ -489,6 +500,12 @@ build_rust_cdylib_target() { # manifest pkg lib_stem install_name platform rust_
   )
 
   local artifact
+  if [[ "$pkg" == host ]]; then
+    artifact="$CARGO_TARGET_DIR/$triple/release/host"
+    if [[ "$platform" == windows-* ]]; then artifact+=.exe; fi
+    install -m 0755 "$artifact" "$dest"
+    return
+  fi
   case "$platform" in
     darwin-*) artifact="$CARGO_TARGET_DIR/$triple/release/lib${lib_stem}.dylib" ;;
     linux-*) artifact="$CARGO_TARGET_DIR/$triple/release/lib${lib_stem}.so" ;;
@@ -498,7 +515,7 @@ build_rust_cdylib_target() { # manifest pkg lib_stem install_name platform rust_
 }
 
 build_native_target() { # platform rust_triple zig_target dest
-  build_rust_cdylib_target "$here/rust/Cargo.toml" native-addon native_addon "@rpath/native.node" "$1" "$2" "$3" "$4"
+  build_rust_target "$here/rust/Cargo.toml" native-addon native_addon "@rpath/native.node" "$1" "$2" "$3" "$4"
 }
 
 build_native_all() { # destdir
@@ -526,15 +543,15 @@ build_plugin_native_all() { # id destdir
     triple=${rest%%:*}
     zig_target=${rest#*:}
     echo "    $id ($platform / $triple)" >&2
-    build_rust_cdylib_target "$manifest" "$pkg" "$lib_stem" "@rpath/${id}.node" "$platform" "$triple" "$zig_target" "$dest/$(file_of "$id" "$platform")"
+    build_rust_target "$manifest" "$pkg" "$lib_stem" "@rpath/${id}.node" "$platform" "$triple" "$zig_target" "$dest/$(file_of "$id" "$platform")"
   done < <(platforms_of "$id")
 }
 
-build_termcore_zig() { # only(pty-holder|termcore|all) destdir
+build_termcore_zig() { # only($holder|termcore|all) destdir
   local only=$1 dest=$2
   local ghostty_src sqlite_args=() prefix
   ghostty_src=$("$here/scripts/vt.sh" --source-only)
-  if [[ "$only" != "pty-holder" ]]; then
+  if [[ "$only" != "$holder" ]]; then
     local sqlite_src
     sqlite_src=$("$here/scripts/sqlite.sh")
     sqlite_args=(-Dsqlite-src="$sqlite_src")
@@ -542,14 +559,14 @@ build_termcore_zig() { # only(pty-holder|termcore|all) destdir
   prefix=$(mktemp -d)
   (cd "$here/termcore" && zig build \
     -Donly="$only" \
-    -Dghostty-src="$ghostty_src" \
+    -Dholder="$holder" -Dghostty-src="$ghostty_src" \
     "${sqlite_args[@]+"${sqlite_args[@]}"}" \
     --prefix "$prefix" \
     --cache-dir "$ZIG_LOCAL_CACHE_DIR/termcore")
-  if [[ "$only" == "pty-holder" || "$only" == "all" ]]; then
+  if [[ "$only" == "$holder" || "$only" == "all" ]]; then
     for t in "${PTY_TARGETS[@]}"; do
       local p=${t%%:*}
-      install -m 0755 "$prefix/bin/pty-holder-$p" "$dest/pty-holder-$p"
+      install -m 0755 "$prefix/bin/${holder}-$p" "$dest/${holder}-$p"
     done
   fi
   if [[ "$only" == "termcore" || "$only" == "all" ]]; then
@@ -614,7 +631,7 @@ release() {
     platforms_of "$h" > /dev/null
     case "$h" in
       native) need_zig=1; need_rust=1 ;;
-      pty-holder) need_zig=1; has_holder=1 ;;
+      "$holder") need_zig=1; has_holder=1 ;;
       termcore) need_zig=1; has_core=1 ;;
       vt | gui-helper | gpupick) need_zig=1 ;;
       *) need_zig=1; need_rust=1 ;;
@@ -625,10 +642,10 @@ release() {
   local built_termcore_all=0
   for h in "${helpers[@]}"; do
     case "$h" in
-      pty-holder | termcore)
+      "$holder" | termcore)
         if ((has_holder && has_core)); then
           if ((built_termcore_all == 0)); then
-            echo "==> pty-holder + termcore" >&2
+            echo "==> $holder + termcore" >&2
             build_termcore_zig all "$out"
             built_termcore_all=1
           fi
@@ -669,7 +686,7 @@ host() { # helper out
   local h=${1:?usage: native/build.sh host <helper> <out>} dest=${2:?usage: native/build.sh host <helper> <out>}
   mkdir -p "$(dirname "$dest")"
   case "$h" in
-    pty-holder | termcore)
+    "$holder" | termcore)
       use_zig
       local ghostty_src sqlite_args=() prefix
       ghostty_src=$("$here/scripts/vt.sh" --source-only)
@@ -682,7 +699,7 @@ host() { # helper out
       (cd "$here/termcore" && zig build \
         -Dhost-only=true \
         -Donly="$h" \
-        -Dghostty-src="$ghostty_src" \
+        -Dholder="$holder" -Dghostty-src="$ghostty_src" \
         "${sqlite_args[@]+"${sqlite_args[@]}"}" \
         --prefix "$prefix" \
         --cache-dir "$ZIG_LOCAL_CACHE_DIR/termcore")
@@ -720,7 +737,7 @@ host() { # helper out
         info=$(rust_cdylib_info "$manifest")
         pkg=${info%% *}
         lib_stem=${info#* }
-        build_rust_cdylib_target "$manifest" "$pkg" "$lib_stem" "@rpath/${h}.node" "$platform" "$triple" "$zig_target" "$dest"
+        build_rust_target "$manifest" "$pkg" "$lib_stem" "@rpath/${h}.node" "$platform" "$triple" "$zig_target" "$dest"
       else
         echo "native/build.sh: $h has no host build; use release" >&2
         exit 2
@@ -741,12 +758,12 @@ run_tests() {
   else
     echo "==> zig build test (gui-helper): skipped, its tests run on Linux" >&2
   fi
-  echo "==> zig build test (termcore + pty-holder)" >&2
+  echo "==> zig build test (termcore + $holder)" >&2
   local ghostty_src sqlite_src tmp
   ghostty_src=$("$here/scripts/vt.sh" --source-only)
   sqlite_src=$("$here/scripts/sqlite.sh")
   (cd "$here/termcore" && zig build test \
-    -Dghostty-src="$ghostty_src" \
+    -Dholder="$holder" -Dghostty-src="$ghostty_src" \
     -Dsqlite-src="$sqlite_src" \
     --cache-dir "$ZIG_LOCAL_CACHE_DIR/termcore")
   echo "==> cargo fmt --check" >&2
@@ -763,7 +780,7 @@ run_tests() {
     (unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS && cd "$root/$prust" && cargo clippy --locked --all-targets -- -D warnings)
     (unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS && cd "$root/$prust" && cargo test --locked)
   done < <(list_plugin_natives)
-  echo "==> cross-build pty-holder + termcore (6 POSIX targets)" >&2
+  echo "==> cross-build $holder + termcore (6 POSIX targets)" >&2
   tmp=$(mktemp -d)
   build_termcore_zig all "$tmp"
   echo "==> gpupick with zig cc" >&2
@@ -774,6 +791,17 @@ run_tests() {
 cmd=${1:-}
 [[ $# -gt 0 ]] && shift
 case "$cmd" in
+  core)
+    : "${CORE_DIGEST:?core requires the SHA-256 of the embedded runtime}"
+    platform=$1
+    rest=$(rust_target_info "$platform")
+    triple=${rest%%:*}
+    use_zig
+    use_rust "$triple"
+    export CORE_PLATFORM="$platform"
+    export HOST_IMAGE="$(to_win_mixed "$2")"
+    build_rust_target "$here/rust/Cargo.toml" host host "" "$platform" "$triple" "${rest#*:}" "$3"
+    ;;
   release) release "$@" ;;
   host) host "$@" ;;
   test) run_tests ;;

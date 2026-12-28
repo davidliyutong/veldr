@@ -4,6 +4,8 @@
 // dials it in-process via Rust `net-quic` (`native.node`) within connectTimeoutMs,
 // and falls back silently to SSH+Yamux on any failure.
 // Node APIs only: runs under both Bun and Electron (Node).
+import { network } from '#shared/host/network.ts';
+import { ServiceMachine } from '#shared/host/machine-network.ts';
 import { randomBytes } from 'node:crypto';
 import { isIP } from 'node:net';
 import { isLoopbackIP } from '#shared/host/loopback.ts';
@@ -181,25 +183,29 @@ export interface TryUpgradeToQuicOptions {
  * blocked, timeout, bad SPKI, abort) so the caller silently continues on
  * SSH+Yamux. */
 export async function tryUpgradeToQuic(sshSession: Session, opts: TryUpgradeToQuicOptions): Promise<Session | null> {
-  if (opts.signal.aborted || sshSession.closed || !opts.host) {
+  if (opts.signal.aborted || sshSession.closed || sshSession.transport === 'quic' || !opts.host) {
     return null;
   }
 
-  let addon = opts.addon ?? (!opts.addonPath ? getLoadedNativeAddonSync({ hostDir: opts.hostDir, instance: opts.instance }) : null);
-  if (!addon) {
-    try {
-      addon = await loadNativeAddon({
-        addonPath: opts.addonPath,
-        hostDir: opts.hostDir,
-        instance: opts.instance,
-      });
-    } catch {
-      return null;
+  let quicMux: ServiceMachine | QuicMux;
+  if (network) quicMux = new ServiceMachine(network, undefined, sshSession.transportIdentity);
+  else {
+    let addon = opts.addon ?? (!opts.addonPath ? getLoadedNativeAddonSync({ hostDir: opts.hostDir, instance: opts.instance }) : null);
+    if (!addon) {
+      try {
+        addon = await loadNativeAddon({
+          addonPath: opts.addonPath,
+          hostDir: opts.hostDir,
+          instance: opts.instance,
+        });
+      } catch {
+        return null;
+      }
     }
-  }
-  if (opts.signal.aborted || sshSession.closed) return null;
+    if (opts.signal.aborted || sshSession.closed) return null;
 
-  const quicMux = new QuicMux({ addon });
+    quicMux = new QuicMux({ addon });
+  }
 
   const onAbort = () => quicMux.close();
   opts.signal.addEventListener('abort', onAbort, { once: true });

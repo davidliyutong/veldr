@@ -1,25 +1,20 @@
-// The command line: one executable, the hub (`serve`, the default) and
-// the machine side's commands (`node`, `node dial`, `node stop`, `mcp`, the
-// vault's MCP server, which every build serves, also when started by the
-// name of its link in a data directory's bin, plugins/vault/machine/link.ts; `open`,
-// and any other word as a path to open, in the terminals the product
-// starts, #hosts/machine/open.ts). The
-// executable is the machine build itself, on every platform: its `node`
-// runs here. Each subcommand is imported dynamically so starting one
-// command (e.g. `desktop` or `node`) does not evaluate the modules of the
-// others.
+// Embedded command handlers and resident extension hosts. Rust owns
+// version, dial, node startup and service supervision. Keep roles lazy
+// so a one-shot command never evaluates another role’s plugin modules.
 //
 // The Reflect polyfill comes first: @simplewebauthn/server's tsyringe (via
 // @peculiar/x509) needs it at evaluation, and its own side-effect import is
 // evaluated after tsyringe once the vault's modules sit behind a dynamic
 // import in the compiled executable.
+import { machineOwner } from './bootstrap.ts';
 import 'reflect-metadata';
+import { invocation } from '#shared/host/executable.ts';
 import { posix } from 'node:path';
 import { HUB_BIN, SLUG } from '#shared/lib/brand.ts';
 import { dropForeignRuntimeVars } from '#shared/lib/bunenv.ts';
 import { stderrLogger } from '#shared/lib/log.ts';
 
-const USAGE = `usage: ${HUB_BIN} [serve] [flags] | dial|pair|devices|cloud [flags] | plugin [command] [flags] | open [-g] PATH... | PATH... | fetch-assets [flags] DIR | update [flags] | node [dial|stop|migrate-terminal-core] [flags] | mcp [flags] | version`;
+const USAGE = `usage: ${HUB_BIN} [serve] [flags] | dial|pair|devices|cloud [flags] | plugin [command] [flags] | open [-g] PATH... | PATH... | fetch-assets [flags] DIR | update [flags] | node [dial|stop|restart-host|migrate-terminal-core] [flags] | mcp [flags] | version`;
 const MCP_LINK_NAME = `${SLUG}-mcp`;
 
 function isMcpLink(argv0: string): boolean {
@@ -29,12 +24,17 @@ function isMcpLink(argv0: string): boolean {
 
 async function main(argv: string[]): Promise<void> {
   dropForeignRuntimeVars();
+  if (machineOwner !== undefined) {
+    const { serveMachineHost } = await import('../machine/extension-host.ts');
+    await serveMachineHost(argv[1] ?? '', machineOwner);
+    process.exit(0);
+  }
   // Started by the stable link <data dir>/bin/<slug>-mcp (or a platform's
-  // link beside it): the vault's MCP server. process.argv0 is the name the
+  // link beside it): the vault's MCP server. invocation() is the name the
   // executable was started by; argv[0] of a compiled executable is "bun".
-  if (isMcpLink(process.argv0)) {
+  if (isMcpLink(invocation())) {
     const { mcpCommand } = await import('#hosts/machine/mcp.ts');
-    process.exit(await mcpCommand(process.argv0, argv));
+    process.exit(await mcpCommand(invocation(), argv));
   }
   // In a terminal the product started, the command on its own starts no
   // hub there: it says how to open files (#hosts/machine/open.ts).
@@ -56,17 +56,9 @@ async function main(argv: string[]): Promise<void> {
       const { pluginCommand } = await import('./plugin-cli.ts');
       process.exit(await pluginCommand(argv));
     }
-    case 'extension-host': {
-      await import('../common/extension-main.ts');
-      return;
-    }
     case 'desktop': {
       const { desktopServe } = await import('./desktop.ts');
       return desktopServe();
-    }
-    case 'dial': {
-      const { dialCommand } = await import('./remote-cli.ts');
-      process.exit(await dialCommand(argv));
     }
     case 'cloud': {
       const { cloudCommand } = await import('./remote-cli.ts');
@@ -91,7 +83,7 @@ async function main(argv: string[]): Promise<void> {
     }
     case 'mcp': {
       const { mcpCommand } = await import('#hosts/machine/mcp.ts');
-      process.exit(await mcpCommand(process.argv0, argv));
+      process.exit(await mcpCommand(invocation(), argv));
     }
     case 'collab-mcp': {
       const { collabMcpCommand } = await import('#hosts/machine/collabmcp.ts');

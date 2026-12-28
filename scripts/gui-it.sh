@@ -9,11 +9,11 @@
 #
 #   scripts/gui-it.sh [test file...]       (default ../plugins/gui/tests/integration/integration.test.ts)
 #   GUI_TEST_HELPER=/absolute/path/to/gui-helper-linux-arm64 scripts/gui-it.sh
-#   EXTENDED_TESTS=1 GUI_LATENCY_REPORT=1 scripts/gui-it.sh ../plugins/gui/hub/__tests__/latency.test.ts
+#   GUI_LATENCY_REPORT=1 make test-gui-latency
 #
 # GUI_TEST_ENCODER names a gzip-compressed video encoder for the
 # container's architecture (dist/deps/encoder/encoder-linux-<arch>.gz) for
-# the latency test; EXTENDED_TESTS, GUI_LATENCY_REPORT and
+# the latency test. EXTENDED_TESTS, GUI_LATENCY_TESTS, GUI_LATENCY_REPORT and
 # GUI_TEST_ENCODER_START_MS are passed on.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -47,7 +47,7 @@ if [[ -n "${GUI_TEST_ENCODER:-}" ]]; then
   enc_args=(-v "$enc:/x-encoder.gz:ro" -e GUI_TEST_ENCODER=/x-encoder.gz)
 fi
 pass_env=()
-for v in EXTENDED_TESTS GUI_LATENCY_REPORT GUI_TEST_ENCODER_START_MS; do
+for v in EXTENDED_TESTS GUI_LATENCY_TESTS GUI_LATENCY_REPORT GUI_TEST_ENCODER_START_MS; do
   if [[ -n "${!v:-}" ]]; then pass_env+=(-e "$v=${!v}"); fi
 done
 tmp=$(mktemp -d)

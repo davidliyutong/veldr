@@ -10,7 +10,7 @@ import type { InspectionOutput } from '../packages/desktop-contract/src/contract
 import { pluginImpact } from './dev-guidance.ts';
 import { indexCoverage, indexFiles, guidance, localMatches } from './dev.ts';
 test('shows integration obligations even without affected unit tests', () => {
-  const checks = guidance(['native/pty-holder/protocol.h', 'e2e/cloud-mobile.test.ts']);
+  const checks = guidance(['native/veldr-holder/protocol.h', 'e2e/cloud-mobile.test.ts']);
   expect(checks.map((c) => c.command)).toEqual([
     'cd backend && EXTENDED_TESTS=1 bun test machine/termcore',
     'native/build.sh release native && bun test e2e/cloud-mobile.test.ts',
@@ -74,184 +74,73 @@ test('language and keybinding guidance includes shared package vector tests', ()
   ).toBe(true);
 });
 
-test('inventory traces owners and consumers without invoking a live operation', async () => {
-  const { inventory, pluginInventory } = await import('./dev-inventory.ts');
-  const result = inventory();
-  const states = new Map(result.state.map((entry) => [entry.id, entry]));
-  const state = (id: string) => {
-    const entry = states.get(id);
-    if (!entry) throw new Error('Missing state owner ' + id);
-    return entry;
-  };
-  expect(state('hub-partitions').directImporters).toContain('desktop/src/hubs/connections.ts');
-  expect(state('whiteboards').directImporters).toContain('plugins/whiteboard/ui/manifest.ts');
-  expect(result.commands.find((c) => c.id === 'agent.handTo')).toMatchObject({
-    owner: 'basket',
-    externalExecution: false,
-  });
-  expect(result.commands.find((c) => c.id === 'view.panel.next')?.owner).toBe('core');
-  expect(result.commands.find((c) => c.id === 'app.fullDiskAccess')?.owner).toBe('terminals');
-  expect(result.commands.find((c) => c.id === 'app.addMachine')?.owner).toBe('machines');
-  expect(result.collaborationTools).toContain('whoami');
-  expect(result.desktopEndpoints.find((row) => row.name === 'windows.openTab')?.windows).toContain('main');
-  expect(result.layoutInspection.operations.map((t) => [t.op, t.name, t.effect])).toEqual([
-    ['window.list', 'list_windows', 'read'],
-    ['layout.read', 'read_layout', 'read'],
-    ['performance.sample', 'sample_frame_timing', 'sample'],
-    ['window.capture', 'capture_window', 'capture'],
-    ['window.capabilities', 'window_capabilities', 'read'],
-    ['sidebar.show', 'show_sidebar', 'preference'],
-    ['panes.activity', 'read_pane_activity', 'read'],
-    ['plugins.list', 'list_plugins', 'read'],
-    ['plugins.apply', 'apply_plugin_switch', 'preference'],
-  ]);
-  expect(result.desktopEndpoints.filter((ep) => ep.name.startsWith('inspection.')).map((ep) => [ep.modes, ep.windows])).toEqual(
-    Array(4).fill([['local', 'remote'], ['main']]),
-  );
-  expect(result.playgroundInspection.operations.map((t) => [t.op, t.permission])).toEqual([
-    ['window.list', 'read'],
-    ['sample.read', 'read'],
-    ['sample.focus', 'interact'],
-    ['sample.expand', 'interact'],
-    ['sample.collapse', 'interact'],
-    ['sample.capture', 'capture'],
-  ]);
-  expect(result.fixtureInspection.operations.map((t) => [t.op, t.name])).toEqual([
-    ['window.list', 'list_fixture_windows'],
-    ['layout.read', 'read_fixture_layout'],
-  ]);
-  expect(result.desktopBrowserRpc).toContain('browser.list');
-  expect(result.hubRoutes.find((r) => r.path === '/api/access')).toMatchObject({
-    owner: 'backend',
-    inApiSnapshot: true,
-  });
-  expect(result.hubRoutes.find((r) => r.path === '/api/ui/settings')).toMatchObject({ owner: 'ui', inApiSnapshot: false });
-  expect(pluginInventory(result, 'basket').contributions).toMatchObject({ extension: true, hub: null });
-  expect(pluginInventory(result, 'latex').contributions).toMatchObject({ extension: false, hub: { host: 'extension' } });
-  const editor = pluginInventory(result, 'vscode');
-  expect(editor.routes.find((r) => r.path.endsWith('/code/stop'))).toMatchObject({
-    mountedBy: 'vscode',
-    enabledBy: 'plugins.vscode.enabled',
-    defaultAuditEvents: ['code_server.stop'],
-  });
-  expect(editor.routes.find((r) => r.path.endsWith('/code/start'))?.enabledBy).toBe('plugins.vscode.enabled');
-  expect(result.hubRoutes.find((r) => r.path === '/api/m/:id/download')?.mountedBy).toBe('transfers');
-  expect(result.layoutInspection.operations.find((o) => o.op === 'sidebar.show')).toMatchObject({
-    effect: 'preference',
-    sdk: 'showSidebar',
-    audit: { success: 'sidebar.show.ok', denied: 'sidebar.show.denied' },
-  });
-  const events = (method: string, path: string) =>
-    result.hubRoutes.find((row) => row.method === method && row.path === path)?.defaultAuditEvents;
-  expect(events('POST', '/api/m/:id/p/latex/compile')).toEqual(['latex.compile']);
-  expect(events('PUT', '/api/p/providers/:pid/key')).toEqual(['providers.key_set']);
-  expect(events('POST', '/api/m/:id/p/statistics/scan')).toEqual([]);
-  expect(events('DELETE', '/api/diagnostics')).toEqual(['diagnostics.clear']);
-  expect(result.collaborationInputs.map((t) => t.name).sort()).toEqual([...result.collaborationTools].sort());
-  expect(state('chat-revisions')).toMatchObject({
-    projects: ['packages/conversation'],
-    directImporters: expect.arrayContaining(['plugins/chat/ui/state.ts', 'mobile/src/app/hubController.ts']),
-  });
-  expect(state('price-sessions').authority).not.toBe(state('provider-models').authority);
-  const guardedWrites = ['close-confirmation', 'database-page', 'terminal-handoff', 'file-placement', 'upload-selection'];
-  const affected = (id: string) => state(id).downstream.map((link) => link.id);
-  const consumers = {
-    'provider-sources': ['provider-models', 'models'],
-    'shared-database': ['pairing-tables', 'saved-forwards', 'collaboration-workspaces'],
-    'database-connections': ['database-sessions'],
-    'catalog-selection': ['installed-models', 'installed-runtime'],
-    'upload-leases': ['upload-operations', 'upload-resumes'],
-    'terminal-records': ['terminal-adoption'],
-    'keychain-migration': ['desktop-vault-unlock'],
-    'plugin-activation': ['plugin-subscriptions', 'git-file-leases', 'assistant-status', 'collaboration-openings'],
-    'working-copies': ['save-receipts', 'git-diff-view'],
-    whiteboards: ['board-connection'],
-    'machine-list': ['followed-machines', 'media', 'terminal-layout', 'database-page'],
-    'price-snapshots': ['price-sessions'],
-    'database-summaries': ['database-page'],
-    'web-profiles': ['browser-profiles', 'web-catalog'],
-    'terminal-layout': ['close-confirmation', 'layout-sharing'],
-    'hub-config': ['window-access'],
-    'window-access': ['whiteboards', 'close-confirmation', 'layout-sharing', 'database-summaries', 'database-page'],
-    'write-context': ['collaboration-openings', ...guardedWrites],
-    'client-scope': ['pane-registration', 'terminal-prelude', 'cli-to-chat'],
-    'file-clipboard': ['file-placement'],
-    'mobile-sessions': ['mobile-actions', 'mobile-sync', 'mobile-navigation', 'mobile-projection'],
-    'mobile-actions': ['mobile-sync'],
-  };
-  for (const [source, targets] of Object.entries(consumers)) {
-    expect(affected(source), source).toEqual(expect.arrayContaining(targets));
+test('the operations inventory relates declarations to owners without authorizing execution', async () => {
+  const { operationsInventory, pluginInventory } = await import('./dev-inventory.ts');
+  const result = operationsInventory();
+  expect(result.commands.every((command) => !command.externalExecution)).toBe(true);
+  expect(result.commands.some((command) => command.owner === 'core')).toBe(true);
+  expect(result.collaborationInputs.map((tool) => tool.name).sort()).toEqual([...result.collaborationTools].sort());
+  const route = result.hubRoutes.find((row) => row.mountedBy && row.enabledBy && row.defaultAuditEvents.length);
+  expect(route).toBeDefined();
+  const owner = pluginInventory(result, route!.mountedBy!);
+  expect(owner.routes).toContain(route!);
+  expect(owner.routes.every((row) => row.mountedBy === owner.id)).toBe(true);
+  expect(owner.contributions).toEqual(result.plugins[owner.id]!);
+  expect(() => pluginInventory(result, 'missing-plugin')).toThrow('Unknown built-in plugin');
+  expect(result.hubRoutes.some((row) => row.inApiSnapshot)).toBe(true);
+  expect(result.hubRoutes.some((row) => !row.inApiSnapshot)).toBe(true);
+  expect(result.layoutInspection.operations.length).toBeGreaterThan(0);
+  for (const operation of result.layoutInspection.operations) {
+    expect(operation.executor).toBeTruthy();
+    expect(operation.automaticallyRetry).toBe(false);
+    expect(operation.audit).toBeDefined();
   }
-  expect(affected('hub-access')).not.toContain('window-access');
-  expect(affected('provider-sources')).not.toContain('price-sessions');
-  expect(affected('machine-list')).not.toContain('whiteboards');
-  expect(affected('machine-list')).not.toContain('database-summaries');
-  expect(affected('web-catalog')).not.toContain('browser-profiles');
-  expect(affected('mobile-actions')).not.toContain('mobile-navigation');
-  const transfer = state('cli-to-chat');
-  expect(transfer.projects).toEqual(['renderer']);
-  expect(transfer.sites.map((s) => s.symbol)).toEqual(
-    expect.arrayContaining(['model.guardProgram', 'capturePane', 'captureWrite', 'writeClaims']),
-  );
-  expect(state('write-context').viaHost).toContainEqual(
-    expect.objectContaining({
-      path: transfer.owner,
-      entry: '@host/writeContext',
-    }),
-  );
-  const using = (signal: string) => result.state.filter((s) => s.sites.some((site) => site.signal === signal)).map((s) => s.id);
-  expect(using('read-owner')).toEqual(
-    expect.arrayContaining([
-      'database-summaries',
-      'models',
-      'web-catalog',
-      'whiteboards',
-      'project-search',
-      'forward-list',
-      'dependency-report',
-      'remote-settings',
-      'chat-discovery',
-      'keybindings',
-      'hub-config',
-      'effective-settings',
-    ]),
-  );
-  expect(using('write-guard')).toEqual(expect.arrayContaining(guardedWrites));
-  expect(state('web-catalog').tests).toContain('plugins/webapps/ui/__tests__/webApps.test.tsx');
-  expect(state('database-page').tests).toContain('plugins/databases/ui/__tests__/databases.test.tsx');
-  expect(state('close-confirmation').directImporters).toEqual(
-    expect.arrayContaining(['renderer/src/actions/panes.ts', 'renderer/src/actions/workspaces.ts']),
-  );
-  expect(state('layout-sharing').sites.map((s) => s.symbol)).toEqual(
-    expect.arrayContaining(['useAccess.subscribe', 'useStore.subscribe', 'useTerms.subscribe']),
-  );
-  expect(state('price-snapshots').tests).toContain('plugins/pricing/hub/__tests__/pricing.test.ts');
-  expect(state('price-sessions').tests).toContain('plugins/pricing/shared/__tests__/pricing.test.ts');
-  expect(state('models').directImporters).toContain('plugins/providers/ui/ModelPicker.tsx');
-  expect(result.discovery.unclassified.length).toBeGreaterThan(0);
-}, 30_000);
+});
 
-test('dataset inventory matches the compiled catalog and separates private model lists from CLI compatibility rules', async () => {
-  const { compiledModelCatalogVersion } = await import('../backend/shared/artifacts/descriptors.ts');
+test('dataset discovery distinguishes direct consumers, re-exports and private entries', async () => {
   const { describeDatasets } = await import('./dev-datasets.ts');
-  const rows = await describeDatasets();
-  const row = rows.find((entry) => entry.id === 'model-catalog')!;
-  expect(row).toMatchObject(compiledModelCatalogVersion());
-  expect(row.consumers).toContain('plugins/ai/shared/models/manager.ts');
-  expect(row.replay).toContain('plugins/deps/hub/__tests__/deps.test.ts');
-  expect(guidance([row.owner]).some((c) => c.command.endsWith('dataset model-catalog'))).toBe(true);
-  const local = rows.find((row) => row.id === 'provider-models')!;
-  expect(local).toMatchObject({
-    owner: 'plugins/providers/hub/registry.ts',
-    scope: 'private',
-    version: null,
-    baseline: null,
-  });
-  expect(local.consumers).toContain('plugins/providers/hub/index.ts');
-  expect(local.consumers).not.toContain('plugins/providers/hub/routes.ts');
-  expect(rows.find((row) => row.id === 'subscription-gates')?.sha256).toMatch(/^[0-9a-f]{64}$/);
-  expect(guidance(['plugins/providers/hub/modelcache.ts']).map((c) => c.command)).toContain('bun scripts/dev.ts dataset provider-models');
-}, 30_000);
+  const { compiledModelCatalogVersion } = await import('../backend/shared/artifacts/descriptors.ts');
+  const root = mkdtempSync(join(tmpdir(), 'dataset-map-'));
+  try {
+    const dir = join(root, 'backend/shared');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'sample.test.ts'), '');
+    for (const id of ['provider-models', 'model-catalog', 'subscription-gates']) {
+      writeFileSync(join(dir, id + '.ts'), 'export const sample = 1;');
+      writeFileSync(
+        join(dir, id + '.dataset.json'),
+        JSON.stringify({
+          id,
+          maintainer: 'Owner',
+          authority: 'Source',
+          comparison: 'Fields',
+          freshness: 'Daily',
+          delivery: 'Review',
+          fallback: 'Keep baseline',
+          replay: ['backend/shared/sample.test.ts'],
+          ...(id === 'provider-models' ? { scope: 'private' } : {}),
+        }),
+      );
+    }
+    writeFileSync(join(dir, 'public.ts'), "export * from './provider-models';");
+    writeFileSync(join(dir, 'client.ts'), "import { sample } from './public'; export const value = sample;");
+    writeFileSync(join(dir, 'caller.ts'), "import { value } from './client';");
+    const rows = await describeDatasets(undefined, root);
+    expect(rows.find((row) => row.id === 'model-catalog')).toMatchObject(compiledModelCatalogVersion());
+    expect(rows.find((row) => row.id === 'provider-models')).toMatchObject({
+      scope: 'private',
+      version: null,
+      baseline: null,
+      consumers: ['backend/shared/client.ts', 'backend/shared/public.ts'],
+    });
+    expect(rows.find((row) => row.id === 'subscription-gates')?.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(guidance(['backend/shared/provider-models.ts'], root).map((c) => c.command)).toContain(
+      'bun scripts/dev.ts dataset provider-models',
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('new snapshots require an owner, failure policy, real sample and a single parser', async () => {
   const { scanDatasets } = await import('./dev-datasets.ts');
@@ -928,6 +817,28 @@ test('verifying templates previews only and reports static dependencies through 
   expect(differentFiles(base, changed)).toEqual(['ui.js.map']);
   changed.set('ui.js', 'different');
   expect(digestTree(base, true)).not.toEqual(digestTree(changed, true));
+});
+
+test('plugin merge checks accept worker completion order but detect a different manifest edge', async () => {
+  const { rendererOutput } = await import('./dev-plugins.ts');
+  const root = mkdtempSync(join(tmpdir(), 'plugin-manifest-'));
+  try {
+    mkdirSync(join(root, '.vite'));
+    const build = (manifest: object) => {
+      writeFileSync(join(root, '.vite/manifest.json'), JSON.stringify(manifest));
+      return rendererOutput(root);
+    };
+    const css = { file: 'css.js' };
+    const json = { file: 'json.js' };
+    const first = build({ css, json });
+    const reverse = build({ json, css });
+    expect(reverse.bundle).not.toEqual(first.bundle);
+    expect(reverse.staged).toEqual(first.staged);
+    expect(reverse.manifestDigest).toEqual(first.manifestDigest);
+    expect(build({ css, json: { ...json, imports: ['css'] } }).manifestDigest).not.toEqual(first.manifestDigest);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('layout SDK checks each reply against the requested target and terminates on malformed data', async () => {

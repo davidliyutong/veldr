@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{mpsc, watch, Notify, OwnedSemaphorePermit, Semaphore};
 
 /// Minimum `max_message` required by hublink L0 transports (64 KiB).
 pub const MIN_MAX_MESSAGE: usize = 65_536;
@@ -17,6 +17,57 @@ pub const DEFAULT_PENDING_BYTES: usize = 4 << 20;
 
 /// Maximum queued message count even when messages are empty.
 pub const MAX_PENDING_MESSAGES: usize = 4096;
+
+/// Bound the transport queue, including the time before authentication.
+/// After dispatch the handshake queue or mux owns its own accounting. A
+/// stream retaining a slice must not hold up admission of sibling frames.
+pub struct InputBudget {
+    lengths: Arc<Semaphore>,
+    messages: Arc<Semaphore>,
+}
+impl Default for InputBudget {
+    fn default() -> Self {
+        Self {
+            lengths: Arc::new(Semaphore::new(DEFAULT_PENDING_BYTES)),
+            messages: Arc::new(Semaphore::new(MAX_PENDING_MESSAGES)),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct InputCredit {
+    _length: OwnedSemaphorePermit,
+    _count: OwnedSemaphorePermit,
+}
+
+impl InputBudget {
+    /// Single-pipe readers stop polling the socket until a slot is free.
+    /// A frame larger than the entire budget could never obtain a permit.
+    pub async fn receive(&self, payload: Bytes) -> Result<L0Event, QueueOverflow> {
+        if payload.len() > DEFAULT_PENDING_BYTES {
+            return Err(QueueOverflow);
+        }
+        let credit = InputCredit {
+            _length: self
+                .lengths
+                .clone()
+                .acquire_many_owned(payload.len() as u32)
+                .await
+                .map_err(|_| QueueOverflow)?,
+            _count: self
+                .messages
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| QueueOverflow)?,
+        };
+        Ok(L0Event::Message {
+            lane: LaneClass::Control,
+            payload,
+            credit: Some(credit),
+        })
+    }
+}
 
 /// The three ordered, reliable hublink lanes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -174,9 +225,17 @@ pub enum SendOutcome {
 /// Inbound event produced by an L0 transport for the upper layer (L2/L1).
 #[derive(Debug)]
 pub enum L0Event {
-    Message { lane: LaneClass, payload: Bytes },
-    Drain { lane: LaneClass },
-    Closed { reason: String },
+    Message {
+        lane: LaneClass,
+        payload: Bytes,
+        credit: Option<InputCredit>,
+    },
+    Drain {
+        lane: LaneClass,
+    },
+    Closed {
+        reason: String,
+    },
 }
 
 /// Handle to send wire frames onto an L0 transport and close it.
@@ -281,6 +340,7 @@ impl L0Sender for MemoryEndSender {
             .send(L0Event::Message {
                 lane: wire_lane,
                 payload: msg,
+                credit: None,
             })
             .is_err()
         {

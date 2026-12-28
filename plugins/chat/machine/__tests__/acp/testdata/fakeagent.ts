@@ -14,9 +14,10 @@
 // its end, as an agent does. A client line that does not match fails it:
 // exit status 3, the reason on its standard error.
 import { spawn } from 'node:child_process';
-import { readFileSync, writeFileSync, writeSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { lines, stdio, type ScriptIO } from '../../testdata/scriptIO.ts';
 
-interface Step {
+export interface Step {
   dir: string;
   msg?: Record<string, unknown>;
   code?: number;
@@ -93,84 +94,13 @@ function match(want: Step[], matched: boolean[], got: Wire): [number, string] {
   return [-1, why];
 }
 
-/** The client's lines, as they come. */
-class Lines {
-  private buf = '';
-  private queue: string[] = [];
-  private waiting: ((l: string | null) => void) | null = null;
-  private ended = false;
-
-  constructor() {
-    process.stdin.on('data', (d: Buffer) => {
-      this.buf += d.toString('utf8');
-      let i;
-      while ((i = this.buf.indexOf('\n')) >= 0) {
-        this.push(this.buf.slice(0, i));
-        this.buf = this.buf.slice(i + 1);
-      }
-    });
-    process.stdin.on('end', () => {
-      this.ended = true;
-      this.waiting?.(null);
-      this.waiting = null;
-    });
-  }
-
-  private push(l: string): void {
-    if (this.waiting) {
-      const w = this.waiting;
-      this.waiting = null;
-      w(l);
-    } else this.queue.push(l);
-  }
-
-  next(ms: number): Promise<string | null | 'timeout'> {
-    if (this.queue.length > 0) return Promise.resolve(this.queue.shift()!);
-    if (this.ended) return Promise.resolve(null);
-    return new Promise((resolve) => {
-      const t = setTimeout(() => {
-        this.waiting = null;
-        resolve('timeout');
-      }, ms);
-      this.waiting = (l) => {
-        clearTimeout(t);
-        resolve(l);
-      };
-    });
-  }
-
-  /** Drains remaining input until EOF; when answerClose is true, answers
-   * graceful session/close requests so legacy scripts close without waiting. */
-  async drained(answerClose: boolean): Promise<void> {
-    for (;;) {
-      const l = await this.next(60_000);
-      if (l === null) return;
-      if (l === 'timeout') continue;
-      if (!answerClose) continue;
-      try {
-        const got = JSON.parse(l) as Wire;
-        if (got.method === 'session/close' && 'id' in got) {
-          out(JSON.stringify({ jsonrpc: '2.0', id: got.id, result: {} }));
-        }
-      } catch {
-        // ignore
-      }
-    }
-  }
-}
-
-const out = (s: string) => writeSync(1, s + '\n');
-
-async function main(): Promise<number> {
-  const steps: Step[] = readFileSync(process.env.ACP_FAKE_SCRIPT!, 'utf8')
-    .split('\n')
-    .filter((l) => l.trim() !== '')
-    .map((l) => JSON.parse(l) as Step);
-  const lines = new Lines();
+export async function playAcp(steps: Step[], io: ScriptIO, pidFile?: string): Promise<number> {
+  const next = lines(io.input);
+  const { out } = io;
   const ids = new Map<string, unknown>();
   let stubborn = false;
   const fail = (i: number, why: string) => {
-    writeSync(2, `fake: step ${i + 1}: ${why}\n`);
+    io.error(`fake: step ${i + 1}: ${why}\n`);
     return 3;
   };
   for (let i = 0; i < steps.length; i++) {
@@ -192,8 +122,7 @@ async function main(): Promise<number> {
         const want = steps.slice(i, j);
         const matched = want.map(() => false);
         for (let n = 0; n < want.length; n++) {
-          const l = await lines.next(10_000);
-          if (l === 'timeout') return fail(i, 'the client sent nothing');
+          const l = await next();
           if (l === null) return fail(i, "the client's output ended");
           let got: Wire;
           try {
@@ -215,16 +144,18 @@ async function main(): Promise<number> {
         out(JSON.stringify(s.msg));
         break;
       case 'exit':
-        if (s.stderr) writeSync(2, s.stderr);
+        if (s.stderr) io.error(s.stderr);
         return s.code ?? 0;
       case 'child': {
+        if (!pidFile) return fail(i, 'child requires the subprocess fixture');
         const c = spawn('/bin/sleep', ['300'], { stdio: 'ignore' });
         await new Promise((r) => c.once('spawn', r));
-        writeFileSync(process.env.ACP_FAKE_PIDFILE!, String(c.pid));
+        writeFileSync(pidFile, String(c.pid));
         c.unref();
         break;
       }
       case 'stubborn':
+        if (!import.meta.main) return fail(i, 'stubborn requires the subprocess fixture');
         stubborn = true;
         process.on('SIGTERM', () => {});
         break;
@@ -232,9 +163,20 @@ async function main(): Promise<number> {
         return fail(i, `unknown step ${JSON.stringify(s.dir)}`);
     }
   }
-  await lines.drained(!stubborn);
+  // Once through the recording, answer graceful closes until EOF.
+  for (let line = await next(); line !== null; line = await next()) {
+    if (stubborn) continue;
+    const got = JSON.parse(line) as Wire;
+    if (got.method === 'session/close' && 'id' in got) out(JSON.stringify({ jsonrpc: '2.0', id: got.id, result: {} }));
+  }
   if (stubborn) await new Promise(() => setInterval(() => {}, 1 << 30));
   return 0;
 }
 
-process.exit(await main());
+if (import.meta.main) {
+  const steps = readFileSync(process.env.ACP_FAKE_SCRIPT!, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as Step);
+  process.exit(await playAcp(steps, stdio(), process.env.ACP_FAKE_PIDFILE));
+}

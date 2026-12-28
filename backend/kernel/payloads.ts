@@ -4,6 +4,7 @@
 // the command line from the archive embedded in its executable (or
 // development directories), the desktop app from its resources. The UI's
 // files are no payload of the hub: the desktop shell carries them.
+import { waitForResult } from '#shared/lib/wait.ts';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -158,7 +159,7 @@ export function payloads(o: {
         key,
         ...(url ? { url } : {}),
         digests: (x) => rel.digests(key, x),
-        load: (d) => rel.load(key, d),
+        load: (d, signal) => waitForResult(rel.load(key, d), signal),
       };
       return b;
     },

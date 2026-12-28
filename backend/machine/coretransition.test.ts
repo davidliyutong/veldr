@@ -18,7 +18,7 @@ import {
 import { connect } from 'node:net';
 import { join, posix } from 'node:path';
 import { dirsFor, dirsOf, makeDirs } from '#shared/host/hostdirs.ts';
-import { env as brandEnv, PTY_HOLDER_BIN } from '#shared/lib/brand.ts';
+import { env as brandEnv, HOLDER_BIN } from '#shared/lib/brand.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import {
   CHAT_HOST_NAME,
@@ -36,6 +36,7 @@ import {
 import { Conn, type Terminal } from '#shared/proto/hc/index.ts';
 import { discard } from '#shared/lib/log.ts';
 import { Reader } from '#shared/lib/streamio.ts';
+import { waitForResult } from '#shared/lib/wait.ts';
 import { Session as Yamux, closeStream } from '#shared/proto/yamux.ts';
 import { Session as NodeSession } from '#kernel/machines/transport/session.ts';
 import { duplexPair } from 'node:stream';
@@ -49,7 +50,7 @@ import { serveHC } from './coreop.ts';
 import { prepareCoreSocket } from './coresocket.ts';
 import { holdNodeLease, withDrainedNodes } from './corelease.ts';
 import { confirmExit, migrateTerminalCore, type MigrateHooks, type MigrateOptions } from './coremigration.ts';
-import { runNode } from './node.ts';
+import { runNode } from './testdata/previous-node.ts';
 import { tryLock } from './sys/fs.ts';
 import { startToken } from './sys/proc.ts';
 import { InternalCore } from './termcore/backend.ts';
@@ -669,10 +670,10 @@ if (process.platform !== 'win32')
       let finalCore: InternalCore | undefined;
       try {
         // --- Generation 2 -> Generation 3 takeover ---
-        // Install a distinct pre-existing v1 pty-holder executable at <hostDir>/<holder>
+        // Install a distinct pre-existing v1 veldr-holder executable at <hostDir>/<holder>
         // plus a running v1 holder, an offline .exit record, and a v1 termcore-<hostid>.db
         // (with NO termcore.meta, as left after old TS InternalCoreServer detached).
-        const installedHolder = join(dirs.host, PTY_HOLDER_BIN);
+        const installedHolder = join(dirs.host, HOLDER_BIN);
         const holderBytes = readFileSync(holderBin);
         writeFileSync(installedHolder, `#!/bin/sh\nexec '${holderBin}' "$@"\n`, { mode: 0o700 });
         const oldHolderIno = statSync(installedHolder).ino;
@@ -736,7 +737,7 @@ if (process.platform !== 'win32')
         );
         st.close();
 
-        // Packaged Gen-3 node carries updated pty-holder & termcore bytes; ensure atomic rename
+        // Packaged Gen-3 node carries updated veldr-holder & termcore bytes; ensure atomic rename
         // genuinely replaces <hostDir>/<holder> with a new inode (preserving macOS FDA path
         // while the live Gen-2 holder keeps running) and Zig termcore adopts both t1 & t2.exit.
         const coreBytes = readFileSync(coreBin);
@@ -746,8 +747,17 @@ if (process.platform !== 'win32')
           carryTermcore: () => ({ digest: createHash('sha256').update(coreBytes).digest('hex'), gz: gzipSync(coreBytes) }),
         });
         finalCore = gen3NodeA.internal;
-        const started = await callHC(gen3NodeA, { op: Op.HC, action: 'ensure' });
-        expect([started.ok, started.hc?.kind, started.hc_action]).toEqual([true, 'internal', 'start']);
+        // The outgoing node can yield node.lock while its in-process core
+        // still answers. No viewer or subsequent ensure may mask that race.
+        const previous = await retiringCore(gen3NodeA);
+        const handover = gen3NodeA.adopt(AbortSignal.timeout(10_000), 'handover');
+        try {
+          await previous.waitForProbe();
+        } finally {
+          await previous.release();
+        }
+        await handover;
+        expect(await gen3NodeA.running()).toBe('internal');
         expect(existsSync(gen3NodeA.internal.holder.path)).toBe(true);
         expect(statSync(gen3NodeA.internal.holder.path).ino).not.toBe(oldHolderIno);
         const gen3Pid1 = gen3NodeA.internal.pid!;
@@ -790,7 +800,14 @@ if (process.platform !== 'win32')
         });
         finalCore = gen3Upgraded;
         const takeoverBeforeUpgrade = await gen3NodeA.takeoverState();
-        const upgradeAction = await gen3Upgraded.ensureRunning(takeoverBeforeUpgrade, false);
+        if (takeoverBeforeUpgrade.phase !== 'adopted-internal') throw Error('expected a running internal core');
+        // A socket handshake alone cannot authorize signalling a process
+        // whose start identity we could not read. Its ownership survives.
+        await expect(
+          gen3Upgraded.ensureRunning({ ...takeoverBeforeUpgrade, startToken: null }, 'handover', AbortSignal.timeout(500)),
+        ).rejects.toThrow();
+        expect(gen3NodeB.internal.pid).toBe(gen3Pid1);
+        const upgradeAction = await gen3Upgraded.ensureRunning(takeoverBeforeUpgrade, 'ensure');
         expect(upgradeAction).toBe('restart');
         expect(gen3Upgraded.pid).not.toBe(gen3Pid1);
         const connUpgraded = await dial();
@@ -802,13 +819,26 @@ if (process.platform !== 'win32')
           connUpgraded.close();
         }
 
+        // A failed extension host can leave a standalone daemon in its owner
+        // grace period when the old node yields admission to another build.
+        const orphanPid = gen3Upgraded.pid;
+        gen3Upgraded.release();
+        const successor = new TerminalCore('it', dirs, { ptyHolderBin: holderBin, termcoreBin: coreBin });
+        finalCore = successor.internal;
+        await successor.adopt(AbortSignal.timeout(10_000), 'handover');
+        expect(successor.internal.running).toBe(true);
+        expect(successor.internal.pid).not.toBe(orphanPid);
+
         // --- Rollback: the last node that owned termcore is gone, however it ended. A node of an
         // earlier release waits up to 15 s for termcore.lock, refuses a socket that answers, then
         // attaches to the holders, while its hub's connections go on through hc.sock. ---
         const olderHub = await dial();
-        gen3Upgraded.release();
         const olderLock = openSync(join(dirs.run, 'termcore.lock'), constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
         try {
+          const retained = await olderHub.call<Terminal>('terminal.get', { terminal: 't1' });
+          expect(retained.pid).toBe(shellPid);
+          expect(retained.state).toBe('live');
+          successor.internal.release();
           await until(() => tryLock(olderLock), 'the earlier release to get termcore.lock', 15_000);
           await prepareCoreSocket(sock);
         } finally {
@@ -844,7 +874,7 @@ extended(
     const tmp = mkdtempSync('/tmp/hct-n-');
     const holderBin = testHolder(tmp);
     const coreBin = testTermcore(tmp);
-    const holderEnv = brandEnv('PTY_HOLDER_BIN');
+    const holderEnv = brandEnv('HOLDER_BIN');
     const coreEnv = brandEnv('TERMCORE_BIN');
     const origHolderEnv = process.env[holderEnv];
     const origCoreEnv = process.env[coreEnv];
@@ -1112,37 +1142,7 @@ extended(
       const legacyHolderPid = legacyHolder.info.pid;
       legacyHolder.disconnect();
 
-      let lockFd: number | undefined = openSync(tc3.internal.lockPath, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
-      expect(tryLock(lockFd)).toBe(true);
-      const legacySockets = new Set<import('node:net').Socket>();
-      const legacyServer = (
-        await listenUnix(tc3.socket, (s) => {
-          legacySockets.add(s);
-          s.on('close', () => legacySockets.delete(s));
-          s.on('error', () => {});
-          const r = new Reader(s);
-          void r
-            .line(1 << 20)
-            .then(() => {
-              s.write(
-                JSON.stringify({
-                  jsonrpc: '2.0',
-                  id: 0,
-                  result: { generation: 1, version: 'internal-0.9.0', framed: true, core: { id: 'gen2-legacy', name: 'internal' } },
-                }) + '\n',
-              );
-            })
-            .catch(() => s.destroy());
-        })
-      ).server;
-      let serverClosed = false;
-      const closeLegacyServer = async () => {
-        if (serverClosed) return;
-        serverClosed = true;
-        for (const s of legacySockets) s.destroy();
-        await new Promise<void>((r) => legacyServer.close(() => r()));
-        rmSync(tc3.socket, { force: true });
-      };
+      const previous = await retiringCore(tc3);
       try {
         let stopResolved = false;
         const t0 = Date.now();
@@ -1150,15 +1150,14 @@ extended(
           stopResolved = true;
           return v;
         });
-        await Bun.sleep(80);
+        await previous.waitForProbe();
         // Unlink hc.sock first while STILL holding termcore.lock (PID stays alive): stop must wait.
-        await closeLegacyServer();
+        await previous.closeServer();
         await Bun.sleep(100);
         expect(stopResolved).toBe(false);
 
         // Now release termcore.lock (PID still alive!): stop completes promptly and kills holders.
-        closeSync(lockFd);
-        lockFd = undefined;
+        await previous.release();
         expect(await stopPromise).toBe(true);
         expect(Date.now() - t0).toBeLessThan(5000);
         await until(() => !existsSync(legacyHolderSock), 'legacy-ts holder socket removed', 5000);
@@ -1175,8 +1174,7 @@ extended(
           5000,
         );
       } finally {
-        await closeLegacyServer();
-        if (lockFd !== undefined) closeSync(lockFd);
+        await previous.release();
       }
     } finally {
       if (origHolderEnv === undefined) delete process.env[holderEnv];
@@ -1194,18 +1192,20 @@ extended(
   async () => {
     const tmp = mkdtempSync('/tmp/hct-sb-');
     const saved = { ...process.env };
-    process.env[brandEnv('PTY_HOLDER_BIN')] = testHolder(tmp);
+    process.env[brandEnv('HOLDER_BIN')] = testHolder(tmp);
     process.env[brandEnv('TERMCORE_BIN')] = testTermcore(tmp);
     try {
       await withHome(async () => {
         const dirs = dirsFor('');
         const nSock = nodeSocket(dirs.run);
+        const agents = new Map<number, Agent>();
         const node = (pid: number, takeover: boolean, signal: AbortSignal) =>
           runNode({
             instance: '',
             logger: discard,
             features: [],
             timing: { idleMs: 60_000, drainMaxMs: 60_000 },
+            onAgent: (agent) => agents.set(pid, agent),
             me: { build: 'same', version: '1.0.0', exe_time: 1, pid },
             takeover,
             signal,
@@ -1221,6 +1221,9 @@ extended(
           await until(() => existsSync(nSock), 'node 1 socket');
           const one = await session();
           await one.s.request({ op: Op.HC, action: 'ensure' });
+          const owner = agents.get(1)!.hc.internal;
+          const pid = owner.pid;
+          expect(pid).not.toBeNull();
           const viewer = await Conn.dial(await dialUnix(posix.join(dirs.run, 'hc.sock')));
           n2 = node(2, true, ac.signal);
           await until(async () => {
@@ -1231,9 +1234,11 @@ extended(
           await expect(one.s.request({ op: Op.HC, action: 'ensure' })).rejects.toThrow(/another node serves/);
           one.s.close();
           await n1;
-          // Longer than termcore runs without an owner; no client asked node 2 for a core.
-          await Bun.sleep(12_000);
-          expect(viewer.conn.err).toBeNull();
+          // Only the owner's live connection exposes a PID. Node 2 must acquire
+          // it without a client asking for a core, and keep the viewer usable.
+          expect(owner.pid).toBeNull();
+          await until(() => agents.get(2)?.hc.internal.pid === pid, 'node 2 to own the original daemon');
+          await viewer.conn.call('templates.list', {}, { signal: AbortSignal.timeout(5000) });
           viewer.conn.close();
           const two = await session();
           await two.s.request({ op: Op.HC, action: 'stop' });
@@ -1245,7 +1250,7 @@ extended(
         }
       });
     } finally {
-      for (const k of [brandEnv('PTY_HOLDER_BIN'), brandEnv('TERMCORE_BIN')]) {
+      for (const k of [brandEnv('HOLDER_BIN'), brandEnv('TERMCORE_BIN')]) {
         if (saved[k] === undefined) delete process.env[k];
         else process.env[k] = saved[k];
       }
@@ -1342,6 +1347,7 @@ test('TerminalCore.handOver(true, signal) and InternalCore.detach(signal) never 
   await blocker;
   await closing;
   expect(detachCalls).toBe(0);
+  expect(core.handedOver).toBe(false);
   core.internal.detach = origDetach;
 
   // 2. Aborting mid-probeCoreTakeover does not fall through to signalling the owned PID.
@@ -1375,15 +1381,16 @@ test('TerminalCore.handOver(true, signal) and InternalCore.detach(signal) never 
   }
 });
 
-test('InternalCore.stop() on Gen-2 legacy-ts completes promptly when live PID unlinks hc.sock and releases termcore.lock', async () => {
-  const core = isolatedCore();
-  let lockFd: number | undefined = openSync(core.internal.lockPath, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
-  expect(tryLock(lockFd)).toBe(true);
+async function retiringCore(core: TerminalCore) {
+  const probed = Promise.withResolvers<void>();
   const sockets = new Set<import('node:net').Socket>();
   const { server } = await listenUnix(core.socket, (s) => {
     sockets.add(s);
     s.on('error', () => {});
-    s.on('close', () => sockets.delete(s));
+    s.on('close', () => {
+      sockets.delete(s);
+      probed.resolve();
+    });
     const r = new Reader(s);
     void r
       .line(1 << 20)
@@ -1398,6 +1405,7 @@ test('InternalCore.stop() on Gen-2 legacy-ts completes promptly when live PID un
       })
       .catch(() => s.destroy());
   });
+  let lockFd: number | undefined;
   let serverClosed = false;
   const closeServer = async () => {
     if (serverClosed) return;
@@ -1406,6 +1414,52 @@ test('InternalCore.stop() on Gen-2 legacy-ts completes promptly when live PID un
     await new Promise<void>((r) => server.close(() => r()));
     rmSync(core.socket, { force: true });
   };
+  const release = async () => {
+    try {
+      await closeServer();
+    } finally {
+      if (lockFd !== undefined) closeSync(lockFd);
+      lockFd = undefined;
+    }
+  };
+  try {
+    lockFd = openSync(core.internal.lockPath, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+    expect(tryLock(lockFd)).toBe(true);
+    return { waitForProbe: () => waitForResult(probed.promise, AbortSignal.timeout(3000)), closeServer, release };
+  } catch (error) {
+    await release();
+    throw error;
+  }
+}
+
+extended('handover leaves the core stopped when the last holder disappears before the core lock is released', async () => {
+  const core = isolatedCore();
+  mkdirSync(core.internal.ptyDir, { mode: 0o700 });
+  const holder = join(core.internal.ptyDir, 't1.sock');
+  const previous = await retiringCore(core);
+  try {
+    const { server } = await listenUnix(holder, (s) => s.destroy());
+    const handover = core.adopt(AbortSignal.timeout(5000), 'handover');
+    try {
+      await previous.waitForProbe();
+      await previous.closeServer();
+      expect(await core.internal.hasHolders()).toBe(true);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(holder, { force: true });
+      await previous.release();
+    }
+    await handover;
+    expect(await core.running()).toBeNull();
+    expect(existsSync(core.socket)).toBe(false);
+  } finally {
+    await previous.release();
+  }
+});
+
+test('InternalCore.stop() on Gen-2 legacy-ts completes promptly when live PID unlinks hc.sock and releases termcore.lock', async () => {
+  const core = isolatedCore();
+  const previous = await retiringCore(core);
   try {
     const state = await core.takeoverState();
     expect(state.phase).toBe('adopted-internal');
@@ -1414,14 +1468,11 @@ test('InternalCore.stop() on Gen-2 legacy-ts completes promptly when live PID un
     expect(await core.internal.inspectRunning(state)).toBe('legacy-ts');
 
     // Simulate Gen-2 detaching hc.sock + releasing termcore.lock while its Bun node PID stays alive.
-    await closeServer();
-    closeSync(lockFd);
-    lockFd = undefined;
+    await previous.release();
 
     await core.internal.stop(undefined, state);
     expect(existsSync(core.socket)).toBe(false);
   } finally {
-    await closeServer();
-    if (lockFd !== undefined) closeSync(lockFd);
+    await previous.release();
   }
 });

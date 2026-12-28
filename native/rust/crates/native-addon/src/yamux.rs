@@ -256,13 +256,70 @@ pub struct NativeYamuxConfig {
 #[napi]
 pub struct NativeYamuxSession {
     session: YamuxSession,
-    bridge: Arc<ChannelBridge>,
+    bridge: Option<Arc<ChannelBridge>>,
 }
 
 impl Drop for NativeYamuxSession {
     fn drop(&mut self) {
         self.session.close();
-        self.bridge.end_inbound();
+        if let Some(bridge) = &self.bridge {
+            bridge.end_inbound();
+        }
+    }
+}
+
+fn yamux_config(opts: Option<NativeYamuxConfig>) -> YamuxConfig {
+    let mut cfg = YamuxConfig::default();
+    if let Some(o) = opts {
+        if let Some(v) = o.max_stream_window {
+            cfg.max_stream_window = v;
+        }
+        if let Some(v) = o.accept_backlog {
+            cfg.accept_backlog = v as usize;
+        }
+        if let Some(v) = o.keep_alive_ms {
+            cfg.keep_alive = Duration::from_millis(u64::from(v));
+        }
+        if let Some(v) = o.write_timeout_ms {
+            cfg.write_timeout = Duration::from_millis(u64::from(v));
+        }
+        if let Some(v) = o.stream_open_timeout_ms {
+            cfg.stream_open_timeout = Duration::from_millis(u64::from(v));
+        }
+        if let Some(v) = o.stream_close_timeout_ms {
+            cfg.stream_close_timeout = Duration::from_millis(u64::from(v));
+        }
+    }
+
+    cfg
+}
+
+impl NativeYamuxSession {
+    pub(crate) fn from_pipes(
+        pipes: net_process::Pipes,
+        opts: NativeYamuxConfig,
+        child: Arc<net_process::Running>,
+    ) -> Result<Self> {
+        within_runtime_if_available(|| {
+            let io = tokio::io::join(pipes.input, pipes.output);
+            let session =
+                YamuxSession::client(io, yamux_config(Some(opts))).map_err(yamux_error)?;
+            let closed = session.clone();
+            tokio::spawn(async move {
+                closed.closed().await;
+                // Dropping yamux's writer sends EOF after accepted writes.
+                if tokio::time::timeout(Duration::from_secs(1), child.exited())
+                    .await
+                    .is_err()
+                {
+                    child.stop();
+                }
+            });
+            Ok(Self {
+                session,
+                bridge: None,
+            })
+        })
     }
 }
 
@@ -270,28 +327,7 @@ impl Drop for NativeYamuxSession {
 impl NativeYamuxSession {
     #[napi(constructor)]
     pub fn new(client: bool, opts: Option<NativeYamuxConfig>) -> Result<Self> {
-        let mut cfg = YamuxConfig::default();
-        if let Some(o) = opts {
-            if let Some(v) = o.max_stream_window {
-                cfg.max_stream_window = v;
-            }
-            if let Some(v) = o.accept_backlog {
-                cfg.accept_backlog = v as usize;
-            }
-            if let Some(v) = o.keep_alive_ms {
-                cfg.keep_alive = Duration::from_millis(u64::from(v));
-            }
-            if let Some(v) = o.write_timeout_ms {
-                cfg.write_timeout = Duration::from_millis(u64::from(v));
-            }
-            if let Some(v) = o.stream_open_timeout_ms {
-                cfg.stream_open_timeout = Duration::from_millis(u64::from(v));
-            }
-            if let Some(v) = o.stream_close_timeout_ms {
-                cfg.stream_close_timeout = Duration::from_millis(u64::from(v));
-            }
-        }
-
+        let cfg = yamux_config(opts);
         let (bridge, io) = ChannelBridge::new_pair();
         let session = within_runtime_if_available(|| {
             if client {
@@ -304,7 +340,7 @@ impl NativeYamuxSession {
 
         Ok(Self {
             session,
-            bridge: Arc::new(bridge),
+            bridge: Some(Arc::new(bridge)),
         })
     }
 
@@ -320,22 +356,32 @@ impl NativeYamuxSession {
 
     #[napi]
     pub fn push_wire(&self, chunk: Uint8Array) -> bool {
-        self.bridge.push_inbound(chunk.as_ref())
+        self.bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.push_inbound(chunk.as_ref()))
     }
 
     #[napi]
     pub async fn wait_wire_writable(&self) {
-        self.bridge.wait_inbound_writable().await;
+        if let Some(bridge) = &self.bridge {
+            bridge.wait_inbound_writable().await;
+        }
     }
 
     #[napi]
     pub fn end_wire(&self) {
-        self.bridge.end_inbound();
+        if let Some(bridge) = &self.bridge {
+            bridge.end_inbound();
+        }
     }
 
     #[napi]
     pub async fn pull_wire(&self) -> Option<Buffer> {
-        self.bridge.pull_outbound().await.map(Buffer::from)
+        self.bridge
+            .as_ref()?
+            .pull_outbound()
+            .await
+            .map(Buffer::from)
     }
 
     #[napi]
@@ -371,7 +417,9 @@ impl NativeYamuxSession {
     #[napi]
     pub fn close(&self) {
         self.session.close();
-        self.bridge.end_inbound();
+        if let Some(bridge) = &self.bridge {
+            bridge.end_inbound();
+        }
     }
 
     #[napi]

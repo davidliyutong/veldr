@@ -81,6 +81,10 @@ pub struct MuxStats {
     pub opening_streams: usize,
     pub session_reassembly_bytes: usize,
     pub session_recv_bytes: usize,
+    pub peak_session_bytes: usize,
+    pub peak_stream_bytes: usize,
+    pub max_session_bytes: usize,
+    pub max_stream_bytes: usize,
     pub frames_sent: [u64; 3],
     pub frames_recv: [u64; 3],
 }
@@ -369,6 +373,8 @@ pub(crate) struct MuxInner {
 
     session_reassembly_bytes: usize,
     session_recv_bytes: usize,
+    peak_session_bytes: usize,
+    peak_stream_bytes: usize,
     session_recv_messages: usize,
 
     control_frames: VecDeque<Bytes>,
@@ -436,6 +442,8 @@ impl MuxInner {
             session_message: None,
             session_reassembly_bytes: 0,
             session_recv_bytes: 0,
+            peak_session_bytes: 0,
+            peak_stream_bytes: 0,
             session_recv_messages: 0,
             control_frames: VecDeque::new(),
             ready_streams: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
@@ -470,6 +478,19 @@ impl MuxInner {
             .saturating_add(self.session_reassembly_bytes)
             .saturating_add(add_bytes)
             > self.delivery_budget.available_permits()
+    }
+
+    // The same accounting as admission, including outstanding deliveries
+    // and fragments retained before a stream or message becomes visible.
+    fn record_peak(&mut self, stream: usize, extra: usize) {
+        self.peak_stream_bytes = self.peak_stream_bytes.max(stream);
+        self.peak_session_bytes = self.peak_session_bytes.max(
+            self.session_recv_bytes
+                + self.session_reassembly_bytes
+                + extra
+                + self.max_session_recv_bytes
+                - self.delivery_budget.available_permits(),
+        );
     }
 
     fn reserve_delivery(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
@@ -544,6 +565,10 @@ impl MuxInner {
             session_reassembly_bytes: self.session_reassembly_bytes,
             session_recv_bytes: self.session_recv_bytes
                 + (self.max_session_recv_bytes - self.delivery_budget.available_permits()),
+            peak_session_bytes: self.peak_session_bytes,
+            peak_stream_bytes: self.peak_stream_bytes,
+            max_session_bytes: self.max_session_recv_bytes,
+            max_stream_bytes: self.max_stream_recv_bytes,
             frames_sent: self.frames_sent,
             frames_recv: self.frames_recv,
         }
@@ -776,7 +801,7 @@ impl MuxInner {
                     }
                 ) {
                     let desired = st.consumed_bytes + st.recv_window as u64;
-                    credit_frame = maybe_build_credit(st, desired);
+                    credit_frame = maybe_build_credit(st, desired, self.single_pipe);
                 }
                 result = Some(StreamEvent::Message(msg));
             } else if st.paused.is_none() {
@@ -789,7 +814,7 @@ impl MuxInner {
                     st.consumed_bytes += len as u64;
 
                     let desired = st.consumed_bytes + st.recv_window as u64;
-                    credit_frame = maybe_build_credit(st, desired);
+                    credit_frame = maybe_build_credit(st, desired, self.single_pipe);
                     result = Some(StreamEvent::Message(msg));
                 } else if let StreamLifecycle::Active { local, remote } = st.lifecycle {
                     if remote == RemoteStreamState::Draining {
@@ -945,6 +970,22 @@ impl MuxInner {
         false
     }
 
+    fn abort_streams(&mut self, reason: &str) {
+        for id in self.streams.keys().copied().collect::<Vec<_>>() {
+            self.cancel_stream_by_id(id, CancelCode::Cancelled, reason, false);
+        }
+        for (_, p) in self.opening_streams.drain() {
+            p.release(&mut self.session_reassembly_bytes);
+        }
+        if let Some(sm) = self.session_message.take() {
+            sm.release(&mut self.session_reassembly_bytes);
+        }
+        self.control_frames.clear();
+        for q in &mut self.ready_streams {
+            q.clear();
+        }
+    }
+
     fn close(&mut self, reason: &str) {
         if self.phase == MuxPhase::Closed {
             return;
@@ -957,22 +998,7 @@ impl MuxInner {
         self.phase = MuxPhase::Closed;
         self.close_reason = Some(reason_str.clone());
 
-        let ids: Vec<u32> = self.streams.keys().copied().collect();
-        for id in ids {
-            self.cancel_stream_by_id(id, CancelCode::Cancelled, &reason_str, false);
-        }
-
-        for (_, p) in self.opening_streams.drain() {
-            p.release(&mut self.session_reassembly_bytes);
-        }
-        if let Some(sm) = self.session_message.take() {
-            sm.release(&mut self.session_reassembly_bytes);
-        }
-
-        self.control_frames.clear();
-        for q in &mut self.ready_streams {
-            q.clear();
-        }
+        self.abort_streams(&reason_str);
 
         for (_, pending) in self.pending_pings.drain() {
             let _ = pending
@@ -1383,9 +1409,11 @@ impl MuxInner {
                 .entry(id)
                 .or_insert_with(|| FragmentBuffer::new(frame.aux));
             entry.append(frame.payload, &mut self.session_reassembly_bytes);
+            self.record_peak(total, 0);
             return;
         }
 
+        self.record_peak(total, len);
         let payload = match self.opening_streams.remove(&id) {
             Some(pending) => pending.finish(frame.payload, &mut self.session_reassembly_bytes),
             None => frame.payload,
@@ -1602,7 +1630,7 @@ impl MuxInner {
                                     + (next_msg_bytes.saturating_add(st.recv_window))
                                         .min(cap.saturating_add(1))
                                         as u64;
-                                credit_frame = maybe_build_credit(st, desired);
+                                credit_frame = maybe_build_credit(st, desired, self.single_pipe);
                             }
                         }
                     }
@@ -1671,6 +1699,12 @@ impl MuxInner {
         if let Some((code, reason)) = cancel_req {
             self.cancel_stream_by_id(id, code, reason, true);
             return;
+        }
+        if let Some(st) = self.streams.get(&id) {
+            self.record_peak(
+                st.recv_buffered + st.bypass_buffered + st.partial.as_ref().map_or(0, |p| p.bytes),
+                0,
+            );
         }
         if let Some(cf) = credit_frame {
             self.push_control_frame(cf);
@@ -1775,8 +1809,10 @@ impl MuxInner {
                 .session_message
                 .get_or_insert_with(|| FragmentBuffer::new(frame.aux));
             part.append(frame.payload, &mut self.session_reassembly_bytes);
+            self.record_peak(0, 0);
             return;
         }
+        self.record_peak(0, len);
         let msg = match self.session_message.take() {
             Some(part) => part.finish(frame.payload, &mut self.session_reassembly_bytes),
             None => frame.payload,
@@ -1818,7 +1854,7 @@ fn mark_remote_ended(st: &mut StreamEntry) -> bool {
     }
 }
 
-fn maybe_build_credit(st: &mut StreamEntry, desired: u64) -> Option<Bytes> {
+fn maybe_build_credit(st: &mut StreamEntry, desired: u64, single_pipe: bool) -> Option<Bytes> {
     if !matches!(
         st.lifecycle,
         StreamLifecycle::Active {
@@ -1831,7 +1867,15 @@ fn maybe_build_credit(st: &mut StreamEntry, desired: u64) -> Option<Bytes> {
     if desired <= st.advertised_credit {
         return None;
     }
+    // A dedicated control lane can return credit while SCTP is still
+    // delivering bulk data. Waiting for half a window makes the sender
+    // stop in bursts after packet loss. Coalesce small fragments as usual.
     let threshold = (st.recv_window >> 1).max(1) as u64;
+    let threshold = if !single_pipe && st.recv_lane == LaneClass::Bulk {
+        threshold.min(crate::MAX_FRAME_PAYLOAD as u64)
+    } else {
+        threshold
+    };
     let remaining = st.advertised_credit.saturating_sub(st.received_bytes);
     let low_remain = (st.recv_window >> 2).max(1) as u64;
     if desired - st.advertised_credit >= threshold || remaining <= low_remain {
@@ -2094,10 +2138,24 @@ impl Multiplexer {
     /// Sends GOAWAY on the control lane and closes the multiplexer immediately or
     /// after `grace` so transports that drop buffered data on close can flush it.
     pub fn goaway(&self, code: u16, reason: &str, grace: Duration) {
-        let should_schedule = {
+        self.begin_close(code, reason, grace, false);
+    }
+
+    /// Invalidate streams immediately while the authenticated GOAWAY can
+    /// still reach a device revoking itself. No application work may drain.
+    pub fn revoke(&self, reason: &str, grace: Duration) {
+        self.begin_close(0, reason, grace, true);
+    }
+
+    fn begin_close(&self, code: u16, reason: &str, grace: Duration, revoke: bool) {
+        {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.phase != MuxPhase::Open {
+            if guard.phase == MuxPhase::Closed || (!revoke && guard.phase != MuxPhase::Open) {
                 return;
+            }
+            guard.phase = MuxPhase::Closing;
+            if revoke {
+                guard.abort_streams(reason);
             }
             let last_id = guard.last_accepted_peer_stream_id;
             if let Ok(frame) = encode_frame(
@@ -2109,30 +2167,19 @@ impl Multiplexer {
             ) {
                 guard.push_control_frame(frame);
             }
-            if grace.is_zero() {
-                guard.phase = MuxPhase::Closing;
-                false
-            } else {
-                guard.phase = MuxPhase::Closing;
-                true
-            }
-        };
+        }
         self.wake_driver.notify_one();
 
         let mux = self.clone();
         let close_reason = reason.to_string();
-        if should_schedule {
-            tokio::spawn(async move {
-                tokio::time::sleep(grace).await;
-                mux.close(&close_reason);
-            });
-        } else {
-            // Give the driver one turn to flush the GOAWAY frame before closing L0.
-            tokio::spawn(async move {
+        tokio::spawn(async move {
+            if grace.is_zero() {
                 tokio::task::yield_now().await;
-                mux.close(&close_reason);
-            });
-        }
+            } else {
+                tokio::time::sleep(grace).await;
+            }
+            mux.close(&close_reason);
+        });
     }
 
     /// Closes the multiplexer immediately.
@@ -2207,22 +2254,6 @@ pub(crate) fn spawn_l0_mux_driver(
             }
         }
 
-        // Flush any initial frames (e.g. expanded bulk CREDIT or early outbound).
-        if !flush_outbound(
-            &l0,
-            &mut engine,
-            &mut ciphers,
-            &mut lane_writable,
-            &mut pending_wire,
-            max_wire,
-        )
-        .await
-        {
-            l0.sender
-                .close(&engine.close_reason().unwrap_or_else(|| "closed".into()));
-            return;
-        }
-
         loop {
             if engine.is_closed() {
                 l0.sender
@@ -2260,7 +2291,7 @@ pub(crate) fn spawn_l0_mux_driver(
                 biased;
                 ev = l0.events.recv() => {
                     match ev {
-                        Some(L0Event::Message { lane, payload }) => {
+                        Some(L0Event::Message { lane, payload, .. }) => {
                             if !deliver_wire_to_engine(
                                 &mut engine,
                                 &mut ciphers,
@@ -2386,8 +2417,12 @@ async fn flush_outbound(
         match engine.poll_outbound(effective_writable) {
             PollOutbound::None => return true,
             PollOutbound::YieldBulk => {
+                // Only the outer loop polls incoming frames. Give it a turn
+                // between bursts, even on a continuously writable transport.
+                // Another burst must also run if the peer stays silent.
                 tokio::task::yield_now().await;
-                engine.reset_bulk_burst();
+                engine.wake_driver.notify_one();
+                return true;
             }
             PollOutbound::Frame {
                 lane,

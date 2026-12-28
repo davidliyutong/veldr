@@ -42,7 +42,7 @@ function failure(e: unknown): Reply {
   return { ok: false, error: err.message, ...(code ? { code } : {}) };
 }
 
-const statOf = (path: string, fi: Stats, link = false): Stat => ({
+export const statOf = (path: string, fi: Stats, link = false): Stat => ({
   name: posix.basename(path),
   path,
   size: fi.size,

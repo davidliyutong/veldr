@@ -1,7 +1,6 @@
 // WSS/SSH dialing, remote SSH pair runner, hub ID lookup, notification formatting,
 // and close-reason classification helpers.
 import { spawn } from 'node:child_process';
-import tls from 'node:tls';
 import { sshHubArgs, type HublinkSession, type Transport } from '../../../backend/shared/proto/hublink/index';
 // The WSS client directly: the transports' barrel pulls in WebRTC.
 import { connectWssTransport, WssTransportError } from '../../../backend/shared/proto/hublink-transports/wss';
@@ -51,10 +50,10 @@ export class HubDialError extends Error {
   }
 }
 
-// What Node's TLS says of a certificate its trust store refuses (system mode).
-const CERT_EXPIRED_RE = /certificate has expired|CERT_HAS_EXPIRED/i;
+// TLS errors surfaced by the native transport and the platform trust store.
+const CERT_EXPIRED_RE = /certificate has expired|CERT_HAS_EXPIRED|invalid peer certificate: Expired/i;
 const CERT_UNTRUSTED_RE =
-  /self[- ]signed|unable to (?:verify|get (?:local )?issuer)|certificate (?:is not yet valid|signature failure|chain)|Hostname\/IP does not match|altnames|UNABLE_TO_|CERT_/i;
+  /invalid peer certificate:|self[- ]signed|unable to (?:verify|get (?:local )?issuer)|certificate (?:is not yet valid|signature failure|chain)|Hostname\/IP does not match|altnames|UNABLE_TO_|CERT_/i;
 
 /** The HubDialErrorCode of what dialing threw. */
 export function hubDialErrorCode(err: unknown): HubDialErrorCode {
@@ -77,23 +76,6 @@ export function hubDialErrorCode(err: unknown): HubDialErrorCode {
   }
 }
 
-let systemTrustCache: string[] | null | undefined;
-
-/** Node's bundled roots and the operating system's trusted certificates
- * (an operator's own CA), where this Node can read them; undefined leaves
- * Node's default. Read once. */
-function systemTrust(): string[] | undefined {
-  if (systemTrustCache === undefined) {
-    const get = (tls as { getCACertificates?: (type?: string) => string[] }).getCACertificates;
-    try {
-      systemTrustCache = get ? [...new Set([...get('default'), ...get('system')])] : null;
-    } catch {
-      systemTrustCache = null;
-    }
-  }
-  return systemTrustCache ?? undefined;
-}
-
 export interface WssDialOptions {
   readonly signal?: AbortSignal;
   /** TCP, TLS and WebSocket upgrade together. Default 10 s. */
@@ -111,7 +93,7 @@ export async function dialWss(address: Extract<KnownHubAddress, { kind: 'wss' }>
   if (address.spkiPin !== undefined && !isValidSpkiPin(address.spkiPin)) {
     throw new HubDialError(HubDialErrorCode.InvalidAddress, 'not a sha256/<base64> certificate pin');
   }
-  const ca = opts.ca ?? systemTrust();
+  const ca = opts.ca;
   try {
     return await connectWssTransport({
       url: address.url,

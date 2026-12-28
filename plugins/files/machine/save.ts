@@ -20,7 +20,6 @@ import {
   type UploadSource,
 } from '../../../backend/machine/uploads.ts';
 import { MAX_WRITE, type Entry } from '../protocol.ts';
-import { entryOf } from './stat.ts';
 
 const { basename, dirname, join } = posix;
 const fstatAsync = promisify(fstat);
@@ -86,14 +85,14 @@ export async function target(p: string): Promise<string> {
   }
 }
 
-export async function writeFile(path: string, src: UploadSource, w: Expect, fill?: UploadFill): Promise<Entry> {
+export async function writeFile(path: string, src: UploadSource, w: Expect, fill?: UploadFill): Promise<Stats> {
   const digest = w.force ? undefined : w.expect?.sha256;
   let fd = await openWriteTarget(path, !!digest);
   if (fd === null) {
     if (!w.force && w.expect?.exists) throw conflict(path, null);
     const real = join(await realpath(dirname(path)), basename(path));
     try {
-      return entryOf(path, await createFile(real, src, { fill }));
+      return await createFile(real, src, { fill });
     } catch (e) {
       // Another creator won. A forced save can try that file once.
       if (errCode(e) === 'EEXIST' && w.force) fd = await openWriteTarget(real);
@@ -108,14 +107,14 @@ export async function writeFile(path: string, src: UploadSource, w: Expect, fill
       expected(path, fi, w);
       if (digest) {
         if (fi.size > MAX_WRITE) throw conflict(path, fi);
-        const hash = await prefixSha256(file, fi.size, () => false).catch((e) => {
+        const hash = await prefixSha256(file, fi.size).catch((e) => {
           if (e instanceof Fail && e.code === 'upload_mismatch') throw conflict(path, fi);
           throw e;
         });
         if (hash !== digest) throw conflict(path, fi);
         expected(path, await fstatAsync(file), w);
       }
-      return entryOf(path, await rewriteFile(path, file, src, { fill }));
+      return rewriteFile(path, file, src, { fill });
     });
   } finally {
     await closeAsync(file).catch(() => {});

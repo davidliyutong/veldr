@@ -163,6 +163,7 @@ if (import.meta.main) {
       const result = await verify(REPO_ROOT, !!values.run, (cmd, cwd) =>
         run(cmd, cwd, true, {
           ...process.env,
+          NATIVE_TOOLCHAINS: process.env.NATIVE_TOOLCHAINS || join(REPO_ROOT, '.toolchains'),
           pnpm_config_verify_deps_before_run: 'false',
           pnpm_config_offline: 'true',
           AI_VERIFY_CLIS: '',

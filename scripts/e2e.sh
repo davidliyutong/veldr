@@ -154,8 +154,12 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
       printf '%s  %s\n' "$( { sha256sum "${SLUG}-$k" 2>/dev/null || shasum -a 256 "${SLUG}-$k"; } | cut -d' ' -f1)" "${SLUG}-$k/${SLUG}"
     done > SHA256SUMS)
   done
-  cp "$OUT/machines/${SLUG}-$os-$arch" "$OUT/hub"
-  cp "$OUT/machines-newer/${SLUG}-$os-$arch" "$OUT/hub-newer"
+  # macOS can retain a previous signature for an executed inode.
+  # Replace the entry, never truncate the old executable in place.
+  for suffix in "" "-newer"; do
+    cp "$OUT/machines$suffix/$SLUG-$os-$arch" "$OUT/hub$suffix.tmp"
+    mv -f "$OUT/hub$suffix.tmp" "$OUT/hub$suffix"
+  done
   bun backend/scripts/build.ts --out "$OUT/plugin-hub" --version 0.0.0-1-g0000001 --main backend/hosts/bun/testdata/plugin-hub.ts "${common[@]}" >/dev/null
   # The desktop app's smoke test (tests/desktop.spec.ts) runs it unpackaged
   # spawning $OUT/hub (`<slug> desktop`) with $OUT/machines; it skips where

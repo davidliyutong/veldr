@@ -446,6 +446,47 @@ fn remove_tree_sync(path: &str, _cancel: &AtomicBool) -> Result<(), SysError> {
     Err(SysError::unsupported("removeTree", Some(path)))
 }
 
+/// Copy exactly the verified stage into the already checked destination.
+/// Both offsets are positional. Once an in-place commit starts it must drain
+/// even if the remote reader has left.
+#[cfg(unix)]
+pub fn copy_descriptors(
+    src: crate::OwnedDupFd,
+    dst: crate::OwnedDupFd,
+    length: u64,
+) -> Result<(), SysError> {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    let input = src.into_file();
+    let output = dst.into_file();
+    let err = |e: std::io::Error| {
+        SysError::from_errno(e.raw_os_error().unwrap_or(libc::EIO), "copy", None)
+    };
+    let a = input.metadata().map_err(err)?;
+    let b = output.metadata().map_err(err)?;
+    if !a.is_file() || !b.is_file() || (a.dev(), a.ino()) == (b.dev(), b.ino()) || a.len() != length
+    {
+        return Err(SysError::invalid("copy", None));
+    }
+    let mut buf = vec![0; length.min(256 << 10) as usize];
+    let mut off = 0;
+    while off < length {
+        let n = (length - off).min(buf.len() as u64) as usize;
+        input.read_exact_at(&mut buf[..n], off).map_err(err)?;
+        output.write_all_at(&buf[..n], off).map_err(err)?;
+        off += n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn copy_descriptors(
+    _: crate::OwnedDupFd,
+    _: crate::OwnedDupFd,
+    _: u64,
+) -> Result<(), SysError> {
+    Err(SysError::unsupported("copy", None))
+}
+
 /// Copies a single regular file `src` to `dst` (which must not exist) with
 /// permission `mode`, checking `cancel` before every 1 MiB chunk. Refuses
 /// symlinks and non-regular files (e.g. FIFOs) without blocking, and removes

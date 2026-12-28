@@ -206,6 +206,24 @@ describe('the upload history', () => {
     return { entry: history()[0]!, lease };
   }
 
+  it.each(['committed', 'uncertain', 'expired'] as const)('reconciles a lost receipt without repeating the POST (%s)', async (state) => {
+    const { entry } = await interrupted('lost.bin');
+    FakeUpload.leaseQueryReply = (uploadId) =>
+      state === 'expired'
+        ? new Response(null, { status: 404 })
+        : Response.json({
+            uploadId,
+            offset: 5,
+            totalBytes: 5,
+            leaseExpiresAt: Date.now() + 60000,
+            commit: state === 'committed' ? { state, path: '/up/lost-1.bin' } : { state: 'unknown' },
+          });
+    const path = await resumeUpload(entry.id);
+    expect(path).toBe(state === 'committed' ? '/up/lost-1.bin' : undefined);
+    expect(history()[0].status).toBe(state === 'committed' ? 'done' : 'failed');
+    expect(FakeUpload.requests).toHaveLength(1);
+  });
+
   it(`keeps the last ${HISTORY_MAX} in this browser`, async () => {
     const first = await interrupted('first.bin');
     FakeUpload.reply = (url) => ok('/up/' + new URL(url, 'http://x').searchParams.get('name'));
@@ -298,6 +316,7 @@ describe('the upload history', () => {
     expect(history().map((x) => x.name)).toEqual(['third.bin', 'second.bin', 'first.bin']);
     expect(history().at(-1)?.id).toBe(other.id);
     expect(stored()).toEqual(history());
+    FakeUpload.leases.set(second.lease, { offset: 0, totalBytes: 5, leaseExpiresAt: Date.now() + 60000 });
     FakeUpload.reply = () => ok('/up/second.bin');
     expect(await resumeUpload(second.entry.id)).toBe('/up/second.bin');
     expect(FakeUpload.abortedLeases).toEqual([first.lease]);
@@ -312,8 +331,10 @@ describe('the upload history', () => {
         dir: '/dest',
         path: '/dest/folder',
         files: ['missing', 'ok', 'partial', 'last'].map((name) => ({ name, size: 1 })),
-        async send(index) {
+        async send(index, options) {
           sent.push(index);
+          if (index === 2 && disconnected)
+            FakeUpload.leases.set(options.uploadId!, { offset: 0, totalBytes: 1, leaseExpiresAt: Date.now() + 60000 });
           if (index === 0) throw new Error('missing source');
           if (index === 2 && disconnected) throw new UploadDisconnected();
           return '/dest/folder/' + index;

@@ -1,3 +1,4 @@
+import { network } from '#shared/host/network.ts';
 // The hub process's side of the desktop bridge (shared/proto/hublink/bridge.ts +
 // control.ts): it starts the hub when the main process says so, answers each
 // request and adopts each channel the main process hands it, and stops the hub
@@ -104,9 +105,13 @@ export function serveParent<P>(parent: Parent<P>, o: ServeOptions<P>): void {
             running = composed.run(stop.signal);
             await Promise.all([
               running,
-              composed.hub.ready.then(() => {
+              composed.hub.ready.then(async () => {
                 if (stop.signal.aborted) return;
+                // Rust can restore an existing channel as soon as the
+                // ready call reaches it, before its reply arrives here.
                 hub = composed.hub;
+                await network?.ready();
+                if (stop.signal.aborted) return;
                 parent.postMessage({ t: 'ready' });
               }),
             ]);

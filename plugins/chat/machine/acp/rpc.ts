@@ -114,7 +114,7 @@ export class Conn {
           try {
             h.notification(msg.method, msg.params);
           } catch (e) {
-            this.logger(`acp: a notification ${msg.method}: ${(e as Error).message}`);
+            this.logger('acp: failed to process a notification');
           }
           return;
         }

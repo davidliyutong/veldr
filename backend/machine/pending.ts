@@ -4,7 +4,7 @@
 // A note records the open file's identity: an old name alone gives us
 // no authority to append, rename or delete, including after an upgrade.
 import { randomBytes } from 'node:crypto';
-import { fstatSync, renameSync, type BigIntStats } from 'node:fs';
+import { closeSync, constants, fstatSync, mkdirSync, openSync, renameSync, type BigIntStats } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import { posix } from 'node:path';
 import { z } from 'zod';
@@ -12,6 +12,7 @@ import { SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { fileIdentity, isOwnPath, removeOwn } from './sys/file-identity.ts';
 import { startToken } from './sys/proc.ts';
+import { tryLock } from './sys/fs.ts';
 
 /** The notes' directory below the host's directory. */
 export const PENDING_DIR = 'pending';
@@ -46,6 +47,7 @@ const lease = transient.extend({
   uploadId: z.string().regex(UPLOAD_ID_RE),
   leaseUntil: z.int().nonnegative(),
   stagedBytes: z.int().nonnegative(),
+  commit: z.strictObject({ state: z.enum(['pending', 'committed']), path: z.string().min(1) }).optional(),
   targetPath: z.string().min(1),
   mode: z.enum(['overwrite', 'rename', 'skip', 'fail']),
   totalBytes: z.int().nonnegative().optional(),
@@ -70,6 +72,27 @@ export function leaseNotePath(host: string, uploadId: string): string {
   return posix.join(host, PENDING_DIR, `${LEASE_NOTE_PREFIX}${uploadId}.json`);
 }
 
+// Atomic note replacement changes the inode, so the upload ID needs its own
+// lock. The last owner removes the lock name while still holding it. An
+// opener racing that unlink must verify the name again after taking flock.
+export function claimUpload(host: string, id: string): (() => void) | undefined {
+  const name = leaseNotePath(host, id) + '.lock';
+  mkdirSync(posix.dirname(name), { recursive: true, mode: 0o700 });
+  const fd = openSync(name, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_NOCTTY, 0o600);
+  let claimed = false;
+  try {
+    const file = fstatSync(fd, { bigint: true });
+    if (!file.isFile() || file.nlink !== 1n || !tryLock(fd) || !isOwnPath(name, file)) return;
+    claimed = true;
+    return () => {
+      removeOwn(name, file);
+      closeSync(fd);
+    };
+  } finally {
+    if (!claimed) closeSync(fd);
+  }
+}
+
 async function writePending(host: string, note: PendingNote) {
   const dir = posix.join(host, PENDING_DIR);
   const id = randomBytes(8).toString('hex');
@@ -79,6 +102,7 @@ async function writePending(host: string, note: PendingNote) {
   const handle = await fsp.open(path, 'wx', 0o600);
   try {
     await handle.writeFile(JSON.stringify(note));
+    if (isLease(note) && note.commit) await handle.sync();
     const record = fstatSync(handle.fd, { bigint: true });
     if (!isOwnPath(path, record)) throw new Error('upload note replaced');
     renameSync(path, destination);
@@ -109,15 +133,17 @@ function parsePendingNote(name: string, raw: string): PendingNote | null {
 }
 
 /** Reads a leased upload's note by uploadId; null when absent or invalid. */
-export async function readLeaseNote(host: string, uploadId: string): Promise<LeaseNote | null> {
+export async function readLeaseNote(host: string, uploadId: string, strict = false): Promise<LeaseNote | null> {
   if (!host || !UPLOAD_ID_RE.test(uploadId)) return null;
   const file = leaseNotePath(host, uploadId);
   try {
     const st = await fsp.lstat(file);
-    if (!st.isFile()) return null;
-    const note = parsePendingNote(posix.basename(file), await fsp.readFile(file, 'utf8'));
-    return note && isLease(note) ? note : null;
-  } catch {
+    const note = st.isFile() && parsePendingNote(posix.basename(file), await fsp.readFile(file, 'utf8'));
+    if (note && isLease(note)) return note;
+    if (strict) throw new Error('invalid upload record');
+    return null;
+  } catch (error) {
+    if (strict && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     return null;
   }
 }
@@ -197,11 +223,18 @@ export async function sweepPending(host: string, logger: Logger, now = Date.now(
   // A lease renewal atomically replaces its record. Recheck that record
   // after looking up the data file and again before evicting from a snapshot.
   function remove(item: Item, reason: string) {
-    if (active(item.note) || !isOwnPath(item.file, item.record)) return false;
-    if (removeOwn(item.note.path, item.staged)) logger(`removed ${item.note.path}, ${reason}`);
-    else if (isOwnPath(item.note.path, item.staged)) return false;
-    removeOwn(item.file, item.record);
-    return true;
+    if (active(item.note)) return false;
+    const release = isLease(item.note) ? claimUpload(host, item.note.uploadId) : undefined;
+    if (isLease(item.note) && !release) return false;
+    try {
+      if (!isOwnPath(item.file, item.record)) return false;
+      if (removeOwn(item.note.path, item.staged)) logger(`removed ${item.note.path}, ${reason}`);
+      else if (isOwnPath(item.note.path, item.staged)) return false;
+      removeOwn(item.file, item.record);
+      return true;
+    } finally {
+      release?.();
+    }
   }
 
   for (const name of names) {
@@ -209,6 +242,11 @@ export async function sweepPending(host: string, logger: Logger, now = Date.now(
     try {
       const record = await fsp.lstat(file, { bigint: true });
       if (!record.isFile()) continue;
+      if (name.endsWith('.json.lock')) {
+        const id = name.slice(LEASE_NOTE_PREFIX.length, -'.json.lock'.length);
+        if (name.startsWith(LEASE_NOTE_PREFIX) && UPLOAD_ID_RE.test(id)) claimUpload(host, id)?.();
+        continue;
+      }
       const note = name.startsWith('.note-') ? null : parsePendingNote(name, await fsp.readFile(file, 'utf8'));
       if (!note) {
         if (now - Number(record.mtimeMs) > BAD_NOTE_MS) removeOwn(file, record);
@@ -216,8 +254,16 @@ export async function sweepPending(host: string, logger: Logger, now = Date.now(
       }
       if (!isLease(note) && running(note)) continue;
       const staged = await uploadTemp(note);
+      if (isLease(note) && note.commit && now < note.leaseUntil) continue;
       if (!staged) {
-        if (!active(note)) removeOwn(file, record);
+        if (!isLease(note)) removeOwn(file, record);
+        else if (!active(note)) {
+          const release = claimUpload(host, note.uploadId);
+          if (release) {
+            removeOwn(file, record);
+            release();
+          }
+        }
         continue;
       }
       const item = { file, record, note, staged, leaseUntil: isLease(note) ? note.leaseUntil : 0 };

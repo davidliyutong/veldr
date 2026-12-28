@@ -825,7 +825,7 @@ test('one-shot execution survives a chat withdrawal and each AI activation drain
       verifyKey: '',
       oneShot: {
         scratchRoot: join(home, 'scratch'),
-        create() {
+        async create() {
           const fake = makeFakeRuntime();
           runners.push(fake);
           const drain = fake.runtime.drainProcesses;

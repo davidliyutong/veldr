@@ -108,6 +108,7 @@ export async function servePlugin(
     const handler = Object.hasOwn(f.served.actions, h.action) ? (f.served.actions as Record<string, unknown>)[h.action] : undefined;
     const def: Action | undefined = Object.hasOwn(f.protocol.actions, h.action) ? f.protocol.actions[h.action] : undefined;
     if (typeof handler !== 'function' || !def) throw new Fail('bad_params', 400, `unknown action ${JSON.stringify(h.action)}`);
+    if (h.transfer !== def.transfer) throw new Fail('bad_params', 400);
     const parsed = def.params.safeParse(raw ?? {});
     if (!parsed.success) throw new Fail('bad_params', 400, `${id}.${h.action}: ${parsed.error.message}`);
     if (def.stream) {
@@ -134,6 +135,7 @@ export async function servePlugin(
     if (!(e instanceof Fail)) logger(`plugin ${id}.${h.action ?? ''}: ${(e as Error)?.stack ?? e}`);
     if (!answered) await answer(refusal(e)).catch(() => {});
   } finally {
+    conn.reader.releaseRaw();
     closeStream(conn.stream);
   }
 }

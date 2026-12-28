@@ -8,6 +8,8 @@ import { join } from 'node:path';
 import * as chat from '../../../../../backend/shared/proto/chatproto/index.ts';
 import type { Logger } from '../../../../../backend/shared/lib/log.ts';
 import { cancelled, RecordingSink, tempDir } from '../adapterFixture.ts';
+import { ScriptedAgents } from '../scriptedAgent.ts';
+import { playAcp, type Step } from './testdata/fakeagent.ts';
 import { AgentProcesses } from '../../agentproc.ts';
 import type { PermissionAnswer, PermissionRequest, QuestionAnswer, StartParams } from '../../adapter.ts';
 
@@ -19,15 +21,7 @@ const FAKE = join(import.meta.dir, 'testdata', 'fakeagent.ts');
 
 export type Msg = Record<string, unknown>;
 
-/** A line of a fake's script: a message of a recording, or a directive
- * (exit, child, stubborn). */
-export interface Step {
-  dir: string;
-  msg?: Msg;
-  code?: number;
-  stderr?: string;
-}
-
+export type { Step };
 export { logs, tempDir } from '../adapterFixture.ts';
 
 /** A recording of spec/vectors/chat/acp as steps, its working directory
@@ -172,26 +166,21 @@ export function golden(name: string): Msg[] {
 }
 
 /** Writes steps where the fake reads them. */
-export function writeScript(steps: Step[]): string {
+function writeScript(steps: Step[]): string {
   const path = join(tempDir('acp-script-'), 'script.jsonl');
   writeFileSync(path, steps.map((s) => JSON.stringify(s)).join('\n') + '\n', { mode: 0o600 });
   return path;
 }
 
 /** The start params of the fake playing steps in dir. */
-export function fakeParams(
-  dir: string,
-  steps: Step[],
-  procs: AgentProcesses,
-  logger: Logger,
-  env: Record<string, string> = {},
-): StartParams {
+export function fakeParams(dir: string, steps: Step[], logger: Logger, env: Record<string, string> = {}): StartParams {
+  const real = steps.some((step) => step.dir === 'child' || step.dir === 'stubborn');
   return {
     kind: 'test',
     argv: [process.execPath, FAKE],
-    env: { ACP_FAKE_SCRIPT: writeScript(steps), HOME: tempDir('acp-home-'), PATH: '/usr/bin:/bin', ...env },
+    env: { ...(real && { ACP_FAKE_SCRIPT: writeScript(steps) }), HOME: tempDir('acp-home-'), PATH: '/usr/bin:/bin', ...env },
     cwd: dir,
-    procs,
+    procs: real ? new AgentProcesses() : new ScriptedAgents((io) => playAcp(steps, io)),
     logger,
     resume: '',
     sessionId: '',

@@ -25,3 +25,6 @@ pub use proc::{
     ProcArgsEnv, ProcEntry, ProcParent, DEFAULT_MAX_ENVIRON_BYTES, DEFAULT_MAX_FDS,
     DEFAULT_MAX_PROCS,
 };
+
+#[cfg(unix)]
+pub mod rights;

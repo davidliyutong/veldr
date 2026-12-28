@@ -23,7 +23,6 @@ import {
   type NodeInfo,
   type Reply,
 } from '#shared/proto/agentproto/index.ts';
-import type { NativeAddon } from '#shared/native/index.ts';
 import { isStreamMux, type MuxStream, type StreamMux } from '#shared/proto/mux.ts';
 import { createYamux, closeStream } from '#shared/proto/yamux.ts';
 import { servePlugin, type Running } from './dispatch.ts';
@@ -42,7 +41,6 @@ import { boundLogs } from './logbound.ts';
 import { serveLogs } from './logs.ts';
 import { linkCLI, serveOpen } from './open.ts';
 import { privacyStatus } from './privacy.ts';
-import { serveTransportUpgrade } from './quic.ts';
 import { TermEnvStore, serveTermEnv, serveTermEnvOp } from './termenv.ts';
 import { defaultShell } from './shell.ts';
 import type { Conn } from './stream.ts';
@@ -174,17 +172,19 @@ export interface AgentOptions {
   peerCred?: (c: Socket) => { pid: number; uid: number };
   /** The herdr-core this build carries (tests give one). */
   carryHC?: () => { gz: Buffer; digest: string } | null;
-  /** Gives the pty-holder this build carries (tests give another). */
+  /** Gives the veldr-holder this build carries (tests give another). */
   carryPtyHolder?: () => { gz: Buffer; digest: string } | null;
   /** Gives the termcore daemon this build carries (tests give another). */
   carryTermcore?: () => { gz: Buffer; digest: string } | null;
-  /** A pty-holder to run instead of the installed one (tests). */
+  /** A veldr-holder to run instead of the installed one (tests). */
   ptyHolderBin?: string;
   /** A termcore daemon to run instead of the installed one (tests). */
   termcoreBin?: string;
   /** Runs when one of its sessions ended (the node counts the sessions
    * that did not come through its socket, a QUIC one's, as its clients). */
   onSessionEnd?: () => void;
+  onSessionChange?: (count: number) => void;
+  nodePid?: number;
   /** How long close waits for the features and the terminal core
    * (CLOSE_MS). */
   closeMs?: number;
@@ -193,12 +193,6 @@ export interface AgentOptions {
    * MCP server): this build's, when it is a compiled executable; none for a
    * run from the sources, whose entry module is no program. */
   exe?: string;
-  /** Optional explicit native addon (`null` disables QUIC upgrade in tests). */
-  nativeAddon?: NativeAddon | null;
-  /** Optional explicit path to the core native addon (`native.node`). */
-  nativeAddonPath?: string;
-  /** Optional UDP bind address for ephemeral QUIC listeners (default ':0'). */
-  quicBind?: string;
 }
 
 export class Agent {
@@ -221,23 +215,21 @@ export class Agent {
   /** <data dir>/bin when the agent links its commands there (Info.cli_dir). */
   private readonly binDir: string | undefined;
   private readonly exe?: string;
-  private readonly nativeAddon?: NativeAddon | null;
-  private readonly nativeAddonPath?: string;
-  private readonly quicBind?: string;
   private readonly onSessionEnd?: () => void;
+  private readonly onSessionChange?: (count: number) => void;
+  private readonly nodePid: number;
   private readonly closeMs: number;
   private readonly logPaths: readonly string[];
   readonly uploads: LeasedUploadStore;
 
-  constructor(o: AgentOptions) {
+  constructor(o: AgentOptions, deferStart?: (activate: () => void) => void) {
     this.instance = o.instance;
     this.dirs = o.dirs;
     this.logger = o.logger;
     this.onSessionEnd = o.onSessionEnd;
+    this.onSessionChange = o.onSessionChange;
+    this.nodePid = o.nodePid ?? process.pid;
     this.closeMs = o.closeMs ?? CLOSE_MS;
-    this.nativeAddon = o.nativeAddon;
-    this.nativeAddonPath = o.nativeAddonPath;
-    this.quicBind = o.quicBind;
     this.uploads = new LeasedUploadStore({ hostDir: o.dirs.host, baseDir: o.dirs.base, logger: o.logger });
     this.hc = new TerminalCore(o.instance, o.dirs, {
       carryHC: o.carryHC,
@@ -254,35 +246,40 @@ export class Agent {
       this.features.set(side.protocol.id, { protocol: side.protocol, served });
       for (const [op, handler] of Object.entries(served.ops ?? {})) this.ops.set(op, handler);
     }
-    const signal = this.stop.signal;
-    this.spawn(
-      housekeep({
-        base: o.dirs.base,
-        host: o.dirs.host,
-        run: o.dirs.run,
-        logger: o.logger,
-        signal,
-        everyMs: o.housekeepMs,
-        isUploadActive: this.uploads.isActive,
-        extra: [
-          async (now) => {
-            await Promise.all(this.liveSessions().map((session) => session.packages.housekeep(now)));
-          },
-          (now) => reapPackages(this.dirs.host, this.packageSessions, now),
-          ...[...this.features.values()].flatMap((f) => (f.served.housekeep ? [f.served.housekeep.bind(f.served)] : [])),
-        ],
-      }),
-    );
-    // The node's log (dial.ts startNode) and the logs of what features
-    // start in sessions of their own grow while those run.
     const logs = [posix.join(o.dirs.host, 'node.log'), ...[...this.features.values()].flatMap((f) => f.served.logs ?? [])];
-    // termcore bounds its own.
     this.logPaths = [...logs, this.hc.internal.logPath];
-    this.spawn(boundLogs({ paths: () => logs, signal, logger: o.logger, everyMs: o.logCheckMs }));
-    this.spawn(serveTermEnv(this, this.termEnvs, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
-    this.spawn(serveOpen(this, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
     this.binDir = this.exe ? posix.join(o.dirs.base, 'bin') : undefined;
-    if (this.exe) this.spawn(this.linkCommands(this.exe));
+    // A successor prepares its features before requesting takeover, but
+    // may not publish sockets, reap files or change CLI links yet.
+    const start = () => {
+      const signal = this.stop.signal;
+      this.spawn(
+        housekeep({
+          base: o.dirs.base,
+          host: o.dirs.host,
+          run: o.dirs.run,
+          logger: o.logger,
+          signal,
+          everyMs: o.housekeepMs,
+          isUploadActive: this.uploads.isActive,
+          extra: [
+            async (now) => {
+              await Promise.all(this.liveSessions().map((session) => session.packages.housekeep(now)));
+            },
+            (now) => reapPackages(this.dirs.host, this.packageSessions, now),
+            ...[...this.features.values()].flatMap((f) => (f.served.housekeep ? [f.served.housekeep.bind(f.served)] : [])),
+          ],
+        }),
+      );
+      // The node's log (dial.ts startNode) and the logs of what features
+      // start in sessions of their own grow while those run.
+      this.spawn(boundLogs({ paths: () => logs, signal, logger: o.logger, everyMs: o.logCheckMs }));
+      this.spawn(serveTermEnv(this, this.termEnvs, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
+      this.spawn(serveOpen(this, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
+      if (this.exe) this.spawn(this.linkCommands(this.exe));
+    };
+    if (deferStart) deferStart(start);
+    else start();
   }
 
   /** Points <data dir>/bin's command at exe (its links resolved): the
@@ -383,7 +380,7 @@ export class Agent {
       // as the environment says
     }
     return {
-      pid: process.pid,
+      pid: this.nodePid,
       version: VERSION,
       os: process.platform,
       arch: process.arch === 'x64' ? 'amd64' : process.arch,
@@ -416,6 +413,7 @@ export class Agent {
     const mux: StreamMux = isStreamMux(conn) ? conn : createYamux(conn, false, yamuxConfig);
     const s = new AgentSession(++this.seq, mux, client, sshConn);
     this.sessions.add(s);
+    this.onSessionChange?.(this.sessions.size);
     const ended = new AbortController();
     const onStop = () => mux.close();
     this.stop.signal.addEventListener('abort', onStop, { once: true });
@@ -440,6 +438,7 @@ export class Agent {
       this.stop.signal.removeEventListener('abort', onStop);
       await raceTimeout(Promise.allSettled([...requests, s.packages.close(this.packageSessions)]), DRAIN_MS);
       this.sessions.delete(s);
+      this.onSessionChange?.(this.sessions.size);
       this.onSessionEnd?.();
     }
   }
@@ -448,6 +447,7 @@ export class Agent {
    * instance now (op node.drain), after giving it what the features run
    * for the instance (Served.handOver). */
   drain(next?: NodeInfo): void {
+    this.hc.retire();
     if (next)
       for (const [id, f] of this.features)
         try {
@@ -479,6 +479,7 @@ export class Agent {
     try {
       h = await readLine<Header>(reader);
     } catch {
+      reader.releaseRaw();
       closeStream(stream);
       return;
     } finally {
@@ -534,21 +535,6 @@ export class Agent {
         case Op.TermEnv:
           await serveTermEnvOp(conn, h, this.termEnvs, signal);
           break;
-        case Op.TransportUpgrade:
-          await serveTransportUpgrade(conn, h, {
-            hostDir: this.dirs.host,
-            nativeAddon: this.nativeAddon,
-            nativeAddonPath: this.nativeAddonPath,
-            quicBind: this.quicBind,
-            client: s.client,
-            sshConn: s.sshConn,
-            logger: this.logger,
-            signal,
-            agentSignal: this.stop.signal,
-            track: (p) => this.spawn(p),
-            serve: (mux, client, sshConn) => this.serve(mux, client, sshConn),
-          });
-          break;
         case Op.PluginSync:
           await s.packages.sync(this.dirs.host, conn, h, new Set(this.features.keys()), this.packageSessions, signal).catch(fail);
           break;
@@ -570,7 +556,7 @@ export class Agent {
       if (!closedErr(e)) this.logger(`op ${h.op}: ${(e as Error).message}`);
     } finally {
       if (close) {
-        reader.release();
+        reader.releaseRaw();
         closeStream(stream);
       }
     }

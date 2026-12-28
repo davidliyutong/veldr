@@ -28,6 +28,8 @@ Cross-machine transfers always copy, even after Cut. Partial success cannot just
 
 The hub checks both ends and streams between nodes to avoid relaying bytes through the browser. Skip nested symlinks to avoid cycles. Stage incomplete uploads privately. A disconnect can preserve a leased partial transfer for resume, while explicit cancellation discards it.
 
+Use the same validated descriptor for prefix verification and streaming. Keep bytes read before admission with the operation. Native relays must finish the upload body and still receive its receipt. Losing a response after a rename is ambiguous. Reconcile against the upload record before retrying. A copy request carries paths and progress on the control channel while data moves between native endpoints.
+
 Commit a completed upload by rename when the destination can be replaced without changing ownership or breaking hard links. Otherwise update the writable file in place. Serialize that decision with editor saves by file identity because two names can refer to the same file. Recheck the name after waiting. An earlier writer can have replaced the destination.
 
 ## Shared resource working copies

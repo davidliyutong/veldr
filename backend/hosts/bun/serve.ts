@@ -1,3 +1,6 @@
+import { network } from '#shared/host/network.ts';
+import { replacement } from './bootstrap.ts';
+import { claimNamespace, commandOutput } from './supervisor.ts';
 import { distributions } from './distributions.ts';
 import { checkModule } from './plugin-build.ts';
 import { builtins } from '#hosts/common/builtins.ts';
@@ -193,15 +196,11 @@ export async function serve(
   if (badCloud) fatal(logger, badCloud);
 
   const audit = f['audit-log'] ? await auditFile(f['audit-log'], logger) : undefined;
-  // Extract and load the carried Rust N-API addon (`native.node.gz`) into the
-  // host-private directory once at startup so in-process QUIC, Yamux, WebRTC,
-  // Hublink, and Splice callers find it synchronously.
-  const hostDir = dirsFor(nodeInstance).host;
-  await preloadNativeAddon({ hostDir }).catch((e) => {
-    logger(`native addon: ${(e as Error).message}`);
-  });
+  // Source runs use the addon. The packaged service links the same libraries.
+  if (!network && !(await preloadNativeAddon({ hostDir: dirsFor(nodeInstance).host }))) fatal(logger, 'native hub transport required');
   const guard = new Guard({ logger });
   const { hub, specs, identity, hublink, publisher, run } = composeHub({
+    namespaceLock: await claimNamespace(nodeInstance),
     checkModule,
     distributions,
     nodeInstance,
@@ -222,7 +221,7 @@ export async function serve(
 
   const stop = new AbortController();
   for (const sig of ['SIGINT', 'SIGTERM'] as const) process.once(sig, () => stop.abort());
-  if (f['parent-stdio']) {
+  if (f['parent-stdio'] && !network) {
     // The pipe belongs to the launcher: its end, also a crash, stops us.
     process.stdin
       .on('end', () => stop.abort())
@@ -243,9 +242,10 @@ export async function serve(
 
   const running = run(stop.signal);
   await hub.ready;
+  await network?.ready();
   logger(`${NAME} ${VERSION} listening on ${clientSock || 'no local socket'} (${specs.length} machines)`);
-  if (f['parent-stdio']) {
-    process.stdout.write(
+  if (f['parent-stdio'] && !replacement) {
+    await commandOutput(
       JSON.stringify({
         event: 'ready',
         socket: clientSock,

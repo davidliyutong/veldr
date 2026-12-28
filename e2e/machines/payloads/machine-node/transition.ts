@@ -187,7 +187,8 @@ export async function transition(executable: string) {
     await offline();
     node('migrate-terminal-core');
     assert.equal(existsSync(socket), false);
-    assert.notEqual(startToken(old.pid), old.token);
+    // The init process may reap the retired daemon after its socket closes.
+    await until(async () => startToken(old.pid) !== old.token, 'retired terminal core reaped');
     session = dial(exe, instance, env, 'legacy-preference');
     assert.equal((await session.request({ op: Op.HC, action: 'status' })).hc?.running, false);
     const { hc: next } = await session.request({ op: Op.HC, action: 'ensure', core: 'herdr-core', digest });

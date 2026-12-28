@@ -1,6 +1,7 @@
+import { installation } from '../host/executable.ts';
 // Pure Node/Bun loader for the core Rust N-API addon (`<slug>-native.node`).
 // Uses Node built-ins only (zero `bun:` imports or `Bun.*` references) so the
-// same module runs in Electron Main (Node V8) and in the Bun hub/node binary.
+// same module runs in Electron Main (Node V8) and in the Bun extension hosts.
 //
 // Resolution order:
 //   1. Explicit `addonPath` option or `${ENV_PREFIX}NATIVE_ADDON`
@@ -424,18 +425,23 @@ async function readEmbeddedGzAsync(opts: ResolveNativeAddonOptions, standalone: 
 }
 
 function resolveBeforeEmbedded(opts: ResolveNativeAddonOptions): ResolvedNativeAddon | null {
-  const explicit = opts.addonPath?.trim();
+  // A packaged host only loads its verified payload. On Windows the
+  // desktop installer provides the sibling addon alongside the outer core.
+  const compiled = runtimeHandle()?.isStandaloneExecutable === true;
+  if (compiled && process.platform !== 'win32') return null;
+  const packaged = compiled || opts.standalone === true;
+  const explicit = !packaged && opts.addonPath?.trim();
   if (explicit) return { path: explicit, source: 'explicit' };
 
   const env = opts.env ?? process.env;
   const fromEnv = env[brandEnv('NATIVE_ADDON')]?.trim();
-  if (fromEnv) return { path: fromEnv, source: 'env' };
+  if (!packaged && fromEnv) return { path: fromEnv, source: 'env' };
 
   const exists = opts.exists ?? isRegularFile;
   const platform = opts.platform ?? process.platform;
   const resourcesPath = opts.resourcesPath === undefined ? defaultResourcesPath() : (opts.resourcesPath ?? undefined);
   const candidates = siblingAddonCandidates({
-    execPath: opts.execPath ?? process.execPath,
+    execPath: opts.execPath ?? installation(),
     hubBin: opts.hubBin,
     resourcesPath,
     platform,

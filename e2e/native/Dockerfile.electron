@@ -1,0 +1,14 @@
+ARG BASE_IMAGE=catthehacker/ubuntu:act-24.04
+FROM ${BASE_IMAGE}
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends \
+      openssh-server xvfb xauth dbus lsof libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 libatspi2.0-0 libsecret-1-0 libasound2t64 \
+    && rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_* && mkdir -p /run/sshd \
+    && useradd -m -s /bin/bash machine && passwd -d machine \
+    && useradd -m -s /bin/bash probe && passwd -d probe
+RUN npm install --global pnpm@12.8.1
+COPY runner /usr/local/bin/bun
+COPY src/ /test/
+WORKDIR /test
+RUN bash scripts/install-client-packages.sh \
+    && for dir in backend desktop e2e mobile cloud; do pnpm -C "$dir" install --frozen-lockfile || exit 1; done
+RUN cd desktop && node -p 'require("electron")' && chmod -R a+rX /test && mkdir -p /test/dist/native

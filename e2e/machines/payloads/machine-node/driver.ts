@@ -1,4 +1,4 @@
-// Drives the TypeScript machine side on a machine of the matrix as a hub
+// Drives the packaged machine side on a machine of the matrix as a hub
 // does over ssh: `node dial` of the machine executable (MACHINE_EXE: the
 // platform's compiled executable), a yamux session over its standard
 // input and output, the agent protocol on it. It checks that the node
@@ -8,9 +8,7 @@
 // the system calls the machine side makes (openat2's RESOLVE_NO_SYMLINKS,
 // falling back on old kernels; O_NOFOLLOW; renameat2 without replacing)
 // and by the files feature (a path through a link into the data directory
-// refused, a link removed rather than followed). build.sh bundles it into
-// driver.js; run.sh runs it with the machine executable acting as Bun
-// (BUN_BE_BUN=1), which the node does not get, as over ssh.
+// refused, a link removed rather than followed). run.sh gives the driver an isolated runtime and native addon.
 import { constants, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ChunkWriter, Op, readLine, type Reply } from '../../../../backend/shared/proto/agentproto/index.ts';
@@ -164,6 +162,7 @@ await step('peer credentials', async () => {
 // The node and its terminal core end through the instance's own command.
 session.close();
 const stop = Bun.spawnSync(machine(['node', 'stop', '--instance', instance, '--terminal-core']), { env });
+if (stop.exitCode !== 0) process.stderr.write(stop.stderr);
 check(stop.exitCode === 0, `node stop --terminal-core: ${stop.stdout.toString().trim().replaceAll('\n', '; ')}`);
 
 console.log(failed ? `${failed} FAILED` : 'ALL PASS');

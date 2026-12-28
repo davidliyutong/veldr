@@ -23,9 +23,9 @@ For code structure, start with the Codegraph MCP server even when other instruct
 
 ## What this is
 
-The hub is the server (`backend/`, TypeScript built with Bun into one executable per platform; [its README](backend/README.md)): headless (`veldr serve`) or the desktop app's built-in hub (`veldr desktop`), which serves the app's own windows over stdio. Users reach it from paired Electron desktop apps or the Mobile PWA over Noise IK hublink; no hub listens on TCP until explicitly published (the `remote.*` settings). Its state is on its host: what people edit or back up as JSON (settings, keybindings, machines, vault), everything else in SQLite.
+The hub is the server ([Rust service](native/rust/crates/host) with a resident [Bun workspace host](backend/README.md) in one executable per platform): headless (`veldr serve`) or the desktop app's built-in hub (`veldr desktop`), which serves the app's own windows over stdio. Users reach it from paired Electron desktop apps or the Mobile PWA over Noise IK hublink; no hub listens on TCP until explicitly published (the `remote.*` settings). Its state is on its host: what people edit or back up as JSON (settings, keybindings, machines, vault), everything else in SQLite.
 
-Each machine, the hub's host included, runs a node reached over ssh (the machine side: `backend/machine`, `backend/hosts/machine` and the plugins' `plugins/<id>/machine/index.ts`; Linux and macOS only, [42](docs/features/42-typescript-backend.md)). Its terminals live in a terminal core on `<run>/hc.sock`: by default the standalone `termcore` daemon the node starts and supervises (`native/termcore`, `backend/machine/termcore`, one `pty-holder` per terminal, so terminals outlive the node and the daemon), with herdr-core as a fallback that a future release removes (what goes and what stays: [21](docs/features/21-terminal-core.md#removing-herdr-core); build nothing new on it); both speak the hc protocol, and a core that runs is adopted whatever it is. A chat host on each machine, a hidden terminal of that core, runs coding agents headless for the chat panes.
+Each machine, the hub's host included, runs a node reached over ssh (the Rust node and its resident Bun machine host use `backend/machine`, `backend/hosts/machine` and the plugins' `plugins/<id>/machine/index.ts`; Linux and macOS only, [42](docs/features/42-typescript-backend.md)). Its terminals live in a terminal core on `<run>/hc.sock`: by default the standalone `termcore` daemon the node starts and supervises (`native/termcore`, `backend/machine/termcore`, one `veldr-holder` per terminal, so terminals outlive the node and the daemon), with herdr-core as a fallback that a future release removes (what goes and what stays: [21](docs/features/21-terminal-core.md#removing-herdr-core); build nothing new on it); both speak the hc protocol, and a core that runs is adopted whatever it is. A chat host on each machine, a hidden terminal of that core, runs coding agents headless for the chat panes.
 
 The UI (`renderer/`, React) is the renderer of the Electron desktop app (`desktop/`), which serves it to its windows itself; it emulates terminals with Ghostty's libghostty-vt as WebAssembly through the hub's terminal protocol (`/api/v1/term`). The Cloud Portal uses `packages/ui` and imports no renderer code. The Mobile PWA consumes the terminal, conversation and session views via workspace packages. Neither the phone nor the desktop shell may import renderer sources, even for types.
 
@@ -35,7 +35,7 @@ The UI (`renderer/`, React) is the renderer of the Electron desktop app (`deskto
 | --- | --- |
 | Inspect one state owner, its consumers and tests (`--symbol updateSession` traces one method through aliases) | `bun scripts/dev.ts inventory --state chat-revisions` |
 | Preview a built-in panel or command and its tests (`--write` creates the files) | `bun scripts/dev.ts plugin new panel sample` / `bun scripts/dev.ts plugin new command sample` |
-| Change guidance and verification obligations, read-only | `make guide GUIDE_ARGS='--files native/pty-holder/protocol.h --json'` or `bun scripts/dev.ts guide --symbol <name>` |
+| Change guidance and verification obligations, read-only | `make guide GUIDE_ARGS='--files native/veldr-holder/protocol.h --json'` or `bun scripts/dev.ts guide --symbol <name>` |
 | Inspect reference data or replay its offline checks (omit `--list`) | `bun scripts/dev.ts dataset model-catalog --list --json` |
 | Preview two built-in template builds in both orders (`--run` builds the desktop UI, Mobile and Portal in temporary copies) | `bun scripts/dev.ts plugin verify` |
 | Check the UI Playground in isolated Chromium | `make playground PLAYGROUND_ARGS=--check` |
@@ -43,11 +43,14 @@ The UI (`renderer/`, React) is the renderer of the Electron desktop app (`deskto
 | Unit tests (backend, packages, web, desktop, site, Mobile PWA), every suite, not fail-fast (`TEST_ARGS='--suites ... --retry 1'`) | `make test` |
 | Cloud Worker and Cloud Portal unit tests | `make test-cloud` |
 | Only the unit tests affected by git-changed files (`CHANGED_ARGS='--list'` / `'--base origin/main'` / `'--evidence dist/change.json'`) | `make test-changed` |
+| Live PostgreSQL, MySQL and MongoDB driver integration in Docker | `make test-databases` |
+| All highlighting grammars after language or Shiki changes | `make test-grammars` |
+| GUI latency measurements in Docker on request | `make test-gui-latency` |
 | Extended tests of every suite, `site` and `cloud` included | `make test-extended` |
 | All checks, not fail-fast (`CHECK_ARGS='--only ...'`): the rules of `scripts/check.sh` (its header lists them), typecheck and format of every package, the web UI's import cycles | `make check` |
 | Regenerate the design tokens' CSS, `spec/generated/registry.json` and the tables of `docs/reference.md`, after editing `spec/tokens.json`, settings, commands or agent kinds | `make tokens` |
 | Program windows' integration test against a real Xvfb in Docker | `scripts/gui-it.sh` |
-| Integration tests with a real terminal core (`HC_TEST_BIN` names a herdr-core, else the pinned one is fetched), GUI integration, VS Code's machine side (`E2E_CODE_SERVER_SEED=<dir>` or `IT_WITH_VSCODE=1`) | `make it` |
+| Packaged SSH deployment and integration tests with a real terminal core (`HC_TEST_BIN` names a herdr-core, else the pinned one is fetched), GUI integration, VS Code's machine side (`E2E_CODE_SERVER_SEED=<dir>` or `IT_WITH_VSCODE=1`) | `make it` |
 | Air-gapped Linux hub and SSH deployment, in Docker with Linux native helpers staged | `make test-offline` |
 | Linux-specific backend tests in a Linux container (`LINUX_TEST_ALL=1` runs the full backend suite) | `make test-linux` |
 | Remote Linux host (KVM/GPU/Docker) of `LINUX_TEST_HOST`: uploads the working tree and runs `SUITE=doctor\|check\|test-linux\|it\|e2e\|ci-e2e\|ci-local\|win-dockur` | `make test-remote` |

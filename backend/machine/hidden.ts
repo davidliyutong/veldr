@@ -69,7 +69,9 @@ function chatHostScope(argv: readonly string[]): { base: string; run: string } |
   for (let i = 1; i < argv.length; i++) {
     const tok = argv[i]!;
     if (tok === 'chat-host' || tok === 'chat-host.mjs' || tok.endsWith('/chat-host.mjs')) {
-      if (argv.length === i + 5 && argv[i + 1] === '--base' && argv[i + 3] === '--run') {
+      const standalone =
+        tok !== 'chat-host' && argv.length === i + 7 && argv[i + 5] === '--holder-sha256' && /^[a-f0-9]{64}$/.test(argv[i + 6]!);
+      if ((argv.length === i + 5 || standalone) && argv[i + 1] === '--base' && argv[i + 3] === '--run') {
         return { base: argv[i + 2]!, run: argv[i + 4]! };
       }
       return null;

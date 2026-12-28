@@ -94,7 +94,7 @@ for t in zig rust; do
   if [[ -n "$found" ]]; then ok "$t" "$want ($found)"; else warn "$t" "$want not fetched yet (native/build.sh fetches and checks it)"; fi
 done
 for t in xz cc; do
-  if command -v "$t" >/dev/null 2>&1; then ok "$t" "$(command -v "$t")"; else warn "$t" "needed by native/ (xz unpacks zig; cc builds pty-holder for tests)"; fi
+  if command -v "$t" >/dev/null 2>&1; then ok "$t" "$(command -v "$t")"; else warn "$t" "needed by native/ (xz unpacks zig; cc builds veldr-holder for tests)"; fi
 done
 if [[ -f dist/native/SHA256SUMS ]]; then
   ok "dist/native" "$(wc -l < dist/native/SHA256SUMS | tr -d ' ') helpers built"

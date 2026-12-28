@@ -646,7 +646,7 @@ describe.skipIf(process.platform === 'win32')('One-shot subscription runners & i
       })!;
       const defaultRunner = createSubscriptionRunner({
         scratchRoot: defaultRunnerHost.scratchRoot,
-        runtime: defaultRunnerHost.create(),
+        runtime: await defaultRunnerHost.create(),
         resolveBin: async () => '/bin/true',
         probeVersion: async (kind) => (kind === 'claude' ? '2.1.0' : kind === 'codex' ? '0.172.0' : '1.0.0'),
       })!;
@@ -688,7 +688,7 @@ describe.skipIf(process.platform === 'win32')('One-shot subscription runners & i
       })!;
       const versioned = createSubscriptionRunner({
         scratchRoot: versionedHost.scratchRoot,
-        runtime: versionedHost.create(),
+        runtime: await versionedHost.create(),
         resolveBin: async () => '/bin/true',
         probeVersion: async (kind) => (kind === 'codex' ? '0.170.0' : '2.1.0'),
         gate: {

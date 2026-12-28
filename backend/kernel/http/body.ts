@@ -4,6 +4,8 @@
 // and a request's body sent to the agent as chunks with optional duplex
 // early-reply listening so machine-side ENOSPC/offset errors abort upstream
 // HTTP reads within milliseconds instead of draining gigabytes.
+import { requestTransfer, downloads } from '#shared/proto/hublink/bridge/transfer.ts';
+import { MachineChannel } from '#shared/host/machine-network.ts';
 import { ChunkReader, ChunkWriter, readLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import { Fail } from '../fail.ts';
 import { closeStream, type AgentStream } from '../machines/transport/session.ts';
@@ -72,7 +74,7 @@ export function agentBody(conn: AgentStream, src: { length: number } | 'chunked'
   const cancel = () => {
     if (end('broken') && ctrl) breakOff(ctrl);
   };
-  return new ReadableStream<Uint8Array>(
+  const body = new ReadableStream<Uint8Array>(
     {
       start(c) {
         ctrl = c;
@@ -112,9 +114,33 @@ export function agentBody(conn: AgentStream, src: { length: number } | 'chunked'
     },
     { highWaterMark: 0 },
   );
+  if (conn.stream instanceof MachineChannel) {
+    const source = conn.stream;
+    downloads.set(body, async (transfer) => {
+      const signal = t.cancelled ? AbortSignal.any([t.request, t.cancelled]) : t.request;
+      let sent = 0;
+      let grant: Awaited<ReturnType<MachineChannel['takeNativeSpliceHandle']>> | undefined;
+      try {
+        signal.throwIfAborted();
+        if (conn.reader.releaseRaw().length) throw Error('file stream already consumed');
+        grant = await source.takeNativeSpliceHandle();
+        await transfer.download(grant.handle, src === 'chunked' ? undefined : src.length, signal, (total) => {
+          if (total > sent) t.sent?.(total - sent);
+          sent = total;
+        });
+        if (end('complete')) ctrl?.close();
+      } catch (error) {
+        grant?.abort?.();
+        if (end(t.request.aborted ? 'gone' : 'broken') && ctrl) breakOff(ctrl);
+        throw error;
+      }
+    });
+  }
+  return body;
 }
 
 export interface SendChunksOptions {
+  readonly signal?: AbortSignal;
   /** When true, concurrently listens for an early JSON reply line from the
    * agent while streaming chunks so ENOSPC or validation errors abort the
    * upstream body read immediately without draining remaining bytes. */
@@ -160,6 +186,27 @@ export async function sendChunks(
   limit: number,
   opts: SendChunksOptions = {},
 ): Promise<Reply> {
+  if (req instanceof Request && req.body && conn.stream instanceof MachineChannel) {
+    const transfer = requestTransfer.get(req);
+    if (transfer) {
+      requestTransfer.delete(req);
+      let grant: Awaited<ReturnType<MachineChannel['takeNativeSpliceHandle']>> | undefined;
+      try {
+        const raw = req.headers.get('content-length');
+        const declared = raw !== null && /^\d+$/.test(raw) ? Number(raw) : undefined;
+        if (declared !== undefined && declared > limit) throw new Fail('too_large', 413, `more than ${limit} bytes`);
+        if (conn.reader.releaseRaw().length) throw Error('file stream already consumed');
+        grant = await conn.stream.takeNativeSpliceHandle();
+        const data = await transfer.upload(grant.handle, limit, declared, opts.signal ?? req.signal);
+        return await readLine<Reply>({ line: async () => Buffer.from(data).toString('utf8') });
+      } catch (error) {
+        grant?.abort?.();
+        conn.stream.destroy();
+        if (error instanceof Error && error.message === 'too_large') throw new Fail('too_large', 413, `more than ${limit} bytes`);
+        throw error;
+      }
+    }
+  }
   const cw = new ChunkWriter(conn.stream);
   const put = (b: Uint8Array) => cw.write(b);
   const early = startEarlyReply(conn, opts.earlyReply);
@@ -297,6 +344,16 @@ export async function pipeAgentChunks(
     dst.reader.release();
     dst.stream.destroy();
     throw new Fail('too_large', 413, `more than ${limit} bytes`);
+  }
+  if (src.stream instanceof MachineChannel && dst.stream instanceof MachineChannel) {
+    const from = src.stream,
+      to = dst.stream;
+    if (src.reader.releaseRaw().length || dst.reader.releaseRaw().length) {
+      from.destroy();
+      to.destroy();
+      throw Error('file stream already consumed');
+    }
+    return readLine<Reply>({ line: () => from.copyTo(to, length, limit, opts) });
   }
   const cw = new ChunkWriter(dst.stream);
   const early = startEarlyReply(dst, opts.earlyReply);

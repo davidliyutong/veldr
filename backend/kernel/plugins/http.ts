@@ -6,6 +6,8 @@ import type { Ctx, Env } from '../http/env.ts';
 import type { Machines } from '../machines/manager.ts';
 import type { Activation } from './activation.ts';
 import type { Handlers } from './bindings.ts';
+import { ServiceStream } from '#shared/host/network.ts';
+import { downloads, requestStreams, requestTransfer } from '#shared/proto/hublink/bridge/transfer.ts';
 import { ownedChannel, withMachine, type Lifetime } from './connections.ts';
 import type { PluginRuntime } from './runtime.ts';
 import type { PluginState } from '../../../packages/hub-contract/src/plugins.ts';
@@ -120,6 +122,18 @@ async function streamBody(c: Ctx, owner: Lifetime, signal: AbortSignal, buffered
     void owner.run(() => body.cancel()).catch(() => {});
     return;
   }
+  // The native body reader takes this lease itself. Piping here would
+  // consume the first chunk before the bridge can perform the handoff.
+  const source = downloads.get(body);
+  if (source && requestTransfer.has(c.req.raw)) {
+    downloads.set(body, (transfer) =>
+      owner.run(async () => {
+        signal.throwIfAborted();
+        await source(transfer);
+      }),
+    );
+    return;
+  }
   // pipeTo waits for its in-flight write before cancelling the source.
   // Release backpressure even if the client never reads another chunk.
   let abort: () => void;
@@ -179,6 +193,15 @@ export function pluginHttp(
           const { activation } = slot;
           chain.push(async (c, next) => {
             if (!activation.active) return refuse(c, lookup(id));
+            const stream = requestStreams.get(c.req.raw);
+            if (stream instanceof ServiceStream) {
+              try {
+                await stream.grant(activation.id, { kind: 'route', method: route.method, path: route.path });
+              } catch {
+                return refuse(c, lookup(id));
+              }
+              if (!activation.active) return refuse(c, lookup(id));
+            }
             await next();
           });
           if (route.guard) chain.push(http.machine);
@@ -197,7 +220,23 @@ export function pluginHttp(
                   },
                 };
               const combined = AbortSignal.any([owner.signal, c.req.raw.signal]);
-              c.req.raw = new Request(c.req.raw, { signal: combined });
+              const original = c.req.raw;
+              const transfer = requestTransfer.get(original);
+              // Cloning a streaming Request in Bun starts a tee and reads
+              // one chunk before the plugin can choose a native reader.
+              c.req.raw = transfer
+                ? new Request(original.url, {
+                    method: original.method,
+                    headers: original.headers,
+                    body: original.body,
+                    signal: combined,
+                    ...({ duplex: 'half' } as object),
+                  })
+                : new Request(original, { signal: combined });
+              if (transfer) {
+                requestTransfer.delete(original);
+                requestTransfer.set(c.req.raw, transfer);
+              }
               const getBuffered = trackBufferedResponse(c);
               await next();
               if (!c.error) await streamBody(c, owner, combined, getBuffered());
@@ -219,12 +258,17 @@ export function pluginHttp(
       }
     }
     return () => {
-      current = http;
+      if (!runtime.closed) current = http;
     };
   }
   return {
     base,
     prepare,
+    // The common guard now refuses all work. Discard the whole route
+    // table once, before the bindings drain in dependency order.
+    close() {
+      current = base;
+    },
     get current() {
       return current;
     },

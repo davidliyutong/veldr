@@ -976,28 +976,28 @@ mod tests {
     #[tokio::test]
     async fn close_wakes_parked_next_event() {
         let dir = temp_dir("close-parked");
-        let watch = Arc::new(
-            DirWatch::start(
-                dir.to_str().unwrap(),
-                DirWatchOptions {
-                    check_watchable: true,
-                    recursive: false,
-                    settle_ms: Some(0),
-                },
-            )
-            .unwrap(),
+        let watch = DirWatch::start(
+            dir.to_str().unwrap(),
+            DirWatchOptions {
+                settle_ms: Some(0),
+                ..DirWatchOptions::default()
+            },
+        )
+        .unwrap();
+
+        // FSEvents may report the directory's creation. Poll past any such
+        // changes, then close as soon as the reader parks on the empty queue.
+        let read = async {
+            while let Some(event) = watch.next_event().await {
+                assert!(matches!(event, DirWatchEvent::Change(_)), "{event:?}");
+            }
+        };
+        let (result, ()) = tokio::join!(
+            biased;
+            tokio::time::timeout(Duration::from_secs(2), read),
+            async { watch.close() }
         );
-
-        let w = Arc::clone(&watch);
-        let task = tokio::spawn(async move { w.next_event().await });
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        watch.close();
-
-        let res = tokio::time::timeout(Duration::from_secs(2), task)
-            .await
-            .expect("close() must wake parked next_event()")
-            .unwrap();
-        assert!(res.is_none());
+        result.expect("close() must wake parked next_event()");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

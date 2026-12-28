@@ -56,9 +56,9 @@ export type TakeoverObservation =
 
 /** Host capabilities used to pick a core only when no core occupies hc.sock. */
 export interface CoreStartCapabilities {
-  /** This build carries an embedded pty-holder. */
+  /** This build carries an embedded veldr-holder. */
   readonly internalEmbedded: boolean;
-  /** A usable pty-holder is available (explicit, embedded, or installed). */
+  /** A usable veldr-holder is available (explicit, embedded, or installed). */
   readonly internalAvailable: boolean;
 }
 

@@ -3,6 +3,7 @@
 // kind names, which the store's feature defines beside the store.
 import { sdk } from './workbench-sdk.ts';
 import { importModule } from '#shared/plugins/loader.ts';
+import { bindStore } from '#shared/store/service.ts';
 import { workerData } from 'node:worker_threads';
 import { serveStateWorker, stateLog, type Operations } from '#shared/lib/state-worker.ts';
 import { serveStateWorkerPool } from '#shared/lib/state-worker-pool.ts';
@@ -43,6 +44,7 @@ export const maintenance = {
   },
 };
 
+if (workerData.store) bindStore(workerData.store);
 const data = workerData as
   | PluginWorkerData
   | { kind: 'pool' }

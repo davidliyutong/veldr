@@ -1,5 +1,5 @@
 import { build } from 'esbuild';
-import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -73,6 +73,12 @@ if (selected.length === 0) {
 const bunMacros = {
   name: 'bun-macros',
   setup(b) {
+    // Keep the source location used to find the native transport when
+    // esbuild emits the in-process hub as a temporary CommonJS bundle.
+    b.onLoad({ filter: /[\\/]nativedev\.ts$/ }, async ({ path }) => ({
+      contents: (await readFile(path, 'utf8')).replaceAll('import.meta.url', JSON.stringify(pathToFileURL(path).href)),
+      loader: 'ts',
+    }));
     b.onLoad({ filter: /pins[\\/]claude-sdk-tested\.ts$/ }, async ({ path }) => {
       const { testedSdk } = await import(pathToFileURL(path).href);
       return { contents: `export const testedSdk = () => (${JSON.stringify(testedSdk())});` };

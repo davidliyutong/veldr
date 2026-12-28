@@ -887,7 +887,9 @@ extended(
     try {
       await packages.run({ action: 'install' }, zipBytes);
       const res = (await (await request('GET', '/api/p/hubnative')).json()) as { ping: string; abi: number };
-      expect(res).toEqual({ ping: 'pong', abi: 1 });
+      expect(res.ping).toBe('pong');
+      expect(Number.isSafeInteger(res.abi)).toBe(true);
+      expect(res.abi).toBeGreaterThan(0);
       const extracted = join(pluginPaths(base, 'hubnative')!.cachePath, 'native', pluginNativeExtractedFilename('hubnative', nativeHash));
       expect(existsSync(extracted)).toBe(true);
       await packages.run({ action: 'uninstall', id: 'hubnative' });

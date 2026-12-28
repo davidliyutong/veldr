@@ -146,3 +146,36 @@ export interface MachineSide<P extends Protocol = Protocol> {
 export function defineMachine<P extends Protocol>(protocol: P, start: (env: MachineEnv) => Served<P>): MachineSide<P> {
   return { protocol, start };
 }
+
+/** Only action handlers may be deferred. Background work and dedicated
+ * protocol ops belong to startup contributions. Dispatch validates the action
+ * and its parameters against the shared protocol before invoking a loader. */
+export function onDemand<P extends Protocol>(protocol: P, load: () => Promise<MachineSide<P>>): MachineSide<P> {
+  return defineMachine(protocol, (env) => {
+    let active: Promise<Served<P>> | undefined;
+    const activate = async () => {
+      const side = await load();
+      env.signal.throwIfAborted();
+      if (side.protocol !== protocol) throw Error('machine protocol mismatch: ' + protocol.id);
+      return side.start(env);
+    };
+    const actions = Object.fromEntries(
+      Object.keys(protocol.actions).map((name) => [
+        name,
+        async (params: unknown, ctx: ActionContext, stream?: ActionStream) => {
+          ctx.signal.throwIfAborted();
+          const instance = await (active ??= activate());
+          ctx.signal.throwIfAborted();
+          const handler = instance.actions[name] as (params: unknown, ctx: ActionContext, stream?: ActionStream) => unknown;
+          return handler(params, ctx, stream);
+        },
+      ]),
+    ) as Handlers<P>;
+    return {
+      actions,
+      async close() {
+        await (await active)?.close?.();
+      },
+    };
+  });
+}

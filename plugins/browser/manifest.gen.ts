@@ -5,7 +5,7 @@ export const manifest = {
   ui: 'lazy',
   hub: { machineState: true, reload: false },
   operation: 'forward',
-  machine: true,
+  machine: 'lazy',
   machineOrder: 130,
   shortcuts: [
     { id: 'browser.open', section: 'tab', order: 10 },

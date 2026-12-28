@@ -46,6 +46,7 @@ export function guiPlugin(o: GUIOptions = {}): GuiPlugin {
     const now = o.now ?? Date.now;
     const m = new Manager({
       machines: ctx.machines,
+      offline: ctx.host.offline,
       settings: ctx.settings,
       audit: ctx.audit,
       logger: ctx.logger,

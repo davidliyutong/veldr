@@ -157,7 +157,7 @@ export async function forkChatOp(h: TransferHost, req: Request): Promise<chat.Re
               ...(lastTurnId ? { lastTurnId } : {}),
               ...(beforeTurnId ? { beforeTurnId } : {}),
               ...(title ? { title } : {}),
-              procs: h.procs,
+              procs: h.procs.forSession(src.id, src.r.chat.kind, src.r.chat.sessionId),
               logger: h.logger,
               client: h.client,
             },

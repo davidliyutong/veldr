@@ -4,6 +4,8 @@
 import type { Socket } from 'node:net';
 import { darwin, linux, requireNativeAddon, rethrowSysError } from './libc.ts';
 
+export { daemonRunning } from '#shared/host/daemon.ts';
+
 /** The descriptor of a connected unix socket of node:net. */
 export function socketFd(s: Socket): number {
   const fd = (s as unknown as { _handle?: { fd?: unknown } })._handle?.fd;

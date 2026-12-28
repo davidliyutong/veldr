@@ -1,11 +1,14 @@
-// Loopback TCP listener binding, forward entry state, and bidirectional socket/MuxStream piping.
-import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
-import { inUse, other } from '../../../backend/shared/host/loopback';
-import { CancelCode, DuplexEndTracker, type MuxStream } from '../../../backend/shared/proto/hublink/index';
+import {
+  getLoadedNativeAddonSync,
+  type NativeLoopbackListener,
+  type NativeSocketHandle,
+  type NativeSpliceSession,
+} from '../../../backend/shared/native/index';
+import { defaultConfig } from '../../../backend/shared/proto/yamux';
+import { CancelCode, type MuxStream } from '../../../backend/shared/proto/hublink/index';
 import type { RemoteForward, RemoteForwardMode } from '@workspace/desktop-contract';
 
 export const MAX_REMOTE_FORWARD_LABEL_LEN = 64;
-const MAX_CHUNK_BYTES = 32 * 1024;
 
 /** Strips control & format chars, trims whitespace, caps to 64 code points. */
 export function sanitizeForwardLabel(raw: string | null | undefined): string | undefined {
@@ -16,28 +19,12 @@ export function sanitizeForwardLabel(raw: string | null | undefined): string | u
 }
 
 export interface LoopbackListening {
-  readonly servers: Server[];
+  readonly servers: Pick<NativeLoopbackListener, 'accept' | 'close'>[];
   readonly local: number;
 }
 
 export interface ListenLoopbackOptions {
   readonly strict?: boolean;
-}
-
-function listenOn(host: string, port: number): Promise<Server> {
-  return new Promise((resolve, reject) => {
-    const s = createServer({ pauseOnConnect: false, allowHalfOpen: true });
-    s.once('error', reject);
-    s.listen({ host, port, ipv6Only: host.includes(':'), exclusive: true }, () => {
-      s.off('error', reject);
-      resolve(s);
-    });
-  });
-}
-
-export function temporaryListenError(err: unknown): boolean {
-  const code = (err as NodeJS.ErrnoException | null)?.code;
-  return code === 'EMFILE' || code === 'ENFILE' || code === 'ECONNABORTED' || code === 'ETIMEDOUT';
 }
 
 /** Where a privileged port (below 1024) is forwarded when free: 80 on 10080. */
@@ -53,21 +40,17 @@ export function preferredLocalPort(port: number): number {
 
 /** Binds strictly on `127.0.0.1` and `::1` (matching P3a `listenLoopback`). */
 export async function listenLocalLoopback(pref: number, opts?: ListenLoopbackOptions): Promise<LoopbackListening> {
+  const addon = getLoadedNativeAddonSync();
+  if (!addon) throw Error('native forwarding unavailable');
   const attempt = async (port: number, strict: boolean): Promise<LoopbackListening> => {
-    let l4: Server;
     try {
-      l4 = await listenOn('127.0.0.1', port);
-    } catch (err) {
-      if (strict && inUse(err)) throw Object.assign(new Error(`local port ${port} is already in use`), { code: 'port_in_use' });
-      throw err;
+      const listener = await addon.listenLoopback(port);
+      return { servers: [listener], local: listener.port };
+    } catch (error) {
+      if (strict && error instanceof Error && error.message.includes('[port_in_use]'))
+        throw Object.assign(new Error(`local port ${port} is already in use`), { code: 'port_in_use' });
+      throw error;
     }
-    const local = (l4.address() as AddressInfo).port;
-    const o = await other(l4.address(), listenOn);
-    if (o.other) return { servers: [l4, o.other], local };
-    if (o.owned) return { servers: [l4], local };
-    l4.close();
-    if (strict && inUse(o.err)) throw Object.assign(new Error(`local port ${port} is already in use`), { code: 'port_in_use' });
-    throw o.err ?? new Error('the other loopback address of the port is unavailable');
   };
 
   if (opts?.strict) {
@@ -106,20 +89,57 @@ export function forwardKey(k: ForwardKey): string {
   return `${k.hubId}\0${k.deviceId}\0${k.m}\0${k.port}`;
 }
 
+type ForwardStream = Pick<MuxStream, 'takeNativeSpliceHandle' | 'cancel'>;
+type ForwardConnection = { stream: ForwardStream; splice?: NativeSpliceSession };
 export class RemoteForwardEntry {
   readonly hubId: string;
   readonly deviceId: string;
   readonly m: string;
   readonly port: number;
   readonly local: number;
-  readonly servers: Server[];
+  readonly servers: Pick<NativeLoopbackListener, 'accept' | 'close'>[];
   readonly created: string;
   mode: RemoteForwardMode;
   label?: string;
   used: number;
   private phase: 'open' | 'suspended' | 'closed' = 'open';
-  readonly sockets = new Set<Socket>();
-  readonly streams = new Set<MuxStream>();
+  private readonly connections = new Map<NativeSocketHandle, ForwardConnection>();
+
+  get count() {
+    return this.connections.size;
+  }
+
+  refresh(now: number) {
+    for (const { splice } of this.connections.values()) {
+      if (splice) this.used = Math.max(this.used, now - splice.idleMs());
+    }
+  }
+
+  async connect(socket: NativeSocketHandle, stream: ForwardStream, now: () => number) {
+    const connection: ForwardConnection = { stream };
+    this.connections.set(socket, connection);
+    try {
+      const handle = await stream.takeNativeSpliceHandle?.();
+      if (!this.connections.has(socket)) return;
+      if (!handle) throw Error('forward retired');
+      const addon = getLoadedNativeAddonSync();
+      if (!addon) throw Error('native forwarding unavailable');
+      const splice = (connection.splice = addon.spliceStreams(
+        handle,
+        socket.handle,
+        undefined,
+        undefined,
+        defaultConfig.streamCloseTimeoutMs,
+      ));
+      await splice.wait();
+      if (this.connections.has(socket)) this.used = Math.max(this.used, now() - splice.idleMs());
+    } catch {
+      stream.cancel(CancelCode.CANCELLED, 'splice_handoff_failed');
+    } finally {
+      this.connections.delete(socket);
+      socket.close();
+    }
+  }
 
   constructor(k: ForwardKey, l: LoopbackListening, now: number, o: { mode: RemoteForwardMode; label?: string; created?: string }) {
     this.hubId = k.hubId;
@@ -143,7 +163,7 @@ export class RemoteForwardEntry {
       mode: this.mode,
       ...(this.label ? { label: this.label } : {}),
       created: this.created,
-      connections: this.sockets.size,
+      connections: this.count,
       ...(this.phase === 'suspended' ? { suspended: true } : {}),
     };
   }
@@ -166,16 +186,12 @@ export class RemoteForwardEntry {
   }
 
   private dropActiveConnections(reason: string): void {
-    for (const s of [...this.sockets]) s.destroy();
-    for (const st of [...this.streams]) {
-      try {
-        st.cancel(CancelCode.CANCELLED, reason);
-      } catch {
-        // ignore
-      }
+    for (const [socket, { stream, splice }] of this.connections) {
+      socket.close();
+      if (splice) splice.cancel();
+      else stream.cancel(CancelCode.CANCELLED, reason);
     }
-    this.sockets.clear();
-    this.streams.clear();
+    this.connections.clear();
   }
 
   /** Closes the loopback listeners AND destroys all active sockets/streams permanently. */
@@ -191,96 +207,4 @@ export class RemoteForwardEntry {
       }
     }
   }
-}
-
-/** Pipes raw bytes bidirectionally between a local loopback socket and a hublink
- * bulk-lane forward stream with backpressure and idle-use tracking. */
-export function pipeSocketAndStream(
-  entry: RemoteForwardEntry,
-  sock: Socket,
-  stream: MuxStream,
-  opts: {
-    readonly now: () => number;
-    readonly useEveryMs: number;
-    readonly onAutoUsed: () => void;
-  },
-): void {
-  const noteUse = () => {
-    const t = opts.now();
-    if (t - entry.used >= opts.useEveryMs) {
-      entry.used = t;
-      if (entry.mode === 'auto') opts.onAutoUsed();
-    }
-  };
-
-  const tracker = new DuplexEndTracker((outcome) => {
-    entry.streams.delete(stream);
-    if (outcome.kind !== 'cancelled') return;
-    if (!sock.destroyed) sock.destroy();
-    if (outcome.cancelStream && !stream.closed) {
-      try {
-        stream.cancel(outcome.code, outcome.reason);
-      } catch {
-        // ignore
-      }
-    }
-  });
-
-  // Hublink forward stream -> local loopback socket
-  stream.onMessage((chunk) => {
-    if (tracker.finished || chunk.byteLength === 0) return;
-    noteUse();
-    if (sock.destroyed) {
-      tracker.cancel({ cancelStream: true, reason: 'socket closed' });
-      return;
-    }
-    const ok = sock.write(chunk);
-    if (!ok) {
-      stream.pause();
-      sock.once('drain', () => {
-        if (!tracker.finished) stream.resume();
-      });
-    }
-  });
-
-  stream.onEnd(() => {
-    tracker.endRemote(() => {
-      try {
-        sock.end();
-      } catch {
-        // ignore
-      }
-    });
-  });
-
-  stream.onCancel(() => tracker.cancel({ cancelStream: false, reason: 'stream cancelled' }));
-
-  // Local loopback socket -> hublink forward stream (bulk lane, chunked with flow control)
-  const pumpInbound = async () => {
-    try {
-      const iterable = typeof sock.iterator === 'function' ? sock.iterator({ destroyOnReturn: false }) : sock;
-      for await (const raw of iterable) {
-        if (tracker.finished) break;
-        noteUse();
-        const buf = raw instanceof Uint8Array ? raw : Buffer.from(String(raw));
-        for (let off = 0; off < buf.byteLength; off += MAX_CHUNK_BYTES) {
-          if (tracker.finished) break;
-          const slice = buf.subarray(off, Math.min(off + MAX_CHUNK_BYTES, buf.byteLength));
-          await stream.send(slice);
-        }
-      }
-      tracker.endLocal(() => stream.end());
-    } catch {
-      tracker.cancel({ cancelStream: true, reason: 'socket read error' });
-    }
-  };
-
-  sock.once('error', () => tracker.cancel({ cancelStream: true, reason: 'socket error' }));
-  sock.once('close', (hadError) => {
-    if (hadError || (!sock.readableEnded && !tracker.localEnded)) {
-      tracker.cancel({ cancelStream: true, reason: 'socket closed' });
-    }
-  });
-
-  void pumpInbound();
 }

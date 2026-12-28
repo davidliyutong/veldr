@@ -202,7 +202,13 @@ export async function runClaudeOneshot(req: ClaudeOneshotRequest): Promise<Claud
         ...isolation(),
         pathToClaudeCodeExecutable: req.argv[0],
         spawnClaudeCodeProcess: spawner(
-          { procs: req.procs, argv: [...req.argv], timing: CLAUDE_ONESHOT_TIMING, skipped: () => {} },
+          {
+            procs: req.procs,
+            argv: [...req.argv],
+            timing: CLAUDE_ONESHOT_TIMING,
+            signal: AbortSignal.any([req.signal, ac.signal]),
+            skipped: () => {},
+          },
           (s) => {
             spawn = s;
           },
@@ -326,7 +332,13 @@ export async function listClaudeModels(req: ClaudeModelsRequest): Promise<{ id: 
         ...isolation(),
         pathToClaudeCodeExecutable: req.argv[0],
         spawnClaudeCodeProcess: spawner(
-          { procs: req.procs, argv: [...req.argv], timing: CLAUDE_ONESHOT_TIMING, skipped: () => {} },
+          {
+            procs: req.procs,
+            argv: [...req.argv],
+            timing: CLAUDE_ONESHOT_TIMING,
+            signal: AbortSignal.any([req.signal, ac.signal]),
+            skipped: () => {},
+          },
           (s) => {
             spawn = s;
           },

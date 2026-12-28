@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { clientBuildHelpers } from './lib/workspace.mts';
 import { createBuiltin } from '../backend/scripts/create-builtin.ts';
+import { nativeMatrix } from '../backend/scripts/native.ts';
 
 const templates = [
   { id: 'samplepanel', kind: 'panel' },
@@ -87,7 +88,7 @@ export function lazyChunks(bundle: Manifest, files: string[]) {
   return files;
 }
 
-export function copyInputs(root: string, dest: string) {
+export function copyInputs(root: string, dest: string, withHost = false) {
   const listing = Bun.spawnSync(
     [
       'git',
@@ -99,8 +100,10 @@ export function copyInputs(root: string, dest: string) {
       '--',
       'Makefile',
       'LICENSE',
+      'licenses/ghostty',
       'scripts/platform.sh',
       'scripts/install-client-packages.sh',
+      ...(withHost ? ['native/build.sh', 'native/scripts', 'native/rust'] : []),
       'backend',
       'desktop/package.json',
       'desktop/src/pluginHost.ts',
@@ -120,6 +123,10 @@ export function copyInputs(root: string, dest: string) {
   // The verified emulator and its license are build inputs ignored by Git.
   const names = new Set(listing.stdout.toString().split('\0').filter(Boolean));
   for (const asset of ['ghostty-vt.wasm', 'LICENSE']) names.add('packages/terminal/src/vt/' + asset);
+  if (withHost) {
+    names.add('dist/native/SHA256SUMS');
+    for (const { file } of nativeMatrix(root)) names.add('dist/native/' + file);
+  }
   for (const name of names) {
     if (name.split('/').some((part) => part === '..' || part === 'node_modules' || part.startsWith('.env')))
       throw Error('Unexpected build input');
@@ -193,6 +200,18 @@ export function differentFiles(a: ReadonlyMap<string, string>, b: ReadonlyMap<st
   return [...new Set([...a.keys(), ...b.keys()])].filter((name) => a.get(name) !== b.get(name)).sort();
 }
 
+// Only these checks request --manifest. Vite appends worker entries in
+// completion order. Compare them by key and retain the raw bundle digest.
+export function rendererOutput(dist: string) {
+  const file = '.vite/manifest.json';
+  const manifest: Manifest = JSON.parse(readFileSync(join(dist, file), 'utf8'));
+  const entries = new Map(Object.entries(manifest).map(([key, entry]) => [key, JSON.stringify(entry)]));
+  const index = indexTree(dist);
+  const shipped = new Map(index);
+  shipped.delete(file);
+  return { manifest, index, manifestDigest: digestTree(entries).digest, staged: digestTree(shipped, true), bundle: digestTree(index) };
+}
+
 export function verifiedTemplateTests(report: { testResults: { name: string; assertionResults: { status: string }[] }[] }) {
   return templates.map(({ id }) => {
     const path = 'plugins/' + id + '/ui/__tests__/' + id + '.test.ts';
@@ -247,8 +266,8 @@ export async function verifyTemplates(root: string, execute: boolean, run: (cmd:
         ),
       );
       const dist = join(inputs, 'renderer/dist');
-      const chunks = lazyTemplateChunks(JSON.parse(readFileSync(join(dist, '.vite/manifest.json'), 'utf8')));
-      const index = indexTree(dist);
+      const { manifest, index, manifestDigest, staged, bundle } = rendererOutput(dist);
+      const chunks = lazyTemplateChunks(manifest);
       maps.push(index);
       if (!generated || !index.has('index.html')) throw Error('Missing template build output');
       results.push({
@@ -257,12 +276,16 @@ export async function verifyTemplates(root: string, execute: boolean, run: (cmd:
         chunks,
         tests,
         isolated,
-        bundle: digestTree(index),
-        staged: digestTree(index, true),
+        manifestDigest,
+        bundle,
+        staged,
       });
       rmSync(inputs, { recursive: true, force: true });
     }
-    const same = results[0]!.generated.digest === results[1]!.generated.digest && results[0]!.staged.digest === results[1]!.staged.digest;
+    const same =
+      results[0]!.generated.digest === results[1]!.generated.digest &&
+      results[0]!.manifestDigest === results[1]!.manifestDigest &&
+      results[0]!.staged.digest === results[1]!.staged.digest;
     const differences = differentFiles(maps[0]!, maps[1]!);
     return { ...plan, status: same ? ('passed' as const) : ('different' as const), results, differences };
   } finally {

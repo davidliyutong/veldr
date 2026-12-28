@@ -275,12 +275,18 @@ pub struct NativeSpliceReport {
 
 #[napi]
 pub struct NativeSpliceSession {
+    activity: net_splice::Activity,
     cancel: CancellationToken,
     report_rx: tokio::sync::Mutex<Option<oneshot::Receiver<Result<NativeSpliceReport>>>>,
 }
 
 #[napi]
 impl NativeSpliceSession {
+    #[napi]
+    pub fn idle_ms(&self) -> f64 {
+        self.activity.idle_ms() as f64
+    }
+
     /// Immediately cancels both directions of the active native byte splice.
     #[napi]
     pub fn cancel(&self) {
@@ -316,17 +322,15 @@ fn unix_connect_err_code(err: &std::io::Error) -> &'static str {
     }
 }
 
-/// Registered Unix domain socket waiting to be consumed by `spliceStreams`.
+/// Registered socket waiting to be consumed by `spliceStreams`.
 /// Calling `close()` (or dropping before splice claims it) immediately
 /// unregisters the handle and closes the OS file descriptor.
-#[cfg(unix)]
 #[napi]
-pub struct NativeUnixSpliceHandle {
+pub struct NativeSocketHandle {
     handle: AtomicU32,
 }
 
-#[cfg(unix)]
-impl Drop for NativeUnixSpliceHandle {
+impl Drop for NativeSocketHandle {
     fn drop(&mut self) {
         let id = self.handle.swap(0, Ordering::AcqRel);
         if id != 0 {
@@ -335,15 +339,14 @@ impl Drop for NativeUnixSpliceHandle {
     }
 }
 
-#[cfg(unix)]
 #[napi]
-impl NativeUnixSpliceHandle {
+impl NativeSocketHandle {
     #[napi(getter)]
     pub fn handle(&self) -> u32 {
         self.handle.load(Ordering::Acquire)
     }
 
-    /// Unregisters the handle and immediately closes the Unix socket if
+    /// Unregisters the handle and immediately closes the socket if
     /// `spliceStreams` has not already consumed it.
     #[napi]
     pub fn close(&self) {
@@ -361,7 +364,7 @@ impl NativeUnixSpliceHandle {
 pub async fn unix_connect_splice_handle(
     path: String,
     timeout_ms: Option<u32>,
-) -> Result<NativeUnixSpliceHandle> {
+) -> Result<NativeSocketHandle> {
     let connect_fut = tokio::net::UnixStream::connect(&path);
     let stream = match timeout_ms.unwrap_or(5_000) {
         0 => connect_fut
@@ -381,20 +384,28 @@ pub async fn unix_connect_splice_handle(
         },
     };
 
-    let handle = register_splice_handle(Box::new(move || {
-        Box::pin(async move {
-            let (read_half, write_half) = stream.into_split();
-            Ok(SpliceEndpoint {
-                reader: Box::new(read_half),
-                writer: Box::new(write_half),
-                reset: Box::new(|_| {}),
-            })
-        })
-    }));
+    Ok(NativeSocketHandle::register(stream.into_split()))
+}
 
-    Ok(NativeUnixSpliceHandle {
-        handle: AtomicU32::new(handle),
-    })
+impl NativeSocketHandle {
+    pub(crate) fn register<R, W>((read_half, write_half): (R, W)) -> Self
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+        W: AsyncWrite + Send + Unpin + 'static,
+    {
+        let handle = register_splice_handle(Box::new(move || {
+            Box::pin(async move {
+                Ok(SpliceEndpoint {
+                    reader: Box::new(read_half),
+                    writer: Box::new(write_half),
+                    reset: Box::new(|_| {}),
+                })
+            })
+        }));
+        Self {
+            handle: AtomicU32::new(handle),
+        }
+    }
 }
 
 /// Strictly scoped authorized point-to-point raw byte splicer (`net-splice`).
@@ -441,6 +452,8 @@ pub fn splice_streams(
         .unwrap_or(DEFAULT_CHUNK_BYTES);
     let cancel = CancellationToken::new();
     let cancel_bg = cancel.clone();
+    let activity = net_splice::Activity::default();
+    let meter = activity.clone();
     let (tx, rx) = oneshot::channel();
 
     spawn(async move {
@@ -503,9 +516,10 @@ pub fn splice_streams(
                 Box::new(Cursor::new(prefix_b).chain(ep_b.reader))
             };
 
-            let cfg = SpliceConfig::with_cancel(cancel_bg)
+            let mut cfg = SpliceConfig::with_cancel(cancel_bg)
                 .with_chunk_size(chunk)
                 .with_half_close_timeout_ms(half_close_timeout_ms);
+            cfg.activity = Some(meter);
             let report = splice_with_reset(
                 ep_a.reader,
                 ep_a.writer,
@@ -536,6 +550,7 @@ pub fn splice_streams(
     });
 
     Ok(NativeSpliceSession {
+        activity,
         cancel,
         report_rx: tokio::sync::Mutex::new(Some(rx)),
     })

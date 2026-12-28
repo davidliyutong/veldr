@@ -1,11 +1,11 @@
 // The instance's terminal core on this host (docs/features/21-terminal-core.md).
 // Two serve the hc protocol on <run>/hc.sock: the built-in core (InternalCore:
-// a standalone `termcore` daemon over one detached `pty-holder` per terminal),
+// a standalone `termcore` daemon over one detached `veldr-holder` per terminal),
 // the default, and herdr-core (HerdrCore), kept as a fallback until a future
 // release removes it.
 // Whichever answers on the socket is adopted, whatever the hub asks for:
 // starting the other over it would leave its terminals unreachable. Which
-// one runs is never stored; the socket and the pty-holders tell. The
+// one runs is never stored; the socket and the veldr-holders tell. The
 // programs belong to the user's account, not to the node: they keep running
 // when the node exits, until the stop action, which only an instance's own
 // command gives, or an explicit offline transition.
@@ -46,11 +46,11 @@ const kindOf = coreKindOf;
 export interface TerminalCoreOptions {
   /** Gives the herdr-core this build carries (tests give another). */
   carryHC?: () => Carried | null;
-  /** Gives the pty-holder this build carries (tests give another). */
+  /** Gives the veldr-holder this build carries (tests give another). */
   carryPtyHolder?: () => Carried | null;
   /** Gives the termcore daemon this build carries (tests give another). */
   carryTermcore?: () => Carried | null;
-  /** A pty-holder to run instead of the installed one. */
+  /** A veldr-holder to run instead of the installed one. */
   ptyHolderBin?: string;
   /** A termcore daemon to run instead of the installed one. */
   termcoreBin?: string;
@@ -164,9 +164,9 @@ export class TerminalCore {
     return decision.action === 'start' ? decision.kind : 'internal';
   }
 
-  /** The core to use: the one that runs; the node's own when pty-holders of
+  /** The core to use: the one that runs; the node's own when veldr-holders of
    * the instance are alive or this build carries the holder; in development,
-   * auto takes the node's own when it has a pty-holder, else
+   * auto takes the node's own when it has a veldr-holder, else
    * herdr-core, which the hub can upload when the build carries none. */
   async choose(pref: CoreChoice = 'auto', signal?: AbortSignal): Promise<CoreChoiceResult> {
     const { decision } = await this.decide(pref, signal);
@@ -270,22 +270,30 @@ export class TerminalCore {
     return this.phase === 'handed-over';
   }
 
-  /** Keeps a core of this build that runs already from ending for want of a
-   * node, before any client asks for one. */
-  adopt(signal?: AbortSignal): Promise<void> {
+  /** After the listener has yielded, even a timed-out detach is final. */
+  retire(): void {
+    this.phase = 'handed-over';
+  }
+
+  /** Only a handover from an observed running internal core may restore a
+   * detached daemon. A hidden chat can be its only surviving terminal. */
+  adopt(signal?: AbortSignal, mode: 'observe' | 'handover' = 'observe'): Promise<void> {
     return this.serialized(async () => {
-      if (this.phase === 'serving') await this.internal.adopt(await this.takeoverState(signal), signal);
+      if (this.phase !== 'serving') return;
+      const state = await this.takeoverState(signal);
+      if (state.phase === 'adopted-legacy') return;
+      if (mode === 'observe') await this.internal.adopt(state, signal);
+      else await this.internal.ensureRunning(state, 'handover', signal);
     });
   }
 
   /** The node gives way to another. detach: to one of another build, whose
    * core adopts the terminals; one of the same build goes on with this core. */
   async handOver(detach: boolean, signal?: AbortSignal): Promise<void> {
-    this.phase = 'handed-over';
-    if (!detach) return;
     await this.serialized(async () => {
-      if (signal?.aborted) this.internal.release();
-      else await this.internal.detach(signal);
+      if (signal?.aborted) return;
+      if (detach) await this.internal.detach(signal);
+      if (!signal?.aborted) this.retire();
     });
   }
 

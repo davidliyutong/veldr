@@ -7,7 +7,7 @@ Commands, flags, settings, keyboard shortcuts, endpoints, environment variables 
 The hub's executable is also the machine build of its platform ([42](features/42-typescript-backend.md)); a machine runs its own from `~/.veldr/agent/<build>/veldr`. The machine side's commands and `dial`, `pair`, `devices` and `cloud` run on Linux and macOS.
 
 - `veldr [serve] [flags]`: the headless hub ([flags](#serve-flags)).
-- `veldr desktop`: the desktop app's built-in hub, started by the app.
+- `veldr desktop` starts the desktop app's built-in hub on private stdio. Closing stdin ends that hub. For workspace recovery in this mode or in `serve` see [extension host recovery](deployment.md#remote-resources).
 - `veldr dial [--instance NAME]`: connects stdin and stdout to the hub's `client.sock` as a hublink client and nothing more: the forced command of a restricted SSH key ([deployment](deployment.md#remote-mode-hublink)).
 - `veldr pair [--instance NAME] [--pubkey KEY --name NAME [--device-class desktop|mobile]]`: pairs a device's key directly, as the owner of `client.sock`.
 - `veldr cloud login [--url URL] [--instance NAME]` signs the running headless hub into the configured service or a [self-hosted Cloud](deployment.md#remote-mode-hublink). Approve the device code in a browser.
@@ -19,7 +19,8 @@ The hub's executable is also the machine build of its platform ([42](features/42
 - `veldr update [--check] [--version vX.Y.Z] [--restart]`: replaces this executable with the latest release or the named newer one ([58](features/58-updates.md)). `--check` only tells whether there is one; `--restart` also restarts the user's systemd or launchd services that run it.
 - `veldr version`: the version.
 - `veldr node [--instance NAME] [--takeover]`: a machine's node ([39](features/39-nodes.md)), started by the hubs and ending after the last one leaves; `--takeover` replaces the running node.
-- `veldr node dial [--instance NAME] [--client ID]`: what a hub runs over ssh: connects to the node, starting one if none answers.
+- `veldr node dial [--instance NAME] [--client ID]` connects the Hub to a machine over SSH and starts its Node if needed. With `--probe` it only reports the current listener generation. It never starts a Node or a terminal core in this mode.
+- `veldr node restart-host [--instance NAME]` replaces the running Node’s machine extension host. Use it after the automatic restart limit is reached.
 - `veldr node migrate-terminal-core [--instance NAME]` imports a drained legacy service's layout and stops that service. Run locally with all hubs disconnected. See [deployment](deployment.md#switching-an-idle-legacy-terminal-service).
 - `veldr node stop [--instance NAME] [--terminal-core]`: stops the instance's nodes; `--terminal-core` also stops its terminal core, ending its terminals.
 - `veldr open [-g] PATH[:LINE[:COL]]...`, or `veldr PATH...`: in a terminal the product started, shows files in an editor and folders in the file explorer of the window that shows the terminal ([49](features/49-terminal-command.md)).
@@ -843,7 +844,7 @@ The [pricing plugin](features/57-model-pricing.md) supplies rates and context li
 - `KIMI_DISABLE_OAUTH_LOCK=1`: Kimi Code renews its credentials without its lock, so AI usage does not renew them.
 - `DEEPSEEK_API_KEY`: DeepSeek's key for AI usage, after the key file the usage panel writes.
 - `VELDR_AI_RUNTIME_DIR`: a directory with the hub's native AI workers, searched first (in the desktop app, by a development instance only).
-- `VELDR_PTY_HOLDER_BIN`, `VELDR_TERMCORE_BIN`, `VELDR_NATIVE_ADDON`: a `pty-holder`, `termcore` or core Rust N-API addon (`native.node`) instead of the build's.
+- `VELDR_HOLDER_BIN`, `VELDR_TERMCORE_BIN` and `VELDR_NATIVE_ADDON` select development builds of the process holder, terminal core and Rust N-API addon. Packaged extension hosts use their own verified runtime assets.
 - `VELDR_JS_RUNTIME`: explicit absolute path to a `node` (>=22.13) or `bun` (>=1.4) executable for standalone `chat-host.mjs`, probed before `PATH` and common user locations. Bun runs without the `bunfig.toml` and `.env` of the directory it starts in, and `NODE_OPTIONS` applies to the agents, not to the chat host.
 - `VELDR_CHAT_HOST_BUNDLE`: explicit absolute path to a standalone `chat-host.mjs` bundle (for development and testing).
 
@@ -882,6 +883,7 @@ Elsewhere on the hub host: ssh control sockets and the hub's ssh configuration (
 
 On machines:
 
+- `~/.veldr-runtime/<host>/<platform>/` holds the leased core and extension host copies, [retained by build](deployment.md#on-disk).
 - `~/.veldr/agent/<build>/`, `~/.veldr/code-server/`: machine builds and code-server releases, shared by the instances.
 - `<data>/deps/js-runtime/<version>/`: independently installed managed JS runtime for standalone `chat-host.mjs` when no qualifying remote `node`/`bun` is found (`<data>/js-runtime.pin.json` records an overridden pin).
 - `<data>/hosts/<host>/`: a host's own files: the terminal cores' executables, standalone `chat-host.mjs`, logs, VS Code's state.

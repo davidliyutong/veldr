@@ -1,11 +1,11 @@
 import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { extended } from '../../../../backend/shared/testdata/extended.ts';
 import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
 import { waitFor } from '../../../../backend/kernel/testing.ts';
-import { AgentProcesses, Tail, signalGroup } from '../agentproc.ts';
+import { AgentProcesses, Tail } from '../agentproc.ts';
 
 const SH = '/bin/sh';
 const env = { PATH: process.env.PATH ?? '/usr/bin:/bin' };
@@ -45,6 +45,54 @@ describe('agent processes', () => {
     expect(procs.size).toBe(0);
   });
 
+  extended('a slow protocol reader sees the final frame and stderr before exit', async () => {
+    const dir = tempDir('agent-tail-');
+    const data = 'x'.repeat(256 << 10) + 'final-frame\n';
+    writeFileSync(join(dir, 'data'), data);
+    const procs = new AgentProcesses();
+    const p = await procs.spawn([SH, '-c', 'cat data; echo diagnostic >&2; exit 7'], { cwd: dir, env, drain: 2000 });
+    const reader = p.stdout.getReader();
+    let received = '';
+    let atExit = '';
+    const exit = p.exited.then(() => {
+      atExit = received;
+    });
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        await Bun.sleep(5);
+        received += new TextDecoder().decode(value);
+      }
+      await exit;
+      expect(atExit.length).toBe(data.length);
+      expect(atExit.endsWith('final-frame\n')).toBe(true);
+      expect(p.status()).toBe('exit status 7');
+      expect(p.stderr()).toBe('diagnostic\n');
+    } finally {
+      await p.stop(timing);
+    }
+  });
+
+  test('cancellation during holder resolution ends startup without waiting for the helper', async () => {
+    const pending = Promise.withResolvers<string>();
+    const resolving = Promise.withResolvers<void>();
+    const procs = new AgentProcesses({
+      holder: () => {
+        resolving.resolve();
+        return pending.promise;
+      },
+    });
+    const ac = new AbortController();
+    const start = procs.spawn([SH, '-c', 'exit 1'], { cwd: tmpdir(), env, signal: ac.signal });
+    await resolving.promise;
+    ac.abort(Error('cancelled startup'));
+    await expect(start).rejects.toThrow('cancelled startup');
+    pending.resolve('/no/holder');
+    expect(procs.size).toBe(0);
+    await procs.close();
+  });
+
   test('a program that cannot start is refused', async () => {
     const procs = new AgentProcesses();
     await expect(procs.spawn(['/no/such/program'], { cwd: tmpdir(), env })).rejects.toThrow();
@@ -72,7 +120,7 @@ describe('agent processes', () => {
     expect(p.status()).toBe('signal: SIGKILL');
     await waitFor('bg exited', () => !alive(bg));
     expect(alive(bg)).toBe(false);
-    expect(signalGroup(p.pid, 0)).toBe(false);
+    expect(p.groupAlive()).toBe(false);
   });
 
   test('what a program left in its group goes once it exited', async () => {

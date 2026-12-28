@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Stage 2: The Electron desktop app on macOS, Windows and Linux.
 #
-# Runs the Stage 1 compiled Bun hub executable (`<slug> desktop`) directly
+# Runs the Stage 1 core executable (`<slug> desktop`) directly
 # and bundles all 6 Stage 1 machine release archives (<slug>-<platform>.tar.gz
 # + SHA256SUMS) into the app (release and dev alike), so Desktop and CLI
 # share the exact same hub runtime and remote deployment binaries. The app
@@ -128,6 +128,9 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
     cp "$archives_dir/$slug-$k.tar.gz" "$stage/machines/$slug-$k.tar.gz"
   done
 
+  pnpm -C backend install --frozen-lockfile
+  bun backend/scripts/verify-desktop.ts archives
+
   # Extract third-party licenses from a Stage 1 archive so Stage 2 needs no
   # separate backend build when STAGE1_ARCHIVES is supplied.
   ref_pkg="$slug-linux-amd64"
@@ -138,7 +141,7 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
   cp -R "$tmp_lic/$ref_pkg/licenses/encoder" "$stage/licenses/encoder"
   rm -rf "$tmp_lic"
 
-  # Place this desktop target's Stage 1 compiled Bun hub executable.
+  # Place this desktop target's Stage 1 core executable.
   # Unless STAGE1_HUB_EXE is explicitly given, POSIX targets always extract
   # the hub from the selected Stage 1 archive so an older dist/<slug>-<key>
   # from a previous local build cannot be mixed with newer machine archives.
@@ -160,8 +163,7 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
 
   # The core Rust N-API addon built from native/ (native/build.sh), staged
   # beside the hub as <slug>-native.node and checked against SHA256SUMS of
-  # STAGE1_NATIVE (default dist/native). Installers need it; app and dev
-  # builds go on without (no WebRTC/QUIC/native Yamux fast path).
+  # STAGE1_NATIVE (default dist/native). The private stdio link needs it.
   case "$os" in
     mac) native_plat="darwin-$cpu" ;;
     win) native_plat="windows-$cpu" ;;
@@ -176,11 +178,9 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
     echo "==> staging native addon from $src"
     cp "$src" "$dst"
     [[ "$os" == win ]] || chmod 755 "$dst"
-  elif [[ "$mode" == dist || -n "${STAGE1_NATIVE:-}" ]]; then
+  else
     echo "$src is missing or not the one $native_dir/SHA256SUMS records; run native/build.sh release" >&2
     exit 2
-  else
-    echo "warning: no native addon in $native_dir (run native/build.sh release native); the app goes without it" >&2
   fi
 
   # Hub-only local AI runtime (llama.cpp + sherpa-onnx workers).
@@ -239,11 +239,12 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
 
   # The shell's bundle takes the hub's shared modules (hublink's transports
   # among them), which resolve their packages from backend/node_modules.
-  pnpm -C backend install --frozen-lockfile
   bash scripts/install-client-packages.sh desktop
   pnpm -C desktop install --frozen-lockfile
   pnpm -C desktop build
 fi
+
+bun backend/scripts/verify-desktop.ts stage
 
 # Signing secrets the release workflow passes are empty when they are not
 # set; electron-builder would take an empty CSC_LINK as a path (the current
@@ -275,6 +276,14 @@ case "$mode" in
   app|install) "${builder[@]}" --dir ;;
   dist) "${builder[@]}" ;;
 esac
+if [[ "$mode" == app || "$mode" == install || "$mode" == dist ]]; then
+  unset CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_TEAM_ID APPLE_APP_SPECIFIC_PASSWORD
+  bun backend/scripts/verify-desktop.ts packaged
+  if [[ "$mode" == dist ]]; then
+    app_version=$(node -p "require('./desktop/electron-builder.cjs').extraMetadata.version")
+    bun backend/scripts/verify-desktop.ts installers "$app_version"
+  fi
+fi
 [[ "$mode" == install ]] || exit 0
 
 name=$(sed -n "s/^export const NAME = '\\(.*\\)';$/\\1/p" backend/shared/lib/brand.ts)

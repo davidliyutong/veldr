@@ -816,6 +816,7 @@ mod procfs {
     }
 }
 
+#[cfg(unix)]
 fn normalize_posix(p: &str) -> String {
     let is_abs = p.starts_with('/');
     let mut stack: Vec<&str> = Vec::new();

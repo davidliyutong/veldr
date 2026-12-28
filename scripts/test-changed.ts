@@ -21,6 +21,7 @@ import { existsSync, readdirSync, readFileSync, mkdtempSync, rmSync, writeFileSy
 import { join, posix, relative, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { clientPackages } from './client-boundaries.mts';
+import { grammarInput, grammarTest } from './test-inputs.ts';
 import { SUITES } from './test-all.ts';
 import { pluginDesktopTestFiles, pluginTestFiles, pluginUiTestFiles } from '../backend/scripts/hubtests.ts';
 import {
@@ -63,6 +64,7 @@ export interface SuiteSelection {
   relatedInputs?: string[];
   /** Extra test files to run alongside `vitest related` (e.g. fs-read tests like cssOwnership/vectors). */
   extraTests?: string[];
+  allGrammars?: boolean;
 }
 
 export interface ChangedPlan {
@@ -433,6 +435,7 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
   }
 
   // --- 2. Packages ---
+  const allGrammars = changedFiles.some(grammarInput);
   const changedPackageFiles = changedFiles.filter((f) => f.startsWith('packages/'));
   const packagesFullTrigger =
     setupChange('packages/test-setup.ts') ??
@@ -462,6 +465,7 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
   } else {
     const relatedInputs = new Set<string>();
     const extraPackageTests = new Set<string>(vectorTests('packages'));
+    if (allGrammars && existing(grammarTest)) extraPackageTests.add(grammarTest);
     for (const file of seeds) {
       if (!file.endsWith('.json')) continue;
       for (const importer of snapshot().importers.get(file) ?? []) {
@@ -496,6 +500,12 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
         extraTests: [...extraPackageTests].sort(),
       });
     }
+  }
+
+  const packages = selections.find((s) => s.suite === 'packages');
+  if (packages && allGrammars) {
+    packages.allGrammars = true;
+    packages.reason += ' and all highlighting grammars';
   }
 
   // --- 3. Web ---
@@ -791,6 +801,7 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
   const changedOrchestration = changedFiles.filter(
     (f) =>
       f === 'scripts/dev-guidance.ts' ||
+      f === 'scripts/test-inputs.ts' ||
       f === 'backend/scripts/datasets.ts' ||
       f === 'backend/scripts/external-sources-inputs.ts' ||
       f === 'scripts/lib/runner-utils.ts' ||
@@ -855,6 +866,7 @@ async function executeSelection(
   withReport: boolean,
 ) {
   const env = buildTestEnv(extended);
+  if (sel.allGrammars) env.ALL_GRAMMARS = '1';
 
   const spec = SUITES[sel.suite];
   const pkgDir = resolve(root, spec.dir);

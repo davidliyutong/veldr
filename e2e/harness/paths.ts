@@ -17,7 +17,7 @@ const slug = /^export const SLUG = '(.*)';$/m.exec(readFileSync(join(repoRoot, '
 
 export const paths = {
   slug,
-  /** The hub, built with the host's native helpers (the pty-holder of the
+  /** The hub, built with the host's native helpers (the veldr-holder of the
    * node's own terminal core) and herdr-core embedded. */
   hub: join(dir, 'hub'),
   pluginHub: join(dir, 'plugin-hub'),
@@ -31,8 +31,8 @@ export const paths = {
    * nodes over from the first. */
   hubNewer: join(dir, 'hub-newer'),
   /** Ordered versions reported by the nodes and chat hosts (scripts/e2e.sh). */
-  initialVersion: '0.0.0-1-g0000001',
-  newerVersion: '0.0.0-2-g0000002',
+  initialVersion: process.env.E2E_INITIAL_VERSION ?? '0.0.0-1-g0000001',
+  newerVersion: process.env.E2E_NEWER_VERSION ?? '0.0.0-2-g0000002',
   /** A directory with the fake coding agents (kimi: e2e/fakes/acp.ts;
    * codex: e2e/fakes/codex.ts; claude: e2e/fakes/claude.ts). */
   fakeBin: join(dir, 'fakebin'),

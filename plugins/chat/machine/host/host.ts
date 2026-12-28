@@ -13,8 +13,8 @@ import { VERSION } from '../../../../backend/shared/proto/agentproto/index.ts';
 import * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
 import { inode } from '../../../../backend/machine/sockets.ts';
 import type { Adapter, ClientInfo, McpServer, Session } from '../adapter.ts';
-import { AgentProcesses, signalGroup } from '../agentproc.ts';
-import { GROUPS_DIR, GroupLedger, sweepGroups } from '../groups.ts';
+import { AgentProcesses } from '../agentproc.ts';
+import { GROUPS_DIR, GroupLedger } from '../groups.ts';
 import { isEmbeddedRuntime } from '../runtime.ts';
 import { Chat, errorOf, now, perr } from './chat.ts';
 import { Environment, agentEnv, isDir, userHome, type Env } from './env.ts';
@@ -147,6 +147,7 @@ export class Host {
     this.logger = o.logger;
     this.client = o.client;
     this.procs = new AgentProcesses({
+      holder: o.holder,
       ledger: new GroupLedger({ dir: posix.join(o.run, GROUPS_DIR), logger: o.logger, lookMs: this.o.groupsLook }),
     });
     const hostEnv = o.hostEnv ?? (process.env as Env);
@@ -362,6 +363,7 @@ export class Host {
       const stored = (await journal.settings()) ?? {};
       this.current = chat.clampHostSettings({ ...stored, allowFull: false });
       if (o.settings) this.current = o.settings as chat.ClampedHostSettings;
+      await this.procs.recover(this.o.groupsTerm);
       await loadJournalChats(this.chatsHost);
     } catch (e) {
       for (const conn of starting) conn.destroy();
@@ -372,9 +374,6 @@ export class Host {
       throw e;
     }
     this.logf(`serving ${path} for ${o.base} (version ${VERSION}, pid ${process.pid}, ${this.chats.size} chats)`);
-    // What a host that was killed left running: the groups of its agents,
-    // ended while they are provably theirs (../groups.ts).
-    this.track(sweepGroups({ dir: posix.join(o.run, GROUPS_DIR), logger: this.logger, timing: { termMs: this.o.groupsTerm } }));
     o.onHost?.(this);
     loaded = true;
     for (const conn of starting) if (!conn.destroyed) acceptConnection(this.rpcHost, conn);
@@ -446,8 +445,6 @@ export class Host {
 
   private killAll(): void {
     this.procs.signal('SIGKILL');
-    for (const c of this.chats.values()) if (c.sess && c.sess.pid > 0) signalGroup(c.sess.pid, 'SIGKILL');
-    for (const s of this.ending.keys()) if (s.pid > 0) signalGroup(s.pid, 'SIGKILL');
   }
 
   private prepareChatConfig(r: Row, fromJournal: boolean): void {

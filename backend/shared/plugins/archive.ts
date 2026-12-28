@@ -6,6 +6,7 @@ import { fromBufferPromise } from 'yauzl';
 import { HUB_NATIVE_PLATFORMS, MAX_PLUGIN_NATIVE_BYTES, pluginNativeZipPath, type NativePlatform } from './native.ts';
 import { modulePath, packageManifest, sides, type PackageManifest, type Side } from './package.ts';
 
+export const shippedArchiveName = (id: string) => 'plugin-' + id + '.zip';
 export const MAX_ZIP = pluginZipLimit;
 export const MAX_MODULE = 8 << 20;
 export const MAX_NATIVE_MODULE = MAX_PLUGIN_NATIVE_BYTES;

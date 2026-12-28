@@ -1,4 +1,4 @@
-//! Non-blocking `pty-holder` client (`HolderConn`), detached spawner
+//! Non-blocking `holder` client (`HolderConn`), detached spawner
 //! (`HolderSpawner`), adoption discovery, exit-record management, and
 //! cross-version `STOP` cleanup — porting `backend/machine/termcore/holder.ts`.
 const std = @import("std");
@@ -588,7 +588,7 @@ pub const HolderSpawnResult = union(enum) {
     failed: SpawnFailure,
 };
 
-/// Non-blocking detached launcher for `pty-holder --detach`, polled in `termcore`'s event loop.
+/// Non-blocking detached launcher for `holder --detach`, polled in `termcore`'s event loop.
 pub const HolderSpawner = struct {
     alloc: std.mem.Allocator,
     pid: c.pid_t = -1,
@@ -614,7 +614,7 @@ pub const HolderSpawner = struct {
         }
         if (holderPathOccupied(opts.sock_path)) return error.SocketOccupied;
 
-        // Build argv for pty-holder BEFORE fork.
+        // Build argv for holder BEFORE fork.
         var args_owned: std.ArrayList([:0]u8) = .empty;
         defer {
             for (args_owned.items) |s| alloc.free(s);
@@ -764,7 +764,7 @@ pub const HolderSpawner = struct {
             }
             return .{ .failed = .{
                 .kind = try self.alloc.dupe(u8, "spawn_failed"),
-                .message = try self.alloc.dupe(u8, "pty-holder: launcher timed out"),
+                .message = try self.alloc.dupe(u8, "holder: launcher timed out"),
             } };
         }
         return .pending;
@@ -783,14 +783,14 @@ pub const HolderSpawner = struct {
             const detail = if (stderr.len > 0) stderr else if (stdout.len > 0) stdout else "startup failed";
             return .{ .failed = .{
                 .kind = try self.alloc.dupe(u8, "spawn_failed"),
-                .message = try std.fmt.allocPrint(self.alloc, "pty-holder: startup failed ({s})", .{detail}),
+                .message = try std.fmt.allocPrint(self.alloc, "holder: startup failed ({s})", .{detail}),
             } };
         }
 
         var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, stdout, .{}) catch {
             return .{ .failed = .{
                 .kind = try self.alloc.dupe(u8, "spawn_failed"),
-                .message = try std.fmt.allocPrint(self.alloc, "pty-holder: invalid readiness JSON: {s}", .{stdout}),
+                .message = try std.fmt.allocPrint(self.alloc, "holder: invalid readiness JSON: {s}", .{stdout}),
             } };
         };
         defer parsed.deinit();
@@ -799,7 +799,7 @@ pub const HolderSpawner = struct {
             else => {
                 return .{ .failed = .{
                     .kind = try self.alloc.dupe(u8, "spawn_failed"),
-                    .message = try self.alloc.dupe(u8, "pty-holder: invalid readiness JSON"),
+                    .message = try self.alloc.dupe(u8, "holder: invalid readiness JSON"),
                 } };
             },
         };
@@ -809,7 +809,7 @@ pub const HolderSpawner = struct {
             }
             return .{ .failed = .{
                 .kind = try self.alloc.dupe(u8, "spawn_failed"),
-                .message = try self.alloc.dupe(u8, "pty-holder: startup reported failure"),
+                .message = try self.alloc.dupe(u8, "holder: startup reported failure"),
             } };
         }
         const hpid_raw = json.getInt(obj, "holder_pid") orelse 0;
@@ -817,7 +817,7 @@ pub const HolderSpawner = struct {
         if (hpid <= 1) {
             return .{ .failed = .{
                 .kind = try self.alloc.dupe(u8, "spawn_failed"),
-                .message = try self.alloc.dupe(u8, "pty-holder: invalid launcher identity"),
+                .message = try self.alloc.dupe(u8, "holder: invalid launcher identity"),
             } };
         }
         var tok_buf: [128]u8 = undefined;
@@ -842,9 +842,9 @@ fn parseStructuredStartupError(alloc: std.mem.Allocator, stdout: []const u8, std
         const detail = json.getString(obj, "error") orelse raw;
         const kind = classifyErrnoSymbol(err_sym);
         const msg = if (stage.len > 0)
-            try std.fmt.allocPrint(alloc, "pty-holder ({s}): {s}", .{ stage, detail })
+            try std.fmt.allocPrint(alloc, "holder ({s}): {s}", .{ stage, detail })
         else
-            try std.fmt.allocPrint(alloc, "pty-holder: {s}", .{detail});
+            try std.fmt.allocPrint(alloc, "holder: {s}", .{detail});
         return .{ .kind = try alloc.dupe(u8, kind), .message = msg };
     }
     return null;
@@ -1021,7 +1021,7 @@ pub const AdoptedHolder = struct {
     conn: *HolderConn,
 };
 
-/// Discovers and attaches to all live `pty-holder` sockets in `pty_dir` in parallel
+/// Discovers and attaches to all live `holder` sockets in `pty_dir` in parallel
 /// using a single bounded `poll()` loop (3s timeout, prunes ECONNREFUSED stale sockets).
 pub fn discoverAndAttachHolders(alloc: std.mem.Allocator, pty_dir: []const u8, timeout_ms: i64) ![]AdoptedHolder {
     const socks = try listHolderSockets(alloc, pty_dir);

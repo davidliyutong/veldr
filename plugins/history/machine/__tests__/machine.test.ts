@@ -574,7 +574,9 @@ describe('capture', () => {
     expect([res.captured, res.evicted, metaOf(e, 't1'), !!metaOf(e, 't3')]).toEqual([1, 1, null, true]);
     expect(res.bytes).toBeLessThanOrEqual(1 << 20);
 
-    e = await setup();
+    // Give the fake core time to construct the large paint. A first-byte
+    // timeout would retry with fewer lines and test a different size.
+    e = await setup({ timing: { firstByteMs: 1000 } });
     f = e.f;
     f.set(live('t1', 1));
     f.setText('t1', 'a');
@@ -966,8 +968,8 @@ describe('addresses, privacy and versions', () => {
   test('errors reach the hub with a code and a fixed wording, never a path', async () => {
     const e = await setup();
     mkdirSync(dbPath(e.base));
-    for (const p of [capture(e), clear(e)]) {
-      const err = await refusal(p);
+    for (const action of [capture, clear]) {
+      const err = await refusal(action(e));
       expect(err.code).toBe('io');
       expect(err.message).not.toContain('/');
     }

@@ -6,7 +6,11 @@ import { extended } from '../shared/testdata/extended.ts';
 import { MACHINE_KEYS, keyOfTarget } from '../kernel/machines/transport/builds.ts';
 import { compileTarget } from './targets.ts';
 import { createTestRepo } from './test-repo.ts';
-import { missingEmbeddedHelper, NATIVE_PLATFORMS, rustRequirements, NATIVE_MATRIX, readNativeSums, REPO, verified } from './native.ts';
+import { HOLDER_BIN, SLUG } from '../shared/lib/brand.ts';
+import { syntheticCore } from './test-host.ts';
+import { SDK_MARKER } from './chat-host-bundle.ts';
+import { packHost, verifyHost } from './host-package.ts';
+import { NATIVE_PLATFORMS, rustRequirements, NATIVE_MATRIX, readNativeSums, REPO, verified } from './native.ts';
 
 describe('native helpers', () => {
   extended('the matrix is the one native/build.sh builds', () => {
@@ -15,32 +19,33 @@ describe('native helpers', () => {
     expect(p.stdout.trim().split('\n')).toEqual(NATIVE_MATRIX.map((e) => `${e.helper} ${e.platform} ${e.file}`));
   });
 
-  test('every machine compiler target carries its own holder, termcore, native addon, and Linux GUI helpers', () => {
-    expect([...NATIVE_PLATFORMS['pty-holder']].sort()).toEqual([...MACHINE_KEYS].sort());
+  test('every machine compiler target carries its own holder, termcore, native addon, and Linux GUI helpers', async () => {
+    expect([...NATIVE_PLATFORMS[HOLDER_BIN]].sort()).toEqual([...MACHINE_KEYS].sort());
     expect([...NATIVE_PLATFORMS.termcore].sort()).toEqual([...MACHINE_KEYS].sort());
     for (const platform of MACHINE_KEYS) {
       expect(keyOfTarget(compileTarget(platform))).toBe(platform);
-      const holder = Buffer.from('holder:' + platform + '!');
-      const core = Buffer.from('termcore:' + platform + '!');
-      const staged = {
-        'pty-holder.gz': holder,
-        'termcore.gz': core,
-        'herdr-core.gz': Buffer.from('legacy'),
-        'native.node.gz': Buffer.from('native-addon'),
-        'gui-helper.gz': Buffer.from('gui'),
-        'gpupick.so': Buffer.from('pick'),
-      };
-      const image = Buffer.concat(Object.values(staged));
-      expect(missingEmbeddedHelper(image, platform, staged)).toBeUndefined();
-      expect(missingEmbeddedHelper(image, platform, { ...staged, 'pty-holder.gz': Buffer.from('other holder') })).toBe('pty-holder.gz');
-      expect(missingEmbeddedHelper(image, platform, { ...staged, 'termcore.gz': Buffer.from('other core') })).toBe('termcore.gz');
-      expect(missingEmbeddedHelper(image, platform, { ...staged, 'native.node.gz': Buffer.from('other addon') })).toBe('native.node.gz');
-      expect(missingEmbeddedHelper(image, platform, { ...staged, 'herdr-core.gz': Buffer.from('missing') })).toBe('herdr-core.gz');
-      expect(missingEmbeddedHelper(image.subarray(holder.length), platform, staged)).toBe('pty-holder.gz');
-      expect(missingEmbeddedHelper(image, platform, { ...staged, 'gpupick.so': new Uint8Array() })).toBe(
-        platform.startsWith('linux-') ? 'gpupick.so' : undefined,
-      );
+      const bundle = await syntheticCore(SLUG, platform);
+      await verifyHost(bundle, SLUG, platform, true);
+      await expect(verifyHost(bundle, SLUG, 'other', true)).rejects.toThrow('wrong host identity');
+      if (platform.startsWith('linux-')) {
+        const incomplete = await syntheticCore(SLUG, platform, { omit: 'gpupick.so' });
+        await expect(verifyHost(incomplete, SLUG, platform, true)).rejects.toThrow('gpupick.so');
+      }
     }
+  });
+
+  test('a matching manifest cannot bless a missing, duplicated, foreign or restricted payload', async () => {
+    const platform = 'linux-amd64';
+    const holder = Buffer.from('holder');
+    const staged = { holder };
+    for (const image of [Buffer.from('absent'), Buffer.concat([holder, holder])])
+      expect(() => packHost(image, SLUG, platform, 'test', staged)).toThrow('missing or duplicate');
+    for (const key of ['linux-amd64-musl', 'linux-arm64', 'darwin-amd64']) {
+      const wrong = await syntheticCore(SLUG, platform, { holder: key });
+      await expect(verifyHost(wrong, SLUG, platform, true)).rejects.toThrow('wrong platform');
+    }
+    const sdk = await syntheticCore(SLUG, platform, { chat: SDK_MARKER });
+    await expect(verifyHost(sdk, SLUG, platform, true)).rejects.toThrow('restricted');
   });
 
   test('native Rust addon targets cover all 6 POSIX machine targets plus windows-amd64', () => {

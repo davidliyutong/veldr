@@ -18,11 +18,7 @@ export class HubLocked extends Error {
 /** The lock file of the hub whose settings file is settingsFile. */
 export const hubLockPath = (settingsFile: string): string => hostFile(dirname(settingsFile), 'hub.lock');
 
-/** Takes the hub's lock beside settingsFile, creating its directory (0700)
- * and file (0600) when missing, and with it every lock this machine has
- * there under another name; release lets them go. Throws HubLocked while
- * another process holds one. */
-export function lockHub(settingsFile: string): { release(): void } {
+export function hubLockFiles(settingsFile: string): string[] {
   const p = hubLockPath(settingsFile);
   const dir = dirname(p);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -34,9 +30,17 @@ export function lockHub(settingsFile: string): { release(): void } {
     paths.add(join(dir, hostFileName('hub.lock', hostid.id())));
     paths.add(join(dir, hostFileName('hub.lock', hostid.key())));
   }
+  return [...paths].sort();
+}
+
+/** Takes the hub's lock beside settingsFile, creating its directory (0700)
+ * and file (0600) when missing, and with it every lock this machine has
+ * there under another name; release lets them go. Throws HubLocked while
+ * another process holds one. */
+export function lockHub(settingsFile: string): { release(): void } {
   const held: ExclusiveLock[] = [];
   try {
-    for (const q of [...paths].sort()) {
+    for (const q of hubLockFiles(settingsFile)) {
       try {
         held.push(acquireExclusiveLock(q, { timeoutMs: 0 }));
       } catch (e) {

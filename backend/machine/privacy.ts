@@ -3,7 +3,7 @@
 // accesses to: the agent's is the hub's (or the ssh session's), and so is
 // code-server's, which the agent starts (VS Code has what the files side
 // reports); a terminal's programs have what their core's program was
-// granted: the pty-holder of the node's own core (each disclaims the node
+// granted: the veldr-holder of the node's own core (each disclaims the node
 // as its responsible process) or herdr-core's executable (it starts as a
 // launchd job).
 // Each side is checked by opening, and closing again, a folder only Full
@@ -51,7 +51,7 @@ export function filesAccess(folders: string[]): string {
 export const FDA_SCRIPT = `for d; do [ -d "$d" ] || continue; { true <"$d"; } 2>/dev/null && exit 0; exit 1; done; exit 3`;
 
 /** Runs FDA_SCRIPT in the terminal core (machine.exec: herdr-core's
- * child, or a pty-holder of its own in the node's core, as a terminal's
+ * child, or a veldr-holder of its own in the node's core, as a terminal's
  * programs run). Without a core
  * answering on socket it is unknown; nothing is started. */
 export async function terminalsAccess(socket: string, folders: string[], signal?: AbortSignal): Promise<string> {
@@ -81,7 +81,7 @@ export async function terminalsAccess(socket: string, folders: string[], signal?
 /** op privacy's answer; os is the system the probes run on. */
 export async function privacyStatus(home: string, core: TerminalCore, signal?: AbortSignal, os = process.platform): Promise<PrivacyStatus> {
   const kind = (await core.running(signal)) ?? (await core.choose('auto', signal)).kind;
-  const program = kind === 'internal' ? ((await core.internal.binary().catch(() => null)) ?? core.internal.holder.path) : core.herdr.bin;
+  const program = kind === 'internal' ? core.internal.holderPath : core.herdr.bin;
   const p: PrivacyStatus = { files: Access.Unknown, terminals: Access.Unknown, hc: program, kind };
   if (os === 'darwin') {
     const folders = fdaFolders(home);

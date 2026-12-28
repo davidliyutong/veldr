@@ -5,7 +5,7 @@ import { workbenchExports, workbenchLibraries } from './workbench-exports.ts';
 import { workbenchBuild } from './workbench-build.ts';
 import { iconSource } from './workbench-icons.ts';
 import { isBuiltin } from 'node:module';
-import { dirname, join, relative, isAbsolute, resolve } from 'node:path';
+import { dirname, extname, join, relative, isAbsolute, resolve } from 'node:path';
 import { buffer } from 'node:stream/consumers';
 import { ZipFile } from 'yazl';
 import { readRegular } from '#shared/host/regular.ts';
@@ -131,11 +131,13 @@ function resolveLocalModule(root: string, fromFile: string, specifier: string): 
   return undefined;
 }
 
-function transpilerLoader(file: string): 'ts' | 'tsx' | 'js' | 'jsx' {
+function transpilerLoader(file: string): 'ts' | 'tsx' | 'js' | 'jsx' | undefined {
   if (file.endsWith('.tsx')) return 'tsx';
   if (file.endsWith('.ts') || file.endsWith('.mts') || file.endsWith('.cts')) return 'ts';
   if (file.endsWith('.jsx')) return 'jsx';
-  return 'js';
+  if (!extname(file) || /\.[cm]?js$/.test(file)) return 'js';
+  // Bun bundles styles and other assets, which cannot import the SDK.
+  return undefined;
 }
 
 /** Collects workbench SDK specifiers reachable via static imports from `entry`
@@ -155,8 +157,10 @@ function staticWorkbenchImports(root: string, entry: string, allImports: Readonl
     jsx: new Bun.Transpiler({ loader: 'jsx' }),
   };
   for (const file of visited) {
+    const loader = transpilerLoader(file);
+    if (!loader) continue;
     const src = readFileSync(file, 'utf8');
-    for (const { path, kind } of scanners[transpilerLoader(file)].scanImports(src)) {
+    for (const { path, kind } of scanners[loader].scanImports(src)) {
       if (kind === 'dynamic-import') continue;
       if (path === 'lucide-react') {
         found.add('@host/icons');

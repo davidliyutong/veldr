@@ -16,7 +16,7 @@ import {
   WebContentsView,
   type WebContentsViewConstructorOptions,
 } from 'electron';
-import { spawn } from 'node:child_process';
+import { startDial } from '../../../backend/shared/native/dial';
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { electronPort, type ElectronPort } from '../../../backend/shared/proto/hublink/bridge';
@@ -349,27 +349,12 @@ export async function bootApp(
     platform,
     standalone: app.isPackaged,
   };
-  try {
-    getLoadedNativeAddonSync(nativeAddon);
-  } catch (err) {
-    state.diagnostics.record({
-      channel: 'shell:hub',
-      level: 'warn',
-      code: 'native_addon_preload',
-      message: 'native addon preload failed; falling back to pure-TS stdio mux',
-      detail: err instanceof Error ? err.message : String(err),
-    });
-  }
+  if (!getLoadedNativeAddonSync(nativeAddon)) throw Error('native desktop transport required');
   const hubSpawn = hubSpawnSpec(devMode.hubCommand, devMode.hubArgs, platform);
   const spawner: HubSpawner = {
     fork: () =>
       stdioChild(
-        spawn(hubSpawn.command, hubSpawn.args, {
-          stdio: ['pipe', 'pipe', 'pipe'],
-          env: hubEnv(process.env, home, platform),
-          cwd: home,
-          windowsHide: true,
-        }),
+        startDial({ executable: hubSpawn.command, args: hubSpawn.args, env: hubEnv(process.env, home, platform), cwd: home }),
         (end) => electronPort(end as ElectronPort),
       ),
     pair: () => {
@@ -390,6 +375,25 @@ export async function bootApp(
       agentDir: devPath('AGENT_DIR') ?? resources.machines,
       aiRuntimeDir: devPath('AI_RUNTIME_DIR') ?? resources.aiRuntime,
       seedDirs: seed ? [seed] : undefined,
+    },
+    workspaceChanged: (retry) => {
+      if (state.quitting || state.reportingError) return;
+      buildAppMenu(state, windows.showMain);
+      if (!retry || unattended(state.dev)) return;
+      void dialog
+        .showMessageBox({
+          type: 'warning',
+          title: NAME,
+          message: translateFor(state, 'desktop.workspacePaused'),
+          detail: translateFor(state, 'desktop.workspaceRecovery'),
+          buttons: [translateFor(state, 'desktop.menu.restartWorkspace'), translateFor(state, 'dialog.cancel')],
+          defaultId: 0,
+          cancelId: 1,
+        })
+        .then(({ response }) => {
+          if (response === 0) retry();
+        })
+        .catch((err) => console.error(err));
     },
     lost: (error) => {
       state.diagnostics.flushChannel('shell:hub', 'error');

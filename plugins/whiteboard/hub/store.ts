@@ -68,6 +68,41 @@ const MIGRATIONS = [
 	);`,
 ];
 
+// The source is a stable snapshot under the durable transaction. One
+// legal scene can exceed a private RPC frame. Page metadata by rowid
+// and read the UTF-8 bytes of that scene before decoding any split code point.
+function* migrationRows(db: DB, table: string, keys: string[]) {
+  const hasData = keys.includes('data');
+  const metadata = keys.filter((key) => key !== 'data');
+  if (hasData) metadata.push('length(CAST(data AS BLOB)) AS data_size');
+  const columns = 'rowid AS source_id,' + metadata.join(',');
+  const head = db.prepare('SELECT ' + columns + ' FROM ' + table + ' ORDER BY rowid LIMIT 64');
+  const page = db.prepare('SELECT ' + columns + ' FROM ' + table + ' WHERE rowid > ? ORDER BY rowid LIMIT 64');
+  const part = hasData ? db.prepare('SELECT substr(CAST(data AS BLOB), ?, ?) AS chunk FROM ' + table + ' WHERE rowid = ?') : undefined;
+  let rows = head.all();
+  while (rows.length) {
+    for (const row of rows) {
+      let data: string | undefined;
+      if (part) {
+        const size = Number(row.data_size);
+        if (!Number.isSafeInteger(size) || size < 0 || size > WHITEBOARD_MAX_PAYLOAD_BYTES) throw Error('invalid board length');
+        const buffer = Buffer.allocUnsafe(size);
+        for (let offset = 0; offset < size;) {
+          const length = Math.min(size - offset, 1 << 20);
+          const chunk = part.get(offset + 1, length, row.source_id!)?.chunk;
+          if (!(chunk instanceof Uint8Array) || chunk.length !== length) throw Error('incomplete board record');
+          buffer.set(chunk, offset);
+          offset += length;
+        }
+        data = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buffer);
+      }
+      yield keys.map((key) => (key === 'data' ? data! : row[key]!));
+    }
+    if (rows.length < 64) break;
+    rows = page.all(rows.at(-1)!.source_id!);
+  }
+}
+
 // The source stays locked until the destination is durable. After an
 // interrupted handoff a row can exist in both databases. Only an exact
 // match may be treated as a completed copy.
@@ -98,8 +133,7 @@ function moveBoards(settingsFile: string, file: string) {
             const keys = columns.split(',');
             const insert = db.prepare('INSERT INTO ' + table + ' (' + columns + ') VALUES (' + keys.map(() => '?').join(',') + ')');
             const copied = db.prepare('SELECT 1 FROM ' + table + ' WHERE ' + keys.map((key) => key + '=?').join(' AND '));
-            for (const row of old.prepare('SELECT ' + columns + ' FROM ' + table).iterate()) {
-              const values = keys.map((key) => row[key]!);
+            for (const values of migrationRows(old, table, keys)) {
               if (!copied.get(...values)) insert.run(...values);
             }
           }

@@ -11,13 +11,14 @@ import { TEST_SESSION, VECTORS, golden, goldenOf, isolateHome, replay } from './
 
 isolateHome();
 
+const planMode = 'claude-05-plan-mode.jsonl';
 const files = readdirSync(VECTORS)
   .filter((f) => /^claude-\d.*\.jsonl$/.test(f))
   .sort();
 
 describe('replays', () => {
-  test('every recording has a golden file', () => {
-    expect(files.length).toBeGreaterThanOrEqual(17);
+  test('the recordings include the plan mode round trip', () => {
+    expect(files).toContain(planMode);
   });
 
   for (const name of files)
@@ -36,6 +37,8 @@ describe('replays', () => {
         );
         try {
           expect(r.mismatches()).toEqual([]);
+          if (name === planMode)
+            expect(r.host.modes).toEqual([chat.Mode.Default, chat.Mode.Plan, chat.Mode.Default, chat.Mode.AcceptEdits, chat.Mode.Default]);
           const got = goldenOf(r);
           const want = golden(name);
           expect(got.events).toEqual(want.events);
@@ -66,12 +69,3 @@ describe('replays', () => {
       60_000,
     );
 });
-
-test('the plan approval states each mode the program is in', async () => {
-  const { r } = await replay('claude-05-plan-mode.jsonl');
-  try {
-    expect(r.host.modes).toEqual([chat.Mode.Default, chat.Mode.Plan, chat.Mode.Default, chat.Mode.AcceptEdits, chat.Mode.Default]);
-  } finally {
-    r.close();
-  }
-}, 60_000);

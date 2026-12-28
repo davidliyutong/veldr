@@ -1,4 +1,4 @@
-// Drives program windows of the TypeScript machine side on a machine of the
+// Drives program windows of the packaged machine side on a machine of the
 // matrix as a hub does over ssh: `node dial` of the machine executable
 // (MACHINE_EXE), a yamux session over its standard input and output, the
 // agent protocol's op gui on it. It checks that the display starts (the
@@ -8,8 +8,7 @@
 // it and closing closes it, and that the keeper holds the display while a
 // server listens on the terminal core's socket; then the same on the GPU
 // display where the machine has Xwayland and a render node it may open.
-// build.sh bundles it into driver.js; run.sh runs it with the machine
-// executable acting as Bun (BUN_BE_BUN=1), which the node does not get.
+// run.sh gives the driver an isolated runtime and native addon.
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { createServer } from 'node:net';

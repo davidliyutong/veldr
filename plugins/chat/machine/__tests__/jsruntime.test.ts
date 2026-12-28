@@ -6,7 +6,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { prepareHolder } from '../../../../backend/machine/holder.ts';
 import { gzipSync } from 'node:zlib';
 import * as transport from '../../../../backend/kernel/agent.ts';
 import { isHelper } from '../../../../backend/machine/hidden.ts';
@@ -358,6 +359,7 @@ describe('chat-host.mjs staging, 3-tier resolution, hidden upgrade contract, and
     const wrapped = cleanStart(
       runtimeArgv('bun', '/d/deps/js-runtime/1.4.5/bun', '/d/hosts/h1/chat-host.mjs', '--base', '/d', '--run', '/r'),
     );
+    const signed = [...wrapped, '--holder-sha256', '1'.repeat(64)];
     const otherRun = ['/usr/local/bin/node', '/d/hosts/h1/chat-host.mjs', '--base', '/d', '--run', '/other'];
 
     const term = (argv: string[], labels: Record<string, string>) => ({
@@ -373,6 +375,9 @@ describe('chat-host.mjs staging, 3-tier resolution, hidden upgrade contract, and
       argv,
     });
 
+    expect(isHelper(term(builtin, { [HIDDEN_LABEL]: label }), CHAT_HOST_NAME, signed)).toBe(true);
+    expect(isHelper(term(signed, { [HIDDEN_LABEL]: label }), CHAT_HOST_NAME, [...wrapped, '--holder-sha256', '2'.repeat(64)])).toBe(true);
+    expect(isHelper(term(signed, { [HIDDEN_LABEL]: label }), CHAT_HOST_NAME, otherRun)).toBe(false);
     expect(isHelper(term(builtin, { [HIDDEN_LABEL]: label }), CHAT_HOST_NAME, standalone)).toBe(true);
     expect(isHelper(term(standalone, { [HIDDEN_LABEL]: label }), CHAT_HOST_NAME, builtin)).toBe(true);
     for (const other of [builtin, standalone]) {
@@ -569,7 +574,8 @@ async function smokeChatHostRuntime(runtimeBin: string, bundlePath: string, vers
   mkdirSync(base, { recursive: true, mode: 0o700 });
   mkdirSync(run, { recursive: true, mode: 0o700 });
 
-  const child = spawn(runtimeBin, [bundlePath, '--base', base, '--run', run], {
+  const { digest } = await prepareHolder(dirname(bundlePath));
+  const child = spawn(runtimeBin, [bundlePath, '--base', base, '--run', run, '--holder-sha256', digest], {
     stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env, HOME: work },
   });

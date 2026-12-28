@@ -7,8 +7,8 @@ import { carriedEncoder, carriedGPUPick, carriedGUIHelper } from './carried.ts';
 
 export { chatAdapters } from './chat-adapters.ts';
 
-export function machineFeatures(): MachineSide[] {
-  return builtins({
+export async function machineFeatures(): Promise<MachineSide[]> {
+  return (await builtins({
     gui: {
       helper: async () => {
         const h = await carriedGUIHelper();
@@ -17,5 +17,5 @@ export function machineFeatures(): MachineSide[] {
       pick: carriedGPUPick,
       encoder: carriedEncoder,
     },
-  }) as MachineSide[];
+  })) as MachineSide[];
 }

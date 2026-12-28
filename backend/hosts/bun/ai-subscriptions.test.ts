@@ -16,7 +16,7 @@ test.skipIf(process.platform !== 'win32')('the Bun host offers no subscription r
   expect(oneShotHost({ nodeInstance: 'test', logger: discard })).toBeUndefined();
 });
 
-function fixture(home: string, options: Partial<BunSubscriptionOptions & SubscriptionRunnerOptions>) {
+async function fixture(home: string, options: Partial<BunSubscriptionOptions & SubscriptionRunnerOptions>) {
   const scratchRoot = join(home, 'scratch');
   const host = oneShotHost({
     nodeInstance: 'test',
@@ -30,7 +30,7 @@ function fixture(home: string, options: Partial<BunSubscriptionOptions & Subscri
     resolveBin: async () => undefined,
     ...options,
     scratchRoot: host.scratchRoot,
-    runtime: host.create(),
+    runtime: await host.create(),
   });
   const signal = new AbortController().signal;
   const probe = async (abort = signal) => Object.fromEntries((await runner.probe(abort)).map((row) => [row.kind, row] as const));
@@ -45,7 +45,7 @@ describe.skipIf(process.platform === 'win32')('ai-subscriptions', () => {
     const home = tempDir('ai-subs-gate-');
     let optIn = false;
     const probes: string[] = [];
-    const { runner, probe, list, run } = fixture(home, {
+    const { runner, probe, list, run } = await fixture(home, {
       gate: { claude: { verified: true, isolation: 'strict' } },
       allowOptIn: () => optIn,
       resolveBin: async (cmd) => (cmd === 'agy' ? join(home, 'missing-agy') : undefined),
@@ -101,7 +101,7 @@ exit 0
 `,
     );
 
-    const { runner, probe } = fixture(dir, {
+    const { runner, probe } = await fixture(dir, {
       resolveBin: async (cmd) => (cmd === 'claude' ? claudeBin : cmd === 'codex' ? codexBin : undefined),
     });
     try {
@@ -121,8 +121,8 @@ exit 0
   extended('a missing, failed, timed out or aborted probe never poisons the same binary’s cache', async () => {
     const home = tempDir('ai-subs-nocache-');
     const bin = join(home, 'fake-claude');
-    const { runner, probe } = fixture(home, {
-      versionProbeTimeoutMs: 2000,
+    const { runner, probe } = await fixture(home, {
+      versionProbeTimeoutMs: 400,
       resolveBin: async (cmd) => (cmd === 'claude' ? bin : undefined),
     });
     const unknown = async (signal?: AbortSignal) => {
@@ -151,7 +151,7 @@ exit 0
   });
 
   test('probe, run and listModels report the detected and required versions', async () => {
-    const { runner, probe, run, list } = fixture(tempDir('ai-subs-detail-'), {
+    const { runner, probe, run, list } = await fixture(tempDir('ai-subs-detail-'), {
       resolveBin: async () => '/bin/true',
       probeVersion: async (kind) => (kind === 'claude' ? '2.0.99' : undefined),
     });
@@ -249,7 +249,7 @@ FAKE_ACP_LABEL="${name}" ${logPath ? `FAKE_ACP_LOG="${logPath}"` : ''} exec "${p
     const grokBin = makeBin('grok');
 
     let optIn = false;
-    const { runner, scratchRoot, probe, list, run } = fixture(dir, {
+    const { runner, scratchRoot, probe, list, run } = await fixture(dir, {
       allowOptIn: () => optIn,
       environ: async () => ({ PATH: '/usr/bin:/bin', HOME: dir, KIMI_CODE_HOME: kimiHome, GROK_HOME: grokHome }),
       resolveBin: async (cmd) => (cmd === 'agy' ? agyBin : cmd === 'kimi' ? kimiBin : cmd === 'grok' ? grokBin : undefined),
@@ -300,7 +300,7 @@ if (piBin && process.platform !== 'win32')
       const dir = join(home, '.pi', 'agent');
       const model = localModel(dir);
       const command = join(home, 'pi');
-      const { runner, scratchRoot } = fixture(home, {
+      const { runner, scratchRoot } = await fixture(home, {
         environ: async () => ({ HOME: home, PATH: process.env.PATH!, NODE_OPTIONS: '--not-allowed' }),
         resolveBin: async (bin) => (bin === 'pi' ? command : undefined),
       });

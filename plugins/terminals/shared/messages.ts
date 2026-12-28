@@ -53,7 +53,7 @@ export const ClientCode = {
 export const INBOUND_TYPES = ['ack', 'attach', 'call', 'detach', 'facts', 'focus', 'opens', 'ping', 'resize', 'sub', 'unsub'] as const;
 
 /** Public outbound message types (`t`) emitted on `/api/v1/term`. */
-export const OUTBOUND_TYPES = ['attached', 'backend', 'closed', 'event', 'open', 'pong', 'res', 'snapshot'] as const;
+export const OUTBOUND_TYPES = ['attached', 'backend', 'closed', 'event', 'open', 'pong', 'recovered', 'res', 'snapshot'] as const;
 
 /** Every error code emitted on `/api/v1/term`. */
 export const TERM_ERROR_CODES = [...Object.values(Code), ...Object.values(ClientCode)] as const;

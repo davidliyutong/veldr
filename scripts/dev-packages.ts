@@ -6,7 +6,17 @@ import { dirname, join } from 'node:path';
 import { inDependencyOrder, type PluginRequirement } from '../packages/hub-contract/src/plugins.ts';
 import { exportWorkbench, packageLocation } from './dev-sdk.ts';
 import { rendererCatalogs, rendererEntries, sdkGroups, sdkModule } from './lib/workspace.mts';
-import { checkIsolation, clients, copyInputs, differentFiles, digestTree, indexTree, linkPackages, startupScripts } from './dev-plugins.ts';
+import {
+  checkIsolation,
+  clients,
+  copyInputs,
+  differentFiles,
+  digestTree,
+  indexTree,
+  linkPackages,
+  rendererOutput,
+  startupScripts,
+} from './dev-plugins.ts';
 
 const packages = ['latex', 'statistics'] as const;
 const packagePath = (id: string) => 'plugins/' + id;
@@ -15,7 +25,7 @@ const commands = [
   ['bun', 'backend/scripts/contributions.ts', '--check'],
   ['pnpm', '-C', 'backend', 'typecheck'],
   ['pnpm', '-C', 'renderer', 'typecheck'],
-  ['bun', 'backend/scripts/build.ts', '--out', 'build/hub', '--plugins-out', 'build/plugins'],
+  ['bun', 'backend/scripts/build.ts', '--out', 'build/hub', '--plugins-out', 'build/plugins', '--native', 'dist/native'],
   ['pnpm', '-C', 'renderer', 'exec', 'vite', 'build', '--manifest'],
   ...clients.map((pkg) => ['pnpm', '-C', pkg, 'run', 'build']),
 ];
@@ -23,7 +33,7 @@ const bareCommands = [
   ['make', 'tokens'],
   ['pnpm', '-C', 'backend', 'typecheck'],
   ['pnpm', '-C', 'renderer', 'run', 'build'],
-  ['bun', 'backend/scripts/build.ts', '--out', 'build/empty', '--plugins-out', 'build/empty-plugins'],
+  ['bun', 'backend/scripts/build.ts', '--out', 'build/empty', '--plugins-out', 'build/empty-plugins', '--native', 'dist/native'],
 ];
 const outputs = [
   'backend/kernel/ownership.ts',
@@ -161,7 +171,7 @@ function installIntoEmptyHost(root: string, kit: string, shipped: string[], arch
   const manifests: PluginRequirement[] = shipped.map((id) => JSON.parse(readFileSync(join(kit, 'plugins', id, 'manifest.json'), 'utf8')));
   for (const { id } of inDependencyOrder(manifests, (m) => Object.keys(m.dependencies ?? {}), true)) {
     const path = join(kit, id + '.zip');
-    const { sha256 } = run('pack', join(kit, 'plugins', id), '--out', path);
+    const { sha256 } = run('pack', join(kit, 'plugins', id), '--out', path, '--native', join(root, 'dist/native'));
     if (archives[id + '.zip'] !== sha256) throw Error('Standalone build differs for ' + id);
     run('install', path, '--allow-unsigned', sha256, '--instance', 'dev');
   }
@@ -186,6 +196,7 @@ export async function verifyPackages(root: string, execute: boolean, run: (cmd: 
     archives: Record<string, string>;
     hub: ReturnType<typeof digestTree>;
     isolated: ReturnType<typeof checkIsolation>[];
+    manifestDigest: string;
     staged: ReturnType<typeof digestTree>;
     bundle: ReturnType<typeof digestTree>;
     startup: { scripts: number; bytes: number };
@@ -196,7 +207,7 @@ export async function verifyPackages(root: string, execute: boolean, run: (cmd: 
       snapshot = join(temp, 'snapshot'),
       repo = join(temp, 'branches'),
       inputs = join(temp, 'source');
-    copyInputs(base, snapshot);
+    copyInputs(base, snapshot, true);
     const checkout = branches(repo, snapshot);
     const mergedBundles: Map<string, string>[] = [];
     for (const order of orders) {
@@ -228,20 +239,19 @@ export async function verifyPackages(root: string, execute: boolean, run: (cmd: 
       }
       phase = 'inspect ' + order.join(' + ');
       const dist = join(inputs, 'renderer/dist');
-      const bundle = JSON.parse(readFileSync(join(dist, '.vite/manifest.json'), 'utf8'));
-      const startup = startupScripts(bundle);
+      const { manifest, index, manifestDigest, staged, bundle } = rendererOutput(dist);
+      const startup = startupScripts(manifest);
       const archives = Object.fromEntries(indexTree(join(inputs, 'build/plugins')));
       const shipped = Object.keys(archives)
         .filter((name) => name.endsWith('.zip'))
         .map((name) => name.slice(0, -4));
       for (const id of packages) if (shipped.includes(id) !== order.includes(id)) throw Error('Missing or unexpected ZIP ' + id);
       for (const id of shipped) {
-        if (Object.keys(bundle).some((key) => key.startsWith('../plugins/' + id + '/ui/')))
+        if (Object.keys(manifest).some((key) => key.startsWith('../plugins/' + id + '/ui/')))
           throw Error('ZIP implementation still linked in renderer ' + id);
       }
       const markers = packages.flatMap((id) => ['view.panel.' + id, 'plugins.' + id + '.enabled', id + '.title']);
       const isolated = clients.map((pkg) => checkIsolation(inputs, pkg, markers));
-      const index = indexTree(dist);
       if (order.length === packages.length) mergedBundles.push(index);
       const hub = digestTree(indexTree(join(inputs, 'build')));
       if (!generated || !artifacts || !inspected || !hub.files || !index.has('index.html')) throw Error('Missing package build output');
@@ -254,8 +264,9 @@ export async function verifyPackages(root: string, execute: boolean, run: (cmd: 
         archives,
         hub,
         isolated,
-        staged: digestTree(index, true),
-        bundle: digestTree(index),
+        manifestDigest,
+        staged,
+        bundle,
         startup: { scripts: startup.length, bytes: startup.reduce((sum, file) => sum + statSync(join(dist, file)).size, 0) },
       });
       if (order === orders.at(-1)) {
@@ -293,6 +304,7 @@ export async function verifyPackages(root: string, execute: boolean, run: (cmd: 
       generated: a.generated.digest === b.generated.digest,
       changedOutputs: outputs.filter((path) => a.artifacts[path] !== b.artifacts[path]),
       hub: a.hub.digest === b.hub.digest,
+      manifest: a.manifestDigest === b.manifestDigest,
       staged: a.staged.digest === b.staged.digest,
       withSourceMaps: a.bundle.digest === b.bundle.digest,
       differences: differentFiles(mergedBundles[0]!, mergedBundles[1]!),
@@ -304,6 +316,7 @@ export async function verifyPackages(root: string, execute: boolean, run: (cmd: 
       comparison.packageTree &&
       comparison.generated &&
       comparison.hub &&
+      comparison.manifest &&
       comparison.staged &&
       Object.values(comparison.clients).every(Boolean);
     return { ...plan, status: same ? ('passed' as const) : ('different' as const), comparison, installed, results };

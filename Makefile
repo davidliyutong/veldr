@@ -10,7 +10,7 @@ CLOUD_WRANGLER_CONFIG = $(if $(wildcard cloud/wrangler.local.toml),wrangler.loca
 MOBILE_WRANGLER_CONFIG = $(if $(wildcard mobile/wrangler.local.toml),wrangler.local.toml,wrangler.toml)
 SITE_WRANGLER_CONFIG = $(if $(wildcard site/wrangler.local.jsonc),wrangler.local.jsonc,wrangler.jsonc)
 
-.PHONY: test-offline deps deps-js build native native-test test test-cloud test-extended test-changed test-linux test-win test-remote check tokens it e2e screenshots ci-local test-doctor test-clean dev-hub desktop-app desktop-dist desktop-install desktop-icons dev-desktop dev-desktop-build dev-cloud dev-cloud-worker dev-mobile cloud-cf-init cloud-cf-config cloud-cf-secrets cloud-preview cloud-deploy mobile-cf-config mobile-deploy site-cf-config site-dev site-deploy clean
+.PHONY: test-offline deps deps-js build native native-test test test-cloud test-extended test-databases test-gui-latency test-grammars test-changed test-linux test-win test-remote check tokens it e2e screenshots ci-local test-doctor test-clean dev-hub desktop-app desktop-dist desktop-install desktop-icons dev-desktop dev-desktop-build dev-cloud dev-cloud-worker dev-mobile cloud-cf-init cloud-cf-config cloud-cf-secrets cloud-preview cloud-deploy mobile-cf-config mobile-deploy site-cf-config site-dev site-deploy clean
 
 # Electron's binary runs the desktop app in development; checks and the
 # launcher tests need only its types (ELECTRON_SKIP_BINARY_DOWNLOAD=1, as CI
@@ -59,6 +59,15 @@ test-cloud:
 # programs, compiles or large inputs.
 test-extended:
 	bun scripts/test-all.ts --preset all --extended $(TEST_ARGS)
+
+test-databases:
+	cd backend && INTEGRATION_TESTS=1 bun test ../plugins/databases/tests/integration/integration.test.ts
+
+test-gui-latency:
+	EXTENDED_TESTS=1 GUI_LATENCY_TESTS=1 scripts/gui-it.sh ../plugins/gui/hub/__tests__/latency.test.ts
+
+test-grammars:
+	ALL_GRAMMARS=1 pnpm -C renderer test:packages highlight.test.ts
 
 # Runs only the unit tests affected by git-changed files (vitest related for
 # web/mobile/cloud-web, TS import graph for backend/desktop/site/cloud).

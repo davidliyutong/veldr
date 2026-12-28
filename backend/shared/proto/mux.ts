@@ -7,6 +7,7 @@ export type TransportKind = 'yamux' | 'quic';
 /** Native handle + any already-buffered bytes handed off for zero-copy
  * Rust `net-splice` point-to-point raw byte relays. */
 export interface NativeSpliceHandoff {
+  readonly owner?: 'service';
   readonly handle: number;
   readonly initialReadBytes?: Buffer;
   /** Resets the underlying native stream and unregisters its splice handle if
@@ -20,6 +21,10 @@ export interface MuxStream extends Duplex {
   /** Lets the peer send up to bytes unread on this stream, where the
    * multiplexer has per-stream windows (yamux); never shrinks them. */
   growWindow?(bytes: number): void;
+  readControlLine?(max: number): Promise<string>;
+  pipeLoopback?(port: number, signal: AbortSignal): Promise<void>;
+  /** Transfer the authorized open file to the owning node, never its path. */
+  sendFile?(fd: number, range: { offset: number; length: number } | { offset: number; limit: number }): void;
   /** Transfers ownership of the underlying native stream to `net-splice`,
    * cancelling any in-flight JS read without dropping buffered bytes. */
   takeNativeSpliceHandle?(): Promise<NativeSpliceHandoff | null>;

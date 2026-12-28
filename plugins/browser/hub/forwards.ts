@@ -35,7 +35,7 @@ import type { ForwardTargetStream as Dialed } from '../../../backend/plugin-api/
 import { pipeSocket } from '../../../backend/plugin-api/streams.ts';
 import { formatRFC3339 } from '../../../backend/plugin-api/async.ts';
 import type { Logger } from '../../../backend/plugin-api/log.ts';
-import { inUse, other } from '../../../backend/plugin-api/loopback.ts';
+import { inUse, other, type BoundLoopback } from '../../../backend/plugin-api/loopback.ts';
 import { Fail } from '../../../backend/plugin-api/errors.ts';
 
 /** Whether a forward expires when idle ('auto') or stays until explicitly
@@ -164,6 +164,7 @@ export interface ForwardsOptions {
   useEveryMs?: number;
   /** Listens on the hub host's loopback (listenLoopback). */
   listen?: (pref: number, opts?: ListenLoopbackOptions) => Promise<Listening>;
+  bindLocal?: (port: number, limit: number) => Promise<BoundLoopback>;
   /** Called whenever forwards change; stopped is set only when forwards
    * were explicitly stopped via stop(). */
   onChange?: (rev: number, stopped?: StoppedForward[]) => void;
@@ -186,6 +187,12 @@ export interface ForwardChangeOptions {
   local?: number;
   label?: string | null;
   mode?: ForwardMode;
+}
+
+type Bound = Listening | BoundLoopback;
+function release(bound: Bound) {
+  if ('servers' in bound) for (const server of bound.servers) server.close();
+  else bound.close();
 }
 
 export interface Listening {
@@ -233,7 +240,11 @@ export async function listenLoopback(pref: number, opts?: ListenLoopbackOptions)
     if (strict && inUse(o.err)) throw new Fail('port_in_use', 409, `local port ${port} is already in use`);
     throw o.err ?? new Error("the other loopback address of the port is not this program's");
   };
-  if (opts?.strict) {
+  return choosePort(pref, !!opts?.strict, attempt);
+}
+
+async function choosePort<T>(pref: number, strict: boolean, attempt: (port: number, strict: boolean) => Promise<T>): Promise<T> {
+  if (strict) {
     if (!Number.isInteger(pref) || pref < 1024 || pref > 65535) {
       throw new Fail('bad_request', 400, 'local port must be 1024 to 65535');
     }
@@ -270,7 +281,10 @@ class Entry {
   readonly m: string;
   readonly port: number;
   readonly local: number;
-  readonly servers: Server[];
+  readonly bound: Bound;
+  get servers() {
+    return 'servers' in this.bound ? this.bound.servers : [];
+  }
   readonly created: Date;
   mode: ForwardMode;
   label?: string;
@@ -281,11 +295,11 @@ class Entry {
   /** Ends with the forward: its dials and connections end with it. */
   readonly ac = new AbortController();
 
-  constructor(m: string, port: number, l: Listening, now: number, o: { mode: ForwardMode; label?: string; created?: Date }) {
+  constructor(m: string, port: number, l: Bound, now: number, o: { mode: ForwardMode; label?: string; created?: Date }) {
     this.m = m;
     this.port = port;
     this.local = l.local;
-    this.servers = l.servers;
+    this.bound = l;
     this.mode = o.mode;
     this.label = o.label;
     this.created = o.created ?? new Date(now);
@@ -307,7 +321,7 @@ class Entry {
   /** Ends the listeners and the connections. */
   end(): void {
     this.ac.abort();
-    for (const s of this.servers) s.close();
+    release(this.bound);
     for (const s of this.sockets) s.destroy();
   }
 }
@@ -534,7 +548,13 @@ export class Forwards {
   disabled(): Disabled[] {
     return [...this.off.values()]
       .sort((a, b) => (a.m !== b.m ? (a.m < b.m ? -1 : 1) : a.port - b.port))
-      .map((r) => ({ m: r.m, port: r.port, local: r.local, ...(r.label ? { label: r.label } : {}), created: r.created }));
+      .map((r) => ({
+        m: r.m,
+        port: r.port,
+        local: r.local,
+        ...(r.label ? { label: r.label } : {}),
+        created: r.created,
+      }));
   }
 
   /** Why a kept forward is not for the machine of its id as it is now. */
@@ -640,11 +660,13 @@ export class Forwards {
     });
   }
 
-  private async bind(pref: number, strict: boolean): Promise<Listening> {
+  private async bind(pref: number, strict: boolean): Promise<Bound> {
     if (strict && (!Number.isInteger(pref) || pref < 1024 || pref > 65535)) {
       throw new Fail('bad_request', 400, 'local port must be 1024 to 65535');
     }
     try {
+      const { bindLocal } = this.o;
+      if (bindLocal) return await choosePort(pref, strict, (port) => bindLocal(port, this.o.maxConns ?? MAX_CONNS));
       return await (this.o.listen ?? listenLoopback)(pref, strict ? { strict: true } : undefined);
     } catch (e) {
       if (e instanceof Fail) throw e;
@@ -655,23 +677,53 @@ export class Forwards {
   }
 
   private attach(f: Entry): void {
-    for (const s of f.servers) {
-      s.on('connection', (sock) => this.accept(f, sock));
-      // A failure that passes is the runtime's to retry; any other ends the
-      // forward, which would else stay listed with a listener nobody serves.
-      s.on('error', (err) => {
-        if (temporary(err)) return;
-        const k = key(f.m, f.port);
-        if (this.entries.get(k) !== f) return;
-        // A kept forward stays listed, not made, and is tried again.
-        const kept = f.mode === 'manual' && !!this.o.store && !this.closed;
-        this.closeWhere((x) => x === f, { silent: kept });
-        this.o.logger(`browser: the forward of port ${f.port} of ${f.m} ended: ${err.message}`);
-        if (!kept) return;
-        const w: Waiting = { rec: this.record(f), error: '', attempts: 0, busy: false };
-        this.waiting.set(k, w);
-        this.failed(w, k, new Fail('listen', 400, err.message), true);
+    // A failure that passes is the runtime's to retry; any other ends the
+    // forward, which would else stay listed with a listener nobody serves.
+    const failed = (err: Error) => {
+      if (temporary(err)) return;
+      const k = key(f.m, f.port);
+      if (this.entries.get(k) !== f) return;
+      // A kept forward stays listed, not made, and is tried again.
+      const kept = f.mode === 'manual' && !!this.o.store && !this.closed;
+      this.closeWhere((x) => x === f, { silent: kept });
+      this.o.logger(`browser: the forward of port ${f.port} of ${f.m} ended: ${err.message}`);
+      if (!kept) return;
+      const w: Waiting = {
+        rec: this.record(f),
+        error: '',
+        attempts: 0,
+        busy: false,
+      };
+      this.waiting.set(k, w);
+      this.failed(w, k, new Fail('listen', 400, err.message), true);
+    };
+    if ('servers' in f.bound) {
+      for (const s of f.servers) {
+        s.on('connection', (sock) => this.accept(f, sock));
+        s.on('error', failed);
+      }
+    } else {
+      f.bound.attach({
+        failed,
+        dial: () => this.work.track(this.dialLocal(f)),
+        update: (connections, idleMs) => {
+          f.conns = connections;
+          f.used = Math.max(f.used, this.now() - idleMs);
+        },
       });
+    }
+  }
+
+  private async dialLocal(f: Entry) {
+    // The native listener also retires the pending socket after 30 seconds.
+    const signal = AbortSignal.any([f.ac.signal, AbortSignal.timeout(30_000)]);
+    signal.throwIfAborted();
+    const target = await this.o.dial(f.m, f.port, signal);
+    try {
+      signal.throwIfAborted();
+      return (await target.takeNativeSplice?.()) ?? null;
+    } finally {
+      target.close();
     }
   }
 
@@ -713,10 +765,14 @@ export class Forwards {
     const strict = o.local !== undefined;
     const l = await this.bind(o.local ?? port, strict);
     if (signal.aborted) {
-      for (const s of l.servers) s.close();
+      release(l);
       throw new Fail('listen', 400, 'the forward was stopped');
     }
-    const f = new Entry(m, port, l, this.now(), { mode: o.mode, label: o.label, created: o.created });
+    const f = new Entry(m, port, l, this.now(), {
+      mode: o.mode,
+      label: o.label,
+      created: o.created,
+    });
     this.entries.set(key(m, port), f);
     this.dropWaiting(key(m, port));
     this.off.delete(key(m, port));
@@ -741,7 +797,7 @@ export class Forwards {
         // stays intact and serving on its old local port.
         const l = await this.bind(opts.local, true);
         if (this.closed || cancel.signal.aborted || have.ac.signal.aborted || this.entries.get(k) !== have) {
-          for (const s of l.servers) s.close();
+          release(l);
           throw new Fail('listen', 400, 'the forward was stopped');
         }
         const next = new Entry(have.m, have.port, l, this.now(), {
@@ -824,7 +880,12 @@ export class Forwards {
   /** Ends the forward of port on machine m and forgets it, made, kept or
    * disabled; whether there was one. */
   stop(m: string, port: number): boolean {
-    return this.closeWhere((f) => f.m === m && f.port === port, { explicit: true, forget: true }) > 0;
+    return (
+      this.closeWhere((f) => f.m === m && f.port === port, {
+        explicit: true,
+        forget: true,
+      }) > 0
+    );
   }
 
   /** Disables the forward of port on machine m, made or kept: it ends and
@@ -877,7 +938,13 @@ export class Forwards {
     m: string,
     port: number,
   ):
-    | { readonly used: number; readonly conns: number; readonly servers: Server[]; readonly mode: ForwardMode; readonly label?: string }
+    | {
+        readonly used: number;
+        readonly conns: number;
+        readonly servers: Server[];
+        readonly mode: ForwardMode;
+        readonly label?: string;
+      }
     | undefined {
     return this.entries.get(key(m, port));
   }

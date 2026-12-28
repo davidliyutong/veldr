@@ -106,6 +106,23 @@ function uploadFixture(opts: { useBaseDir?: boolean; leaseMs?: number; maxStaged
 }
 
 describe('LeasedUploadStore & pending leases', () => {
+  test('a new host cannot publish a stage while the previous writer still owns its descriptor', async () => {
+    const { targetDir, store, makeStore } = uploadFixture();
+    const next = makeStore();
+    const opts = { path: join(targetDir, 'data'), limit: 10, totalBytes: 6, uploadId: 'transfer-lock' };
+    await expect(
+      sendUpload(store, 'abc', {
+        ...opts,
+        cut: true,
+        onReady: async () => {
+          await expect(sendUpload(next, 'bad', opts)).rejects.toMatchObject({ code: 'busy' });
+          expect(existsSync(opts.path)).toBe(false);
+        },
+      }),
+    ).rejects.toThrow();
+    await sendUpload(next, 'def', { ...opts, offset: 3 });
+    expect(readFileSync(opts.path, 'utf8')).toBe('abcdef');
+  });
   test('rechecks the resolved upload directory before accepting the stream', async () => {
     const { baseDir, targetDir, store } = uploadFixture({ useBaseDir: true });
     const link = join(targetDir, 'link');
@@ -190,7 +207,7 @@ describe('LeasedUploadStore & pending leases', () => {
       },
     });
     expect(readFileSync(link, 'utf8')).toBe('new');
-    expect(await store.query(uploadId)).toBeNull();
+    expect((await store.query(uploadId))?.commit).toEqual({ state: 'committed', path });
   });
 
   test('20 MiB upload cut at 13 MiB survives writer PID exit + sweepPending and resumes to exact SHA-256', async () => {
@@ -255,7 +272,7 @@ describe('LeasedUploadStore & pending leases', () => {
     const committed = await sendUpload(store2, payload.subarray(cutoff), {
       ...baseReq,
       offset: lease!.offset,
-      prefixCheckCancelled: () => false,
+      verifyPrefix: new PassThrough(),
       onReady: async (ready) => {
         expect(ready?.prefixSha256).toBe(sha256(payload.subarray(0, cutoff)));
       },
@@ -264,8 +281,35 @@ describe('LeasedUploadStore & pending leases', () => {
     expect(committed.path).toBe(targetPath);
     expect(committed.stat.size).toBe(total);
     expect(sha256(readFileSync(committed.path))).toBe(expectedHash);
-    expect(await readLeaseNote(fx.hostDir, uploadId)).toBeNull();
+    expect((await fx.makeStore().query(uploadId))?.commit).toEqual({ state: 'committed', path: join(fx.targetDir, 'dataset.bin') });
     expect(readdirSync(fx.targetDir)).toEqual(['dataset.bin']);
+  });
+
+  test('a lost receipt is reconciled by the published inode, including a numbered destination', async () => {
+    const { targetDir, hostDir, store, makeStore, advance } = uploadFixture({ leaseMs: 100 });
+    const path = join(targetDir, 'same.txt');
+    writeFileSync(path, 'previous');
+    const uploadId = 'lost-receipt';
+    const opts = { uploadId, path, limit: 32 };
+    const result = await sendUpload(store, 'verified', opts);
+    const expected = join(targetDir, 'same-1.txt');
+    expect(result.path).toBe(expected);
+    const next = makeStore();
+    expect((await next.query(uploadId))?.commit).toEqual({ state: 'committed', path: expected });
+    const note = (await readLeaseNote(hostDir, uploadId))!;
+    // A writer killed after rename left only the pre-publication record.
+    await writeLeaseNote(hostDir, { ...note, commit: { state: 'pending', path: expected } });
+    expect((await next.query(uploadId))?.commit).toEqual({ state: 'committed', path: expected });
+    expect(await next.abort(uploadId)).toBe(false);
+    await expect(sendUpload(next, 'verified', opts)).rejects.toMatchObject({ code: 'upload_committed' });
+    expect(readdirSync(targetDir).sort()).toEqual(['same-1.txt', 'same.txt']);
+    renameSync(expected, expected + '.old');
+    writeFileSync(expected, 'replaced');
+    expect((await next.query(uploadId))?.commit).toEqual({ state: 'unknown' });
+    advance(101);
+    await next.sweep();
+    expect(await next.query(uploadId)).toBeNull();
+    expect(readFileSync(expected, 'utf8')).toBe('replaced');
   });
 
   test('sweepPending removes expired leases and LRU-evicts oldest leases over quota; abort() destroys immediately', async () => {

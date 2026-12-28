@@ -5,6 +5,7 @@
 //
 //   bun backend/scripts/native.ts --check   the matrix, the toolchain pins
 //                                           and, when built, dist/native
+import { HOLDER_BIN } from '../shared/lib/brand.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { NativeTarget } from '#shared/plugins/manifest.ts';
@@ -13,7 +14,7 @@ import { sha256Hex } from './script-utils.ts';
 
 export const REPO = join(import.meta.dir, '..', '..');
 
-export type CoreHelper = 'pty-holder' | 'termcore' | 'vt' | 'native' | 'gui-helper' | 'gpupick';
+export type CoreHelper = typeof HOLDER_BIN | 'termcore' | 'vt' | 'native' | 'gui-helper' | 'gpupick';
 export type Helper = CoreHelper | (string & {});
 
 export interface NativePluginEntry {
@@ -27,7 +28,7 @@ const LINUX = ['linux-amd64', 'linux-arm64'] as const;
 
 /** Each core helper's platforms, as native/build.sh --print-matrix lists them. */
 export const NATIVE_PLATFORMS: Readonly<Record<CoreHelper, readonly string[]>> = {
-  'pty-holder': [...DARWIN_LINUX, 'linux-amd64-musl', 'linux-arm64-musl'],
+  [HOLDER_BIN]: [...DARWIN_LINUX, 'linux-amd64-musl', 'linux-arm64-musl'],
   termcore: [...DARWIN_LINUX, 'linux-amd64-musl', 'linux-arm64-musl'],
   vt: ['wasm32-freestanding'],
   native: [...DARWIN_LINUX, 'linux-amd64-musl', 'linux-arm64-musl', 'windows-amd64'],
@@ -48,7 +49,7 @@ export function nativeFile(helper: Helper, platform: string): string {
   switch (helper) {
     case 'vt':
       return 'ghostty-vt.wasm';
-    case 'pty-holder':
+    case HOLDER_BIN:
     case 'termcore':
     case 'gui-helper':
       return `${helper}-${platform}`;
@@ -84,18 +85,6 @@ export function nativeMatrix(root = REPO): MatrixEntry[] {
 }
 
 export const NATIVE_MATRIX: readonly MatrixEntry[] = nativeMatrix(REPO);
-
-/** Verify the staged bytes actually reached the compiled POSIX binary.
- * An input checksum alone cannot detect a missing compiler argument. */
-export function missingEmbeddedHelper(image: Buffer, platform: string, extra: Readonly<Record<string, Uint8Array>>): string | undefined {
-  const required = ['pty-holder.gz', 'termcore.gz', 'native.node.gz'];
-  if ('herdr-core.gz' in extra) required.push('herdr-core.gz');
-  if (platform.startsWith('linux-')) required.push('gui-helper.gz', 'gpupick.so');
-  return required.find((name) => {
-    const bytes = extra[name];
-    return !bytes?.length || !image.includes(bytes);
-  });
-}
 
 const LINE = /^([0-9a-f]{64}) {2}([A-Za-z0-9._-]+)$/;
 

@@ -40,7 +40,7 @@ The [screenshot gallery](../../README.md#screenshots) shows every user-facing fe
 | 39 | [Nodes](39-nodes.md) | One stateless program on every machine, shared by several hubs. |
 | 40 | [Homes several hosts share](40-shared-homes.md) | Hosts sharing one home keep their runtime files apart. |
 | 41 | [Project Search](41-project-search.md) | Text search in a machine's folders. |
-| 42 | [The backend in TypeScript](42-typescript-backend.md) | The hub and the machine side as one Bun executable per platform. |
+| 42 | [Native services and TypeScript hosts](42-typescript-backend.md) | A single executable for each platform, activation and build identity. |
 | 43 | [AI Assistant](43-ai-assistant.md) | Default-off AI helpers, each on the model its purpose names. |
 | 44 | [AI providers](44-ai-providers.md) | Every way to reach a model in one list, chosen per purpose. |
 | 45 | [Desktop Web Apps and identity pools](45-web-apps.md) | Browser panes and Web Apps of the desktop app, with sessions per profile. |

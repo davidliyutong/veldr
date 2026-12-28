@@ -151,6 +151,12 @@ export const uploadLease = z.object({
   offset: z.number().int().min(0),
   totalBytes: z.number().int().min(0),
   leaseExpiresAt: z.number(),
+  commit: z
+    .discriminatedUnion('state', [
+      z.object({ state: z.literal('committed'), path: z.string().min(1) }),
+      z.object({ state: z.literal('unknown') }),
+    ])
+    .optional(),
   prefixSha256: z.string().optional(),
 });
 export type UploadLease = z.infer<typeof uploadLease>;
@@ -217,12 +223,14 @@ export const filesProtocol = defineProtocol('files', {
    * unless force. A file changed since fails with conflict, whose message
    * is "conflict: " and its state now as JSON. Streams (above). */
   write: {
+    transfer: 'file',
     params: saveParams,
     result: z.object({}),
     stream: true,
   },
   // An older node would strip the digest from a plain write.
   writeChecked: {
+    transfer: 'file',
     params: saveParams.refine((p) => !!p.expect?.sha256 && !p.force),
     result: z.object({}),
     stream: true,
@@ -233,6 +241,7 @@ export const filesProtocol = defineProtocol('files', {
    * leased resumable staging; earlyReply enables duplex early-stop on error.
    * Streams (above). */
   upload: {
+    transfer: 'file',
     params: z.object({
       path,
       replace: z.boolean().optional(),

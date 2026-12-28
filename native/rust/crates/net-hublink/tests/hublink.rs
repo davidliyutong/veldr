@@ -96,6 +96,53 @@ fn byte_stream_framer_and_relay_detector() {
     );
 }
 
+// Burst more than the handoff queue before starting the consumer. After
+// dispatch L1 can retain slices, while the transport admits later frames.
+#[tokio::test]
+async fn slow_consumer_keeps_order_and_can_close_while_waiting_for_space() {
+    use net_hublink::{L0Event, DEFAULT_PENDING_BYTES};
+    let count = DEFAULT_PENDING_BYTES / MIN_MAX_MESSAGE;
+    let bytes = encode_length_prefixed(&seq_bytes(MIN_MAX_MESSAGE), None).unwrap();
+    let mut initial = bytes.repeat(count + 1);
+    initial.extend_from_slice(&encode_length_prefixed(b"tail", None).unwrap());
+    let mut opts = ByteStreamOptions::new(TransportKind::Stdio);
+    opts.initial_bytes = initial.into();
+    for cancel in [false, true] {
+        let (read, mut peer) = tokio::io::duplex(64);
+        let mut wire = spawn_byte_stream_transport(read, tokio::io::sink(), opts.clone()).unwrap();
+        tokio::task::yield_now().await;
+        assert!(wire.events.len() <= count);
+        if !cancel {
+            let mut slices = Vec::new();
+            for i in 0..count + 2 {
+                let Some(L0Event::Message { payload, .. }) =
+                    tokio::time::timeout(Duration::from_secs(3), wire.events.recv())
+                        .await
+                        .unwrap()
+                else {
+                    panic!("premature transport close")
+                };
+                if i == count + 1 {
+                    assert_eq!(payload, &b"tail"[..]);
+                } else {
+                    assert_eq!(payload, bytes[4..]);
+                    slices.push(payload.slice(..1));
+                }
+            }
+            assert_eq!(slices.len(), count + 1);
+        }
+        wire.sender.close("done");
+        let mut buf = [0];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), peer.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
+}
+
 #[tokio::test]
 async fn detect_relay_prefix_over_async_duplex() {
     let (mut client, mut server) = tokio::io::duplex(256);
@@ -614,6 +661,58 @@ async fn large_7mib_message_succeeds_and_oversize_triggers_overflow_without_dead
         c_mux.close("done");
         s_mux.close("done");
     }
+}
+
+#[tokio::test]
+async fn single_pipe_answers_peer_before_bulk_fin_and_resumes_without_more_input() {
+    use net_hublink::{decode_frame, flags, L0Event, LaneClass, SendOutcome};
+
+    let (wire, mut peer) = memory_transport_pair(MemoryTransportConfig {
+        single_pipe: true,
+        ..Default::default()
+    });
+    let (mux, _streams, _messages) =
+        Multiplexer::spawn_l1_only(wire, MuxOptions::new(Role::Initiator, true)).unwrap();
+    let upload = mux
+        .open_stream(OpenStreamOptions {
+            kind: StreamKind::Upload,
+            ..Default::default()
+        })
+        .unwrap();
+    // Queue both directions before giving the driver its first turn.
+    let data = seq_bytes(512 * 1024);
+    assert!(upload.try_send(data.clone(), StreamSendOptions { fin: true, aux: 3 }));
+    let ping = encode_frame(FrameType::Ping, 0, 0, 7, b"live").unwrap();
+    assert_eq!(
+        peer.sender.try_send(LaneClass::Control, ping),
+        SendOutcome::Sent
+    );
+    let pong = encode_frame(FrameType::Ping, flags::PONG, 0, 7, b"live").unwrap();
+    let mut answered = false;
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let Some(L0Event::Message { payload, .. }) = peer.events.recv().await else {
+                panic!("unexpected end of transfer");
+            };
+            if payload == pong {
+                answered = true;
+                continue;
+            }
+            let frame = decode_frame(payload).unwrap();
+            if frame.frame_type == FrameType::Data {
+                received.extend_from_slice(&frame.payload);
+                if frame.flags & flags::FIN != 0 {
+                    assert!(answered, "the bulk writer starved incoming control");
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(received.len(), data.len());
+    assert!(received.as_slice() == data.as_ref());
 }
 
 #[tokio::test]

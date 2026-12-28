@@ -8,19 +8,23 @@ The features need transactions and crash safety without a compiled addon, on hom
 
 ## Decisions
 
-### `node:sqlite`, one database per owner
+### One database per owner
 
-`open` and `openShared` of `backend/shared/store` use `node:sqlite`, which Bun and the desktop app's Node both have. Rejected: a native SQLite module, a compiled addon per platform. No two processes of different roles write one database (the hub's, a machine agent's, the chat host's), and several features of one owner share its database, each versioning its own tables. Non-goals: a database shared by processes of different roles, and replication.
+In installed hubs Rust owns the namespace lock and the only connections to `hub-<host>.db` and the host’s `plugins.db`. Features version their own tables and retain their transaction callbacks. Their [store adapter](../../backend/shared/store/service.ts) submits operations on a scoped connection over the private host channel. The service determines the database from its namespace. It drains accepted operations and rolls back uncommitted transactions before replacing a host. An interrupted caller must read back durable state before another write.
+
+Device revocation must also close native sessions while a workspace is being replaced. Fence admission before deleting a pairing and keep the fence until reconciliation. A lost acknowledgement must never silently restore access.
+
+Private databases keep their existing owners and use `node:sqlite` in TypeScript. The machine, chat host and terminal core can all outlive a hub. Giving each its own database lets it commit independently.
 
 ### Plugin state
 
-The hub owns installation records. The workspace Extension Host opens one SQLite database per plugin ID on this host. Updates keep the same database so an independent release can migrate its own tables without migrating the hub. Keep user settings in the settings service, and large files and replaceable cache entries in separate plugin directories so uninstall can discard the cache safely.
+Only the namespace owner can publish installation records. A ZIP may exceed the RPC window, so transfer its SQLite blob incrementally within the transaction that selected or allocated it. This keeps the digest, signer and exact bytes together across cancellation or recovery. The workspace Extension Host opens one SQLite database per plugin ID on this host. Updates keep the same database so an independent release can migrate its own tables without migrating the hub. Keep user settings in the settings service, and large files and replaceable cache entries in separate plugin directories so uninstall can discard the cache safely.
 
 ### Off the event loop
 
-Keep synchronous `node:sqlite` work off the event loop for the hub and machine state databases. Built-in hub stores that already share `hub-<host>.db` share one fault-domain `StateWorkerPool` with per-slot backpressure and priority scheduling so bulk cache writes cannot starve vault access-log writes, while plugins with independent databases and one-shot maintenance tasks keep separate workers for fault isolation. Pairing registration is a bounded synchronous operation. Store the device and consume its pending request in one durable transaction. Only publish the key for handshakes after commit.
+Run SQLite operations away from the transport loop. Workspace store workers share scheduling for the hub database so bulk cache writes cannot monopolize vault access logging. The private I/O worker continues processing storage replies while plugin code awaits a synchronous query. Pairing writes the device and consumes its request in one transaction. Publish the key only after commit.
 
-A pool's thread is the only writer of its domain until it has ended, because `terminate()` cannot interrupt a system call and a write stalled on a dead disk may still commit when the disk returns. Closing a store runs its accepted writes and its dispose ahead of any other store's calls, so a successor on the same tables follows them. Every wait has a limit: past a store's, `close()` returns while that work goes on, so one plugin's disk cannot consume the other plugins' shutdown; past the pool's, the hub abandons the thread, releases its lock and exits. The accepted cost is that a stalled thread is not replaced: its stores' calls time out until the disk answers, and the vault withholds values meanwhile. An abandoned operation may commit as late as the process's exit, where SQLite's own lock keeps it apart from the next hub's writes. Rejected: terminating the thread and starting another at a store's limit, which discards the other stores' work and unwritten state, and gains nothing on a dead disk since the old thread ends only with its system call.
+Cancellation can end a caller’s wait while a write may still commit. Keep the work slot and database lease until the worker has answered or stopped. A successor on the same tables must follow the previous store’s writes and disposal. A blocked system call can outlast a thread termination request, so do not start a competing worker on a timeout.
 
 ### Write-ahead log, durable where it matters
 

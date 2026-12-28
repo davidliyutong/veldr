@@ -159,6 +159,25 @@ export class TermConnection {
     if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
     const rid = typeof msg.rid === 'number' ? msg.rid : 0;
     switch (msg.t) {
+      case 'recovered': {
+        if (!Array.isArray(msg.viewers)) return;
+        // Keep the already authorized data streams. Only subscriptions
+        // are idempotent. Never replay a call with a lost reply.
+        const pending = [...this.replies.values()];
+        this.replies.clear();
+        for (const q of this.attachQueue.splice(0)) q.reject(new TermError('unavailable'));
+        for (const req of pending) req.reject(new TermError('unavailable'));
+        const live = new Set<number>(msg.viewers.filter(Number.isSafeInteger));
+        for (const [id, handler] of this.streams) {
+          if (live.delete(id)) continue;
+          this.streams.delete(id);
+          handler.closed('disconnected');
+        }
+        for (const s of live) this.send({ t: 'detach', s });
+        if (this.opens) this.send({ t: 'opens' });
+        for (const m of this.machines) this.send({ t: 'sub', m });
+        break;
+      }
       case 'res':
       case 'attached': {
         const reply = this.replies.get(rid);

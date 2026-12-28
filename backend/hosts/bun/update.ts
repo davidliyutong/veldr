@@ -1,3 +1,4 @@
+import { installation } from '#shared/host/executable.ts';
 // `<slug> update`: replaces the command line's executable with a release's (docs/features/58-updates.md). Nothing
 // at the installed path changes before the new file is verified and has run.
 import { execFile } from 'node:child_process';
@@ -152,6 +153,8 @@ async function install(o: {
       (e) => Promise.reject(new Error(`${o.tag} does not run on this system: ${(e as Error).message}`)),
     );
     if (said !== `${HUB_BIN} ${o.tag}`) throw new Error(`the build of ${o.tag} calls itself ${JSON.stringify(said)}`);
+    const probe = await run(staged, ['verify-host'], { timeout: ANSWER_MS });
+    if (probe.stdout.trim() !== 'host-ok') throw new Error('host handshake failed');
     fs.renameSync(staged, o.exe);
   } finally {
     fs.rmSync(stage, { recursive: true, force: true });
@@ -190,7 +193,7 @@ export async function updateCommand(argv: string[], deps: UpdateDeps = {}): Prom
     const current = tagOf(record.version);
     const releases = releasesURL(record.release);
     const home = deps.home ?? userHomeDir();
-    const exe = installedPath(deps.execPath ?? process.execPath, home);
+    const exe = installedPath(deps.execPath ?? installation(), home);
     const send = deps.fetch ?? createOutboundFetch({ policy: { kind: 'artifact' } });
     const tag = flags.version === undefined ? await latestTag(releases, send) : tagOf(flags.version);
 

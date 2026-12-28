@@ -64,6 +64,7 @@ const UPLOAD_STATUS_BY_CODE: Record<string, number> = {
   no_space: 507,
   offset_mismatch: 409,
   upload_mismatch: 409,
+  upload_committed: 409,
   busy: 409,
   incomplete: 409,
 };
@@ -80,6 +81,7 @@ export function uploadFailure(rep: Reply, useAgentFail: boolean): Fail {
       return new Fail('no_space', 507, msg || 'no space left on device', { detail: rep.detail });
     case 'offset_mismatch':
     case 'upload_mismatch':
+    case 'upload_committed':
     case 'busy':
     case 'incomplete':
       return new Fail(code, 409, msg || code, { detail: rep.detail });

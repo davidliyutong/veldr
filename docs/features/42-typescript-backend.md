@@ -1,18 +1,28 @@
-# 42 · The backend in TypeScript
+# 42 · Native services and TypeScript hosts
 
 ## Context
 
-The [backend](../../backend/README.md) shares TypeScript protocol definitions with the clients and can use the agents' SDKs directly. The hub runs on Linux, macOS and Windows. [Nodes](39-nodes.md) run on Linux and macOS, so a Windows hub reaches machines over SSH.
+The [backend](../../backend/README.md) shares TypeScript contracts with clients and can use agent SDKs directly. Connections need to outlive extension failures and a hot SSH dial must be cheap. The Rust core runs the hub on Linux, macOS and Windows. [Nodes](39-nodes.md) run on Linux and macOS, so a Windows hub reaches machines over SSH.
 
 ## Decisions
 
 ### One executable per platform
 
-Remote machines may lack both a language runtime and internet access. Compiling the hub and node together with Bun gives each target one executable to install and verify. [Desktop packages](16-desktop-packaging.md) carry machine archives separately so every hub executable need not embed every platform.
+A machine may have neither a language runtime nor internet access. The [build](../../backend/scripts/build.ts) compiles one Bun program including worker entry points, packages the platform helpers and plugin assets once, then links the image into Rust. The outer executable is also the machine build for that target. [Desktop packages](16-desktop-packaging.md) carry the other machine archives separately.
+
+The final executable's full SHA-256 names a build. Preserve the original file handle across replacement. Signatures on a desktop helper can change that digest, so verify its embedded image separately and deploy machines from the original archives. Update, self-deployment, command links and MCP entry points select the outer program. Only Rust selects an extension runtime. Its private startup message binds the role, protocol, target, version, parent and build. Neither the project nor the shell environment gets to select a runtime.
+
+The private cache separates host, platform, runtime digest and executable digest. Re-signing or rebuilding Rust can leave the same TypeScript image in two different builds. A reader leases its generation, verifies the cached files and repairs damage from pinned content before launch. A publication lock keeps a second writer or collector out until both files are durable. A bad digest, unsafe path or failed write ends the launch. [Retention and removal](../deployment.md#remote-resources) preserve old generations in use.
 
 Linux x64 baseline builds work without AVX2 but require SSE4.2. The musl builds need `libstdc++` and `libgcc`. Check those requirements before deployment. The [machine matrix](../../e2e/machines/README.md) covers older kernels and libraries.
 
 Build identity depends on the executable's digest. Sort embedded checksums and archive members and normalize timestamps and ownership so the build account and directory order cannot change that identity. Verify the compiled payload too. Checking the inputs alone misses an omitted helper.
+
+### Service ownership
+
+Each service owns one resident Bun process. Its lifetime includes periods with no active plugins. Workers isolate module state inside it. Keep catalog declaration separate from evaluation so even an empty machine inventory costs no plugin startup. The native service checks the current session, generation and registration. The host applies plugin-specific validation. Both sides of the [ordered pipe](../architecture.md#service-and-plugin-lifetimes) can service callbacks while waiting for replies.
+
+The supervisor waits up to ten seconds for the handshake and grants two seconds for orderly exit. It must reap the old child before starting another. Three automatic restarts in a rolling minute exhaust the budget. Keep connections and diagnostics available for an explicit restart. An early loss of the private control pipe ends the host. Do not automatically retry a request whose outcome could have been committed.
 
 ### The desktop hub
 
@@ -46,9 +56,9 @@ The SDK follows Claude Code and is released almost daily, so its version is not 
 
 Preserve [herdr-core interoperability and running terminals](21-terminal-core.md#removing-herdr-core) across releases. Other interfaces can require [coordinated upgrades](../architecture.md#compatibility-across-releases). Reject incompatible operations before writing. Protect active sessions and stored data during migration.
 
-All hubs share the node's event loop. Isolate SQLite work and avoid blocking filesystem operations. Some guarded opens and metadata calls remain synchronous, so a stalled mount can still delay every client.
+The node keeps admission and independent streams outside the shared machine host's event loop. Isolate SQLite work and avoid blocking filesystem operations in the host. Some guarded opens and metadata checks remain synchronous, so a stalled mount can still delay plugin calls.
 
-Use fixed-argument native calls because variadic arguments use a different calling convention on macOS arm64. Bind Unix sockets under temporary names before publishing them by rename. Otherwise Bun can unlink a successor's socket when the old listener closes.
+Use fixed-argument native calls because variadic arguments use a different calling convention on macOS arm64. Publish Unix listeners by renaming a private, bound socket. A closing generation may unlink only its own socket.
 
 ## Security
 

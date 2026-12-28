@@ -18,7 +18,7 @@ See [architecture](architecture.md) for how the components fit together.
 ## Terminals and conversations
 
 - **[Terminal core](features/21-terminal-core.md)** — the machine's terminal service at `<run>/hc.sock`. The node's own core and the external fallback **herdr-core** speak the same **hc protocol**.
-- **[pty-holder](../native/pty-holder/README.md)** — the process holding a terminal's PTY and process group across node restarts.
+- **[veldr-holder](../native/veldr-holder/README.md)** — the process holding a terminal's PTY and process group across node restarts.
 - **[Layout document](features/22-terminal-protocol.md)** — the workspaces, tabs and panes a machine's terminal core shares among clients.
 - **Observer** — a terminal attachment that watches without typing or resizing.
 - **[Coding agent](features/35-agent-native-view.md)** — a program that works in a terminal or headless chat. Its **session** is a conversation recorded on the machine.

@@ -1,3 +1,4 @@
+import { executable } from '#shared/host/executable.ts';
 // A sign-in to an ssh target that the hub answers ssh's questions of: ssh
 // runs on the hub's host without a terminal and asks through the
 // `ssh-askpass` command of this executable (askpass-client.ts), which passes
@@ -142,7 +143,7 @@ const DEFAULT_TIMEOUT_MS = 3 * 60_000;
 /** The command line that runs this build's `ssh-askpass`: the compiled
  * executable, or bun with the entry module of a run from the sources. */
 function selfAskpass(): string[] {
-  if ((globalThis as { Bun?: { isStandaloneExecutable?: boolean } }).Bun?.isStandaloneExecutable) return [process.execPath, ASKPASS_CMD];
+  if ((globalThis as { Bun?: { isStandaloneExecutable?: boolean } }).Bun?.isStandaloneExecutable) return [executable(), ASKPASS_CMD];
   return [process.execPath, fileURLToPath(new URL('../../../hosts/bun/main.ts', import.meta.url)), ASKPASS_CMD];
 }
 

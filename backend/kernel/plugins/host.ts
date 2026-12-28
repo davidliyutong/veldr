@@ -30,7 +30,7 @@ export interface HostInputs {
   };
   readonly aiRuntimeDir?: string;
   readonly desktopControl?: DesktopControlChannel;
-  readonly oneShot?: { readonly scratchRoot: string; create(): SubscriptionExecutionRuntime };
+  readonly oneShot?: { readonly scratchRoot: string; create(): Promise<SubscriptionExecutionRuntime> };
   /** Domain-scoped worker pool for built-in stores sharing hub-<host>.db. */
   readonly stateWorkerPool?: StateWorkerPool;
 }

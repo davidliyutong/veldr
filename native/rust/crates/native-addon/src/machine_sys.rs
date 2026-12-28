@@ -408,3 +408,28 @@ impl NativeDirPool {
             .collect())
     }
 }
+
+#[napi]
+pub fn sys_send_descriptor(socket: i32, fd: i32) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::{BorrowedFd, OwnedFd};
+        let duplicate = |raw: i32| -> Result<OwnedFd> {
+            if raw < 0 {
+                return Err(napi::Error::from_reason("invalid descriptor"));
+            }
+            // The synchronous caller retains both handles until this returns.
+            unsafe { BorrowedFd::borrow_raw(raw) }
+                .try_clone_to_owned()
+                .map_err(Into::into)
+        };
+        machine_sys::rights::send(duplicate(socket)?, duplicate(fd)?).map_err(Into::into)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (socket, fd);
+        Err(napi::Error::from_reason(
+            "descriptor transfer requires POSIX",
+        ))
+    }
+}

@@ -14,11 +14,17 @@
 //!   dead-mount thread usage at `size`.
 
 use crate::error::SysError;
+#[cfg(unix)]
 use crate::fs::safe_stack_size;
+#[cfg(unix)]
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(unix)]
 use std::sync::{mpsc, Arc, Mutex};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
+#[cfg(unix)]
 use tokio::sync::{mpsc as tokio_mpsc, oneshot, Notify};
 
 /// Default maximum threads held by a [`DirPool`] (active, idle, or retired).
@@ -29,8 +35,10 @@ pub const DEFAULT_DIR_POOL_WAIT_MS: u64 = 10_000;
 pub const DEFAULT_DIR_POOL_IDLE_MS: u64 = 10_000;
 
 /// Minimum OS thread stack size (256 KiB; demand-paged, respects `PTHREAD_STACK_MIN`).
+#[cfg(unix)]
 const WORKER_STACK_BYTES: usize = 256 * 1024;
 /// Heap-allocated dirent syscall buffer size (32 KiB).
+#[cfg(unix)]
 const DIRENT_BUF_BYTES: usize = 32 * 1024;
 
 /// Directory entry kind from `d_type`.
@@ -334,6 +342,7 @@ fn dirent_syscall_name() -> &'static str {
 // DirReader: dedicated 64 KiB-stack OS thread for one walk's sequential reads
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 enum ReaderCmd {
     Open {
         id: u64,
@@ -354,11 +363,13 @@ enum ReaderCmd {
     },
 }
 
+#[cfg(unix)]
 struct EndedState {
     ended_flag: AtomicBool,
     ended_notify: Notify,
 }
 
+#[cfg(unix)]
 struct ReaderInner {
     done: AtomicBool,
     cancel_notify: Notify,
@@ -367,6 +378,7 @@ struct ReaderInner {
     next_id: AtomicU64,
 }
 
+#[cfg(unix)]
 impl Drop for ReaderInner {
     fn drop(&mut self) {
         self.done.store(true, Ordering::Release);
@@ -378,17 +390,20 @@ impl Drop for ReaderInner {
 }
 
 /// Dedicated isolated OS-thread directory reader (backing TS `DirNames`).
+#[cfg(unix)]
 #[derive(Clone)]
 pub struct DirReader {
     inner: Arc<ReaderInner>,
 }
 
+#[cfg(unix)]
 impl Default for DirReader {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(unix)]
 impl DirReader {
     pub fn new() -> Self {
         Self {
@@ -439,54 +454,47 @@ impl DirReader {
                     }
                 }
                 let _guard = ExitGuard(ended);
-                #[cfg(unix)]
-                {
-                    let mut open_dirs: HashMap<u64, OpenDirState> = HashMap::new();
-                    while let Ok(cmd) = rx.recv() {
-                        match cmd {
-                            ReaderCmd::Open {
-                                id,
-                                path,
-                                follow,
-                                resolved,
-                                reply,
-                            } => match OpenDirState::open(&path, follow, resolved) {
-                                Ok(state) => {
-                                    // Keep fd owned by worker until Close or worker exit.
-                                    if reply.send(Ok(())).is_ok() {
-                                        open_dirs.insert(id, state);
-                                    }
+                let mut open_dirs: HashMap<u64, OpenDirState> = HashMap::new();
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        ReaderCmd::Open {
+                            id,
+                            path,
+                            follow,
+                            resolved,
+                            reply,
+                        } => match OpenDirState::open(&path, follow, resolved) {
+                            Ok(state) => {
+                                // Keep fd owned by worker until Close or worker exit.
+                                if reply.send(Ok(())).is_ok() {
+                                    open_dirs.insert(id, state);
                                 }
-                                Err(e) => {
-                                    let _ = reply.send(Err(e));
-                                }
-                            },
-                            ReaderCmd::Read {
-                                id,
-                                max,
-                                path,
-                                reply,
-                            } => {
-                                let res = match open_dirs.get_mut(&id) {
-                                    Some(state) => state.read_batch(max, &path),
-                                    None => Err(SysError::canceled("getdents64", Some(&path))),
-                                };
-                                let _ = reply.send(res);
                             }
-                            ReaderCmd::Close { id, reply } => {
-                                open_dirs.remove(&id);
-                                let _ = reply.send(());
+                            Err(e) => {
+                                let _ = reply.send(Err(e));
                             }
+                        },
+                        ReaderCmd::Read {
+                            id,
+                            max,
+                            path,
+                            reply,
+                        } => {
+                            let res = match open_dirs.get_mut(&id) {
+                                Some(state) => state.read_batch(max, &path),
+                                None => Err(SysError::canceled("getdents64", Some(&path))),
+                            };
+                            let _ = reply.send(res);
+                        }
+                        ReaderCmd::Close { id, reply } => {
+                            open_dirs.remove(&id);
+                            let _ = reply.send(());
                         }
                     }
-                    // Dropping `open_dirs` closes every remaining fd cleanly once
-                    // any blocked kernel syscall has returned.
-                    drop(open_dirs);
                 }
-                #[cfg(not(unix))]
-                {
-                    let _ = rx;
-                }
+                // Dropping `open_dirs` closes every remaining fd cleanly once
+                // any blocked kernel syscall has returned.
+                drop(open_dirs);
             })
             .map_err(|e| {
                 self.inner.ended.ended_flag.store(true, Ordering::Release);
@@ -637,6 +645,53 @@ impl DirReader {
     }
 }
 
+/// Dedicated isolated OS-thread directory reader (backing TS `DirNames`).
+#[cfg(not(unix))]
+#[derive(Clone, Default)]
+pub struct DirReader {
+    _private: (),
+}
+
+#[cfg(not(unix))]
+impl DirReader {
+    pub fn new() -> Self {
+        Self { _private: () }
+    }
+
+    /// Whether raw batched directory reading is supported on this host.
+    pub fn supported() -> bool {
+        false
+    }
+
+    /// Opens directory `path` on the reader's worker thread and returns a folder
+    /// handle id.
+    pub async fn open(
+        &self,
+        path: String,
+        _follow: bool,
+        _resolved: bool,
+    ) -> Result<u64, SysError> {
+        Err(SysError::unsupported("getdents64", Some(&path)))
+    }
+
+    /// Reads at most `max` entries from open folder `id`. Returns `Ok(None)` at
+    /// end-of-directory.
+    pub async fn read(
+        &self,
+        _id: u64,
+        _max: usize,
+        path: String,
+    ) -> Result<Option<DirBatch>, SysError> {
+        Err(SysError::canceled("getdents64", Some(&path)))
+    }
+
+    /// Closes folder `id` on the worker thread.
+    pub async fn close_folder(&self, _id: u64) {}
+
+    /// Ends the reader.
+    pub async fn end(&self) {}
+}
+
 // ---------------------------------------------------------------------------
 // DirPool: bounded 64 KiB-stack OS thread pool with hung-mount isolation
 // ---------------------------------------------------------------------------
@@ -660,6 +715,7 @@ impl Default for DirPoolConfig {
 }
 
 /// One kernel call of a listing that returned.
+#[cfg(unix)]
 enum ListStep {
     Opened,
     Batch(Vec<DirEntry>),
@@ -667,6 +723,7 @@ enum ListStep {
     Done(Result<(), SysError>),
 }
 
+#[cfg(unix)]
 struct PoolJob {
     path: String,
     max: usize,
@@ -674,27 +731,32 @@ struct PoolJob {
     steps: tokio_mpsc::UnboundedSender<ListStep>,
 }
 
+#[cfg(unix)]
 struct WorkerSlot {
     id: u64,
     tx: mpsc::SyncSender<PoolJob>,
 }
 
+#[cfg(unix)]
 struct PoolState {
     held: usize,
     next_id: u64,
     free: Vec<WorkerSlot>,
 }
 
+#[cfg(unix)]
 struct PoolInner {
     cfg: DirPoolConfig,
     state: Mutex<PoolState>,
     notify: Notify,
 }
 
+#[cfg(unix)]
 struct PoolHandle {
     inner: Arc<PoolInner>,
 }
 
+#[cfg(unix)]
 impl Drop for PoolHandle {
     fn drop(&mut self) {
         if let Ok(mut state) = self.inner.state.lock() {
@@ -704,17 +766,20 @@ impl Drop for PoolHandle {
 }
 
 /// Bounded pool of isolated OS threads for one-shot directory listings.
+#[cfg(unix)]
 #[derive(Clone)]
 pub struct DirPool {
     handle: Arc<PoolHandle>,
 }
 
+#[cfg(unix)]
 impl Default for DirPool {
     fn default() -> Self {
         Self::new(DirPoolConfig::default())
     }
 }
 
+#[cfg(unix)]
 impl DirPool {
     pub fn new(mut cfg: DirPoolConfig) -> Self {
         cfg.size = cfg.size.max(1);
@@ -901,6 +966,7 @@ impl DirPool {
 
 /// The entries of a listing whose every step came within `wait` of the one
 /// before; `None` when one did not.
+#[cfg(unix)]
 async fn collect_steps(
     mut steps: tokio_mpsc::UnboundedReceiver<ListStep>,
     wait: Duration,
@@ -935,9 +1001,32 @@ fn run_list_job(job: &PoolJob) -> Result<(), SysError> {
     Ok(())
 }
 
+/// Bounded pool of isolated OS threads for one-shot directory listings.
 #[cfg(not(unix))]
-fn run_list_job(job: &PoolJob) -> Result<(), SysError> {
-    Err(SysError::unsupported("getdents64", Some(&job.path)))
+#[derive(Clone, Default)]
+pub struct DirPool {
+    _private: (),
+}
+
+#[cfg(not(unix))]
+impl DirPool {
+    pub fn new(_cfg: DirPoolConfig) -> Self {
+        Self { _private: () }
+    }
+
+    /// Number of threads currently held (active, idle, or retired while still
+    /// blocked in a kernel syscall).
+    pub fn readers(&self) -> usize {
+        0
+    }
+
+    /// Lists at most `max` entries of `path`.
+    pub async fn list(&self, path: String, max: usize) -> Result<Vec<DirEntry>, SysError> {
+        if max < 1 {
+            return Ok(Vec::new());
+        }
+        Err(SysError::unsupported("getdents64", Some(&path)))
+    }
 }
 
 #[cfg(all(test, unix))]

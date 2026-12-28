@@ -4,6 +4,7 @@
 import type { PairedDevice } from '../../../packages/hub-contract/src/remote.ts';
 export type { PairedDevice } from '../../../packages/hub-contract/src/remote.ts';
 import { randomBytes } from 'node:crypto';
+import { freezeDevice } from '#shared/store/service.ts';
 import { PairingTables } from './database.ts';
 import { consumePairRequest } from '../access/store.ts';
 import { isDeviceClass, OWNER_USER, type DeviceClass } from '../access/types.ts';
@@ -169,6 +170,7 @@ export class PairedDevicesStore extends PairingTables {
 
   deleteById(id: string): boolean {
     return this.durable((db) => {
+      freezeDevice(this.path, id);
       const res = db.run('DELETE FROM paired_devices WHERE id = ?', id);
       return Number(res.changes) > 0;
     });

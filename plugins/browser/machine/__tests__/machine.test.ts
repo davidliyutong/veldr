@@ -5,7 +5,7 @@ import { connect, createServer, type AddressInfo, type Server, type Socket } fro
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer as createTLSServer } from 'node:tls';
-import { PTY_HOLDER_BIN } from '../../../../backend/shared/lib/brand.ts';
+import { HOLDER_BIN } from '../../../../backend/shared/lib/brand.ts';
 import type { Fail } from '../../../../backend/shared/lib/fail.ts';
 import { Op } from '../../../../backend/shared/proto/agentproto/index.ts';
 import { closeStream } from '../../../../backend/shared/proto/yamux.ts';
@@ -206,7 +206,7 @@ describe('dial', () => {
     r = await rig({ features: [browserMachine({ dialMs: 2000 })] });
     const codeOf = async (params: unknown) => {
       try {
-        await r!.session.request({ op: Op.Plugin, plugin: 'browser', action: 'dial', params });
+        await r!.session.request({ op: Op.Plugin, plugin: 'browser', action: 'dial', transfer: 'loopback', params });
       } catch (e) {
         return (e as AgentError).reply?.code;
       }
@@ -595,7 +595,7 @@ describe('probe', () => {
             { port: semverPort, process: '2.1.90', pid: 40003 },
             { port: mcpNodePort, process: 'node', pid: 40004 },
             { port: ownPidPort, process: 'bun', pid: 40005 },
-            { port: holderPort, process: PTY_HOLDER_BIN },
+            { port: holderPort, process: HOLDER_BIN },
             { port: normalHttpPort, process: 'node', pid: 40006 },
           ],
           own: [40005],

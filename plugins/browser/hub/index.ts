@@ -39,6 +39,7 @@
 // A forwarded service is another site than the UI: it gets a port of its
 // own, hence an origin of its own, which the hub's Origin guard refuses.
 import type { PassThrough, Readable } from 'node:stream';
+import { localForwarder } from '../../../backend/plugin-api/loopback.ts';
 import { manifest } from '../manifest.gen.ts';
 import { declarations } from './declarations.ts';
 import { z } from '../../../backend/shared/vendor/zod.ts';
@@ -122,7 +123,11 @@ function parsePortParam(raw: string): number {
 }
 
 function changeOptsOf(
-  body: { local?: number | null; label?: string | null; mode?: 'auto' | 'manual' | null } | null,
+  body: {
+    local?: number | null;
+    label?: string | null;
+    mode?: 'auto' | 'manual' | null;
+  } | null,
 ): ForwardChangeOptions {
   const opts: ForwardChangeOptions = {};
   if (!body) return opts;
@@ -191,6 +196,7 @@ const dial =
               }
               if (handoff.initialReadBytes?.length) prefix.push(handoff.initialReadBytes);
               return {
+                owner: handoff.owner,
                 handle: handoff.handle,
                 ...(prefix.length > 0 ? { initialReadBytes: Buffer.concat(prefix) } : {}),
                 abort: handoff.abort,
@@ -221,6 +227,7 @@ export function browserPlugin(o: BrowserOptions = {}): BrowserPlugin {
     const store = o.store ?? (ctx.settings.path ? new SavedForwards(forwardsDBFile(ctx.settings.path), ctx.logger) : undefined);
     const fw = new Forwards({
       ...o,
+      bindLocal: localForwarder(ctx.activation),
       store,
       // A kept forward is for the ssh machine of its id with the target
       // it had: the local machine's ports need no forward.
@@ -235,7 +242,12 @@ export function browserPlugin(o: BrowserOptions = {}): BrowserPlugin {
         const ok = keys.filter((k): k is string => typeof k === 'string' && /^SHA256:[A-Za-z0-9+/]{43}$/.test(k)).slice(0, 8);
         return ok.length ? ok : undefined;
       },
-      onRestored: (f) => ctx.audit.log(null, 'browser.forward_restore', { m: f.m, port: f.port, local: f.local }),
+      onRestored: (f) =>
+        ctx.audit.log(null, 'browser.forward_restore', {
+          m: f.m,
+          port: f.port,
+          local: f.local,
+        }),
       logger: ctx.logger,
       onChange: (rev, stopped) => {
         ctx.broadcast(stopped?.length ? { t: 'forwards', rev, stopped } : { t: 'forwards', rev });
@@ -311,7 +323,13 @@ export function browserPlugin(o: BrowserOptions = {}): BrowserPlugin {
     });
 
     ctx.http.api.get('/forwards', (c) =>
-      json(c, { forwards: fw.list(), unrestored: fw.unrestored(), disabled: fw.disabled(), available: c.var.sameHost, rev: fw.rev }),
+      json(c, {
+        forwards: fw.list(),
+        unrestored: fw.unrestored(),
+        disabled: fw.disabled(),
+        available: c.var.sameHost,
+        rev: fw.rev,
+      }),
     );
 
     ctx.http.machine.post('/forwards', async (c) => {
@@ -389,7 +407,10 @@ export function browserPlugin(o: BrowserOptions = {}): BrowserPlugin {
         }
       });
       return json(c, {
-        ports: ports.map((p) => ({ ...p, protocol: protocols.get(p.port) ?? 'unknown' })),
+        ports: ports.map((p) => ({
+          ...p,
+          protocol: protocols.get(p.port) ?? 'unknown',
+        })),
       });
     });
 
@@ -408,7 +429,11 @@ export function browserPlugin(o: BrowserOptions = {}): BrowserPlugin {
       const r = await ctx.call(m, browserProtocol, 'stop', { port, pid: body.pid }, { signal: c.req.raw.signal });
       listeningCache.invalidate(m.id);
       ctx.broadcast({ t: 'changed', kind: 'listening', port }, m.id);
-      return json(c, { ok: true, pid: r.pid, ...(r.process ? { process: r.process } : {}) });
+      return json(c, {
+        ok: true,
+        pid: r.pid,
+        ...(r.process ? { process: r.process } : {}),
+      });
     });
   });
   return Object.assign(def, {

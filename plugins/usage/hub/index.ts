@@ -150,7 +150,7 @@ export const usagePlugin = (options: UsageOptions = {}) =>
         throw error;
       }
     };
-    const store = new WorkerStore(hubDBFile(ctx.settings.path), ctx.logger, ctx.host.stateWorkerPool);
+    const store = new WorkerStore(hubDBFile(ctx.settings.path), ctx.logger, ctx.host.stateWorkerPool, ctx.signal);
     const usage = new Usage({
       offline: o.offline,
       settings: ctx.settings,

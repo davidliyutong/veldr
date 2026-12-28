@@ -587,6 +587,7 @@ describe('commitBundle & recoverBundle', () => {
     });
 
     const worker = join(dir, 'bundle-worker.ts');
+    const lockUrl = new URL('./filelock.ts', import.meta.url).href;
     const bundleUrl = new URL('./bundle.ts', import.meta.url).href;
     const userfileUrl = new URL('./userfile.ts', import.meta.url).href;
     fs.writeFileSync(
@@ -594,11 +595,15 @@ describe('commitBundle & recoverBundle', () => {
       `
       import { commitBundle } from ${JSON.stringify(bundleUrl)};
       import { read } from ${JSON.stringify(userfileUrl)};
+      import { lockPathFor, withFileLock } from ${JSON.stringify(lockUrl)};
       const [dir, a, b, writer] = Bun.argv.slice(2);
       for (let i = 1; i <= 8; i++) {
         for (let attempt = 0; attempt < 20; attempt++) {
-          const ra = read(a, { private: true });
-          const rb = read(b, { private: true });
+          // A snapshot needs the same lock as publication. Leave the actual
+          // read-modify-write cycle optimistic so the writers still compete.
+          const [ra, rb] = withFileLock(lockPathFor(a), () => [
+            read(a, { private: true }), read(b, { private: true }),
+          ]);
           const curA = JSON.parse(ra.data!.toString('utf8'));
           const curB = JSON.parse(rb.data!.toString('utf8'));
           if (curA.gen !== curB.gen || curA.writer !== curB.writer) {
@@ -627,8 +632,8 @@ describe('commitBundle & recoverBundle', () => {
     const p1 = Bun.spawn([process.execPath, worker, dir, a, b, 'W1'], { stdout: 'pipe', stderr: 'pipe' });
     const p2 = Bun.spawn([process.execPath, worker, dir, a, b, 'W2'], { stdout: 'pipe', stderr: 'pipe' });
     const [c1, c2] = await Promise.all([p1.exited, p2.exited]);
-    expect(c1).toBe(0);
-    expect(c2).toBe(0);
+    expect(c1, await new Response(p1.stderr).text()).toBe(0);
+    expect(c2, await new Response(p2.stderr).text()).toBe(0);
 
     const finalA = JSON.parse(fs.readFileSync(a, 'utf8'));
     const finalB = JSON.parse(fs.readFileSync(b, 'utf8'));

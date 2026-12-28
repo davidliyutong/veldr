@@ -2,7 +2,7 @@
 // and byte-size bounds enforcement for Host.
 import * as chat from '../../../../../backend/shared/proto/chatproto/index.ts';
 import type { Session } from '../../adapter.ts';
-import { signalGroup, type AgentProcesses } from '../../agentproc.ts';
+import type { AgentProcesses } from '../../agentproc.ts';
 import { now, perr, type Chat } from '../chat.ts';
 import type { HostTiming } from './runtime.ts';
 
@@ -33,7 +33,7 @@ export interface BoundsHost {
  * stops, it settles once the agent is gone (killed at once on a signal of the
  * terminal core): no agent outlives the host. */
 export async function endLateSession(h: BoundsHost, sess: Session): Promise<void> {
-  if (h.stopping && h.fast && sess.pid > 0) signalGroup(sess.pid, 'SIGKILL');
+  if (h.stopping && h.fast && sess.pid > 0) h.procs.signal('SIGKILL', sess.pid);
   await endAgentSession(h, sess, h.stopping);
 }
 
@@ -57,7 +57,7 @@ export function endAgentSession(h: BoundsHost, sess: Session | null, wait: boole
       await Promise.race([sess.done, new Promise((r) => (signal.aborted ? r(0) : signal.addEventListener('abort', r, { once: true })))]);
       if (!gone) {
         h.logf(`an agent did not end in ${h.o.closeGrace / 1000} s${err ? ` (${err})` : ''}: killed`);
-        if (sess.pid > 0) signalGroup(sess.pid, 'SIGKILL');
+        if (sess.pid > 0) h.procs.signal('SIGKILL', sess.pid);
       }
       h.ending.delete(sess);
       h.pokeQuiet();
@@ -107,7 +107,6 @@ export async function stopAllAgents(h: BoundsHost, fast: boolean): Promise<void>
   }
   for (const s of h.ending.keys()) if (!sessions.includes(s)) sessions.push(s);
   const killAll = () => {
-    for (const s of sessions) if (s.pid > 0) signalGroup(s.pid, 'SIGKILL');
     h.procs.signal('SIGKILL');
   };
   if (!fast) {
@@ -116,7 +115,6 @@ export async function stopAllAgents(h: BoundsHost, fast: boolean): Promise<void>
     killAll();
     return;
   }
-  for (const s of sessions) if (s.pid > 0) signalGroup(s.pid, 'SIGTERM');
   h.procs.signal('SIGTERM');
   const signal = AbortSignal.timeout(h.o.killAfter);
   const all = Promise.all(

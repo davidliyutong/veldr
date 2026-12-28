@@ -19,6 +19,7 @@
 // host takes to end is stuck: the agent has the terminal core kill it
 // (MachineEnv.killHidden) and starts another. Nothing listens on the
 // machine for the hub: the hub opens a stream per connection.
+import { prepareHolder } from '../../../backend/machine/holder.ts';
 import { closeSync, constants, openSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
 import { posix } from 'node:path';
@@ -639,7 +640,8 @@ export function chatMachine(o: ChatMachineOptions = {}) {
       const { kind, version, bin } = launch.runtime;
       env.logger(`chat: starting chat-host.mjs via ${kind} ${version} (${bin})`);
       try {
-        return await serveWith(launch.argv, signal, old, true);
+        const holder = await prepareHolder(env.host);
+        return await serveWith([...launch.argv, '--holder-sha256', holder.digest], signal, old, true);
       } catch (e) {
         if (!(e instanceof RuntimeFailed)) throw e;
         failedRuntimes.set(bin, Date.now() + RUNTIME_AVOID_MS);

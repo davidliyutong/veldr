@@ -6,7 +6,7 @@ export const manifest = {
   ui: 'lazy',
   hub: { reload: false, provides: ['mutations'] },
   operation: 'git',
-  machine: true,
+  machine: 'lazy',
   machineOrder: 120,
   shortcutSection: { id: 'git', order: 80 },
   shortcuts: [

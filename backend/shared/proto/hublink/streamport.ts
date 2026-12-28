@@ -4,6 +4,7 @@
 //
 // Zero Node APIs: uses TextEncoder / TextDecoder so browser bundles (Mobile
 // PWA) import it directly.
+import { requestStreams } from './bridge/transfer';
 import { CancelCode, type StreamKind } from './frame';
 import type { MuxStream } from './mux';
 import {
@@ -17,6 +18,7 @@ import {
   type BridgeFrame,
   type ChannelControl,
   type RawPort,
+  type Port,
 } from './bridgewire';
 
 const utf8Encoder = new TextEncoder();
@@ -42,9 +44,21 @@ function isBypassBridgeControl(payload: Uint8Array, aux: number): boolean {
 type PortState = { kind: 'waiting' } | { kind: 'listening'; closed(): void } | { kind: 'ended' | 'notified'; reason: string };
 
 /** Adapts a hublink MuxStream to the bridge's Port interface. */
+const links = new WeakMap<object, MuxStream>();
+/** A lifetime wrapper delegates to the exact same channel. Keep its
+ * immutable stream identity without exposing it to the plugin. */
+export function inheritLink(source: object, wrapped: object) {
+  const stream = links.get(source);
+  if (stream) links.set(wrapped, stream);
+}
+export const linkOf = (channel: object) => links.get(channel);
 export class HublinkStreamPort implements RawPort {
+  bindChannel(channel: object) {
+    links.set(channel, this.stream);
+  }
   readonly id: number;
   readonly streamKind: StreamKind;
+  readonly takeClientEndpoint?: Port['takeClientEndpoint'];
   private readonly role: 'client' | 'server';
   private readonly stream: MuxStream;
   private readonly limit: number;
@@ -55,9 +69,18 @@ export class HublinkStreamPort implements RawPort {
     this.streamKind = stream.kind;
     this.role = role;
     this.stream = stream;
+    if (role === 'client') this.takeClientEndpoint = stream.takeClientEndpoint?.bind(stream);
     this.limit = Math.min(maxMessage, maxFrame);
     stream.onEnd(() => this.finish('remote'));
     stream.onCancel((_code, reason) => this.finish('remote', reason));
+  }
+
+  bindRequest(request: Request) {
+    requestStreams.set(request, this.stream);
+  }
+
+  reserveBody() {
+    return this.stream.reserveBody?.();
   }
 
   get closeReason(): string {

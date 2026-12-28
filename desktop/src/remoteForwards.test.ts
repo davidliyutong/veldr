@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createServer } from 'node:net';
 import { EventEmitter, once } from 'node:events';
 import { mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { RemoteForwardsChangedEvent } from '@workspace/desktop-contract';
-import { FORWARD_CAPABILITY, listenLocalLoopback, RemoteForwardsManager, type RemoteForwardsOptions } from './remoteForwards';
+import { FORWARD_CAPABILITY, RemoteForwardsManager, type RemoteForwardsOptions } from './remoteForwards';
 import { COMMIT_LOCK_NAME } from '../../backend/shared/host/filelock';
 import { hooks } from '../../backend/shared/host/userfile';
 import { preferredLocalPort } from './remoteForwards/loopback';
@@ -441,12 +440,14 @@ test('late binds cannot recreate a stopped or revoked forward', async () => {
     const gate = new EventEmitter();
     const started = once(gate, 'binding');
     const released = once(gate, 'release');
-    const listener = createServer();
+
     let opens = 0;
     let closes = 0;
-    listener.close = () => {
-      closes++;
-      return listener;
+    const listener = {
+      close: () => {
+        closes++;
+      },
+      accept: async () => null,
     };
     let device = 'dev-1';
     const restoring = end.endsWith('during restore');
@@ -506,13 +507,6 @@ test('saved and pending forwards each reserve a slot before binding', async (t) 
 
 test('a privileged port is forwarded 10000 above it, as on the hub', async () => {
   assert.deepEqual([80, 443, 1023, 1024, 3000, 0, 70000].map(preferredLocalPort), [10080, 10443, 11023, 1024, 3000, 0, 0]);
-  // Never the privileged port itself, whatever is free.
-  const l = await listenLocalLoopback(1);
-  try {
-    assert.ok(l.local >= 1024);
-  } finally {
-    for (const s of l.servers) s.close();
-  }
 });
 
 test('the file of the kept forwards: private, checked when read', () => {

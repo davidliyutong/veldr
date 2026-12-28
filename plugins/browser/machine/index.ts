@@ -7,7 +7,7 @@ import { readdir, readFile, stat } from 'node:fs/promises';
 import { connect, type Socket } from 'node:net';
 import { posix } from 'node:path';
 import { execa } from '../../../backend/shared/vendor/execa.ts';
-import { PTY_HOLDER_BIN, SLUG } from '../../../backend/shared/lib/brand.ts';
+import { HOLDER_BIN, SLUG } from '../../../backend/shared/lib/brand.ts';
 import { CoalesceCache } from '../../../backend/shared/lib/cache.ts';
 import { Fail } from '../../../backend/shared/lib/fail.ts';
 import { closeStream } from '../../../backend/shared/proto/yamux.ts';
@@ -52,7 +52,7 @@ const SKIP_PROCESS_NAMES: ReadonlySet<string> = new Set([
   'qwen',
   'agy',
   'antigravity',
-  PTY_HOLDER_BIN,
+  HOLDER_BIN,
   'termcore',
   SLUG,
 ]);
@@ -231,6 +231,7 @@ export function browserMachine(o: BrowserMachineOptions = {}) {
         // loopback is dialed: the hub reaches what a program of this machine
         // could, not the machine's network.
         dial: async (p, ctx, s) => {
+          if (s.stream.pipeLoopback) return s.stream.pipeLoopback(p.port, ctx.signal);
           let c: Socket | null = null;
           let last: unknown;
           for (const host of ['127.0.0.1', '::1']) {

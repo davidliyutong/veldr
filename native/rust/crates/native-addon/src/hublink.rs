@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use napi::bindgen_prelude::{within_runtime_if_available, Buffer, Either, PromiseRaw, Uint8Array};
+use napi::bindgen_prelude::{within_runtime_if_available, Buffer, Either3, PromiseRaw, Uint8Array};
 use napi::{Env, Result};
 use napi_derive::napi;
 use net_hublink::mux::MuxReceiver;
@@ -506,6 +506,25 @@ pub struct NativeHublinkStream {
 }
 
 impl NativeHublinkStream {
+    pub(crate) async fn client_endpoint(&self) -> Result<MuxStream> {
+        self.prepare_splice();
+        if !unregister_splice_handle(self.splice_handle) {
+            return Err(coded_error("stream_closed", "endpoint already transferred"));
+        }
+        let stream = self
+            .state
+            .stream
+            .lock()
+            .await
+            .take()
+            .ok_or_else(|| coded_error("stream_closed", "stream unavailable"))?;
+        stream.resume();
+        Ok(stream)
+    }
+    pub(crate) fn endpoint_control(&self) -> &MuxStreamHandle {
+        &self.state.control
+    }
+
     pub(crate) fn from_stream(stream: MuxStream) -> Self {
         let id = stream.id();
         let kind = stream_kind_str(stream.kind());
@@ -1885,7 +1904,11 @@ impl MessageBridgeShared {
                 for (lane, payload) in batch {
                     if shared
                         .event_tx
-                        .send(L0Event::Message { lane, payload })
+                        .send(L0Event::Message {
+                            lane,
+                            payload,
+                            credit: None,
+                        })
                         .is_err()
                     {
                         let mut inq = shared.in_q.lock().unwrap_or_else(|e| e.into_inner());
@@ -2237,21 +2260,30 @@ impl NativeHublinkByteStreamBridge {
 
 #[cfg_attr(test, allow(dead_code))]
 fn bridge_is_single_pipe(
-    bridge: Either<&NativeHublinkMessageBridge, &NativeHublinkByteStreamBridge>,
+    bridge: Either3<
+        &NativeHublinkMessageBridge,
+        &NativeHublinkByteStreamBridge,
+        &crate::wire::NativeLink,
+    >,
 ) -> bool {
     match bridge {
-        Either::A(msg) => msg.shared.single_pipe,
-        Either::B(_) => true,
+        Either3::A(msg) => msg.shared.single_pipe,
+        Either3::B(_) | Either3::C(_) => true,
     }
 }
 
 #[cfg_attr(test, allow(dead_code))]
 fn take_bridge_transport(
-    bridge: Either<&NativeHublinkMessageBridge, &NativeHublinkByteStreamBridge>,
+    bridge: Either3<
+        &NativeHublinkMessageBridge,
+        &NativeHublinkByteStreamBridge,
+        &crate::wire::NativeLink,
+    >,
 ) -> Result<L0Transport> {
     match bridge {
-        Either::A(msg) => msg.take_transport(),
-        Either::B(bs) => bs.take_transport(),
+        Either3::A(msg) => msg.take_transport(),
+        Either3::B(bs) => bs.take_transport(),
+        Either3::C(link) => link.take_transport(),
     }
 }
 
@@ -2259,7 +2291,11 @@ fn take_bridge_transport(
 #[napi]
 pub fn hublink_open_client_on_bridge<'env>(
     env: &'env Env,
-    bridge: Either<&NativeHublinkMessageBridge, &NativeHublinkByteStreamBridge>,
+    bridge: Either3<
+        &NativeHublinkMessageBridge,
+        &NativeHublinkByteStreamBridge,
+        &crate::wire::NativeLink,
+    >,
     client_opts: NativeHublinkClientOptions,
 ) -> Result<PromiseRaw<'env, NativeHublinkSession>> {
     // Validate options BEFORE detaching transport / spawning inbound forwarder.
@@ -2296,7 +2332,11 @@ pub struct NativeHublinkServerAcceptor {
 #[cfg_attr(test, allow(dead_code))]
 #[napi]
 pub fn hublink_accept_server_on_bridge(
-    bridge: Either<&NativeHublinkMessageBridge, &NativeHublinkByteStreamBridge>,
+    bridge: Either3<
+        &NativeHublinkMessageBridge,
+        &NativeHublinkByteStreamBridge,
+        &crate::wire::NativeLink,
+    >,
     server_opts: NativeHublinkServerOptions,
 ) -> Result<NativeHublinkServerAcceptor> {
     // Validate options BEFORE detaching transport / spawning inbound forwarder.

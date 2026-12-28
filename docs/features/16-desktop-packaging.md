@@ -18,6 +18,8 @@ The IPC package bundles Zod Mini into the preload. Disabling dynamic compilation
 
 Local requests use the same stream priorities as remote connections so bulk transfers cannot starve terminal input. The shell owns the connection to the local hub and establishes the caller’s authority. A stable HTTPS origin preserves storage and gives code-server a secure context without exposing a TCP listener.
 
+Rust owns the service and supervises its workspace independently. If the restart budget is exhausted the shell offers a recovery action for that pause only. A second click, a stale dialog or a retired hub cannot restart a later workspace. A service exit still follows the shell’s own recovery policy.
+
 ### The UI's files
 
 The shell serves the built web UI from `app.asar/ui` at each window’s own origin. This prevents a [paired hub](46-remote-mode.md) from selecting code the desktop runs. Reserve navigation and static files explicitly, and allow the fallback to `index.html` only for navigation. The packaged UI and development server share the [path declarations](../../packages/desktop-contract/src/shellPaths.ts). Packaging and startup both require the UI files.
@@ -56,11 +58,13 @@ On Ubuntu 24.04+ AppArmor keeps Chromium's sandbox from starting in an AppImage,
 
 ### Full Disk Access (macOS)
 
-macOS grants Full Disk Access to the process it holds responsible, which children inherit. Files and VS Code reach the disk through the hub, the app's child, and so as **the app**. Terminals reach it as their terminal core's program, which disclaims inherited responsibility ([21](21-terminal-core.md)): each terminal's `veldr-pty` at its fixed path per host, or herdr-core's executable where it still runs; that file needs the grant too. Running the terminal core as the app's child was rejected: its programs disclaim responsibility anyway, and terminals must outlive the app. **Quit and Reopen** relaunches through Launch Services so the new app is its own responsible process; `app.relaunch()` would make it the old app's child. An ad hoc signature ties a grant to one build; a Developer ID keeps it across updates.
+macOS grants Full Disk Access to the process it holds responsible, which children inherit. Files and VS Code reach the disk through the hub, the app's child, and so as **the app**. Terminals reach it as their terminal core's program, which disclaims inherited responsibility ([21](21-terminal-core.md)): each terminal's `veldr-holder` at its fixed path per host, or herdr-core's executable where it still runs; that file needs the grant too. Running the terminal core as the app's child was rejected: its programs disclaim responsibility anyway, and terminals must outlive the app. **Quit and Reopen** relaunches through Launch Services so the new app is its own responsible process; `app.relaunch()` would make it the old app's child. An ad hoc signature ties a grant to one build; a Developer ID keeps it across updates.
 
-### Release builds need no secret
+### Signing and installer verification
 
-Each installer builds on its own system; only the macOS packaging step gets the optional signing credentials (ad hoc signing without them). The machine archives the app carries stay untouched by signing, so the app and the command line deploy identical machine builds.
+Build each installer on its target system. Only the Mac packaging step receives Developer ID and notarization credentials. Local checks can use ad hoc signing. A release requires verification of the signed, stapled application in the installed payload.
+
+Code signing may change the outer executable. Compare its embedded host with the staged host, then check the installed core and addon against the packaged app. Keep the six signed-off machine archives byte-for-byte identical across the CLI and all desktop targets. [Release verification](../../RELEASING.md#pre-release-verification) binds installer evidence to the exact inventory that passed those checks.
 
 ## Invariants
 

@@ -100,7 +100,7 @@ export class ChatHistory {
     };
     try {
       await found.adapter.history(
-        { kind, argv, env, cwd, sessionId: session, after, procs: h.procs, logger: h.logger },
+        { kind, argv, env, cwd, sessionId: session, after, procs: h.procs.forSession(h.id, kind, session), logger: h.logger },
         (ev) => {
           if (ev.live) return;
           switch (ev.t) {

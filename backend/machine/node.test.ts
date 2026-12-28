@@ -11,7 +11,7 @@ import { Session } from '#kernel/machines/transport/session.ts';
 import type { Agent } from './agent.ts';
 import { dialNodeSocket, nodeSocket } from '#shared/host/nodedial.ts';
 import { stopNodes } from './dial.ts';
-import { nodeWatchHooks, runNode, type NodeOptions } from './node.ts';
+import { nodeWatchHooks, runNode, type NodeOptions } from './testdata/previous-node.ts';
 import { until, withHome } from './testing.ts';
 
 const FAST = { idleMs: 300, takeoverWaitMs: 3000, drainMaxMs: 60_000, buildCheckMs: 50 };

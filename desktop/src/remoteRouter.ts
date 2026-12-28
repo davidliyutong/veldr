@@ -48,7 +48,7 @@ export async function sendHublinkRequest(session: HublinkSession, req: Request):
   ) {
     return Response.json({ error: 'hub_outdated' }, { status: 400 });
   }
-  return sendBridgeRequest(session, appRequest(req, u));
+  return sendBridgeRequest(session, appRequest(req, u), { browser: true });
 }
 
 /** Main-process channels supply their own WebSocket upgrade headers. */

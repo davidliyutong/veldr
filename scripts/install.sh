@@ -396,10 +396,16 @@ mkdir -p "$INSTALL_DIR"
 STAGED_DEST=$(mktemp "$INSTALL_DIR/.${SLUG}.XXXXXX")
 cat "$EXTRACTED_BIN" > "$STAGED_DEST"
 chmod 755 "$STAGED_DEST"
+installed_ver=$("$STAGED_DEST" version) || err "staged executable cannot run"
+case "$installed_ver" in
+  "$SLUG "?*) ;;
+  *) err "unexpected version response" ;;
+esac
+[ -z "$TAG" ] || [ "$installed_ver" = "$SLUG $TAG" ] || err "staged version mismatch"
+[ "$("$STAGED_DEST" verify-host)" = host-ok ] || err "host handshake failed"
 mv -f "$STAGED_DEST" "$INSTALL_DIR/$SLUG"
 STAGED_DEST=""
 
-installed_ver=$("$INSTALL_DIR/$SLUG" version 2>/dev/null || echo "$SLUG")
 info "Installed ${installed_ver} at ${INSTALL_DIR}/${SLUG}"
 
 case ":${PATH:-}:" in

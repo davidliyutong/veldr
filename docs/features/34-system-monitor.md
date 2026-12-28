@@ -36,11 +36,11 @@ Inspect removable volumes on demand. Running disk utilities in the metrics loop 
 
 ### Ending the product's own processes always asks
 
-The product's own processes (its node, terminal core, `pty-holder`s, chat host) hold terminals and agents, so ending one asks whatever `monitor.confirmKill` says, and the question names them. With the question off, a kill is a held press ([52](52-ui-components.md#guards)) instead.
+The product's own processes (its node, terminal core, `veldr-holder`s, chat host) hold terminals and agents, so ending one asks whatever `monitor.confirmKill` says, and the question names them. With the question off, a kill is a held press ([52](52-ui-components.md#guards)) instead.
 
 ### A process's pane, from its terminal
 
-A process with a terminal tells its tty, and the user's own also its working directory; the Task Manager finds the pane it runs in from the terminal records' pids, since a terminal's program leads its session and owns its tty (`pty-holder` makes it so), else through its parents. No terminal core is asked: herdr-core and the node's own core report the same pid, and nodes of earlier releases, which tell no tty, are matched by parents alone. Directories are read only for processes with a terminal, which keeps a poll from reading every process's.
+A process with a terminal tells its tty, and the user's own also its working directory; the Task Manager finds the pane it runs in from the terminal records' pids, since a terminal's program leads its session and owns its tty (`veldr-holder` makes it so), else through its parents. No terminal core is asked: herdr-core and the node's own core report the same pid, and nodes of earlier releases, which tell no tty, are matched by parents alone. Directories are read only for processes with a terminal, which keeps a poll from reading every process's.
 
 ### Non-goals
 

@@ -6,7 +6,7 @@ export const manifest = {
   ui: 'startup',
   hub: { reload: false, uses: ['git'] },
   operation: 'files',
-  machine: true,
+  machine: 'lazy',
   machineOrder: 115,
   shortcuts: [
     {

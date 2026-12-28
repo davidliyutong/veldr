@@ -20,7 +20,7 @@ Only attempt an optional UDP upgrade for a direct SSH destination. `ProxyJump` a
 
 A connection reads its transport when it starts. A machine's page shows the transport in use and offers Reconnect, which dials a new session while the machine stays ready and moves to it as when its node drains. A failed dial keeps the current session and the page says so, so trying a transport never takes a working machine offline.
 
-Both Yamux (with 50 ms LEDBAT congestion control) and QUIC (`quinn` + `rustls` with mutual Ed25519 SPKI pinning) run in-process inside the core Rust N-API addon ([native/README.md](../../native/README.md)), with native per-stream flow control and zero helper subprocess pipes so one slow stream cannot stall sibling streams or cancellation.
+The Rust services link Yamux and QUIC directly. Rust owns the pipes to the system SSH process, with separate flow control for each multiplexed stream. A workspace can reattach to a surviving machine connection only after confirming the same machine, deployment, target and plugin inventory. Reuse the authenticated connection without repeating a command. A different transport or a new SSH connection needs fresh grants.
 
 ### SSH login
 

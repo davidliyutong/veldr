@@ -8,7 +8,23 @@
 // `aux` (AUX_*). Without imports: each side takes it as it is.
 
 /** One end of a port: a MessagePort or a hublink stream (streamport.ts). */
+export interface BrowserRequest {
+  headers(): Promise<string>;
+  finished(): Promise<void>;
+  write(bytes: Uint8Array): Promise<void>;
+  finish(): Promise<void>;
+  cancel(): void;
+}
+export interface ClientEndpoint {
+  rendererEvent(event: { data: unknown }): void;
+  rendererChannel(post: (message: unknown) => void): Promise<void>;
+  browserRequest(write: (bytes: Uint8Array) => Promise<void>): Promise<BrowserRequest>;
+  cancel(code?: number, reason?: string): void;
+}
+
 export interface Port {
+  readonly takeClientEndpoint?: () => Promise<ClientEndpoint>;
+  readonly rendererEndpoint?: import('./bridge/wire').ElectronPort;
   post(msg: unknown): void;
   /** Starts delivering: each message's data to message, then closed once
    * the port is closed (by either side, or the other side's process

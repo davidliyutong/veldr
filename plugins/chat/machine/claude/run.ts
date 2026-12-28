@@ -169,16 +169,19 @@ export function buildRunOptions(args: RunOptionsParams): Options {
   const env = harness?.env ? { ...claudeEnv(p.env), ...harness.env } : claudeEnv(p.env);
   return {
     pathToClaudeCodeExecutable: p.argv[0],
-    spawnClaudeCodeProcess: spawner({ procs: p.procs, argv: p.argv, timing: t, skipped: args.onSkippedLine }, (s) => {
-      run.spawn = s;
-      s.started.then(
-        (proc) => {
-          own.add(proc.pid);
-          void proc.exited.then(() => own.delete(proc.pid));
-        },
-        () => {},
-      );
-    }),
+    spawnClaudeCodeProcess: spawner(
+      { procs: p.procs, argv: p.argv, timing: t, signal: run.ac.signal, skipped: args.onSkippedLine },
+      (s) => {
+        run.spawn = s;
+        s.started.then(
+          (proc) => {
+            own.add(proc.pid);
+            void proc.exited.then(() => own.delete(proc.pid));
+          },
+          () => {},
+        );
+      },
+    ),
     cwd: p.cwd,
     env,
     // Without it the SDK gives Claude Code an empty system prompt.
@@ -305,16 +308,19 @@ export async function probeModels(
     prompt: prompts,
     options: {
       pathToClaudeCodeExecutable: p.argv[0],
-      spawnClaudeCodeProcess: spawner({ procs: p.procs, argv: p.argv, timing: t, skipped: () => {} }, (s) => {
-        spawn = s;
-        s.started.then(
-          (proc) => {
-            own.add(proc.pid);
-            void proc.exited.then(() => own.delete(proc.pid));
-          },
-          () => {},
-        );
-      }),
+      spawnClaudeCodeProcess: spawner(
+        { procs: p.procs, argv: p.argv, timing: t, signal: AbortSignal.any([signal, ac.signal]), skipped: () => {} },
+        (s) => {
+          spawn = s;
+          s.started.then(
+            (proc) => {
+              own.add(proc.pid);
+              void proc.exited.then(() => own.delete(proc.pid));
+            },
+            () => {},
+          );
+        },
+      ),
       cwd: p.cwd,
       env: claudeEnv(p.env),
       systemPrompt: { type: 'preset', preset: 'claude_code' },

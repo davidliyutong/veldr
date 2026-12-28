@@ -58,6 +58,7 @@ export async function open<P extends Protocol, K extends keyof P['actions'] & st
 ): Promise<{ result: ResultOf<P['actions'][K]>; conn: AgentStream }> {
   const def: Action = proto.actions[action];
   const h: Header = { op: Op.Plugin, plugin: proto.id, action };
+  if (def.transfer) h.transfer = def.transfer;
   if (proto.packageDigest) h.digest = proto.packageDigest;
   if (opts.taskTrace) h.task_trace = opts.taskTrace;
   let body: Uint8Array | undefined;

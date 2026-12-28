@@ -1,4 +1,4 @@
-// The app's hub runs as the Stage 1 compiled Bun executable (`<slug>
+// The app's hub runs as the Stage 1 Rust executable (`<slug>
 // desktop`), which the main process spawns over stdio, restarts when it
 // crashes (the windows stay) and stops when the app quits. Nothing listens
 // on TCP: the main process hands the hub the requests of the app's windows,
@@ -8,6 +8,7 @@
 // (backend/shared/proto/hublink/bridge.ts + backend/hosts/desktop/control.ts). The
 // client is the desktop app because the main process says so; the verify key
 // of the system's prompts goes to the hub in its start message only.
+import type { NativeTransportProcess } from '../../backend/shared/native/types';
 import type { ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { statSync } from 'node:fs';
@@ -84,8 +85,8 @@ export function userHome(env: NodeJS.ProcessEnv, fallback: string, platform: Pla
 
 export function hubEnv(env: NodeJS.ProcessEnv, home: string, platform: Platform): NodeJS.ProcessEnv {
   // Strip foreign Bun runtime/debugger/config variables (BUN_BE_BUN,
-  // BUN_OPTIONS, BUN_INSPECT*, BUN_CONFIG_*) before spawning the compiled Bun
-  // hub executable: Bun evaluates them in its native entrypoint before JS
+  // BUN_OPTIONS, BUN_INSPECT*, BUN_CONFIG_*) before launching a hub. Bun evaluates them in the embedded host
+  // or a source run before JS
   // main() runs.
   const clean = withoutForeignRuntimeVars(env);
   // The hub takes the user's proxy (HTTPS_PROXY, HTTP_PROXY, NO_PROXY) for
@@ -156,9 +157,10 @@ export interface HubChild {
 
 /** Wraps a ChildProcess running `<slug> desktop` (stdin/stdout binary mux)
  * as a HubChild, piping transferred MessagePorts onto virtual mux ports. */
-export function stdioChild(proc: ChildProcess, portOf: (end: unknown) => Port): HubChild {
+export function stdioChild(proc: ChildProcess | NativeTransportProcess, portOf: (end: unknown) => Port): HubChild {
   const stderr = new PassThrough();
-  proc.stderr?.pipe(stderr, { end: false });
+  const native = 'desktop' in proc;
+  if (!native) proc.stderr?.pipe(stderr, { end: false });
   const exitListeners: Array<(code: number) => void> = [];
   let exited = false;
   let stopping = false;
@@ -170,13 +172,17 @@ export function stdioChild(proc: ChildProcess, portOf: (end: unknown) => Port): 
     stderr.end();
     for (const fn of exitListeners) fn(code);
   };
-  mux = muxParent(proc.stdout!, proc.stdin!, {
-    onDisconnect: () => {
+  mux = muxParent(native ? proc : proc.stdout!, native ? undefined : proc.stdin!, {
+    onDisconnect: (reason) => {
       // During an explicit graceful stop, let `proc` finish exiting and emit
       // `close` with its true code (bounded by HubHost.stop's deadline).
       // Otherwise, if the stdio mux closed or broke before `proc` exited,
       // terminate the child and trigger HubHost's recovery immediately.
       if (exited || stopping) return;
+      if (native) {
+        if (reason) stderr.write('hub transport closed: ' + reason + '\n');
+        return proc.close();
+      }
       if (proc.exitCode === null && proc.signalCode === null) {
         try {
           proc.kill('SIGKILL');
@@ -187,11 +193,22 @@ export function stdioChild(proc: ChildProcess, portOf: (end: unknown) => Port): 
       emitExit(proc.exitCode ?? 1);
     },
   });
-  proc.on('error', (err) => {
-    stderr.write(`hub spawn: ${err.message}\n`);
-    emitExit(1);
-  });
-  proc.on('close', (code, signal) => emitExit(code ?? (signal ? -1 : 0)));
+  if (native) {
+    void (async () => {
+      for (;;) {
+        const line = await proc.diagnostic();
+        if (line == null || exited) return;
+        stderr.write(line + '\n');
+      }
+    })().catch(() => proc.close());
+    void proc.exited().then(emitExit, () => emitExit(1));
+  } else {
+    proc.on('error', (err) => {
+      stderr.write(`hub spawn: ${err.message}\n`);
+      emitExit(1);
+    });
+    proc.on('close', (code, signal) => emitExit(code ?? (signal ? -1 : 0)));
+  }
   return {
     get pid() {
       return proc.pid;
@@ -219,6 +236,10 @@ export function stdioChild(proc: ChildProcess, portOf: (end: unknown) => Port): 
       return undefined;
     },
     kill() {
+      if (native) {
+        proc.close();
+        return true;
+      }
       return proc.kill('SIGKILL');
     },
   };
@@ -239,6 +260,8 @@ export interface HubHostOptions {
   start: HubStart;
   /** The hub keeps crashing: it is not started again. */
   lost(error: DesktopError): void;
+  /** Only the built-in service's own control stream can offer recovery. */
+  workspaceChanged?(retry?: () => void): void;
   /** How long a start may take. */
   startMs?: number;
   /** How many restarts within restartWindowMs before giving up. */
@@ -256,7 +279,7 @@ type Gate = PromiseWithResolvers<void>;
 type HubPhase =
   | { kind: 'new' | 'lost' }
   | { kind: 'booting'; child: HubChild; reason: BootReason; gate: Gate; timer: NodeJS.Timeout }
-  | { kind: 'serving'; child: HubChild }
+  | { kind: 'serving'; child: HubChild; retry?: () => void }
   | { kind: 'failed'; reason: BootReason; child?: HubChild }
   | { kind: 'backoff'; timer: NodeJS.Timeout; gate: Gate }
   | { kind: 'replacing'; child: HubChild; gate: Gate; exit: Gate; timer: NodeJS.Timeout }
@@ -298,6 +321,26 @@ export class HubHost {
 
   sendRpcEvent(event: DesktopRpcEvent): boolean {
     return this.send({ t: 'rpc_event', event });
+  }
+
+  get retryWorkspace(): (() => void) | undefined {
+    return this.phase.kind === 'serving' ? this.phase.retry : undefined;
+  }
+
+  private workspace(child: HubChild, generation?: number) {
+    if (this.phase.kind !== 'serving' || this.phase.child !== child) return;
+    if (generation === undefined) {
+      if (!this.phase.retry) return;
+      this.phase = { kind: 'serving', child };
+      this.o.workspaceChanged?.();
+      return;
+    }
+    const retry = () => {
+      if (this.retryWorkspace !== retry) return;
+      if (this.send({ t: 'restartWorkspace', generation })) this.workspace(child);
+    };
+    this.phase = { kind: 'serving', child, retry };
+    this.o.workspaceChanged?.(retry);
   }
 
   get pid(): number | undefined {
@@ -355,7 +398,9 @@ export class HubHost {
         if (reason === 'development') this.crashes = [];
         this.phase = { kind: 'serving', child };
         gate.resolve();
-      } else if (m.t === 'failed') fail(new DesktopError('desktop.hubFailed', m.message));
+      } else if (m.t === 'workspacePaused' && Number.isSafeInteger(m.generation)) this.workspace(child, m.generation);
+      else if (m.t === 'ready') this.workspace(child);
+      else if (m.t === 'failed') fail(new DesktopError('desktop.hubFailed', m.message));
       else if (m.t === 'rpc' && (this.phase === boot || (this.phase.kind === 'serving' && this.phase.child === child))) {
         for (const fn of [...this.rpcListeners]) {
           try {
@@ -378,6 +423,7 @@ export class HubHost {
     const phase = this.phase;
     if (!('child' in phase) || phase.child !== child) return;
     if ('timer' in phase) clearTimeout(phase.timer);
+    this.workspace(child);
     if (phase.kind === 'stopping' || phase.kind === 'replacing') {
       phase.exit.resolve();
       if (phase.kind === 'stopping') this.phase = { kind: 'stopped', done: phase.exit.promise };
@@ -489,7 +535,7 @@ export class HubHost {
       let port: Port | undefined;
       try {
         port = child.openRequest(head);
-        return await bridgeRequest(port, head, req.body, req.signal, { closeMessage: 'the hub is gone' });
+        return await bridgeRequest(port, head, req.body, req.signal, { browser: true, closeMessage: 'the hub is gone' });
       } catch {
         port?.close();
         return Response.json({ error: 'unavailable', message: 'the hub went away' }, { status: 502 });

@@ -54,6 +54,7 @@ export class RpcPeer<Remote extends Methods, Local extends Methods, Out = never,
   readonly #event?: (event: In) => void;
   readonly #closed?: (reason: Error) => void;
   readonly #limit: number;
+  readonly #reserveFor?: (name: string, input: unknown) => boolean;
   readonly #waiting = new Map<number, Waiting>();
   readonly #running = new Map<number, AbortController>();
   readonly #queue: Uint8Array[] = [];
@@ -74,6 +75,9 @@ export class RpcPeer<Remote extends Methods, Local extends Methods, Out = never,
       event?: (event: In) => void;
       closed?: (reason: Error) => void;
       maxBytes?: number;
+      /** Long-lived calls may not consume the last slots and bytes needed
+       * to release their own resources. This never reorders the queue. */
+      reserveFor?: (name: string, input: unknown) => boolean;
     } = {},
   ) {
     this.#port = port;
@@ -81,6 +85,7 @@ export class RpcPeer<Remote extends Methods, Local extends Methods, Out = never,
     this.#event = options.event;
     this.#closed = options.closed;
     this.#limit = options.maxBytes ?? 8 << 20;
+    this.#reserveFor = options.reserveFor;
     port.listen(
       (chunk) => {
         try {
@@ -105,14 +110,15 @@ export class RpcPeer<Remote extends Methods, Local extends Methods, Out = never,
     const { signal, bytes } = options;
     signal?.throwIfAborted();
     if (this.#end) throw this.#end;
-    if (this.#waiting.size >= MAX_CALLS) throw new RpcError('rpc_busy');
+    const ordinary = this.#reserveFor && !this.#reserveFor(name, input);
+    if (this.#waiting.size >= MAX_CALLS - (ordinary ? 32 : 0)) throw new RpcError('rpc_busy');
     const id = ++this.#seq;
     const cancel = () => this.#send([CANCEL, id]);
     try {
       const result = await new Promise<Reply<unknown>>((resolve, reject) => {
         this.#waiting.set(id, { resolve, reject });
         signal?.addEventListener('abort', cancel, { once: true });
-        this.#send([CALL, id, name, input], bytes);
+        this.#send([CALL, id, name, input], bytes, ordinary ? Math.min(BATCH, this.#limit >>> 2) : 0);
       });
       // Cancellation asks the peer to stop. The caller still owns any
       // resources used by the callee until it answers or the link ends.
@@ -141,11 +147,11 @@ export class RpcPeer<Remote extends Methods, Local extends Methods, Out = never,
     this.#closed?.(reason);
   }
 
-  #send(envelope: unknown[], bytes?: Uint8Array) {
+  #send(envelope: unknown[], bytes?: Uint8Array, reserved = 0) {
     if (this.#end) return;
     const json = encoder.encode(JSON.stringify(envelope));
     const length = json.length + (bytes?.length ?? 0);
-    if (length > this.#limit || this.#queued + HEADER + length > 2 * this.#limit) {
+    if (length > this.#limit || this.#queued + HEADER + length + reserved > 2 * this.#limit) {
       // A rejected call has not crossed the boundary and cannot hold a
       // remote lease. Events must remain lossless for a live mirror.
       if (envelope[0] === CALL || envelope[0] === RESULT) throw new RpcError('rpc_overflow');

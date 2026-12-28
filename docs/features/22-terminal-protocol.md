@@ -6,7 +6,7 @@ Desktop and [mobile](53-mobile-pwa.md#terminals) emulate terminals at the client
 
 ## Decisions
 
-The hub and both clients share the binary frame codec. The built-in core advertises checkpoint support. Translate a running herdr-core’s original stream without sending it any new operations. Each viewer owns its acknowledgement policy.
+The desktop and mobile clients use the same frame codec. The Rust hub carries viewer data directly and checks its frame layout against that contract. The built-in core advertises checkpoint support. Translate a running herdr-core’s original stream without sending it any new operations. Each viewer owns its acknowledgement policy.
 
 ### Calls and records
 
@@ -19,6 +19,8 @@ Preserve the core's records where possible and add [agent detection](25-agent-de
 ### One backend per machine
 
 Share one core connection per machine and hub. Publish the initial snapshot and subsequent events in order so a new subscriber cannot miss or duplicate a change. When the core reports missed events, replace the subscriber's terminals with the snapshot it carries rather than patching them: sequence numbers restart with the core, so they cannot be compared across its restarts. After the last subscriber and hub observer leave, the connection can close while programs keep running.
+
+A viewer already admitted by the hub can outlive the workspace process. Rebuild the workspace’s bindings from the native viewer snapshot before accepting new operations. Preserve each viewer’s credit, terminal position and exit order. Never replay pending input.
 
 Bind calls, attach capacity and input callbacks to the current connection. A late response cannot use or release a replacement connection's slot. Register each stream before resolving its attach request because output can arrive immediately. Forget pending input and scrollback previews when their client scope ends.
 

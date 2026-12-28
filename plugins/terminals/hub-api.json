@@ -62,6 +62,7 @@
         "event",
         "open",
         "pong",
+        "recovered",
         "res",
         "snapshot"
       ],

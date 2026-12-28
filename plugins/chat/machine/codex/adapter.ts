@@ -83,6 +83,8 @@ export const HISTORY_PAGES = 500;
 
 export interface CodexAdapterOptions {
   timing?: Partial<CodexTiming>;
+  /** Maximum unfinished calls and subagent threads kept per session, each. */
+  maxTracked?: number;
 }
 
 const logger = (l: Logger | undefined): Logger => l ?? discard;
@@ -118,7 +120,7 @@ export function codexAdapter(o: CodexAdapterOptions = {}): Adapter {
     }
     let proc: AgentProcess;
     try {
-      proc = await p.procs.spawn(p.argv, { cwd, env: p.env });
+      proc = await p.procs.spawn(p.argv, { cwd, env: p.env, signal, drain: t.drain });
     } catch (e) {
       throw new ChatProtoError({ code: Code.StartFailed, message: (e as Error).message });
     }
@@ -174,7 +176,7 @@ export function codexAdapter(o: CodexAdapterOptions = {}): Adapter {
 
     async start(p: StartParams, sink: Sink, signal: AbortSignal): Promise<Session> {
       checkRun(p.argv, p.cwd);
-      const s = new CodexSession({ ...p, logger: logger(p.logger) }, sink, t, (x) => live.delete(x));
+      const s = new CodexSession({ ...p, logger: logger(p.logger) }, sink, t, (x) => live.delete(x), o.maxTracked);
       // Known from the start (its connection is offered to others once its
       // thread exists); forgotten when it ends, also when it did not start.
       live.add(s);

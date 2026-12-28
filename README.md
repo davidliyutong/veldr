@@ -189,6 +189,8 @@ curl -fsSL https://veldr.app/cli/install.sh | sh
 veldr
 ```
 
+The [single executable](docs/features/42-typescript-backend.md) includes the runtime for the hub, machine service and bundled plugins. You can copy it to another machine of the same platform without installing Node.js or Bun. Use an executable home directory with room for the verified first-start cache.
+
 `veldr update` moves it to the latest release. It opens no TCP port: desktop apps reach it over SSH, and [Remote access](#remote-access) says how to publish it otherwise. Pair a device in **Settings › Remote Access › Pair a Device**, which shows a one-time code and its QR code; a desktop app with an SSH login to the hub's host can also pair over SSH (`veldr pair`). On a phone, open the Mobile PWA you host ([deployment](docs/deployment.md#self-hosting-cloud--mobile-pwa-on-cloudflare)) and pair it the same way.
 
 To build from source you need Bun 1.4.5, Node.js 22.12+ and pnpm (`corepack enable`):

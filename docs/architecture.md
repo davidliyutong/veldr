@@ -2,20 +2,22 @@
 
 The map of the components and the protocols between them, and the rules that keep them compatible. The reasoning behind each part is in its [feature document](features/README.md), flags and routes are in [reference.md](reference.md), the security guardrails in [SECURITY.md](../SECURITY.md), and the terms in [glossary.md](glossary.md).
 
-```
-desktop app (Electron) ──stdio mux───────────────▶ hub: `veldr desktop` (in the app) or `veldr serve` (headless)
-remote desktop app ──────hublink SSH/WSS/WebRTC──▶   ├─ kernel: guards, pairing, event channels, machines
-Mobile PWA ──────────────hublink over WSS/WebRTC──▶   ├─ features' hub sides, settings, keybindings
-  │                                                    ├─ private pipes ──▶ workspace Extension Host
-  │                                                    ├─ Cloud connector (optional) ──signaling, push──▶ Cloud Worker
-  └─ sign-in ──▶ Cloud Worker (optional)               └─ one session per machine: ssh or the local socket, yamux (QUIC optional)
-                                                            ▼
-                                                       node (`veldr node`, one per machine and namespace)
-                                                         ├─ terminal core on hc.sock: standalone `termcore` + a `veldr-pty` per terminal (or herdr-core)
-                                                         ├─ chat host, a hidden terminal ──▶ coding agents headless
-                                                         ├─ features' machine sides: files, git, search, monitor, agents, history, …
-                                                         ├─ code-server; an X display and window manager for program windows
-                                                         └─ sockets for programs in its terminals: the vault's MCP server, `veldr open`, `term-env`, the VS Code bridge
+```text
+Electron Main ── private stdio ────────────┐
+Remote desktop ── SSH, WSS or WebRTC ──────┼─ Rust hub (desktop or serve)
+Mobile PWA ────── WSS or WebRTC ──────────┘    ├─ Bun Workspace Extension Host
+    └── optional Cloud for sign-in,             ├─ authenticated sessions and hub database
+        signaling and encrypted push            └─ local socket or OpenSSH → node dial
+                                                    Yamux or authenticated QUIC
+                                                      │
+                                               Rust node (machine and namespace)
+                                                 ├─ Bun Machine Extension Host
+                                                 │    └─ machine plugins and workers
+                                                 └─ hc.sock ── termcore or running herdr-core
+                                                                │
+                                                    termcore ── holder (PTY)
+                                                                └─ shell or hidden Chat Host
+                                                                            └─ holder (Pipe) ── agent group
 ```
 
 ## Product model
@@ -28,7 +30,7 @@ Each [paired device](features/08-web-access-and-security.md) has full control of
 
 ## Code layout
 
-The [backend](../backend/README.md) composes the hub and node. Each [plugin](features/27-plugins.md) owns its implementations, contract, translations and tests under `plugins/<id>/`. Hosts inject shared resources. Test discovery follows package ownership while retaining backend preload and platform selection. Adding an ordinary feature should require no hand-edited list in another package.
+The [Rust core](../native/rust/crates/host) owns both services. The [TypeScript backend](../backend/README.md) implements the commands and plugin hosts in one embedded Bun runtime. Each [plugin](features/27-plugins.md) owns its implementations, contract, translations and tests under `plugins/<id>/`. The build derives entry points from declarations. A plugin can add work without editing either service's dispatch loop.
 
 The Electron shell in `desktop/` and React application in `renderer/` are siblings. The renderer assembles windows over the plugin host, workbench, state and core. State can emit a terminal launch without importing a plugin. The vault owns its warning subscription for one activation. Terminal startup always sends the workspace even when no subscriber is present.
 
@@ -41,6 +43,12 @@ The hub's editable stores share [file version checks](../backend/shared/host/use
 Shared packages expose named entry points. The hub and clients share [setting definitions](../packages/hub-contract/src/settings.ts), [terminal frames, addresses and file targets](../packages/hub-contract/src/terminal.ts) and the [chat protocol](../packages/hub-contract/src/chat.ts). The [page contract](../packages/hub-contract/src/chatPage.ts) selects the commands a client may send, so adding a host operation does not expose it to a page. The editor, chat and AI use [one line comparison](../packages/text/src/diff.ts) so summaries agree with the patches they describe. Each caller budgets its own input and work. The phone and Cloud Portal consume the [UI kit](features/52-ui-components.md) without desktop state or IPC. The phone also uses shared terminal and conversation views. [View history](../packages/client-core/src/viewHistory.ts) bounds retained positions across clients. Each view owns its storage format so updating a shared cache does not invalidate existing positions. Clients inject file picking, navigation and other host actions. Build checks follow resolved imports, including lazy imports, because source paths alone cannot catch aliases or generated edges.
 
 The shell stages renderer assets. Native helper protocols live with [native code](../native/README.md). The [VS Code bridge](features/05-vscode-panes.md) runs inside code-server. Shared protocol samples and generated registries live under `spec/`. The [developer inventory](reference.md#developer-inventory) resolves a declaration to its owner.
+
+## Service and plugin lifetimes
+
+A service starts its extension host before any plugin is requested and keeps it when the catalog is empty. Service readiness, host handshake and plugin activation have separate lifetimes. A host can register only on its own private pipe. Publication precedes dispatch. A machine call also names the inventory and digest admitted on that session. Closing an activation ends admission immediately and reserves its resources until cleanup or confirmed process exit.
+
+The [RPC peers](../packages/services/src/rpc.ts) keep reading during reverse calls. Batch acknowledgements bound bytes in flight. A broken pipe ends the generation. The supervisor reaps the old process before starting a fresh host, restores catalogs and subscriptions from snapshots and retains authenticated connections. An admitted stream can continue in Rust only while it needs no further authority from the lost host. A missing receipt calls for reconciliation, never automatic replay of input, process launches or writes.
 
 ## The hub's two halves
 
@@ -69,7 +77,7 @@ Both transports use [asynchronous RPC](../packages/services/src/rpc.ts) with bin
 
 Each hub owns its [plugin sources](features/27-plugins.md). A single-file executable materializes the bundled ZIPs in a host-private directory and pins their contents to the build. Its directory and user directories share a reader. Discovery supplies metadata and a way to reopen a specific release. The installer verifies the bytes again and retains approved copies independently of source availability. Dependencies enter the same catalog and storage transaction as the requested package.
 
-Settings sends a reviewed package change to the selected hub or to this device’s shared process. The desktop inspects a picked ZIP locally before sending its bytes. The target resolves dependencies from its own sources. A remote catalog cannot grant local approval. The installer rechecks the archive, signer continuity and target snapshot in the catalog transaction. The [package CLI](reference.md#plugin-packages) uses the namespace lock offline and a private, authenticated local pipe when a hub owns the lock. The shared process serves installed UI modules by ID and ZIP digest to desktop windows. Only locally approved packages enter this catalog, even when the window selects a remote hub. A workspace part is paired with client code by the same digest. The workspace Extension Host owns a separate SQLite store and data directories per plugin. User configuration stays in the hub’s settings service.
+Settings sends a reviewed package change to the selected hub or to this device’s shared process. The desktop inspects a picked ZIP locally before sending its bytes. The target resolves dependencies from its own sources. A remote catalog cannot grant local approval. The installer rechecks the archive, signer continuity and target snapshot in the catalog transaction. The Rust hub owns the [database connections](features/38-sqlite-state.md) for shared state and installed packages. The [package CLI](reference.md#plugin-packages) uses that same writer under the namespace lock offline and a private, authenticated local pipe when a hub owns the lock. The shared process serves installed UI modules by ID and ZIP digest to desktop windows. Only locally approved packages enter this catalog, even when the window selects a remote hub. A workspace part is paired with client code by the same digest. The workspace Extension Host owns a separate SQLite store and data directories per plugin. User configuration stays in the hub’s settings service.
 
 The hub reconciles enabled machine modules (and any platform-matched plugin native Rust N-API addons declared via `manifest.json` `"native"`) over each [node connection](features/39-nodes.md). An inventory names the applied releases. The node requests only missing or damaged modules and its own platform's native binary, then acknowledges the selection after verifying SHA-256 digests (`O_NOFOLLOW`, `0700` atomic extraction) and retiring superseded workers. Calls carry the selected ZIP digest and wait for admission on that same transport. The node starts a worker on first use and keeps its resources scoped to the session and release. Settings reports the last acknowledged selection for each live session separately from process activity. Only the shell can identify the renderer and local Extension Host attached to the requesting window.
 
@@ -81,15 +89,15 @@ A detached tab is a portal into a blank child of the main page. The app has one 
 
 The sandboxed renderer reaches the shell through the typed IPC allowlist composed of core endpoints (`packages/desktop-contract`) and generated desktop plugin endpoint tables (`desktop/src/pluginEndpoints.ts`). Runtime schemas determine the payload types. The main process independently checks the frame, channel, window, mode, platform and arguments. Only the shell's [pairing catalog](features/46-remote-mode.md#desktop-client) can authorize a remote partition. The shell checks view identity on open and acknowledges a detached window’s return only after transferring its browser and editor views together. The renderer reads capabilities through its desktop adapter. Local diagnostics remain available when the hub is unreachable.
 
-The shell and the phone use the [same Cloud pairing and connection policy](features/46-remote-mode.md#the-cloud). The main process and the hub share a device-code client and load the same in-process Rust N-API addon (`native.node`) for fused WebRTC + Noise IK + L1 multiplexing. The browser uses its own WebRTC implementation and pure-TypeScript hublink stack.
+The shell and the phone use the [same Cloud pairing and connection policy](features/46-remote-mode.md#the-cloud). Electron reaches the Rust network libraries through N-API. The hub and node link them directly. The browser keeps its WebRTC and TypeScript Hublink implementations, tested against the native peer.
 
 ## Hublink
 
 The protocol between clients and hubs, in three layers ([46](features/46-remote-mode.md)):
 
-- **L0, transports**: `client.sock`, which `veldr dial` relays over SSH, marking the connection so a relayed client never gets the socket owner's rights; the WSS endpoint; WebRTC DataChannels, run in-process by the core Rust N-API addon (`str0m`, [native/README.md](../native/README.md)).
-- **L1, multiplexer**: bounded streams with flow credit on three lanes (`control`, `events`, `bulk`), so transfers do not hold up input and output. On desktop and hub, WebRTC sessions run L0+L2+L1 fused in Rust memory and the built-in desktop's local `stdio` channel runs Rust L1-only (`NativeStdioL1Mux`). The Mobile PWA runs the pure-TypeScript multiplexer in the browser. [Layer checks](../backend/scripts/layers.ts) keep browser-safe L0/L1 modules free of native or Node imports.
-- **L2, session**: Noise IK authenticates the device against the hub's paired devices and pins the hub's static key; the hello negotiates the protocol, the API version and capabilities. L2 sessions always run over Noise IK (the built-in desktop's `stdio` uses L0+L1 directly without L2).
+- **L0** carries the connection. `veldr dial` marks SSH relays before forwarding to `client.sock`. The WSS endpoints use rustls and tokio-tungstenite. Native WebRTC uses str0m.
+- **L1** limits credit per stream and across the session on three lanes (`control`, `events` and `bulk`). Local desktop stdio uses L1 directly. Desktop and hub use the same Rust multiplexer for all transports. [Layer checks](../backend/scripts/layers.ts) keep the browser peer independent of native and Node imports.
+- **L2** authenticates devices with Noise IK and pins the hub key. The hello negotiates protocol, API and capabilities. The native peer retains session keys, checks the device again at admission and closes its streams at revocation.
 
 The [pairing protocol](../backend/shared/proto/pairing/request.ts) runs over a request stream. An unknown key can only request pairing. Approval registers the key. Only a new handshake can open a workspace session, so pending requests never inherit workspace access.
 
@@ -101,7 +109,7 @@ Local sockets and SSH carry the same [multiplexed session](features/02-multi-mac
 
 A machine may upgrade to authenticated QUIC. Failure leaves the SSH transport available. A stable machine ID can span transport replacement, so work tied to a session must check its lifetime even if the machine remains ready.
 
-Bulk traffic must not starve control messages. Flow credit bounds in-flight bytes. For a resumed copy, both nodes hash the prefix on the descriptors they will keep using. Resume only if both digests agree.
+After authorization the Rust services transfer bulk data directly. Uploads, downloads and copies keep the descriptors checked by the machine. Resume requires matching prefixes on those descriptors. Viewer checkpoints, output and input stay ordered per viewer. A slow viewer can recover without stopping the others. A forwarded socket retains its page or manual grant and the original device and machine session. Losing any required grant closes it, including a socket whose connection is still pending.
 
 Usage and Chat share [cost estimates](features/57-model-pricing.md) on the machine, partitioned by hub. The hub sends normalized rates on the authenticated machine connection and invalidates outstanding estimates when the pricing service changes.
 

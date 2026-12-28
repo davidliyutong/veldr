@@ -1,11 +1,12 @@
-// Verifies Zig `pty-holder` against the normative `native/pty-holder/protocol.h`
+// Verifies Zig `veldr-holder` against the normative `native/veldr-holder/protocol.h`
 // v1 wire contract (including rollback safety: an older TS node speaking v1 can
-// adopt, interact with, and stop Zig `pty-holder`).
+// adopt, interact with, and stop Zig `veldr-holder`).
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { lstat, mkdir } from 'node:fs/promises';
 import { posix } from 'node:path';
+import { daemonRunning } from '#shared/host/daemon.ts';
 import { HOLDER_BUILD_TIMEOUT_MS, testHolder } from '#shared/testdata/ptyHolder.ts';
 import {
   attachHolderV1,
@@ -20,7 +21,7 @@ import {
 
 const decoder = new TextDecoder();
 
-describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pty-holder (protocol.h v1)', () => {
+describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('veldr-holder (protocol.h v1)', () => {
   let tmpDir = '';
   let binPath = '';
   let seqCounter = 0;
@@ -255,6 +256,27 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pt
 
     client.disconnect();
     await waitFor(() => !existsSync(sockPath), 3000, 'socket unlink after exit');
+  });
+
+  test('an interactive shell hangs up its background jobs when the holder is stopped', async () => {
+    if (!existsSync('/bin/bash')) return;
+    const { client } = await trackSpawn('jobs', {
+      terminal: true,
+      cwd: tmpDir,
+      argv: ['/bin/bash', '--noprofile', '--norc', '-i'],
+      env: { HOME: tmpDir, PATH: '/bin:/usr/bin', TERM: 'xterm' },
+    });
+    let text = '';
+    client.onData((data) => {
+      text += Buffer.from(data).toString();
+    });
+    await client.replay(0n);
+    await client.write('sleep 12 & echo job=$!\n');
+    await waitFor(() => /job=\d+/.test(text), 3000, 'background job');
+    const job = Number(/job=(\d+)/.exec(text)![1]);
+    expect(daemonRunning(job)).toBe(true);
+    await client.stop();
+    await waitFor(() => !daemonRunning(job), 3000, 'session hangup');
   });
 
   test('creates unix socket with 0600 permissions', async () => {

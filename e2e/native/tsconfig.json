@@ -1,0 +1,8 @@
+{
+  "extends": "../../backend/tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "ES2024.Promise", "DOM", "DOM.Iterable"],
+    "types": ["../../backend/node_modules/@types/bun", "../../cloud/node_modules/@cloudflare/workers-types"]
+  },
+  "include": ["./**/*.ts"]
+}

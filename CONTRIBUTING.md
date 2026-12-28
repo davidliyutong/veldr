@@ -6,12 +6,14 @@ Thanks for helping! Issues and pull requests are welcome in English or Chinese (
 
 ## Setup
 
-Requirements: Bun 1.4.5, Node.js 22.12+ and pnpm; a C compiler (`cc`) for the tests that build `pty-holder`; on Windows, Git for Windows for its bash. `native/build.sh` fetches and checks the pinned zig and Rust itself ([native/README.md](native/README.md)).
+Requirements: Bun 1.4.5, Node.js 22.12+ and pnpm; a C compiler (`cc`) for native test fixtures; on Windows, Git for Windows for its bash. `native/build.sh` fetches and checks the pinned zig and Rust itself ([native/README.md](native/README.md)).
 
 ```bash
 make deps          # the packages of every part, and the pinned native parts
 make dev-desktop   # the desktop app on instance dev: the hub from its sources, the UI from Vite
 ```
+
+For the packaged execution path build the core with `make build` and use `make dev-desktop-build`. Each target embeds one compiled host with its workers. Keep service protocols in sync across the [Rust workspace](native/README.md) and the [host](backend/README.md). Use the [isolated packaged tests](e2e/native/README.md) for ownership, upgrade and performance changes.
 
 Development never touches the state or the terminals of your daily veldr (AGENTS.md rule 1). Local test hosts and paths (`LINUX_TEST_HOST`, `WIN_TEST_HOST`, `WINVM_BASE`, `E2E_CODE_SERVER_SEED`) go into a gitignored `.env` ([`.env.example`](.env.example)); never commit it or keep keys or passwords in it.
 
@@ -103,13 +105,15 @@ After changing a [reserved desktop path](packages/desktop-contract/src/shellPath
 
 With `make dev-desktop`, activate the template plugin before editing its panel or command handlers. Keep every declared command in the module when saving. A missing handler leaves the previous set active. A panel that fails to mount falls back to its last working version. After changing a manifest, regenerate with `make tokens` and reload the window.
 
-Use `bun scripts/dev.ts plugin verify --packages` to preview a merge of existing features. With `--run` the command puts LaTeX and Statistics source, translations and tests on separate branches in a temporary Git repository. It builds each branch and both merge orders against the same local source snapshot. Regenerate shared catalogs after combining the package sources. The report compares generated reference tables and route ownership, a compiled Hub without native payloads, exported ZIPs and staged desktop files. The renderer must leave those packages’ implementations out of its linked chunks. The Mobile PWA and Cloud Portal runtime files must also remain identical across the four builds. The full renderer digest includes debug source maps. A final build removes all default ZIP projects from the temporary source tree, type-checks the standalone projects and uses the empty host to pack them again. The installed digests must match the original archives.
+Use `bun scripts/dev.ts plugin verify --packages` to preview a merge of existing features. Before using `--run`, build the [native helpers and plugin addons](native/README.md#building) with `make native`. The command puts LaTeX and Statistics source, translations and tests on separate branches in a temporary Git repository. It builds each branch and both merge orders against the same local source snapshot. Regenerate shared catalogs after combining the package sources. The report compares generated reference tables and route ownership, the compiled Rust hub and embedded host, exported ZIPs and staged desktop files. The renderer must leave those packages’ implementations out of its linked chunks. The Mobile PWA and Cloud Portal runtime files must also remain identical across the four builds. The full renderer digest includes source maps and the inspection manifest. The report compares manifest entries by key because workers can finish in any order. A final build removes all default ZIP projects from the temporary source tree, type-checks the standalone projects and uses the empty host to pack them again. The installed digests must match the original archives.
 
 Use `bun scripts/dev.ts plugin verify` to preview the merge exercise. Run `bun scripts/dev.ts plugin verify --run` from a trusted checkout after installing dependencies. It snapshots local source files, builds the sample panel and command in both orders and checks activation, unload and lazy loading. It also builds the Mobile PWA and Cloud Portal to check that the desktop identifiers stay out of their runtime files. The report on standard output compares generated trees and the UI files staged by `scripts/desktop.sh`. It lists differences in the full build too. Source maps can contain build-specific asset references and are left out of the desktop package. The exercise uses temporary copies with links to the installed dependencies. It neither installs packages nor submits changes.
 
 ## Reviewing a change
 
 Run `make guide` for the affected suites and additional integration checks. The guide does not run them. Use `bun scripts/dev.ts inventory` for the static command, backend route, collaboration tool and browser bridge inventories. It includes desktop-local routes, WebSocket events, MCP parameter names and operation categories. A category's eligibility for mobile or view access leaves the caller, resource and handler checks to the running service.
+
+`make it` checks real packaged host deployment. The extended suite exercises the SSH installer with a small executable. Linux CI selects `make test-databases` (Docker) and full grammar coverage (`make test-grammars`) when their inputs change. `make test-changed` also selects full grammar coverage locally. Use `make test-gui-latency` for the optional display benchmark in Docker.
 
 Use `bun scripts/dev.ts inventory --plugin vscode` to review the editor’s routes, including the stop operation. Use `bun scripts/dev.ts inventory --operation show_sidebar` to review what a desktop launcher can request before changing consent or retry behavior. Both commands run offline and omit the unrelated state scan.
 

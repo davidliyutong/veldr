@@ -870,7 +870,7 @@ extendedDescribe('a program’s process group', () => {
     async () => {
       const { bin, pidFile } = leaver(true);
       const start = Date.now();
-      expect((await run(bin, [], { env: {}, ms: 3000 })).ok).toBe(false);
+      expect((await run(bin, [], { env: {}, ms: 500 })).ok).toBe(false);
       expect(Date.now() - start).toBeLessThan(10_000);
       await gone(pidFile);
     },

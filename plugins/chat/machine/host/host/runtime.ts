@@ -125,6 +125,7 @@ export class RunningError extends Error {
 }
 
 export interface HostOptionsBase<THost = unknown> {
+  holder?: () => Promise<string>;
   /** The instance's data directory: the journal is this host's DB_NAME in it. */
   base: string;
   /** The instance's run directory, which exists and is the user's alone
