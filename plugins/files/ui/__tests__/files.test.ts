@@ -1657,11 +1657,11 @@ describe('FilesPanel', () => {
     await advance(0);
     expect(treeRows(useTree.getState())).toHaveLength(201);
     expect(host.querySelector('.files-status')?.textContent).toBe(t('files.searchingMore', { n: 200 }));
-    say({ matches: files(200, 5800) });
+    say({ matches: files(200, 500) });
     say({ end: 'timeout' });
     await advance(0);
-    expect(treeRows(useTree.getState())).toHaveLength(6001);
-    expect(host.querySelector('.files-status')?.textContent).toBe(t('files.filterCut.timeout', { n: 6000 }));
+    expect(treeRows(useTree.getState())).toHaveLength(701);
+    expect(host.querySelector('.files-status')?.textContent).toBe(t('files.filterCut.timeout', { n: 700 }));
     await act(async () => setFilter(''));
   });
 

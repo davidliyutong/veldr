@@ -245,7 +245,14 @@ test('a commit message goes on while the sidebar is hidden', async ({ app, insta
     answer = () => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       const message = { role: 'assistant', content: 'feat: written behind the sidebar' };
-      res.end(JSON.stringify({ id: 'c1', object: 'chat.completion', model: 'fake-model', choices: [{ index: 0, message, finish_reason: 'stop' }] }));
+      res.end(
+        JSON.stringify({
+          id: 'c1',
+          object: 'chat.completion',
+          model: 'fake-model',
+          choices: [{ index: 0, message, finish_reason: 'stop' }],
+        }),
+      );
     };
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
