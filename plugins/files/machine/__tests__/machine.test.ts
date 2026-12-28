@@ -36,7 +36,7 @@ import { E, SysError } from '../../../../backend/machine/sys/libc.ts';
 import { fileStamp } from '../../../../backend/machine/sys/file-stamp.ts';
 import { linkGuard } from '../../../../backend/machine/sys/fs.ts';
 import { machineOf, rig, tempHome, until, type Rig } from '../../../../backend/machine/testing.ts';
-import { MAX_STAT, MAX_WRITE, filesProtocol, type Entry, type Result, type Usage } from '../../protocol.ts';
+import { MAX_STAT, MAX_WRITE, filesProtocol, type Entry, type FilterEvent, type Result, type Usage } from '../../protocol.ts';
 import { filesMachine, type FilesOptions } from '../index.ts';
 import { withFileWrite } from '../../../../backend/machine/sys/file-identity.ts';
 import { copyUploadSource } from '../stage.ts';
@@ -521,6 +521,32 @@ test('find and Properties have independent limits and hold their places through 
   expect(walks).toBe(3);
   closed.resolve();
   expect(await Promise.all([find(), measure()])).toEqual(['ok', 'ok']);
+});
+
+test('a filter tells matches as lines; its caller leaving gives its place to the next', async () => {
+  const f = await files({ maxFinding: 1, findSlotWaitMs: 5_000 });
+  mkdirSync(`${f.home}/proj`, { recursive: true });
+  for (let i = 0; i < 5_000; i++) writeFileSync(`${f.home}/proj/hit-${'x'.repeat(200)}-${i}`, '');
+  const start = () => open(machineOf(f.r.session), filesProtocol, 'filter', { dir: '~/proj', query: 'hit' });
+  // Not read, the lines fill the stream: the walk waits for its caller.
+  const left = await start();
+  left.conn.reader.release();
+  left.conn.stream.destroy();
+
+  const { conn } = await start();
+  let found = 0;
+  for (;;) {
+    const ev = await readLine<FilterEvent>(conn.reader);
+    if ('end' in ev) {
+      expect(ev.end).toBe('done');
+      break;
+    }
+    found += ev.matches.length;
+  }
+  expect(found).toBe(5_000);
+  conn.reader.release();
+  closeStream(conn.stream);
+  expect(await f.code('filter', { dir: '~/proj', query: '(', regex: true })).toBe('bad_regex');
 });
 
 describe('usage', () => {

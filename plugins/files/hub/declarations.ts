@@ -10,6 +10,7 @@ export const declarations = declareHub(manifest, {
   routes: [
     { method: 'POST', path: '/api/m/:id/p/files/stat', guard: true },
     { method: 'GET', path: '/api/m/:id/p/files/find', guard: true },
+    { method: 'GET', path: '/api/m/:id/p/files/filter', guard: true },
     { method: 'POST', path: '/api/m/:id/p/files/usage', guard: true },
     { method: 'POST', path: '/api/m/:id/p/files/mkdir', guard: true, events: ['files.mkdir'] },
     { method: 'POST', path: '/api/m/:id/p/files/mkdirs', guard: true, events: ['files.mkdirs'] },

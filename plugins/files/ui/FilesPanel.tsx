@@ -828,7 +828,12 @@ export function FilesPanel() {
       ? t('files.error.bad_regex')
       : activeSearch?.error;
   const filterLoading = !!activeSearch?.loading;
-  const filterTruncated = !filterError && !filterLoading && !!activeSearch?.truncated && (activeSearch?.matches?.length ?? 0) > 0;
+  const found = activeSearch?.matches?.length ?? 0;
+  const filterNote = filterError
+    ? undefined
+    : filterLoading
+      ? found > 0 && t('files.searchingMore', { n: found })
+      : activeSearch?.cut && t(`files.filterCut.${activeSearch.cut}`, { n: found });
   // The filter's text or regular expression in each name, marked (reusing pre-compiled filter).
   const matched = (name: string): Array<[number, number]> | undefined => filterHighlight(name, compiledFilter);
   const cut = new Set(clipboard?.cut && clipboard.m === m ? clipboard.paths : []);
@@ -1097,10 +1102,12 @@ export function FilesPanel() {
         {!filterError && !filterLoading && !rows.length && (compiledFilter.active || rootDir?.entries) && (
           <EmptyState>{t(compiledFilter.active ? 'files.noMatch' : 'files.emptyDir')}</EmptyState>
         )}
-        {filterTruncated && (
-          <div className="files-note muted small">{t('files.filterTruncated', { n: activeSearch!.matches!.length })}</div>
-        )}
       </div>
+      {filterNote && (
+        <div className="files-status small muted" role="status">
+          <span className="files-status-text ellipsis">{filterNote}</span>
+        </div>
+      )}
       {!mode.on && shownSelection.length > 1 && (
         <div className="files-status small muted" role="status">
           <span className="files-status-text ellipsis">{selectionText(selectionCounts(shownSelection, kinds))}</span>

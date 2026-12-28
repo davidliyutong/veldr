@@ -13,7 +13,16 @@
 // the body as ChunkWriter chunks with their end marker, and the agent
 // answers a second line, {ok, plugin: Result} or {ok: false, code, error}.
 // A body that ends without the marker leaves nothing on the machine.
-import { MAX_PATTERNS, MAX_PATTERN, MAX_STAT } from './shared/contract.ts';
+import {
+  FILTER_ENDS,
+  MAX_FILTER_BYTES,
+  MAX_PATTERNS,
+  MAX_PATTERN,
+  MAX_STAT,
+  type FilterEnd,
+  type FilterEvent,
+  type FilterMatch,
+} from './shared/contract.ts';
 import { z } from '../../backend/shared/vendor/zod.ts';
 import { defineProtocol } from '../../backend/shared/contracts/protocol.ts';
 
@@ -104,6 +113,17 @@ export const findResult = z.object({
 });
 export type FindResult = z.infer<typeof findResult>;
 
+/** A line of a filter's answer. */
+export const filterEvent: z.ZodType<FilterEvent> = z.union([
+  z.object({ matches: z.array(z.object({ path: z.string(), is_dir: z.boolean().optional() })) }),
+  z.object({ end: z.enum(FILTER_ENDS) }),
+]);
+export type { FilterEnd, FilterEvent, FilterMatch };
+export { MAX_FILTER_BYTES };
+/** The most matches of one line, and its length with the longest paths. */
+export const FILTER_BATCH = 256;
+export const MAX_FILTER_LINE = 8 << 20;
+
 /** Bounds the paths of one usage (the explorer's Properties). */
 export const MAX_USAGE_PATHS = 1000;
 
@@ -151,24 +171,35 @@ export const filesProtocol = defineProtocol('files', {
   /** The state of paths, in their order. The agent waits at most 10 s for
    * them (a dead mount) and runs at most 8 stats at once. */
   stat: { params: z.object({ paths: paths.max(MAX_STAT) }), result: z.array(entry), timeoutMs: 20_000 },
-  /** Bounded recursive file/dir search under dir for @ autocomplete (match
-   * "fuzzy", .gitignore-aware, capped at 2000 entries / 2 s) and for the file
-   * explorer's whole-project filename filter (match "name", optional regex,
-   * hidden and exclude patterns, capped at 50000 entries / 5 s). Read-only
-   * and never follows symlinks. */
+  /** Files and folders below a directory for @ path completion: ranked,
+   * .gitignore-aware, capped at 2000 entries / 2 s. Read-only and never
+   * follows symlinks. */
   find: {
     params: z.object({
       dir: path,
       query: z.string().max(256).optional(),
       limit: z.number().int().min(1).max(MAX_FIND_LIMIT).optional(),
-      match: z.enum(['fuzzy', 'name']).optional(),
-      regex: z.boolean().optional(),
-      noIgnore: z.boolean().optional(),
       hidden: z.boolean().optional(),
       exclude: z.array(z.string().max(MAX_PATTERN)).max(MAX_PATTERNS).optional(),
     }),
     result: findResult,
     timeoutMs: 10_000,
+  },
+  /** Every file and folder below a directory whose name (or path, for a
+   * query with a slash) matches: the explorer's filter. After the reply the
+   * agent writes filterEvent lines, the last with end. It stops when the
+   * stream closes. Read-only and never follows symlinks. Streams. */
+  filter: {
+    params: z.object({
+      dir: path,
+      query: z.string().min(1).max(256),
+      regex: z.boolean().optional(),
+      noIgnore: z.boolean().optional(),
+      hidden: z.boolean().optional(),
+      exclude: z.array(z.string().max(MAX_PATTERN)).max(MAX_PATTERNS).optional(),
+    }),
+    result: z.object({}),
+    stream: true,
   },
   /** The explorer's Properties: what paths hold (usage), walked below the
    * folders among them only when asked. Read-only; never follows a link,

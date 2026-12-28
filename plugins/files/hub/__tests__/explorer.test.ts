@@ -268,8 +268,16 @@ describe('through the machine', () => {
       if (ps[0] === '/old') return reply({ ok: false, code: 'bad_params', error: 'bad_params: unknown action "usage"' });
       return reply({ ok: true, plugin: { ...USAGE, items: ps.map((p) => ({ path: p, exists: true, is_dir: true, size: 64, mtime: 1 })) } });
     }
+    if (action === 'filter') {
+      if (params.query === '[bad') return reply({ ok: false, code: 'bad_regex', error: 'Invalid regular expression' });
+      await writeLine(conn.stream, { ok: true } satisfies Reply);
+      await writeLine(conn.stream, { matches: [{ path: `${params.dir}/src/Button.tsx` }] });
+      if (params.query === 'cut') return void conn.stream.destroy();
+      await writeLine(conn.stream, { matches: [{ path: `${params.dir}/lib`, is_dir: true }] });
+      await writeLine(conn.stream, { end: 'done' });
+      return;
+    }
     if (action === 'find') {
-      if (params.regex && params.query === '[bad') return reply({ ok: false, code: 'bad_regex', error: 'Invalid regular expression' });
       return reply({
         ok: true,
         plugin: {
@@ -529,10 +537,6 @@ describe('through the machine', () => {
     expect(res.status).toBe(400);
     res = await fetch(`${fc.url}/api/m/local/p/files/find?dir=/repo&limit=501`);
     expect(res.status).toBe(400);
-    res = await fetch(`${fc.url}/api/m/local/p/files/find?dir=/repo&match=bogus`);
-    expect(res.status).toBe(400);
-    res = await fetch(`${fc.url}/api/m/local/p/files/find?dir=/repo&regex=maybe`);
-    expect(res.status).toBe(400);
     res = await fetch(`${fc.url}/api/m/local/p/files/find?dir=/repo&exclude=bad/path`);
     expect(res.status).toBe(400);
     res = await fetch(`${fc.url}/api/m/local/p/files/find?dir=/repo&query=Button&limit=25`);
@@ -541,26 +545,31 @@ describe('through the machine', () => {
       matches: [{ path: '/repo/src/Button.tsx', rel: 'src/Button.tsx', name: 'Button.tsx' }],
     });
     expect(calls.at(-1)).toEqual({ action: 'find', params: { dir: '/repo', query: 'Button', limit: 25 } });
+  }, 15_000);
 
-    res = await fetch(
-      `${fc.url}/api/m/local/p/files/find?dir=/repo&query=%5EButton%5C.tsx%24&match=name&regex=1&hidden=1&exclude=.git&exclude=*.tmp&limit=500`,
-    );
-    expect(res.status).toBe(200);
+  test("filter validates its params and passes on the machine's lines as they come", async () => {
+    const filter = (q: string) => fetch(`${fc.url}/api/m/local/p/files/filter?${q}`);
+    for (const q of ['dir=/repo', 'query=a', 'dir=/repo&query=a&regex=maybe', 'dir=/repo&query=a&exclude=bad/path'])
+      expect([q, (await filter(q)).status]).toEqual([q, 400]);
+
+    let res = await filter('dir=/repo&query=%5EButton%5C.tsx%24&regex=1&hidden=1&exclude=.git&exclude=*.tmp');
+    expect([res.status, res.headers.get('Content-Type')]).toEqual([200, 'application/x-ndjson; charset=utf-8']);
+    expect(
+      (await res.text())
+        .split('\n')
+        .filter(Boolean)
+        .map((l) => JSON.parse(l)),
+    ).toEqual([{ matches: [{ path: '/repo/src/Button.tsx' }] }, { matches: [{ path: '/repo/lib', is_dir: true }] }, { end: 'done' }]);
     expect(calls.at(-1)).toEqual({
-      action: 'find',
-      params: {
-        dir: '/repo',
-        query: '^Button\\.tsx$',
-        match: 'name',
-        regex: true,
-        hidden: true,
-        exclude: ['.git', '*.tmp'],
-        limit: 500,
-      },
+      action: 'filter',
+      params: { dir: '/repo', query: '^Button\\.tsx$', regex: true, hidden: true, exclude: ['.git', '*.tmp'] },
     });
 
-    res = await fetch(`${fc.url}/api/m/local/p/files/find?dir=/repo&query=%5Bbad&match=name&regex=1`);
+    // Refused by the machine: an answer of its own, before any line.
+    res = await filter('dir=/repo&query=%5Bbad&regex=1');
     expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([400, 'bad_regex']);
+    // Cut without its end: the client is told that the answer is not whole.
+    await expect(filter('dir=/repo&query=cut').then((r) => r.text())).rejects.toThrow();
   }, 15_000);
 
   test('copy-from pipes directly between two machines on the hub with auth, size cap and audit', async () => {

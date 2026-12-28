@@ -37,6 +37,7 @@ import {
   fromSettings,
   lastRoot,
   loadDir,
+  matchBytes,
   activeTree,
   startExplorerSettings,
   getScrollMemory,
@@ -150,9 +151,10 @@ function stubFetch() {
         })),
       });
     }
-    if (url.pathname === '/api/m/m/p/files/find') {
-      if (answers.find) {
-        const a = answers.find(url.searchParams);
+    if (url.pathname === '/api/m/m/p/files/filter') {
+      if (answers.filter) {
+        const a = answers.filter(url.searchParams);
+        if (a.json instanceof ReadableStream) return new Response(a.json);
         return json(a.json, a.status);
       }
       const dir = url.searchParams.get('dir') ?? '/';
@@ -163,7 +165,7 @@ function stubFetch() {
       const ex = rawEx.length === 1 && rawEx[0] === '' ? [] : rawEx;
       const compiled = compileFilter(query, regex);
       if (compiled.error) return json({ error: 'bad_regex', message: compiled.error }, 400);
-      const matches: Array<{ path: string; rel: string; name: string; is_dir?: boolean }> = [];
+      const matches: Array<{ path: string; is_dir?: boolean }> = [];
       const walkFind = (cur: string, relBase: string) => {
         for (const e of tree[cur] ?? []) {
           if ((!hidden && e.name.startsWith('.')) || excluded(ex, e.name)) continue;
@@ -174,12 +176,12 @@ function stubFetch() {
             : compiled.matchPath
               ? rel.toLowerCase().includes(compiled.needle)
               : e.name.toLowerCase().includes(compiled.needle);
-          if (ok) matches.push({ path: full, rel, name: e.name, ...(e.is_dir ? { is_dir: true } : {}) });
+          if (ok) matches.push({ path: full, ...(e.is_dir ? { is_dir: true } : {}) });
           if (e.is_dir) walkFind(full, rel);
         }
       };
       if (compiled.active) walkFind(dir, '');
-      return json({ matches });
+      return new Response(`${JSON.stringify({ matches })}\n${JSON.stringify({ end: 'done' })}\n`);
     }
     const action = url.pathname.replace('/api/m/m/p/files/', '');
     if (answers[action]) {
@@ -1641,10 +1643,40 @@ describe('FilesPanel', () => {
     });
   });
 
+  it('shows matches as they are found, more than any page of them, and says when the search was cut', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    let out!: ReadableStreamDefaultController<Uint8Array>;
+    answers.filter = () => ({ status: 200, json: new ReadableStream({ start: (c) => void (out = c) }) });
+    const say = (v: unknown) => out.enqueue(new TextEncoder().encode(JSON.stringify(v) + '\n'));
+    const files = (from: number, n: number) =>
+      Array.from({ length: n }, (_, i) => ({ path: `/home/u/src/many/hit${String(from + i).padStart(5, '0')}.ts` }));
+    await act(async () => setFilter('hit'));
+    await advance(FILTER_SEARCH_MS);
+    await advance(1000);
+    say({ matches: files(0, 200) });
+    await advance(0);
+    expect(treeRows(useTree.getState())).toHaveLength(201);
+    expect(host.querySelector('.files-status')?.textContent).toBe(t('files.searchingMore', { n: 200 }));
+    say({ matches: files(200, 5800) });
+    say({ end: 'timeout' });
+    await advance(0);
+    expect(treeRows(useTree.getState())).toHaveLength(6001);
+    expect(host.querySelector('.files-status')?.textContent).toBe(t('files.filterCut.timeout', { n: 6000 }));
+    await act(async () => setFilter(''));
+  });
+
+  it('counts what a match takes: its row, its path and the folders it is the first to show', () => {
+    const same = matchBytes('/p/a/f2', '/p/a/f1');
+    expect(matchBytes('/p/b/f2', '/p/a/f1') - same).toBe(800);
+    expect(matchBytes('/p/b/c/f', '/p/a/f1') - matchBytes('/p/a/b_cf', '/p/a/f1')).toBe(1600 - 2);
+    // A few hundred thousand files of one folder fit.
+    expect((200 << 20) / same).toBeGreaterThan(250_000);
+  });
+
   it('localizes filter search errors and does not fall back to local rows when server rejects bad_regex', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     // 1. Server returns a structured FilesError (offline): shows localized message, not raw English prose.
-    answers.find = () => ({ status: 503, json: { error: 'offline', message: 'raw server offline prose' } });
+    answers.filter = () => ({ status: 503, json: { error: 'offline', message: 'raw server offline prose' } });
     await act(async () => setFilter('main'));
     await advance(FILTER_SEARCH_MS);
     expect(host.querySelector('[role="alert"] .ui-error-body')?.textContent).toBe(t('files.error.offline'));
@@ -1652,7 +1684,7 @@ describe('FilesPanel', () => {
 
     // 2. Pattern valid in JS RegExp (lookahead) but rejected by server RE2 as bad_regex:
     // must NOT show local walk() rows above the error alert.
-    answers.find = () => ({ status: 400, json: { error: 'bad_regex', message: 'invalid or unsupported Perl syntax' } });
+    answers.filter = () => ({ status: 400, json: { error: 'bad_regex', message: 'invalid or unsupported Perl syntax' } });
     await act(async () => {
       setFilterRegex(true);
       setFilter('(?=main)');
@@ -1662,7 +1694,8 @@ describe('FilesPanel', () => {
     expect(rows()).toEqual([]);
 
     // 3. Matched leaf directory in whole-project filter mode does not show an expanded chevron when previously expanded.
-    answers.find = () => ({ status: 200, json: { matches: [{ path: '/home/u/src/lib', rel: 'lib', name: 'lib', is_dir: true }] } });
+    const whole = '{"matches":[{"path":"/home/u/src/lib","is_dir":true}]}\n{"end":"done"}\n';
+    answers.filter = () => ({ status: 200, json: new Response(whole).body });
     await act(async () => {
       useTree.setState((s) => ({ expanded: { ...s.expanded, '/home/u/src/lib': true } }));
       setFilterRegex(false);

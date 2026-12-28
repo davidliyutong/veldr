@@ -21,8 +21,10 @@ import {
   MAX_UPLOAD,
   MAX_USAGE_PATHS,
   MAX_WRITE,
+  MAX_FILTER_LINE,
   entry,
   filesProtocol,
+  filterEvent,
   result,
   type Change,
   type Entry,
@@ -221,46 +223,21 @@ export const filesPlugin = (o: FilesOptions = {}) =>
       return c.json({ entries });
     });
 
-    // Bounded recursive file/dir search under ?dir= for @ path completion
-    // (match=fuzzy, .gitignore-aware) and the file explorer's whole-project
-    // filename filter (match=name, optional regex/hidden/exclude).
-    api.get('/find', async (c) => {
+    /** What a search below ?dir= is asked for, checked. */
+    const searchParams = (c: Ctx, machine: Machine) => {
       const q = queryOf(c);
       const dir = q.get('dir') ?? '';
       if (!dir || Buffer.byteLength(dir) > 4096 || dir.includes('\0')) throw new Fail('bad_request', 400, 'dir required');
-      assertLocalHubPathAllowed({
-        machine: c.var.machine,
-
-        action: HubFileAction.Read,
-        paths: [dir],
-        settingsPath: ctx.settings.path,
-      });
+      assertLocalHubPathAllowed({ machine, action: HubFileAction.Read, paths: [dir], settingsPath: ctx.settings.path });
       const query = q.get('query') ?? '';
       if (Buffer.byteLength(query) > 256 || /[\0\r\n]/.test(query)) throw new Fail('bad_request', 400, 'invalid query');
-      const limitRaw = q.get('limit');
-      let limit: number | undefined;
-      if (limitRaw !== null && limitRaw !== '') {
-        if (!/^\d+$/.test(limitRaw)) throw new Fail('bad_request', 400, 'limit must be an integer');
-        const n = Number(limitRaw);
-        if (n < 1 || n > MAX_FIND_LIMIT) throw new Fail('bad_request', 400, `limit must be between 1 and ${MAX_FIND_LIMIT}`);
-        limit = n;
-      }
-      const matchRaw = q.get('match');
-      let match: 'fuzzy' | 'name' | undefined;
-      if (matchRaw !== null && matchRaw !== '') {
-        if (matchRaw !== 'fuzzy' && matchRaw !== 'name') throw new Fail('bad_request', 400, 'match must be fuzzy or name');
-        match = matchRaw;
-      }
-      const parseFlag = (key: string): boolean | undefined => {
+      const flag = <K extends string>(key: K): { [k in K]?: boolean } => {
         const v = q.get(key);
-        if (v === null || v === '') return undefined;
-        if (v === '1' || v === 'true') return true;
-        if (v === '0' || v === 'false') return false;
+        if (v === null || v === '') return {};
+        if (v === '1' || v === 'true') return { [key]: true } as { [k in K]?: boolean };
+        if (v === '0' || v === 'false') return { [key]: false } as { [k in K]?: boolean };
         throw new Fail('bad_request', 400, `${key} must be 1 or 0`);
       };
-      const regex = parseFlag('regex');
-      const noIgnore = parseFlag('noIgnore');
-      const hidden = parseFlag('hidden');
       let exclude: string[] | undefined;
       if (q.has('exclude')) {
         const raw = q.getAll('exclude');
@@ -268,20 +245,24 @@ export const filesPlugin = (o: FilesOptions = {}) =>
         const problem = excludeProblem(exclude);
         if (problem) throw new Fail('bad_request', 400, problem);
       }
+      return { q, flag, query, below: { dir, ...flag('hidden'), ...(exclude !== undefined ? { exclude } : {}) } };
+    };
+
+    // Bounded recursive file/dir search under ?dir= for @ path completion.
+    api.get('/find', async (c) => {
+      const { q, query, below } = searchParams(c, c.var.machine);
+      const limitRaw = q.get('limit');
+      let limit: number | undefined;
+      if (limitRaw !== null && limitRaw !== '') {
+        if (!/^\d+$/.test(limitRaw)) throw new Fail('bad_request', 400, 'limit must be an integer');
+        limit = Number(limitRaw);
+        if (limit < 1 || limit > MAX_FIND_LIMIT) throw new Fail('bad_request', 400, `limit must be between 1 and ${MAX_FIND_LIMIT}`);
+      }
       const res = await ctx.call(
         c.var.machine,
         filesProtocol,
         'find',
-        {
-          dir,
-          ...(query ? { query } : {}),
-          ...(limit !== undefined ? { limit } : {}),
-          ...(match !== undefined ? { match } : {}),
-          ...(regex !== undefined ? { regex } : {}),
-          ...(noIgnore !== undefined ? { noIgnore } : {}),
-          ...(hidden !== undefined ? { hidden } : {}),
-          ...(exclude !== undefined ? { exclude } : {}),
-        },
+        { ...below, ...(query ? { query } : {}), ...(limit !== undefined ? { limit } : {}) },
         { signal: c.req.raw.signal },
       );
       // A search of home (or /) reaches the hub's state directory below
@@ -289,6 +270,48 @@ export const filesPlugin = (o: FilesOptions = {}) =>
       const denied = localHubReadDenier({ machine: c.var.machine, settingsPath: ctx.settings.path });
       noStore(c);
       return c.json(denied ? { ...res, matches: res.matches.filter((m) => !denied(m.path)) } : res);
+    });
+
+    // Every name below ?dir= the explorer's filter matches, as NDJSON lines
+    // (filterEvent) while the machine finds them; the walk ends with the request.
+    api.get('/filter', async (c) => {
+      const { flag, query, below } = searchParams(c, c.var.machine);
+      if (!query) throw new Fail('bad_request', 400, 'query required');
+      const { conn } = await ctx.open(
+        c.var.machine,
+        filesProtocol,
+        'filter',
+        { ...below, query, ...flag('regex'), ...flag('noIgnore') },
+        { signal: c.req.raw.signal },
+      );
+      const denied = localHubReadDenier({ machine: c.var.machine, settingsPath: ctx.settings.path });
+      const close = () => void conn.stream.destroy();
+      c.req.raw.signal.addEventListener('abort', close, { once: true });
+      const text = new TextEncoder();
+      const body = new ReadableStream<Uint8Array>({
+        async pull(out) {
+          try {
+            let ev = filterEvent.parse(JSON.parse(await conn.reader.line(MAX_FILTER_LINE)));
+            if ('matches' in ev && denied) ev = { matches: ev.matches.filter((m) => !denied(m.path)) };
+            out.enqueue(text.encode(JSON.stringify(ev) + '\n'));
+            if (!('end' in ev)) return;
+            out.close();
+          } catch {
+            // Without its end line the client knows the answer is cut.
+            out.error(new Fail('transport', 502, 'the search ended early'));
+          }
+          c.req.raw.signal.removeEventListener('abort', close);
+          close();
+        },
+        cancel: close,
+      });
+      return new Response(body, {
+        headers: {
+          'Content-Type': 'application/x-ndjson; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
     });
 
     // The selection can exceed the URL limit. Abort the walk with the request.

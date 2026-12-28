@@ -199,6 +199,7 @@ export const ROUTE_OWNERSHIP = [
   { method: 'POST', path: '/api/m/:id/p/files/copy', kind: 'http', owner: 'backend', operation: 'files', machineParam: 'id' },
   { method: 'POST', path: '/api/m/:id/p/files/copy-from', kind: 'http', owner: 'backend', operation: 'files', machineParam: 'id' },
   { method: 'POST', path: '/api/m/:id/p/files/create', kind: 'http', owner: 'backend', operation: 'files', machineParam: 'id' },
+  { method: 'GET', path: '/api/m/:id/p/files/filter', kind: 'http', owner: 'backend', operation: 'files', machineParam: 'id' },
   { method: 'GET', path: '/api/m/:id/p/files/find', kind: 'http', owner: 'backend', operation: 'files', machineParam: 'id' },
   { method: 'POST', path: '/api/m/:id/p/files/mkdir', kind: 'http', owner: 'backend', operation: 'files', machineParam: 'id' },
   { method: 'POST', path: '/api/m/:id/p/files/mkdirs', kind: 'http', owner: 'backend', operation: 'files', machineParam: 'id' },

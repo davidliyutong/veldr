@@ -110,14 +110,17 @@ async function startFixtureHub(o: { home: string; dataDir: string; uploads: stri
       return reply({ ok: true, plugin: { paths: [path], entry: { path, exists: true, size: body.length, mtime: 1 } } });
     }
     writes.push({ action, path });
-    if (action === 'find') {
+    if (action === 'find' || action === 'filter') {
       // What a search of names below dir finds of the fixture's files.
       const base = path.startsWith('~') ? o.home + path.slice(1) : path;
       const matches = ['.hubstate/ai-credentials.json', '.hubstate/vault.json', 'proj/hello.txt']
         .map((n) => join(o.home, n))
         .filter((p) => p.startsWith(`${base}/`))
         .map((p) => ({ path: p, rel: p.slice(base.length + 1), name: basename(p) }));
-      return reply({ ok: true, plugin: { matches } });
+      if (action === 'find') return reply({ ok: true, plugin: { matches } });
+      await reply({ ok: true });
+      await writeLine(conn.stream, { matches });
+      return writeLine(conn.stream, { end: 'done' });
     }
     return reply({ ok: true, plugin: { paths: [path] } });
   };
@@ -218,9 +221,12 @@ describe('hub state file API permission boundary', () => {
   test.skipIf(process.platform === 'win32')('a search of names below home leaves out what its reads would refuse', async () => {
     const fx = makeLocalFixture();
     const h = await startFixtureHub({ home: fx.home, dataDir: fx.dataDir, uploads: fx.uploads, settingsPath: fx.settingsPath });
-    const res = await h.req('GET', `/api/m/local/p/files/find?dir=${enc('~')}&match=name&hidden=1`);
+    const res = await h.req('GET', `/api/m/local/p/files/find?dir=${enc('~')}&hidden=1`);
     const found = ((await res.json()) as { matches: Array<{ rel: string }> }).matches.map((m) => m.rel);
     expect([res.status, found]).toEqual([200, ['.hubstate/vault.json', 'proj/hello.txt']]);
+    const lines = await (await h.req('GET', `/api/m/local/p/files/filter?dir=${enc('~')}&query=.&hidden=1`)).text();
+    expect(lines).toContain('vault.json');
+    expect(lines).not.toContain('ai-credentials.json');
   });
 
   test.skipIf(process.platform === 'win32')(

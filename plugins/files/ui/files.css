@@ -77,9 +77,6 @@
   min-height: 0;
   height: var(--ctl-sm);
 }
-.files-note {
-  padding: 8px 12px;
-}
 /* How many rows are selected, under the tree once there are several. */
 .files-status {
   display: flex;

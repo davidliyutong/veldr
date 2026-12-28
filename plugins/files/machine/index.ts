@@ -24,7 +24,7 @@ import { MAX_WRITE, filesProtocol, watchCommand, type FindResult, type Result, t
 import { Revealer, revealCommand } from './reveal.ts';
 import { precondition, saveErr, target, writeFile } from './save.ts';
 import { Stater, entryOf } from './stat.ts';
-import { findFiles, type FindOptions } from './find.ts';
+import { filterFiles, findFiles, type FindOptions } from './find.ts';
 import { trash, trashInfoOf, unlinkTrashInfo } from './trash.ts';
 import { copyTree, exists, moveNoReplace, removeTree } from './tree.ts';
 import { measure, type UsageOptions } from './usage.ts';
@@ -94,6 +94,8 @@ export const filesMachine = (o: FilesOptions = {}) =>
     const maxWrite = o.maxWrite ?? MAX_WRITE;
     const findWaitMs = o.findSlotWaitMs ?? 3_000;
     const find = walkQueue(Math.max(1, o.maxFinding ?? 4), findWaitMs, 429);
+    // Apart from the completions, which would wait for a filter's long walk.
+    const filter = walkQueue(Math.max(1, o.maxFinding ?? 4), findWaitMs, 429);
     const usage = walkQueue(Math.max(1, o.maxMeasuring ?? 2), findWaitMs, 429);
     const runFind = o.find ?? findFiles;
     const runMeasure = o.measure ?? measure;
@@ -191,15 +193,33 @@ export const filesMachine = (o: FilesOptions = {}) =>
               dir: ctx.expand(p.dir),
               query: p.query,
               limit: p.limit,
-              match: p.match,
-              regex: p.regex,
-              noIgnore: p.noIgnore,
               hidden: p.hidden,
               exclude: p.exclude,
               signal: ctx.signal,
               pending,
             }),
           ),
+
+        filter: async (p, ctx, s) => {
+          // The hub sends nothing more: the end of its side is its leaving.
+          const left = new AbortController();
+          void s.reader.line(1).then(
+            () => left.abort(),
+            () => left.abort(),
+          );
+          const signal = AbortSignal.any([ctx.signal, left.signal]);
+          const end = await filter(signal, (pending) =>
+            filterFiles({
+              ...p,
+              dir: ctx.expand(p.dir),
+              signal,
+              pending,
+              started: () => s.reply(),
+              found: (matches) => writeLine(s.stream, { matches }),
+            }),
+          );
+          await writeLine(s.stream, { end });
+        },
 
         usage: (p, ctx) =>
           usage(ctx.signal, (pending) => {
