@@ -11,7 +11,6 @@ import { pipePort } from '../../common/extension-pipe.ts';
 type API = HostControl & Storage & DeviceService;
 type Examples<T> = [T] extends [{ op: infer K extends string }] ? { [P in K]: T & { op: P } } : { default: T };
 const config = {
-  listeners: [1],
   relay: true,
   localPairing: false,
   networkPairing: false,
@@ -65,7 +64,7 @@ const examples = {
       limits: { maxMessage: 65535, high: 32768, low: 4096, timeoutMs: 1500 },
     },
     stop: { op: 'stop', listener: 1 },
-    configure: { op: 'configure', config },
+    configure: { op: 'configure', config, listeners: [1] },
     message: { op: 'message', session: 1 },
     ping: { op: 'ping', session: 1, timeoutMs: 500 },
     goaway: { op: 'goaway', session: 1, code: 0, reason: 'done', graceMs: 10 },

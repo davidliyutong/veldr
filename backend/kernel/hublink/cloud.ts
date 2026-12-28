@@ -1,8 +1,10 @@
 // Publishes one Hub using a revocable registration. Cloud names signaling
 // peers, while only the pinned Noise session authenticates a device.
 // The shared Cloud client also runs in Electron's main process.
+import { network } from '#shared/host/network.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { PublisherAccess } from './cloud/access.ts';
+import type { ActiveSession } from './server/types.ts';
 import type { DeviceClass } from '../access/index.ts';
 import { Fail } from '../fail.ts';
 import { cloudNetwork, type CloudHttpClient, type CloudSession } from '#shared/cloud/http.ts';
@@ -240,14 +242,17 @@ export class HubCloudConnector implements HubCloudActions {
     this.urlLocked = cfg.locked;
 
     if (urlChanged) {
+      const hadUrl = this.cloudUrl !== '';
       this.cloudUrl = nextUrl;
       this.login.cancel(false);
       // Clearing or changing remote.cloud.url invalidates credentials bound to another URL.
       if (this.account.bound && (!nextUrl || normalizeCloudUrl(this.account.bound.url) !== nextUrl)) {
         this.clearCredentials();
       }
-      await this.stopPublishing(false, 'cloud_url_changed');
-      if (configuration !== this.configuration || this.closed) return;
+      if (hadUrl) {
+        await this.stopPublishing(false, 'cloud_url_changed');
+        if (configuration !== this.configuration || this.closed) return;
+      }
       this.lastError = undefined;
     } else if (!nextUrl && this.account.bound) {
       // Initial start with empty cloudUrl invalidates stale credentials on disk.
@@ -268,6 +273,8 @@ export class HubCloudConnector implements HubCloudActions {
       if (this.published || this.registration || this.signaling.hasSocketOrReconnect) {
         const shouldUnpublish = !this.offline && Boolean(this.cloudUrl && this.creds && (this.published || this.registration));
         await this.stopPublishing(shouldUnpublish, this.offline ? 'hub_offline' : 'cloud_disabled');
+      } else if ((this.offline || !this.cloudUrl || !this.signedIn || !this.desiredPublish) && network?.liveListener(3)) {
+        await this.syncRtcListener(undefined).catch((e) => this.o.logger(`cloud rtc unpublish: ${(e as Error).message}`));
       }
       return;
     }
@@ -291,10 +298,44 @@ export class HubCloudConnector implements HubCloudActions {
     await this.startPublishing(cfg.endpoints);
   }
 
+  get signedIn(): boolean {
+    const account = this.account.bound;
+    return Boolean(this.cloudUrl && account?.url === this.cloudUrl);
+  }
+
+  /** Whether persisted credentials match the normalized Cloud URL (also before the first reconcile). */
+  signedInFor(url: string): boolean {
+    const normalized = url ? normalizeCloudUrl(url) : '';
+    const account = this.account.bound;
+    return Boolean(normalized && account && normalizeCloudUrl(account.url) === normalized);
+  }
+
+  adoptRestoredRtc(active: ActiveSession, remote?: string): void {
+    const pubkey = active.device?.pubkey;
+    const cloudDeviceId = pubkey ? (this.account.bound?.cloudDevices?.[pubkey]?.id ?? null) : null;
+    this.rtc.adoptRestored({
+      remote: remote ?? active.remote,
+      cloudDeviceId,
+      signal: active.abort.signal,
+      close: (reason) => active.session.close(reason),
+    });
+  }
+
+  async syncRtcListener(url: string | undefined): Promise<void> {
+    if (!network) return;
+    const normalized = url ? normalizeCloudUrl(url) : '';
+    const target = !this.offline && normalized ? normalized : undefined;
+    await network.publishRtc(target, (connection, _relayed, remote) =>
+      this.o.hublink.acceptCore(connection, 'network', remote, (active) => {
+        this.adoptRestoredRtc(active, remote);
+      }),
+    );
+  }
+
   /** Returns the Cloud section of RemoteStatus (never exposes bearer tokens or device codes). */
   status(): RemoteCloudStatus {
     const account = this.account.bound;
-    const signedIn = Boolean(this.cloudUrl && account?.url === this.cloudUrl);
+    const signedIn = this.signedIn;
     const pendingLogin = this.login.pending;
     return {
       url: this.cloudUrl,
@@ -341,11 +382,12 @@ export class HubCloudConnector implements HubCloudActions {
     // Retire local access before any network wait. An old logout reply
     // must never clear credentials from a subsequent sign-in.
     this.clearCredentials();
+    const unpublishRtc = this.syncRtcListener(undefined).catch((e) => this.o.logger(`cloud rtc unpublish: ${(e as Error).message}`));
     const stopping = this.stopPublishing(false, 'cloud_signed_out');
     this.o.audit.log(null, 'remote.publish', { endpoint: 'cloud', state: 'signed_out' });
     this.o.onStateChange();
     if (binding && !this.offline) await this.account.unregister(binding, prev);
-    await stopping;
+    await Promise.all([stopping, unpublishRtc]);
   }
 
   async revokeSelf(localId: string, cloudId: string, pairingId: string) {
@@ -456,6 +498,7 @@ export class HubCloudConnector implements HubCloudActions {
   private registrationExpired() {
     this.lastError = RemoteErrorCode.CloudAuthExpired;
     this.clearCredentials();
+    void this.syncRtcListener(undefined).catch((e) => this.o.logger(`cloud rtc unpublish: ${(e as Error).message}`));
     void this.stopPublishing(false, 'registration_revoked');
     this.o.onStateChange();
   }
@@ -528,6 +571,10 @@ export class HubCloudConnector implements HubCloudActions {
     if (this.closed || !this.cloudUrl || !this.creds || !this.desiredPublish) return;
     const gen = this.signaling.resetForReconnect();
     if (!(await this.publishDirectory(endpoints, gen)) || !this.signaling.isCurrent(gen)) return;
+    if (network) {
+      await this.syncRtcListener(this.cloudUrl).catch((e) => this.o.logger(`cloud rtc publish: ${(e as Error).message}`));
+      if (!this.signaling.isCurrent(gen) || this.closed || !this.creds || !this.desiredPublish) return;
+    }
     this.o.audit.log(null, 'remote.publish', { endpoint: 'cloud', state: 'published', url: this.cloudUrl });
     await this.signaling.connect(gen);
   }
@@ -549,6 +596,7 @@ export class HubCloudConnector implements HubCloudActions {
     this.publishedEndpointsKey = '';
     this.rtc.clearTurn();
     const disabling = this.rtc.disableHelper();
+    const unpublishRtc = this.syncRtcListener(undefined).catch((e) => this.o.logger(`cloud rtc unpublish: ${(e as Error).message}`));
 
     if (unpublishRemote && this.cloudUrl && this.creds) {
       await this.http
@@ -559,7 +607,7 @@ export class HubCloudConnector implements HubCloudActions {
         })
         .catch(() => {});
     }
-    await disabling;
+    await Promise.all([disabling, unpublishRtc]);
     if (wasPublished) {
       this.o.audit.log(null, 'remote.publish', { endpoint: 'cloud', state: 'stopped' });
     }

@@ -705,7 +705,7 @@ describe('Hublink policy: relays, pairing by transport, the pairing session cap,
 
       await rig.server.listen(sockPath);
       const session = await connect();
-      rig.server.stopListening();
+      await rig.server.stopListening();
       expect(rig.server.socketPath).toBeUndefined();
       expect(existsSync(sockPath)).toBe(false);
       await expect(connectSocket(sockPath, { relayed: true })).rejects.toThrow();

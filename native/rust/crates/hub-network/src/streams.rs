@@ -1,7 +1,10 @@
 use super::{Id, Network, Result, Session, Stream};
 use net_hublink::{CancelCode, HublinkSession, MuxStream, StreamEvent};
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
 // Only NUL-prefixed frames on private stdio belong to supervision.
@@ -156,12 +159,13 @@ impl ReaderState {
 // the HTTP response, including an upload's final receipt or early error.
 pub(crate) struct Body {
     pub stream: Option<MuxStream>,
-    release: Option<oneshot::Sender<MuxStream>>,
+    pub completed: bool,
+    release: Option<oneshot::Sender<(MuxStream, bool)>>,
 }
 impl Drop for Body {
     fn drop(&mut self) {
         if let (Some(stream), Some(release)) = (self.stream.take(), self.release.take()) {
-            if let Err(stream) = release.send(stream) {
+            if let Err((stream, _)) = release.send((stream, self.completed)) {
                 stream.cancel(CancelCode::Cancelled, "retired");
             }
         }
@@ -232,6 +236,7 @@ impl Network {
         registration: Option<super::Registration>,
     ) {
         let mux = session.mux.clone();
+        let close_notified = Arc::new(AtomicBool::new(false));
         state.sessions.insert(
             id,
             Session {
@@ -240,6 +245,7 @@ impl Network {
                 streams: Default::default(),
                 assembling: Arc::new(Semaphore::new(2 * MAX_MESSAGE)),
                 registration,
+                close_notified: close_notified.clone(),
             },
         );
         let net = self.clone();
@@ -354,14 +360,16 @@ impl Network {
                     state.desktop_closed = true;
                 }
             }
-            let _ = net
-                .peer
-                .call(
-                    "network",
-                    json!({"op":"close","session":id,"reason":reason}),
-                    &[],
-                )
-                .await;
+            if !close_notified.swap(true, Ordering::AcqRel) {
+                let _ = net
+                    .peer
+                    .call(
+                        "network",
+                        json!({"op":"close","session":id,"reason":reason}),
+                        &[],
+                    )
+                    .await;
+            }
         });
     }
 
@@ -388,20 +396,25 @@ impl Network {
                         Ok(Reader::Body(send,direction))=>{
                             let (release,restore)=oneshot::channel();
                             stream.resume();
-                            let _=send.send(Body{stream:Some(stream),release:Some(release)});
-                            stream=restore.await.map_err(super::closed)?;
+                            let _=send.send(Body{stream:Some(stream),completed:false,release:Some(release)});
+                            let (restored, completed)=restore.await.map_err(super::closed)?;
+                            stream=restored;
                             // Only the granted data pump can outlive the handler.
                             // A committed upload is queried by lease on a fresh
                             // request. Never invent or replay its HTTP response.
+                            let workspace_lost = peer.closed() || !self.peer.is_current(peer);
                             if !matches!(direction, Direction::Download) {
                                 self.stream(id, key, |record| {
                                     record.reader = ReaderState::Attached;
                                     Ok(())
                                 })?;
-                                if peer.closed() || !self.peer.is_current(peer) {
+                                if workspace_lost {
                                     stream.cancel(CancelCode::Cancelled, "workspace_restarting");
                                     return Ok(());
                                 }
+                            } else if !completed && workspace_lost {
+                                stream.cancel(CancelCode::Cancelled, "workspace_restarting");
+                                return Ok(());
                             }
                             attached=true;
                             discard_chunks=true;
@@ -584,4 +597,146 @@ async fn typescript_large_channel() {
         finished && assembly.complete() && budget.available_permits() == 2 * MAX_MESSAGE
     })
     .await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn download_body_drop_after_workspace_loss_cancels_unless_completed() {
+    use super::catalog::{Binding, Command as CatalogCommand, Endpoint};
+    use net_hublink::{
+        memory_transport_pair, open_l1_only_session, MuxOptions, OpenStreamOptions, Role,
+        StreamKind, StreamSendOptions, HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION,
+    };
+    use tokio::time::{timeout, Duration};
+
+    let (a, b) = memory_transport_pair(Default::default());
+    let link = |io, role| {
+        open_l1_only_session(
+            io,
+            MuxOptions::new(role, false),
+            HUBLINK_PROTO_VERSION,
+            HUBLINK_API_VERSION,
+            vec![],
+        )
+        .unwrap()
+    };
+    let client = link(a, Role::Initiator);
+    let mut server = link(b, Role::Responder);
+    server.device_id = Some("dev-1".into());
+    let net = Network::new("serve", || {});
+    net.register(&mut net.state.lock().unwrap(), 1, server, None);
+
+    let register_route = |net: &Network, seq: u64| {
+        net.state
+            .lock()
+            .unwrap()
+            .catalog(CatalogCommand::Register {
+                binding: Binding::test("files", 1, seq),
+                endpoints: vec![Endpoint::Route {
+                    method: "GET".into(),
+                    path: "/download".into(),
+                }],
+            })
+            .unwrap();
+    };
+    let grant_stream = |net: &Network, seq: u64, stream_id: Id| {
+        net.state
+            .lock()
+            .unwrap()
+            .catalog(CatalogCommand::Grant {
+                binding: Binding::test("files", 1, seq),
+                endpoint: Endpoint::Route {
+                    method: "GET".into(),
+                    path: "/download".into(),
+                },
+                session: 1,
+                stream: stream_id,
+            })
+            .unwrap();
+    };
+
+    // Case 1: Download fails (completed == false) after workspace loss -> client receives cancel immediately.
+    let (p_a1, p_b1) = tokio::io::duplex(8192);
+    let (peer1, _inbox1) = host_rpc::Peer::connect(p_a1);
+    let (_ws1, mut calls1) = host_rpc::Peer::connect(p_b1);
+    net.bind(peer1.clone(), 1);
+    net.restored();
+    register_route(&net, 1);
+
+    let mut failed_stream = client
+        .mux
+        .open_stream(OpenStreamOptions {
+            kind: StreamKind::Download,
+            ..Default::default()
+        })
+        .unwrap();
+    let open1 = calls1.recv().await.unwrap();
+    open1.request.unwrap().answer(Ok(json!(null).into()));
+    grant_stream(&net, 1, failed_stream.id());
+
+    let body1 = net
+        .body(1, failed_stream.id(), Direction::Download)
+        .await
+        .unwrap();
+    peer1.close();
+    net.retire();
+    drop(body1); // completed == false
+
+    let ev1 = timeout(Duration::from_secs(2), failed_stream.recv())
+        .await
+        .unwrap();
+    assert!(matches!(
+        ev1,
+        Some(StreamEvent::Cancelled { reason, .. }) if reason == "workspace_restarting"
+    ));
+
+    // Case 2: Download finishes (completed == true with FIN) after workspace loss -> client receives clean End.
+    let (p_a2, p_b2) = tokio::io::duplex(8192);
+    let (peer2, _inbox2) = host_rpc::Peer::connect(p_a2);
+    let (_ws2, mut calls2) = host_rpc::Peer::connect(p_b2);
+    net.bind(peer2.clone(), 2);
+    net.restored();
+    register_route(&net, 2);
+
+    let mut ok_stream = client
+        .mux
+        .open_stream(OpenStreamOptions {
+            kind: StreamKind::Download,
+            ..Default::default()
+        })
+        .unwrap();
+    let open2 = calls2.recv().await.unwrap();
+    open2.request.unwrap().answer(Ok(json!(null).into()));
+    grant_stream(&net, 2, ok_stream.id());
+
+    let mut body2 = net
+        .body(1, ok_stream.id(), Direction::Download)
+        .await
+        .unwrap();
+    peer2.close();
+    net.retire();
+    body2
+        .stream
+        .as_ref()
+        .unwrap()
+        .send(
+            bytes::Bytes::from_static(b"done"),
+            StreamSendOptions { aux: 0, fin: true },
+        )
+        .await
+        .unwrap();
+    body2.completed = true;
+    drop(body2);
+    ok_stream.end();
+
+    let msg = timeout(Duration::from_secs(2), ok_stream.recv())
+        .await
+        .unwrap();
+    assert!(matches!(msg, Some(StreamEvent::Message(m)) if m.data.as_ref() == b"done"));
+    let end = timeout(Duration::from_secs(2), ok_stream.recv())
+        .await
+        .unwrap();
+    assert!(matches!(end, Some(StreamEvent::End)));
+
+    net.shutdown();
 }

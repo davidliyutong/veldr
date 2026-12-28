@@ -31,7 +31,6 @@ type Listen =
   | { op: 'socket'; path: string; limit: number }
   | { op: 'wss'; host: string; port: number; path: string; key: string; cert: string; maxConnections: number; limits: NativeWireLimits };
 type Admission = {
-  listeners: number[];
   relay: boolean;
   localPairing: boolean;
   networkPairing: boolean;
@@ -64,7 +63,7 @@ type Command =
   | ({ listener: number } & Listen)
   | { op: 'stop'; listener: number }
   | { op: 'desktop'; maxMessage: number }
-  | { op: 'configure'; config: Admission }
+  | { op: 'configure'; config: Admission; listeners?: number[] }
   | { op: 'message'; session: number }
   | { op: 'ping'; session: number; timeoutMs: number }
   | { op: 'goaway'; session: number; code: number; reason: string; graceMs: number }
@@ -93,8 +92,13 @@ interface Callbacks {
   owner?(message: Buffer): Promise<Uint8Array>;
 }
 
+export type LiveListenerSnapshot =
+  { listener: number; kind: 'wss'; host: string; port: number } | { listener: number; kind: 'socket' | 'rtc' };
 export type ServiceEvent =
-  MachineEvent | { op: 'connected'; listener: number; session: number; identity: Admitted; remote: string | null; relayed: boolean };
+  | MachineEvent
+  | { op: 'connected'; listener: number; session: number; identity: Admitted; remote: string | null; relayed: boolean }
+  | { op: 'close'; session: number; reason: string }
+  | { op: 'listenerClosed'; listener: number; reason: string };
 export type RouteEndpoint = { kind: 'route'; method: string; path: string } | { kind: 'forward' };
 type Catalog = { binding: ActivationId } & (
   { op: 'register'; endpoints: RouteEndpoint[] } | { op: 'withdraw' } | (Target & { op: 'grant'; endpoint: RouteEndpoint })
@@ -118,7 +122,10 @@ export interface BoundLoopback {
 export type HostControl = {
   loopback: Method<LocalCommand, { listener: number; port: number } | null>;
   catalog: Method<Catalog, null>;
-  claim: Method<{ instance: string; files: string[]; database: string; host: string }, { highest: number }>;
+  claim: Method<
+    { instance: string; files: string[]; database: string; host: string },
+    { highest: number; listeners?: LiveListenerSnapshot[] }
+  >;
   ready: Method<null, null>;
   stdout: Method<null, null>;
   rtc: Method<RtcCommand, RtcReply>;
@@ -136,8 +143,37 @@ export type ServiceConnection = (hooks: NativeMuxCallbacks) => HublinkSession;
 
 class ServiceNetwork {
   private next = 0;
-  remember({ highest }: { highest: number }) {
+  private readonly liveListeners = new Map<number, LiveListenerSnapshot>();
+  private readonly listenerClosedHandlers = new Set<(listener: number, reason: string) => void>();
+  remember({ highest, listeners }: { highest: number; listeners?: LiveListenerSnapshot[] }) {
     this.next = highest;
+    this.liveListeners.clear();
+    for (const item of listeners ?? []) this.liveListeners.set(item.listener, item);
+  }
+  liveListener(listener: number): LiveListenerSnapshot | undefined {
+    return this.liveListeners.get(listener);
+  }
+  preserveListener(listener: number, callbacks: Callbacks) {
+    const live = this.liveListeners.get(listener);
+    if (!live) return undefined;
+    this.listeners.set(listener, callbacks);
+    return {
+      port: live.kind === 'wss' ? live.port : 0,
+      host: live.kind === 'wss' ? live.host : undefined,
+      close: async () => {
+        this.liveListeners.delete(listener);
+        if (this.listeners.delete(listener)) await this.send({ op: 'stop', listener });
+      },
+    };
+  }
+  onListenerClosed(fn: (listener: number, reason: string) => void): () => void {
+    this.listenerClosedHandlers.add(fn);
+    return () => {
+      this.listenerClosedHandlers.delete(fn);
+    };
+  }
+  forgetSession(session: number, mux?: ServiceMux) {
+    if (!mux || this.sessions.get(session) === mux) this.sessions.delete(session);
   }
   async tryAdopt(identity: string): Promise<TryAdoptResult> {
     if (!identity) return { status: 'none' };
@@ -245,13 +281,48 @@ class ServiceNetwork {
     if (event.op === 'connected') {
       const { session, listener, identity } = event;
       const handler = this.listeners.get(listener);
-      const attach: ServiceConnection = (hooks) => this.connected(this.channel(session, hooks, identity.transportKind !== 'rtc'), identity);
-      const accepted = handler?.accept(attach, event.relayed, event.remote ?? undefined);
+      if (!handler) {
+        void this.send({ op: 'close', session, reason: 'not_admitted' }).catch(() => {});
+        return;
+      }
+      if (this.sessions.has(session)) return;
+      const mux = new ServiceMux(this, session, {}, identity.transportKind !== 'rtc', true);
+      this.sessions.set(session, mux);
+      let attached = false;
+      const attach: ServiceConnection = (hooks) => {
+        if (attached) throw Error('session already attached');
+        attached = true;
+        mux.attachHooks(hooks);
+        return this.connected(mux, identity);
+      };
+      const accepted = handler.accept(attach, event.relayed, event.remote ?? undefined);
       void Promise.resolve(accepted)
         .catch(() => {})
         .finally(() => {
-          if (!this.sessions.has(session)) void this.send({ op: 'close', session, reason: 'not_admitted' }).catch(() => {});
+          if (!attached) {
+            this.forgetSession(session, mux);
+            mux.finish('not_admitted');
+            void this.send({ op: 'close', session, reason: 'not_admitted' }).catch(() => {});
+          }
         });
+      return;
+    }
+    if (event.op === 'close') {
+      const mux = this.sessions.get(event.session);
+      this.sessions.delete(event.session);
+      mux?.finish(event.reason);
+      return;
+    }
+    if (event.op === 'listenerClosed') {
+      this.listeners.delete(event.listener);
+      this.liveListeners.delete(event.listener);
+      for (const fn of [...this.listenerClosedHandlers]) {
+        try {
+          fn(event.listener, event.reason);
+        } catch {
+          // ignore listenerClosed observer errors
+        }
+      }
       return;
     }
     if (event.op === 'listenerFailed' || event.op === 'loopback') {
@@ -327,8 +398,21 @@ class ServiceNetwork {
       throw error;
     }
   }
-  async configure(policy: Omit<Admission, 'listeners'>, key: Uint8Array) {
-    await this.send({ op: 'configure', config: { ...policy, listeners: [...this.listeners.keys()] } }, key);
+  async configure(policy: Admission, key: Uint8Array, syncListeners = true) {
+    const keep = syncListeners ? [...this.listeners.keys()] : undefined;
+    await this.send(
+      {
+        op: 'configure',
+        config: policy,
+        ...(keep ? { listeners: keep } : {}),
+      },
+      key,
+    );
+    if (keep) {
+      for (const id of [...this.liveListeners.keys()]) {
+        if (!keep.includes(id) && !this.listeners.has(id)) this.liveListeners.delete(id);
+      }
+    }
   }
 
   private async signal(command: RtcCommand) {
@@ -336,9 +420,25 @@ class ServiceNetwork {
   }
 
   async publishRtc(url: string | undefined, accept: Callbacks['accept']) {
-    if (url) this.listeners.set(3, { accept });
+    const prev = this.listeners.get(3);
+    const next = url ? { accept } : undefined;
+    if (next) this.listeners.set(3, next);
     else this.listeners.delete(3);
-    await this.signal({ op: 'publish', url });
+    try {
+      await this.signal({ op: 'publish', url });
+      if (next && this.listeners.get(3) === next) {
+        this.liveListeners.set(3, { listener: 3, kind: 'rtc' });
+      } else if (!next && !this.listeners.has(3)) {
+        this.liveListeners.delete(3);
+      }
+    } catch (error) {
+      const unchanged = next ? this.listeners.get(3) === next : !this.listeners.has(3);
+      if (unchanged) {
+        if (prev) this.listeners.set(3, prev);
+        else this.listeners.delete(3);
+      }
+      throw error;
+    }
   }
 
   async rtc(options: NativeRtcSessionConfig, remote?: string): Promise<ServiceRtc> {
@@ -376,14 +476,27 @@ class ServiceNetwork {
     try {
       const reply = await this.send({ ...settings, listener });
       const port = reply && typeof reply === 'object' && 'port' in reply ? reply.port : 0;
+      if (this.listeners.get(listener) === callbacks) {
+        this.liveListeners.set(
+          listener,
+          settings.op === 'wss' ? { listener, kind: 'wss', host: settings.host, port } : { listener, kind: 'socket' },
+        );
+      }
       return {
         port,
         close: async () => {
-          if (this.listeners.delete(listener)) await this.send({ op: 'stop', listener });
+          if (this.listeners.get(listener) === callbacks) {
+            this.liveListeners.delete(listener);
+            this.listeners.delete(listener);
+            await this.send({ op: 'stop', listener });
+          }
         },
       };
     } catch (error) {
-      this.listeners.delete(listener);
+      if (this.listeners.get(listener) === callbacks) {
+        this.listeners.delete(listener);
+        this.liveListeners.delete(listener);
+      }
       throw error;
     }
   }
@@ -434,7 +547,7 @@ class ServiceNetwork {
   }
 }
 
-class ServiceMux implements MuxLike {
+export class ServiceMux implements MuxLike {
   readonly singlePipe: boolean;
   readonly peerGoaway = undefined;
   closed = false;
@@ -444,16 +557,36 @@ class ServiceMux implements MuxLike {
   readonly streams = new Map<number, ServiceStream>();
   readonly owner: ServiceNetwork;
   readonly session: number;
-  private readonly hooks: NativeMuxCallbacks;
-  constructor(owner: ServiceNetwork, session: number, hooks: NativeMuxCallbacks, singlePipe = true) {
+  private hooks: NativeMuxCallbacks;
+  private pendingEvents?: Array<{ event: Open | Frame | { op: 'message' }; bytes: Uint8Array }>;
+  constructor(owner: ServiceNetwork, session: number, hooks: NativeMuxCallbacks, singlePipe = true, pendingAttach = false) {
     this.singlePipe = singlePipe;
     this.owner = owner;
     this.session = session;
     this.hooks = hooks;
+    if (pendingAttach) this.pendingEvents = [];
+  }
+
+  attachHooks(hooks: NativeMuxCallbacks) {
+    this.hooks = hooks;
+    const queued = this.pendingEvents;
+    this.pendingEvents = undefined;
+    if (!queued || this.closed) return;
+    for (const item of queued) {
+      if (this.closed) break;
+      this.dispatch(item.event, item.bytes);
+    }
   }
 
   receive(event: Open | Frame | { op: 'message' }, bytes: Uint8Array) {
     if (this.closed) throw Error('closed');
+    if (this.pendingEvents) {
+      this.pendingEvents.push({ event, bytes: Buffer.from(bytes) });
+      return;
+    }
+    this.dispatch(event, bytes);
+  }
+  private dispatch(event: Open | Frame | { op: 'message' }, bytes: Uint8Array) {
     if (event.op === 'message') this.hooks.onSessionMessage?.(bytes);
     else if (event.op === 'open') {
       this.snapshot = event.stats;
@@ -488,16 +621,31 @@ class ServiceMux implements MuxLike {
   }
   close(reason = 'closed') {
     if (this.closed) return;
-    void this.owner.send({ op: 'close', session: this.session, reason }).catch(() => this.finish(reason));
+    void this.owner.send({ op: 'close', session: this.session, reason }).catch(() => {
+      this.owner.forgetSession(this.session, this);
+      this.finish(reason);
+    });
   }
   finish(reason: string) {
     if (this.closed) return;
     this.closed = true;
-    for (const stream of this.streams.values()) stream.lost(reason);
+    this.pendingEvents = undefined;
+    this.owner.forgetSession(this.session, this);
+    for (const stream of [...this.streams.values()]) stream.lost(reason);
     this.streams.clear();
     this.hooks.onClose?.(reason);
   }
 }
+
+type PartialMessage = { buffer: Buffer; offset: number; aux: number };
+type StreamLifecycle =
+  { kind: 'open'; local: 'open' | 'ending' | 'ended'; remote: 'open' | 'ended'; partial?: PartialMessage } | { kind: 'closed' };
+type StreamReader =
+  | { kind: 'idle' }
+  | { kind: 'reserved' }
+  | { kind: 'workspace' }
+  | { kind: 'native_body'; direction: 'upload' | 'download' }
+  | { kind: 'spliced' };
 
 export class ServiceStream implements MuxStream {
   readonly id: number;
@@ -507,11 +655,9 @@ export class ServiceStream implements MuxStream {
   readonly recvBufferedBytes = 0;
   private readonly target: Target;
   private readonly events = new NativeStreamEvents(this);
-  private reader: 'idle' | 'reserved' | 'workspace' | 'native' = 'idle';
-  private local = false;
-  private remote = false;
+  private lifecycle: StreamLifecycle = { kind: 'open', local: 'open', remote: 'open' };
+  private reader: StreamReader = { kind: 'idle' };
   private queued = 0;
-  private partial?: { buffer: Buffer; offset: number; aux: number };
   private writes = Promise.resolve();
   private readonly mux: ServiceMux;
   readonly openPayload: Uint8Array;
@@ -536,42 +682,50 @@ export class ServiceStream implements MuxStream {
     return value as number;
   }
   async spliceMachine(channel: number, signal: AbortSignal) {
-    if (this.reader !== 'idle' || this.closed) throw Error('stream is busy');
-    this.reader = 'native';
+    if (this.reader.kind !== 'idle' || this.closed) throw Error('stream is busy');
+    this.reader = { kind: 'spliced' };
     try {
       await this.mux.owner.machine({ op: 'forward', ...this.target, channel }, undefined, signal);
-    } finally {
-      this.releasePartial();
-      this.local = this.remote = true;
-      this.done();
+      this.closeStream();
+    } catch (error) {
+      if (!this.closed) this.cancel(CancelCode.CANCELLED, 'forward_failed');
+      throw error;
     }
   }
   get closed() {
-    return this.mux.closed || (this.local && this.remote);
-  }
-  private done() {
-    if (this.closed) this.mux.streams.delete(this.id);
+    return this.mux.closed || this.lifecycle.kind === 'closed';
   }
   private releasePartial() {
-    if (!this.partial) return;
-    this.mux.assembling -= this.partial.buffer.length;
-    this.partial = undefined;
+    if (this.lifecycle.kind !== 'open' || !this.lifecycle.partial) return;
+    this.mux.assembling -= this.lifecycle.partial.buffer.length;
+    this.lifecycle.partial = undefined;
+  }
+  private closeStream() {
+    this.releasePartial();
+    this.lifecycle = { kind: 'closed' };
+    this.mux.streams.delete(this.id);
+  }
+  private checkEnded() {
+    if (this.lifecycle.kind === 'open' && this.lifecycle.local === 'ended' && this.lifecycle.remote === 'ended') {
+      this.closeStream();
+    }
   }
   receive(event: Frame, bytes: Uint8Array) {
+    if (this.lifecycle.kind !== 'open') return;
     if (event.op === 'data' && event.part) {
       const { offset, total } = event.part;
       if (
-        !this.partial &&
+        !this.lifecycle.partial &&
         offset === 0 &&
         Number.isSafeInteger(total) &&
         total > 0 &&
         total <= MAX_MESSAGE &&
         this.mux.assembling + total <= 2 * MAX_MESSAGE
       ) {
-        this.partial = { buffer: Buffer.allocUnsafe(total), offset, aux: event.aux };
+        this.lifecycle.partial = { buffer: Buffer.allocUnsafe(total), offset, aux: event.aux };
         this.mux.assembling += total;
       }
-      const part = this.partial;
+      const part = this.lifecycle.partial;
       if (
         !part ||
         part.aux !== event.aux ||
@@ -589,54 +743,82 @@ export class ServiceStream implements MuxStream {
         this.releasePartial();
         this.events.deliver({ kind: 'message', aux: event.aux, data: part.buffer });
       }
-    } else if (this.partial && event.op !== 'cancel') this.cancel(CancelCode.OVERFLOW, 'incomplete message');
-    else if (event.op === 'data')
+    } else if (this.lifecycle.partial && event.op !== 'cancel') {
+      this.cancel(CancelCode.OVERFLOW, 'incomplete message');
+    } else if (event.op === 'data') {
       this.events.deliver({ kind: 'message', aux: event.aux, data: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength) });
-    else if (event.op === 'end') {
-      this.remote = true;
+    } else if (event.op === 'end') {
+      this.lifecycle.remote = 'ended';
       this.events.deliver({ kind: 'end' });
-      this.done();
-    } else this.lost(event.reason, event.code);
+      this.checkEnded();
+    } else {
+      this.lost(event.reason, event.code);
+    }
   }
   lost(reason: string, code: CancelCodeValue = CancelCode.CANCELLED) {
-    this.local = this.remote = true;
+    if (this.lifecycle.kind === 'closed') return;
+    this.closeStream();
     this.events.deliver({ kind: 'cancelled', code, reason });
-    this.done();
+  }
+  private isBenignClosed(op: Command, error: unknown): boolean {
+    if (!(error instanceof RpcError) || error.message !== 'stream_closed') return false;
+    const benignOp = op.op === 'pause' || op.op === 'resume' || op.op === 'end' || (op.op === 'attach' && op.discard);
+    if (!benignOp) return false;
+    return this.lifecycle.kind === 'closed' || this.lifecycle.local !== 'open' || this.lifecycle.remote === 'ended';
   }
   private command(op: Command) {
-    void this.mux.owner.send(op).catch(() => this.lost('stream_closed'));
+    void this.mux.owner.send(op).catch((error) => {
+      if (this.isBenignClosed(op, error)) return;
+      this.lost('stream_closed');
+    });
   }
   onMessage(fn: (msg: Uint8Array, aux: number) => void) {
     this.events.onMessage(fn);
-    if (this.reader === 'idle') this.attach();
+    if (this.reader.kind === 'idle') this.attach();
   }
   private attach(discard = false) {
-    this.reader = 'workspace';
+    this.reader = { kind: 'workspace' };
+    if (this.lifecycle.kind !== 'open') return;
     this.command({ ...this.target, op: 'attach', discard });
   }
   reserveBody(): BodyTransfer {
-    if (this.reader !== 'idle') throw Error('reader already selected');
-    this.reader = 'reserved';
-    const select = async () => {
-      if (this.reader !== 'reserved' || this.closed) throw Error('reader already selected');
-      this.reader = 'native';
+    if (this.reader.kind !== 'idle') throw Error('reader already selected');
+    this.reader = { kind: 'reserved' };
+    const select = async (direction: 'upload' | 'download') => {
+      if (this.reader.kind !== 'reserved' || this.closed) throw Error('reader already selected');
+      this.reader = { kind: 'native_body', direction };
       // Send the initial credit or the response head before any body.
       await this.writes;
-      if (this.events.cancelled) throw Error('stream cancelled');
+      if (this.closed || this.events.cancelled) throw Error('stream cancelled');
     };
     return {
       workspace: (discard) => {
-        if (this.reader === 'reserved') this.attach(discard);
+        if (this.reader.kind === 'reserved') this.attach(discard);
       },
       upload: async (channel, limit, declared, leased, signal) => {
-        await select();
-        const reply = await this.mux.owner.machine({ op: 'upload', ...this.target, channel, limit, declared, leased }, undefined, signal);
-        if (!reply.bytes) throw Error('missing upload receipt');
-        return reply.bytes;
+        try {
+          await select('upload');
+          const reply = await this.mux.owner.machine({ op: 'upload', ...this.target, channel, limit, declared, leased }, undefined, signal);
+          if (!reply.bytes) throw Error('missing upload receipt');
+          if (this.reader.kind === 'native_body') this.reader = { kind: 'workspace' };
+          return reply.bytes;
+        } catch (error) {
+          if (error instanceof RpcError && error.message === 'too_large') {
+            if (this.reader.kind === 'native_body') this.reader = { kind: 'workspace' };
+          } else if (!this.closed) {
+            this.cancel(CancelCode.CANCELLED, 'transfer_failed');
+          }
+          throw error;
+        }
       },
       download: async (channel, length, signal, progress) => {
-        await select();
-        await this.mux.owner.download(this.target, channel, length, signal, progress);
+        try {
+          await select('download');
+          await this.mux.owner.download(this.target, channel, length, signal, progress);
+        } catch (error) {
+          if (!this.closed) this.cancel(CancelCode.CANCELLED, 'transfer_failed');
+          throw error;
+        }
       },
     };
   }
@@ -647,18 +829,22 @@ export class ServiceStream implements MuxStream {
     this.events.onCancel(fn);
   }
   pause(bypass?: (msg: Uint8Array, aux: number) => boolean) {
+    if (this.lifecycle.kind !== 'open') return;
     this.command({ ...this.target, op: 'pause', bypass: !!bypass });
   }
   resume() {
+    if (this.lifecycle.kind !== 'open') return;
     this.command({ ...this.target, op: 'resume' });
   }
   cancel(code: CancelCodeValue = CancelCode.CANCELLED, reason = '') {
-    if (this.closed) return;
-    this.command({ ...this.target, op: 'cancel', code, reason });
+    if (this.lifecycle.kind === 'closed') return;
+    if (!this.mux.closed) {
+      void this.mux.owner.send({ ...this.target, op: 'cancel', code, reason }).catch(() => {});
+    }
     this.lost(reason, code);
   }
   private queue(data: Uint8Array, opts: StreamSendOptions) {
-    if (this.local || this.closed) return;
+    if (this.lifecycle.kind !== 'open' || this.lifecycle.local !== 'open' || this.mux.closed) return;
     const cost = data.byteLength + 128;
     if (this.queued + cost > MAX_MESSAGE + 128 || this.mux.queued + cost > 2 * MAX_MESSAGE) {
       this.cancel(CancelCode.OVERFLOW, 'outbound limit');
@@ -668,21 +854,25 @@ export class ServiceStream implements MuxStream {
     this.mux.queued += cost;
     const payload = Buffer.from(data);
     const fin = opts.fin ?? false;
-    if (fin) this.local = true;
+    if (fin) this.lifecycle.local = 'ending';
     const write = this.writes.then(async () => {
-      if (this.events.cancelled) throw Error('cancelled');
+      if (this.lifecycle.kind !== 'open' || this.events.cancelled) throw Error('cancelled');
       const aux = opts.aux ?? 0;
       if (payload.length <= FRAGMENT) {
         await this.mux.owner.send({ ...this.target, op: 'send', fin, aux }, payload);
-        return;
+      } else {
+        for (let offset = 0; offset < payload.length; offset += FRAGMENT) {
+          if (this.lifecycle.kind !== 'open' || this.events.cancelled) throw Error('cancelled');
+          const end = Math.min(offset + FRAGMENT, payload.length);
+          await this.mux.owner.send(
+            { ...this.target, op: 'send', fin: fin && end === payload.length, aux, part: { offset, total: payload.length } },
+            payload.subarray(offset, end),
+          );
+        }
       }
-      for (let offset = 0; offset < payload.length; offset += FRAGMENT) {
-        if (this.events.cancelled) throw Error('cancelled');
-        const end = Math.min(offset + FRAGMENT, payload.length);
-        await this.mux.owner.send(
-          { ...this.target, op: 'send', fin: fin && end === payload.length, aux, part: { offset, total: payload.length } },
-          payload.subarray(offset, end),
-        );
+      if (fin && this.lifecycle.kind === 'open') {
+        this.lifecycle.local = 'ended';
+        this.checkEnded();
       }
     });
     this.writes = write
@@ -690,7 +880,6 @@ export class ServiceStream implements MuxStream {
       .finally(() => {
         this.queued -= cost;
         this.mux.queued -= cost;
-        this.done();
       });
     return write;
   }
@@ -701,11 +890,24 @@ export class ServiceStream implements MuxStream {
     return !!this.queue(data, opts);
   }
   end() {
-    if (this.local || this.closed) return;
-    this.local = true;
-    void this.writes.then(() => {
-      if (!this.events.cancelled) this.command({ ...this.target, op: 'end' });
-      this.done();
+    if (this.lifecycle.kind !== 'open' || this.lifecycle.local !== 'open' || this.mux.closed) return;
+    this.lifecycle.local = 'ending';
+    const op: Command = { ...this.target, op: 'end' };
+    const finalize = this.writes.then(async () => {
+      if (this.lifecycle.kind !== 'open' || this.events.cancelled) return;
+      try {
+        await this.mux.owner.send(op);
+      } catch (error) {
+        if (!this.isBenignClosed(op, error)) {
+          this.lost('stream_closed');
+          return;
+        }
+      }
+      if (this.lifecycle.kind === 'open') {
+        this.lifecycle.local = 'ended';
+        this.checkEnded();
+      }
     });
+    this.writes = finalize.catch(() => {});
   }
 }

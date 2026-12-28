@@ -155,6 +155,51 @@ fn check_path(
     Ok(response)
 }
 
+fn is_transient_accept_error(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(
+        err.kind(),
+        ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::Interrupted
+            | ErrorKind::WouldBlock
+            | ErrorKind::TimedOut
+            | ErrorKind::OutOfMemory
+    ) {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if matches!(
+        err.raw_os_error(),
+        Some(23 | 24 | 71 | 100 | 101 | 105 | 112 | 113)
+    ) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if matches!(
+        err.raw_os_error(),
+        Some(23 | 24 | 50 | 51 | 55 | 64 | 65 | 100)
+    ) {
+        return true;
+    }
+    #[cfg(all(
+        unix,
+        not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+    ))]
+    if matches!(err.raw_os_error(), Some(23 | 24)) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(
+        err.raw_os_error(),
+        Some(10004 | 10024 | 10035 | 10053 | 10054 | 10055)
+    ) {
+        return true;
+    }
+    false
+}
+
 pub async fn listen(options: Listen) -> Result<Server> {
     let limits = options.limits;
     wire::check(&limits)?;
@@ -182,7 +227,17 @@ pub async fn listen(options: Listen) -> Result<Server> {
                 biased;
                 _=token.cancelled()=>break,
                 Some(_)=handshakes.join_next(), if !handshakes.is_empty()=>continue,
-                result=listener.accept()=>match result { Ok(pair)=>pair,Err(_)=>break },
+                result=listener.accept()=>match result {
+                    Ok(pair)=>pair,
+                    Err(err) if is_transient_accept_error(&err)=>{
+                        tokio::select! {
+                            biased;
+                            _=token.cancelled()=>break,
+                            _=tokio::time::sleep(Duration::from_millis(50))=>continue,
+                        }
+                    }
+                    Err(_)=>break,
+                },
             };
             // Incomplete TLS and HTTP handshakes count against the same
             // listener budget as authenticated sessions.
@@ -223,4 +278,43 @@ pub async fn listen(options: Listen) -> Result<Server> {
         stop,
         finished,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_transient_accept_error;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn classifies_transient_vs_fatal_accept_errors() {
+        for kind in [
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::Interrupted,
+            ErrorKind::WouldBlock,
+            ErrorKind::TimedOut,
+            ErrorKind::OutOfMemory,
+        ] {
+            assert!(
+                is_transient_accept_error(&Error::from(kind)),
+                "expected {kind:?} to be transient"
+            );
+        }
+        #[cfg(unix)]
+        {
+            // ENFILE (23) and EMFILE (24) on Unix
+            assert!(is_transient_accept_error(&Error::from_raw_os_error(23)));
+            assert!(is_transient_accept_error(&Error::from_raw_os_error(24)));
+            // EBADF (9) and EINVAL (22) are fatal listener errors
+            assert!(!is_transient_accept_error(&Error::from_raw_os_error(9)));
+            assert!(!is_transient_accept_error(&Error::from_raw_os_error(22)));
+        }
+        assert!(!is_transient_accept_error(&Error::from(
+            ErrorKind::InvalidInput
+        )));
+        assert!(!is_transient_accept_error(&Error::from(
+            ErrorKind::PermissionDenied
+        )));
+    }
 }

@@ -385,7 +385,7 @@ async fn supervise(first: Workspace, launch: Arc<Launcher>) -> Result<i32> {
                                 let path = namespace.database(generation).unwrap().hub.clone();
                                 network.devices.bind(move || crate::storage::open(&path, 5000, Default::default())
                                     .map_err(|_| "database_unavailable"));
-                                network.saved_machines().into()
+                                network.claim_snapshot().into()
                             })),
                             // The shell supplies the namespace over the private desktop
                             // session. That transport must exist before the claim.
