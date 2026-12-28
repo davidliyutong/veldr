@@ -1,3 +1,4 @@
+// @state terminal-records | Instance and host | holder exit or adoption | reconcile holder sockets and exit records | retain allocation watermark and recoverable records | Terminal database and live holders
 //! Persistent SQLite WAL store for `termcore` (`<base>/termcore-<hostid>.db`).
 //! Strictly matches the v1 schema (`meta`, `docs`, `terminals`, `user_version=1`)
 //! and durability invariants of `backend/machine/termcore/store.ts` so older and
@@ -537,22 +538,21 @@ pub const Store = struct {
         };
     }
 
+    pub fn documentVersion(self: *Store, name: []const u8) StoreError!i64 {
+        const stmt = try self.prepare("SELECT version FROM docs WHERE name = ?");
+        defer _ = sqlite3_finalize(stmt);
+        try bindText(stmt, 1, name);
+        const rc = sqlite3_step(stmt);
+        if (rc == SQLITE_DONE) return 0;
+        if (rc != SQLITE_ROW) return mapSqliteRc(rc);
+        return sqlite3_column_int64(stmt, 0);
+    }
+
     pub fn setDoc(self: *Store, name: []const u8, value_json: []const u8, expected_version: ?i64) StoreError!SetDocResult {
         try self.execSql("BEGIN IMMEDIATE;");
         errdefer self.execSql("ROLLBACK;") catch {};
 
-        var cur: i64 = 0;
-        {
-            const sel = try self.prepare("SELECT version FROM docs WHERE name = ?");
-            defer _ = sqlite3_finalize(sel);
-            try bindText(sel, 1, name);
-            const rc = sqlite3_step(sel);
-            if (rc == SQLITE_ROW) {
-                cur = sqlite3_column_int64(sel, 0);
-            } else if (rc != SQLITE_DONE) {
-                return mapSqliteRc(rc);
-            }
-        }
+        const cur = try self.documentVersion(name);
         if (expected_version) |exp| {
             if (exp != cur) {
                 try self.execSql("COMMIT;");

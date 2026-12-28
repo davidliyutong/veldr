@@ -227,7 +227,9 @@ describe.skipIf(process.platform === 'win32')('Hub RuntimeProvision (js-runtime 
     const uploadedPins: JsRuntimeWirePin[] = [];
     const customMachine = defineMachine(chatProtocol, () => ({
       actions: {
-        open: async () => {},
+        open: async () => {
+          throw new Error('unexpected open');
+        },
         restart: async () => {
           throw new Error('unused');
         },
@@ -288,7 +290,9 @@ describe.skipIf(process.platform === 'win32')('Hub RuntimeProvision (js-runtime 
     let uploads = 0;
     const customMachine = defineMachine(chatProtocol, () => ({
       actions: {
-        open: async () => {},
+        open: async () => {
+          throw new Error('unexpected open');
+        },
         restart: async () => {
           throw new Error('unused');
         },

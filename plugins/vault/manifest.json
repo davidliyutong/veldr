@@ -16,6 +16,12 @@
   },
   "operation": "vault",
   "machine": true,
+  "machineLinks": [
+    "mcp"
+  ],
+  "machineSockets": [
+    "vault.sock"
+  ],
   "machineOrder": 175,
   "shortcuts": [
     {

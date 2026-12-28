@@ -7,13 +7,12 @@ import { prepareHolder } from '#machine/holder.ts';
 // feature (features/chat/machine/host): it serves the socket of the
 // instance's run directory --run, keeps its journal in the instance's data
 // directory --base, logs to its private file there, and
-// ends on SIGHUP, SIGTERM or SIGINT (the terminal core's stop), when told
+// ends on SIGHUP, SIGTERM or SIGINT, when told
 // to, or when it has nothing left to do; one that has not ended 30 s after it
 // began to stop exits with status 1, its agents killed. Status 2 is a wrong
 // command line, 1 a host that did not serve (another serves the socket, the
-// directories are not the user's alone, a newer host's journal). The agent
-// starts it as a hidden terminal of the instance's terminal core
-// (features/chat/machine.ts).
+// directories are not the user's alone, a newer host's journal). The chat plugin
+// starts it as a detached service.
 import { parseArgs } from 'node:util';
 import { hostDir } from '#shared/host/hostdirs.ts';
 import { HUB_BIN, SLUG } from '#shared/lib/brand.ts';
@@ -27,7 +26,6 @@ import { chatAdapters } from './chat-adapters.ts';
 
 const USAGE = `usage: ${HUB_BIN} chat-host --base DIR --run DIR\n`;
 
-/** The signals the terminal core ends a terminal's program with. */
 const SIGNALS = ['SIGHUP', 'SIGTERM', 'SIGINT'] as const;
 
 /** `chat-host …`: argv after `chat-host`; the exit status. */

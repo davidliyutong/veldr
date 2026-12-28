@@ -111,6 +111,17 @@ impl Loopback {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn closing_releases_the_port_while_accept_is_pending() {
+        let pending = Loopback::bind(0).await.unwrap();
+        let accept = pending.accept();
+        tokio::pin!(accept);
+        tokio::select! {biased; _=&mut accept=>panic!("unexpected connection"),_=tokio::task::yield_now()=>{}}
+        pending.close();
+        let _next = Loopback::bind(pending.port).await.unwrap();
+        assert!(accept.await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn reserves_both_families_or_refuses_the_port() {
         let listener = Loopback::bind(0).await.unwrap();
         let port = listener.port;

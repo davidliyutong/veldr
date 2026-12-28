@@ -3,7 +3,7 @@
 // answer a probe before replacing an existing session, so replaying a
 // handshake cannot disconnect a phone.
 import { dirname } from 'node:path';
-import { network, ServiceConnection } from '#shared/host/network.ts';
+import { network, type ServiceConnection } from '#shared/host/network.ts';
 import { makeRun } from '#shared/host/hostdirs.ts';
 import {
   getLoadedNativeAddonSync,
@@ -380,12 +380,36 @@ export class HublinkServer {
     return Buffer.from(JSON.stringify(response));
   }
 
+  async publishAdmission() {
+    if (!network) return;
+    await this.opts.hub.ready;
+    await network.configure(
+      {
+        relay: this.currentPolicy.relay,
+        localPairing: this.pairingAllowed('local'),
+        networkPairing: this.pairingAllowed('network'),
+        maxSessions: this.maxSessions,
+        maxPairingSessions: this.maxPairingSessions,
+        maxHandshakesPerRemote: this.maxHandshakesPerRemote,
+        replaceConfirmMs: this.replaceConfirmMs,
+        graceMs: GOAWAY_GRACE_MS,
+        probeIntervalMs: this.probeIntervalMs,
+        probeTimeoutMs: this.probeTimeoutMs,
+        probeMisses: this.probeMisses,
+        hello: this.serverHello(),
+        handshakeTimeoutMs: this.opts.handshakeTimeoutMs,
+        maxStreamRecvBytes: this.maxStreamRecvBytes,
+        maxSessionRecvBytes: this.maxSessionRecvBytes,
+        maxSessionReassemblyBytes: this.maxSessionReassemblyBytes,
+        maxConcurrentStreams: this.maxConcurrentRequests + this.maxConcurrentChannels + this.maxConcurrentForwards,
+      },
+      this.opts.identity.staticKeyPair.privateKey,
+    );
+  }
+
   async acceptCore(connection: ServiceConnection, entry: Entry, remote?: string) {
-    if (entry === 'relay' && !this.currentPolicy.relay) {
-      connection.close(HublinkCloseReason.SshDisabled);
-      return;
-    }
-    await this.acceptNoiseSession(connection, entry, remote);
+    if (this.closed || (entry === 'relay' && !this.currentPolicy.relay)) return;
+    await this.completeHandshakeAdmission(null, entry, remote, async (hooks) => connection(hooks));
   }
 
   /** Accepts an incoming L0 Transport (from `client.sock`, `memory`, or future L0 transports). */
@@ -445,7 +469,7 @@ export class HublinkServer {
   }
 
   private async completeHandshakeAdmission(
-    slot: { budget: HandshakeBudget; from: string },
+    slot: { budget: HandshakeBudget; from: string } | null,
     entry: Entry,
     remote: string | undefined,
     awaitSession: (hooks: { onStream: (s: MuxStream) => void; onClose: (reason: string) => void }) => Promise<HublinkSession>,
@@ -466,7 +490,7 @@ export class HublinkServer {
       // Replacing a live phone requires proof that the new peer holds the
       // session keys. A replayed handshake alone cannot answer this probe.
       const pending = session.deviceId ? this.opts.access.devices.get(session.deviceId) : undefined;
-      if (pending && this.replaces(pending)) {
+      if (slot && pending && this.replaces(pending)) {
         const confirmed = await probePeer(session.mux, this.replaceConfirmMs);
         if (!confirmed || this.closed || session.mux.closed) {
           session.close(this.closed ? HublinkCloseReason.ServerShutdown : HublinkCloseReason.PeerUnresponsive);
@@ -477,10 +501,10 @@ export class HublinkServer {
     } catch {
       return;
     } finally {
-      this.releaseHandshake(slot);
+      if (slot) this.releaseHandshake(slot);
     }
 
-    const active = this.admit(session, entry, remote);
+    const active = this.admit(session, entry, remote, slot === null);
     if (!active) return;
     activeRef = active;
     this.sessions.add(active);
@@ -492,7 +516,7 @@ export class HublinkServer {
       closePairingAfter(active, this.pairingIdleMs);
     }
 
-    if (this.probeIntervalMs > 0) {
+    if (slot && this.probeIntervalMs > 0) {
       active.stopProbe = keepAlive(session.mux, {
         intervalMs: this.probeIntervalMs,
         timeoutMs: this.probeTimeoutMs,
@@ -515,35 +539,37 @@ export class HublinkServer {
   ): Promise<FusedRtcServer | null> {
     if (this.closed) return null;
     const entry: Entry = 'network';
-    const slot = this.tryReserveHandshake(entry, info.remote);
+    const service = network;
+    const slot = service ? null : this.tryReserveHandshake(entry, info.remote);
     if (typeof slot === 'string') return null;
 
     let fused: FusedRtcServer;
     try {
       await this.opts.hub.ready;
       if (this.closed) {
-        this.releaseHandshake(slot);
+        if (slot) this.releaseHandshake(slot);
         return null;
       }
       fused = await startFusedRtcServer(
         rtcOpts,
-        {
-          hello: this.serverHello(),
-          staticKeyPair: this.opts.identity.staticKeyPair,
-          lookupDevice: this.makeLookupDevice(entry),
-          handshakeTimeoutMs: this.opts.handshakeTimeoutMs,
-          mux: {
-            maxStreamRecvBytes: this.maxStreamRecvBytes,
-            maxSessionRecvBytes: this.maxSessionRecvBytes,
-            maxSessionReassemblyBytes: this.maxSessionReassemblyBytes,
-            maxConcurrentStreams: this.maxConcurrentRequests + this.maxConcurrentChannels + this.maxConcurrentForwards,
-          },
-        },
+        service
+          ? (config) => service.rtc(config, info.remote)
+          : {
+              hello: this.serverHello(),
+              staticKeyPair: this.opts.identity.staticKeyPair,
+              lookupDevice: this.makeLookupDevice(entry),
+              handshakeTimeoutMs: this.opts.handshakeTimeoutMs,
+              mux: {
+                maxStreamRecvBytes: this.maxStreamRecvBytes,
+                maxSessionRecvBytes: this.maxSessionRecvBytes,
+                maxSessionReassemblyBytes: this.maxSessionReassemblyBytes,
+                maxConcurrentStreams: this.maxConcurrentRequests + this.maxConcurrentChannels + this.maxConcurrentForwards,
+              },
+            },
         info.addonOpts,
-        network && ((config, options) => network!.rtc(config, options, info.remote)),
       );
     } catch (err) {
-      this.releaseHandshake(slot);
+      if (slot) this.releaseHandshake(slot);
       throw err;
     }
 
@@ -551,7 +577,7 @@ export class HublinkServer {
     return fused;
   }
 
-  private async acceptNoiseSession(transport: Transport | ServiceConnection, entry: Entry, remote?: string): Promise<void> {
+  private async acceptNoiseSession(transport: Transport, entry: Entry, remote?: string): Promise<void> {
     if (this.closed) {
       transport.close('server closed');
       return;
@@ -593,19 +619,19 @@ export class HublinkServer {
           onClose: hooks.onClose,
         },
       };
-      return transport instanceof ServiceConnection ? transport.accept(options) : acceptServerSession(transport, options);
+      return acceptServerSession(transport, options);
     });
   }
 
-  private admit(session: HublinkSession, entry: Entry, remote?: string): ActiveSession | undefined {
+  private admit(session: HublinkSession, entry: Entry, remote: string | undefined, native: boolean): ActiveSession | undefined {
     if (session.mux.closed) return;
-    if (this.closed || this.sessions.size >= this.maxSessions) {
+    if (this.closed || (!native && this.sessions.size >= this.maxSessions)) {
       session.close(this.closed ? HublinkCloseReason.ServerShutdown : HublinkCloseReason.MaxSessions);
       return;
     }
     const base = { session, entry, remote, abort: new AbortController() };
     if (session.mode === 'pairing') {
-      if (this.pairingSessionCount >= this.maxPairingSessions) {
+      if (!native && this.pairingSessionCount >= this.maxPairingSessions) {
         session.close(HublinkCloseReason.MaxPairingSessions);
         return;
       }
@@ -688,7 +714,7 @@ export class HublinkServer {
   disconnectDevice(deviceId: string, reason: string = HublinkCloseReason.DeviceRevoked): number {
     const sessions = this.sessionsOf(deviceId);
     if (network && reason === HublinkCloseReason.DeviceRevoked) {
-      network.revoke(deviceId, GOAWAY_GRACE_MS);
+      // The native registry retired the transport before publishing the deletion.
       for (const active of sessions) this.finishSession(active, reason);
     } else {
       for (const active of sessions) this.dismissSession(active, reason);

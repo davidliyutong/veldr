@@ -233,6 +233,11 @@ export function nodePort(p: NodePort): Port {
   };
 }
 
+/** An L1 cancellation has a reason but a closed MessagePort does not. */
+export function restartClose(reason?: string | null) {
+  return reason === 'workspace_restarting' ? ({ t: 'close', code: 1012, reason } as const) : undefined;
+}
+
 /** Bridges two ports end to end (e.g. a frame's MessagePort and a hublink
  * stream port): messages pass both ways and closing either closes the other.
  * When one side supports `listenRaw` and the other supports `postRaw`, frames
@@ -255,7 +260,8 @@ export function pipePort(a: Port, b: Port): void {
         target.on('message', endpoint.rendererEvent.bind(endpoint));
         const delivery = endpoint.rendererChannel(target.postMessage.bind(target));
         target.start();
-        await delivery;
+        const close = restartClose(await delivery);
+        if (!ended && close) a.post(close);
       })
       .catch(() => b.cancel?.('renderer_unavailable'))
       .finally(() => target.close());
@@ -265,8 +271,13 @@ export function pipePort(a: Port, b: Port): void {
   const endBoth = () => {
     if (done) return;
     done = true;
-    a.close();
-    b.close();
+    const close = b.streamKind === 'channel' && restartClose(b.closeReason);
+    try {
+      if (close) a.post(close);
+    } finally {
+      a.close();
+      b.close();
+    }
   };
   if (a.listenRaw && b.postRaw) {
     a.listenRaw((aux, data) => !done && b.postRaw!(aux, data), endBoth);

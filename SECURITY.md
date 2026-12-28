@@ -19,9 +19,9 @@ The trust boundary includes the hub host, its operating system account, its mach
 A hub opens no TCP port by default. Publish it explicitly in [Remote Access](docs/deployment.md#remote-mode-hublink) or with a startup flag. Keep SSH and firewall policy appropriate for the machines you expose.
 
 - [Noise IK](docs/features/46-remote-mode.md) authenticates a device and pins the hub key across SSH, WSS and WebRTC. Only a paired key can open a workspace session. The hub takes identity from the transport alone. Host and Origin headers, proxies, loopback and device names cannot establish it. The hub and desktop use the same Rust implementation for Noise and multiplexing, linked into the hub and loaded by Electron. Session traffic keys stay in that implementation. The Mobile PWA remains an independent browser peer.
-- The built-in desktop uses private stdio (L1-only without Noise). On Linux and macOS, direct access to the private `client.sock` permits local pairing and device management. A restricted SSH command running `veldr dial` gets only the relay, and a pairing made through it still gives full access.
+- The built-in desktop uses private stdio (L1-only without Noise). On Linux and macOS, only direct same-user access to the private `client.sock` can enter the management protocol for local pairing and device management. A restricted SSH command running `veldr dial` gets only the relay, and a pairing made through it still gives full access.
 - An unknown key can only ask to pair. The one-time code travels inside Noise and binds to the first device key that claims it. Check the fingerprint on both screens before approving: a device name or a familiar hub name proves nothing about the key.
-- Revocation fences the device’s sessions before removing the pairing in the hub database. If confirmation is lost, query the pairing list before trying again. A phone must demonstrate liveness before replacing its older session, because a first Noise message can be replayed. Removing a hub on a phone revokes the phone at the hub first; only an explicit "forget on this phone only" after an unconfirmed revocation leaves the device registered there.
+- The Rust device registry reads the authenticated key directly from SQLite and checks the pairing ID again at final admission. Ordinary workspace SQL cannot change pairing rows. Revocation holds the admission lock through the database commit and retirement of the device’s sessions. A failed commit leaves the pairing intact. If confirmation is lost, query the pairing list before trying again. A phone must demonstrate liveness before replacing its older session, because a first Noise message can be replayed. Removing a hub on a phone revokes the phone at the hub first; only an explicit "forget on this phone only" after an unconfirmed revocation leaves the device registered there.
 - A corrupt or symlinked hub identity stops startup instead of being replaced.
 - Hub identity, WSS and Cloud credentials are private files. Desktop device keys are in the system credential store, a phone's are non-extractable WebCrypto keys. Compromise of the device, or of the origin serving the phone app, still lets an attacker use them.
 
@@ -91,7 +91,7 @@ Each [remote resource](docs/deployment.md#remote-resources) has an owner and an 
 
 ### Terminals and program windows
 
-Before detaching a standalone terminal core, the node rechecks the socket peer's process start identity. A missing or changed identity prevents signalling. The successor must still acquire the core lock and check the socket before starting a replacement.
+Before detaching a standalone terminal core, the node checks the private daemon record against the socket device and inode, core ID, version and peer PID. It rechecks the process start identity immediately before signalling. Missing or inconsistent evidence prevents replacement. The successor must still acquire the core lock and check the socket before starting a replacement.
 
 The hub exposes a subset of terminal methods and checks the addressed terminal. Restoring a layout never executes text stored in it: a restored agent command needs a matching machine-side record. Text matches and timestamps can only suggest a session. Choosing one requires a current candidate list for that process.
 
@@ -102,6 +102,8 @@ Terminal history capture is opt-in and can record secrets. The private node data
 ### Agents and chats
 
 A coding agent runs with the machine account's rights. Treat prompts, tools, transcripts and output as sensitive. Every paired client can read chats and answer pending requests. Project hooks and MCP servers can execute code when an agent trusts the folder.
+
+The node checks the local caller’s user and process start identity across socket activation and passes its original credentials over the private host connection. The machine plugin selects a private service socket inside its runtime directory. Before forwarding a connection, the node checks the peer user, PID and process start identity against the service the plugin admitted.
 
 Every chat agent runs under a separate Pipe holder. The agent cannot inherit the chat host’s private ownership channel. On owner loss the holder stops the group. Recovery checks the recorded process identity before signalling any survivor. A Pipe holder has no terminal history. Tool calls, protocol input and approval answers are never replayed into a replacement process.
 

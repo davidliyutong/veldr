@@ -1,19 +1,7 @@
 import screenVectors from '../../../spec/vectors/terminal-screen.json';
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { DatabaseSync } from 'node:sqlite';
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  statSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { connect, createServer, type Server, type Socket } from 'node:net';
 import { posix } from 'node:path';
 import { duplexPair } from 'node:stream';
@@ -26,11 +14,10 @@ import { Conn, HCError, probe, type Hello, type Notification, type Terminal } fr
 import { FrameKind, Checkpoint, CURSOR_BYTES, type SyncKind } from '../../../packages/hub-contract/src/terminal.ts';
 import { WINDOW } from '#shared/proto/hc/wire.ts';
 import { Session as Yamux, closeStream } from '#shared/proto/yamux.ts';
-import { tempDir } from '#shared/testdata/tempdir.ts';
 import { TerminalCore } from '../core.ts';
 import { serveHC } from '../coreop.ts';
 import { FakeCore } from '../testdata/fakehc.ts';
-import { InternalCore } from './backend.ts';
+import { TestDaemon } from './testdata/daemon.ts';
 import { newPersistedTerminal, TermcoreStore } from './store.ts';
 import { encodeFrame, exitRecordPath, exitReservationPath, PtyMsgKind } from './testdata/holderV1.ts';
 
@@ -88,137 +75,6 @@ describe('termcore units', () => {
       expect(typeof v.text).toBe('string');
     }
   });
-
-  test('InternalCore.inspectRunning classifies match, mismatch-standalone and legacy-ts', async () => {
-    const root = tempDir('/tmp/tc-meta-');
-    const dirs = makeDirs(root, 'm');
-    const sock = posix.join(dirs.run, 'hc.sock');
-    const ic = new InternalCore({
-      dirs,
-      session: 's',
-      socket: sock,
-      logger: () => {},
-      holderBin: process.execPath,
-      coreBin: process.execPath,
-      version: 'internal-2.0.0',
-    });
-    const adopted = {
-      phase: 'adopted-internal' as const,
-      coreId: 'cid',
-      version: 'internal-2.0.0',
-      pid: 4242,
-      startToken: 'tok',
-      socketId: '1/999/3',
-      standalone: true,
-      hostedHere: false,
-    };
-    // A hello without the daemon's mark -> Generation-2 in-node TS InternalCoreServer.
-    expect(await ic.inspectRunning({ ...adopted, standalone: false })).toBe('legacy-ts');
-
-    // No termcore.meta: still a daemon of its own.
-    expect(await ic.inspectRunning(adopted)).toBe('mismatch-standalone');
-
-    // Wrong socket inode or wrong PID -> mismatch-standalone.
-    writeFileSync(ic.metaPath, JSON.stringify({ pid: 4242, version: 'internal-2.0.0', digest: '', holder_digest: '', socket_ino: '111' }));
-    expect(await ic.inspectRunning(adopted)).toBe('mismatch-standalone');
-
-    // Matching PID & inode, different version -> mismatch-standalone.
-    writeFileSync(ic.metaPath, JSON.stringify({ pid: 4242, version: 'internal-1.0.0', digest: '', holder_digest: '', socket_ino: '999' }));
-    expect(await ic.inspectRunning(adopted)).toBe('mismatch-standalone');
-
-    // Matching PID, inode, version, and digests -> match!
-    const exeDigest = await import('node:crypto').then((c) => c.createHash('sha256').update(readFileSync(process.execPath)).digest('hex'));
-    writeFileSync(
-      ic.metaPath,
-      JSON.stringify({
-        pid: 4242,
-        core_id: 'cid',
-        version: 'internal-2.0.0',
-        digest: exeDigest,
-        holder_digest: exeDigest,
-        socket_dev: '1',
-        socket_ino: '999',
-      }),
-    );
-    expect(await ic.inspectRunning(adopted)).toBe('match');
-
-    // Mismatched socket_dev or core_id -> mismatch-standalone.
-    writeFileSync(
-      ic.metaPath,
-      JSON.stringify({
-        pid: 4242,
-        core_id: 'other-cid',
-        version: 'internal-2.0.0',
-        digest: exeDigest,
-        holder_digest: exeDigest,
-        socket_dev: '1',
-        socket_ino: '999',
-      }),
-    );
-    expect(await ic.inspectRunning(adopted)).toBe('mismatch-standalone');
-    writeFileSync(
-      ic.metaPath,
-      JSON.stringify({
-        pid: 4242,
-        core_id: 'cid',
-        version: 'internal-2.0.0',
-        digest: exeDigest,
-        holder_digest: exeDigest,
-        socket_dev: '2',
-        socket_ino: '999',
-      }),
-    );
-    expect(await ic.inspectRunning(adopted)).toBe('mismatch-standalone');
-
-    // Live hello version mismatch -> mismatch-standalone.
-    writeFileSync(
-      ic.metaPath,
-      JSON.stringify({
-        pid: 4242,
-        core_id: 'cid',
-        version: 'internal-2.0.0',
-        digest: exeDigest,
-        holder_digest: exeDigest,
-        socket_dev: '1',
-        socket_ino: '999',
-      }),
-    );
-    expect(await ic.inspectRunning({ ...adopted, version: 'internal-1.9.9' })).toBe('mismatch-standalone');
-
-    // Different holder digest -> mismatch-standalone.
-    writeFileSync(
-      ic.metaPath,
-      JSON.stringify({
-        pid: 4242,
-        core_id: 'cid',
-        version: 'internal-2.0.0',
-        digest: exeDigest,
-        holder_digest: '0'.repeat(64),
-        socket_dev: '1',
-        socket_ino: '999',
-      }),
-    );
-    expect(await ic.inspectRunning(adopted)).toBe('mismatch-standalone');
-
-    // Symlinked termcore.meta is refused by O_NOFOLLOW.
-    const realMeta = posix.join(dirs.run, 'real-meta.json');
-    writeFileSync(
-      realMeta,
-      JSON.stringify({
-        pid: 4242,
-        core_id: 'cid',
-        version: 'internal-2.0.0',
-        digest: exeDigest,
-        holder_digest: exeDigest,
-        socket_dev: '1',
-        socket_ino: '999',
-      }),
-    );
-    rmSync(ic.metaPath, { force: true });
-    symlinkSync(realMeta, ic.metaPath);
-    expect(ic.readMeta()).toBeNull();
-    expect(await ic.inspectRunning(adopted)).toBe('mismatch-standalone');
-  });
 });
 
 describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('Standalone Zig termcore', () => {
@@ -226,8 +82,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('St
   let holderBin = '';
   let coreBin = '';
   let caseSeq = 0;
-  const cleanupCores: InternalCore[] = [];
-  const cleanupTcs: TerminalCore[] = [];
+  const cleanupCores: TestDaemon[] = [];
   const cleanupServers: Server[] = [];
 
   async function waitFor(pred: () => boolean | Promise<boolean>, timeoutMs = 5000, label = 'condition'): Promise<void> {
@@ -270,11 +125,9 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('St
     if (opts.exitGraceMs !== undefined) daemonArgs.push('--exit-grace-ms', String(opts.exitGraceMs));
     if (opts.ringBytes !== undefined) daemonArgs.push('--ring-bytes', String(opts.ringBytes));
     if (opts.maxDbPages !== undefined) daemonArgs.push('--max-db-pages', String(opts.maxDbPages));
-    const core = new InternalCore({
+    const core = new TestDaemon({
       dirs,
       session,
-      socket: posix.join(dirs.run, 'hc.sock'),
-      logger: () => {},
       holderBin: opts.holderBinOverride ?? holderBin,
       coreBin,
       dbPath: opts.dbPath,
@@ -292,8 +145,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('St
   }, HOLDER_BUILD_TIMEOUT_MS);
 
   afterEach(async () => {
-    for (const c of cleanupCores.splice(0)) await c.stop().catch(() => {});
-    for (const tc of cleanupTcs.splice(0)) await tc.internal.stop().catch(() => {});
+    for (const c of cleanupCores.splice(0).reverse()) await c.stop().catch(() => {});
     for (const s of cleanupServers.splice(0)) await new Promise<void>((r) => s.close(() => r()));
   });
 
@@ -837,178 +689,15 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('St
     await herdr.listen(posix.join(dirsH.run, 'hc.sock'));
     try {
       const tc = new TerminalCore('test', dirsH, { ptyHolderBin: holderBin, termcoreBin: coreBin });
-      cleanupTcs.push(tc);
       expect(await tc.choose('internal')).toEqual({ kind: 'herdr-core', running: true });
       const st = await tc.status();
       expect([st.running, st.version, st.kind]).toEqual([true, '9.9.9', 'herdr-core']);
       const ensured = await callServeHC(tc, { op: Op.HC, action: 'ensure', core: 'internal' });
       expect(ensured.ok).toBe(true);
       expect([ensured.hc?.running, ensured.hc?.kind]).toEqual([true, 'herdr-core']);
-      expect(tc.internal.running).toBe(false);
     } finally {
       herdr.close();
     }
-  });
-
-  test('a matching daemon keeps its viewer, and surviving holders keep the core choice across detach and restart', async () => {
-    const dirsI = nextDirs('in');
-    const tc = new TerminalCore('test', dirsI, { ptyHolderBin: holderBin, termcoreBin: coreBin });
-    cleanupTcs.push(tc);
-    expect(await tc.choose('auto')).toEqual({ kind: 'internal', running: false });
-    expect(await tc.choose('herdr-core')).toEqual({ kind: 'herdr-core', running: false });
-    const missing = await callServeHC(tc, { op: Op.HC, action: 'start', core: 'herdr-core' });
-    expect([missing.ok, missing.code]).toEqual([false, 'not_installed']);
-
-    const ensured = await callServeHC(tc, { op: Op.HC, action: 'ensure' });
-    expect(ensured.ok).toBe(true);
-    expect([ensured.hc?.running, ensured.hc?.kind, ensured.hc?.atomic_ensure]).toEqual([true, 'internal', true]);
-    expect(ensured.hc?.version?.startsWith('internal-')).toBe(true);
-    expect(ensured.hc?.digest).toBeUndefined();
-
-    // Same-version node connecting while termcore is running reuses it with ZERO client disconnect!
-    const liveViewer = await dialCore(tc.socket);
-    const sameBuildNext = new TerminalCore('test', dirsI, { ptyHolderBin: holderBin, termcoreBin: coreBin });
-    cleanupTcs.push(sameBuildNext);
-    const sameInoBefore = lstatSync(tc.socket, { bigint: true }).ino;
-    const reused = await callServeHC(sameBuildNext, { op: Op.HC, action: 'ensure', core: 'herdr-core' });
-    expect([reused.ok, reused.hc?.kind, reused.hc_action]).toEqual([true, 'internal', undefined]);
-    expect(lstatSync(tc.socket, { bigint: true }).ino).toBe(sameInoBefore);
-    // Live viewer connection remained open and responsive!
-    const shellPid = (await liveViewer.conn.call<Terminal>('terminal.run', { argv: ['/bin/sh'], cwd: dirsI.home })).pid!;
-    liveViewer.conn.close();
-    sameBuildNext.release();
-
-    // Detach closes termcore without ending shell; veldr-holders force internal core on next start.
-    await tc.handOver(true);
-    expect(tc.internal.running).toBe(false);
-    expect(() => process.kill(shellPid, 0)).not.toThrow();
-    expect(await tc.choose('herdr-core')).toEqual({ kind: 'internal', running: false });
-
-    const next = new TerminalCore('test', dirsI, { ptyHolderBin: holderBin, termcoreBin: coreBin });
-    cleanupTcs.push(next);
-    const adopted = await callServeHC(next, { op: Op.HC, action: 'ensure', core: 'herdr-core' });
-    expect([adopted.ok, adopted.hc?.kind, adopted.hc_action]).toEqual([true, 'internal', 'start']);
-    {
-      const { conn } = await dialCore(next.socket);
-      try {
-        const list = await conn.call<{ terminals: Terminal[] }>('terminal.list');
-        expect(list.terminals.some((t) => t.pid === shellPid && t.state === 'live')).toBe(true);
-      } finally {
-        conn.close();
-      }
-    }
-
-    const pid = next.internal.pid;
-    const restarted = await callServeHC(next, { op: Op.HC, action: 'restart', core: 'herdr-core' });
-    expect([restarted.ok, restarted.error, restarted.hc?.kind]).toEqual([true, undefined, 'internal']);
-    expect(next.internal.pid).not.toBeNull();
-    expect(next.internal.pid).not.toBe(pid);
-    {
-      const { conn } = await dialCore(next.socket);
-      try {
-        const list = await conn.call<{ terminals: Terminal[] }>('terminal.list');
-        expect(list.terminals.some((t) => t.pid === shellPid && t.state === 'live')).toBe(true);
-      } finally {
-        conn.close();
-      }
-    }
-
-    // One daemon per instance: a second direct start() waits for termcore.lock and rejects.
-    const contender = new InternalCore({
-      dirs: dirsI,
-      session: tc.session,
-      socket: tc.socket,
-      logger: () => {},
-      holderBin,
-      coreBin,
-      lockWaitMs: 300,
-    });
-    await expect(contender.start()).rejects.toThrow(/still runs its terminal core/);
-
-    const stopped = await callServeHC(next, { op: Op.HC, action: 'stop' });
-    expect(stopped.ok).toBe(true);
-    expect(stopped.hc?.running).toBe(false);
-    expect(next.internal.running).toBe(false);
-    await waitFor(
-      () => {
-        try {
-          process.kill(shellPid, 0);
-          return false;
-        } catch {
-          return true;
-        }
-      },
-      5000,
-      'the shell to end',
-    );
-  }, 40_000);
-
-  test('a daemon runs for the nodes that own it, whoever else is connected, and ends without them', async () => {
-    const dirs = nextDirs('ow');
-    const node = () => {
-      const tc = new TerminalCore('test', dirs, { ptyHolderBin: holderBin, termcoreBin: coreBin });
-      cleanupTcs.push(tc);
-      (tc.internal as unknown as { o: { daemonArgs: string[] } }).o.daemonArgs = ['--owner-grace-ms', '600'];
-      return tc;
-    };
-    const past = 900;
-    const first = node();
-    await callServeHC(first, { op: Op.HC, action: 'ensure' });
-    const pid = first.internal.pid!;
-    const viewer = await dialCore(first.socket);
-    const shellPid = (await viewer.conn.call<Terminal>('terminal.run', { argv: ['/bin/sh'], cwd: dirs.home })).pid!;
-
-    // A node whose event loop stands still keeps its hold.
-    Bun.sleepSync(past);
-    // Two nodes own it while one follows the other.
-    const second = node();
-    await second.adopt();
-    expect(second.internal.pid).toBe(pid);
-    first.release();
-    await viewer.conn.call('templates.list', {}, { signal: AbortSignal.timeout(5000) });
-
-    // A connection lost under a daemon that runs on is made again.
-    (second.internal as unknown as { ownership: { conn: Conn } }).ownership.conn.close();
-    await waitFor(() => second.internal.pid === pid, 5000, 'the node to own its daemon again');
-    await viewer.conn.call('templates.list', {}, { signal: AbortSignal.timeout(5000) });
-
-    // As when the node is killed: the viewer does not keep it running.
-    second.release();
-    await waitFor(() => !existsSync(second.socket), 5000, 'the daemon to end');
-    expect(() => process.kill(shellPid, 0)).not.toThrow();
-    viewer.conn.close();
-
-    // A node that comes back only then (after a sleep) starts it again.
-    const revived = await callServeHC(second, { op: Op.HC, action: 'ensure' });
-    expect([revived.ok, revived.hc_action]).toEqual([true, 'start']);
-    const again = await dialCore(second.socket);
-    try {
-      const list = await again.conn.call<{ terminals: Terminal[] }>('terminal.list');
-      expect(list.terminals.some((t) => t.pid === shellPid && t.state === 'live')).toBe(true);
-    } finally {
-      again.conn.close();
-    }
-
-    // Without termcore.meta it is still known for a daemon: replaced, then stopped.
-    rmSync(second.internal.metaPath);
-    const replaced = await callServeHC(second, { op: Op.HC, action: 'ensure' });
-    expect([replaced.ok, replaced.hc_action]).toEqual([true, 'restart']);
-    rmSync(second.internal.metaPath);
-    expect(await second.stop()).toBe(true);
-    expect(() => process.kill(shellPid, 0)).toThrow();
-  }, 40_000);
-
-  test('7. a run directory that is a link or not the user’s: no core starts or stops in it', async () => {
-    const dirs = nextDirs('ln');
-    const real = posix.join(tmpRoot, `elsewhere${caseSeq}`);
-    mkdirSync(real, { mode: 0o700 });
-    rmSync(dirs.run, { recursive: true, force: true });
-    symlinkSync(real, dirs.run);
-    const tc = new TerminalCore('test', dirs, { ptyHolderBin: holderBin, termcoreBin: coreBin });
-    cleanupTcs.push(tc);
-    await expect(tc.internal.start()).rejects.toThrow(/is not a directory/);
-    await expect(tc.stop()).rejects.toThrow(/is not a directory/);
-    expect(readdirSync(real)).toEqual([]);
   });
 
   test('8. pre-registration SQLITE_FULL rejects terminal.run with no_space without spawning any holder, while runtime OSC persistence never crashes termcore', async () => {

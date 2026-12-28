@@ -47,6 +47,7 @@ export function vscodeMachine(o: VscodeMachineOptions = {}) {
     const op: OpOptions = { logger: env.logger, limits: o.limits, installExtMs: o.installExtMs };
     return {
       actions: {},
+      canSuspend: async () => !(await cs.alive()),
       ops: { [Op.CodeServer]: (conn, h, ctx) => serveCodeServer(cs, conn, h, ctx, op) },
       async housekeep(now: Date) {
         // The running code-server's release is in use, and the others go

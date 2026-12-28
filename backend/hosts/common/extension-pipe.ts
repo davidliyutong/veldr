@@ -8,8 +8,8 @@ export function hostControl(name: string, value: unknown) {
   if (name === 'loopback') return op !== 'bind';
   if (name === 'machine') return op === 'close' || op === 'reset' || op === 'finish' || op === 'controlView';
   if (name === 'rtc') return op === 'close';
-  if (name === 'net') return op === 'cancel' || op === 'end' || op === 'stop' || op === 'goaway' || op === 'close' || op === 'revoke';
-  return name === 'catalog' ? op === 'withdraw' : name === 'storage' || name === 'claim' || name === 'ready';
+  if (name === 'net') return op === 'cancel' || op === 'end' || op === 'stop' || op === 'goaway' || op === 'close';
+  return name === 'catalog' ? op === 'withdraw' : name === 'devices' || name === 'storage' || name === 'claim' || name === 'ready';
 }
 
 /** Only the two ends inherited at spawn can reach this transport. */

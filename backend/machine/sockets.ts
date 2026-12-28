@@ -307,6 +307,33 @@ function watchNextDirEvent(
   return { promise, cancel };
 }
 
+// The packaged node holds each public listener across runtime generations.
+// Only its authenticated private pipe can deliver a local client's identity.
+const forwarded = new WeakMap<Socket, PeerCred>();
+type Listener = { accept: (socket: Socket) => void; listening?: () => void };
+let endpoints: Map<string, Listener> | undefined;
+export function activateSockets(run: string) {
+  const listeners = new Map<string, Listener>();
+  endpoints = listeners;
+  return {
+    names: () =>
+      [...listeners.keys()].map((path) => {
+        if (posix.dirname(path) !== run) throw Error('socket outside runtime directory');
+        return posix.basename(path);
+      }),
+    published: () => {
+      for (const listener of listeners.values()) listener.listening?.();
+    },
+    accept(name: string, socket: Socket, peer: PeerCred) {
+      const listener = listeners.get(posix.join(run, name));
+      if (!listener || peer.uid !== process.getuid!()) throw Error('unknown local endpoint');
+      forwarded.set(socket, peer);
+      socket.write(Buffer.from([1]));
+      listener.accept(socket);
+    },
+  };
+}
+
 /** Serves the socket at path until signal ends, passing each connection to
  * accept; name prefixes the log. The newest agent of the instance takes
  * the socket over: after a reconnect the agent of the old session may
@@ -322,6 +349,14 @@ export async function serveSocket(
   accept: (c: Socket) => void,
   o: { signal: AbortSignal; logger: Logger; everyMs?: number; listening?: () => void },
 ): Promise<void> {
+  if (endpoints) {
+    if (o.signal.aborted) return;
+    if (endpoints.has(path)) throw Error('duplicate local endpoint');
+    endpoints.set(path, { accept, listening: o.listening });
+    await new Promise<void>((resolve) => o.signal.addEventListener('abort', () => resolve(), { once: true }));
+    endpoints.delete(path);
+    return;
+  }
   const every = o.everyMs ?? SOCKET_WATCH_MS;
   const dir = posix.dirname(path);
   const base = posix.basename(path);
@@ -394,7 +429,7 @@ export function servePeerSocket(
       c.on('error', () => {});
       let cred: PeerCred;
       try {
-        cred = readCred(c);
+        cred = forwarded.get(c) ?? readCred(c);
       } catch (e) {
         o.logger(`${name}: refused a connection (${(e as Error).message})`);
         c.destroy();

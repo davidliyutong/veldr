@@ -30,22 +30,34 @@ pub const BRIDGE_BULK_WINDOW: usize = 64;
 /// Predicate deciding whether a single-frame message may bypass a paused stream.
 pub type BypassPredicate = Arc<dyn Fn(&[u8], u32) -> bool + Send + Sync>;
 
-/// Matches small (`<= 256B`) opposite-direction HTTP bridge control frames
-/// (`{"t":"credit",...}` or `{"t":"abort"}` with `aux == AUX_JSON`) so they
-/// deliver immediately through a paused stream without lifting backpressure on
-/// buffered body chunks.
-pub fn is_bypass_bridge_control(payload: &[u8], aux: u32) -> bool {
-    if aux != AUX_JSON || payload.is_empty() || payload.len() > MAX_BYPASS_CONTROL_BYTES {
-        return false;
+/// Transport flow control on AUX_JSON, separate from opaque application
+/// text (AUX_TEXT), binary channel messages and HTTP body chunks.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "t", rename_all = "camelCase", deny_unknown_fields)]
+pub enum BridgeControl {
+    Credit { n: usize },
+    Abort,
+    End,
+}
+
+impl BridgeControl {
+    pub fn decode(payload: &[u8], aux: u32) -> Option<Self> {
+        if aux != AUX_JSON || payload.len() > MAX_BYPASS_CONTROL_BYTES {
+            return None;
+        }
+        serde_json::from_slice(payload).ok()
     }
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(payload) else {
-        return false;
-    };
+
+    pub fn encode(&self) -> Bytes {
+        serde_json::to_vec(self).unwrap().into()
+    }
+}
+
+/// End must remain ordered after the last body chunk.
+pub fn is_bypass_bridge_control(payload: &[u8], aux: u32) -> bool {
     matches!(
-        val.as_object()
-            .and_then(|o| o.get("t"))
-            .and_then(|v| v.as_str()),
-        Some("credit" | "abort")
+        BridgeControl::decode(payload, aux),
+        Some(BridgeControl::Credit { .. } | BridgeControl::Abort)
     )
 }
 

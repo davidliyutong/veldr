@@ -10,7 +10,6 @@ import {
   GUIEnc,
   GUIMessage,
   HIDDEN_CHAT_HOST,
-  HIDDEN_LABEL,
   MAX_BODY,
   Notice,
   Op,
@@ -19,10 +18,7 @@ import {
   Transcript,
   TranscriptLimits,
   Turn,
-  chatHostFallbackName,
   hidden,
-  hiddenValue,
-  isChatHostName,
   marshalFrameHeader,
   newer,
   noticeMethod,
@@ -163,25 +159,11 @@ describe('proto', () => {
 });
 
 describe('hidden', () => {
-  // The terminal core takes the chat host's name and the label: a name is 1
-  // to 32 of a-z 0-9 - _ . starting with a letter or digit and not shaped
-  // like an address (t7); a label's key is not empty and has no "=".
-  test('names the terminal core takes', () => {
-    const name = /^[a-z0-9][a-z0-9._-]{0,31}$/;
-    expect(name.test(CHAT_HOST_NAME) && !/^t[0-9]+$/.test(CHAT_HOST_NAME)).toBe(true);
-    expect((HIDDEN_LABEL as string) !== '' && !/[= ]/.test(HIDDEN_LABEL)).toBe(true);
-    expect(hiddenValue(CHAT_HOST_NAME)).toBe(HIDDEN_CHAT_HOST);
-    const fb = chatHostFallbackName(1);
-    expect(name.test(fb) && isChatHostName(fb)).toBe(true);
-    expect(hiddenValue(fb)).toBe(HIDDEN_CHAT_HOST);
-    expect(hiddenValue('other')).toBe('other');
-  });
-
   test('hidden needs the name and the label both', () => {
     const cases: [string, string, boolean][] = [
       [CHAT_HOST_NAME, HIDDEN_CHAT_HOST, true],
-      [chatHostFallbackName(1), HIDDEN_CHAT_HOST, true],
-      [chatHostFallbackName(1), '', false],
+      [`${CHAT_HOST_NAME}-1`, HIDDEN_CHAT_HOST, true],
+      [`${CHAT_HOST_NAME}-1`, '', false],
       [CHAT_HOST_NAME, '', false],
       [CHAT_HOST_NAME, 'other', false],
       ['', HIDDEN_CHAT_HOST, false],

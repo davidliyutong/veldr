@@ -13,7 +13,7 @@ import time
 
 
 def owner(path, **op):
-    message = json.dumps(op).encode()
+    message = b"HLCTRL\x01\x00" + (json.dumps(op).encode() if op else b"\x00\x00")
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(3)
         client.connect(path)
@@ -44,7 +44,7 @@ def run(exe, home, explicit):
                 while time.monotonic() < end:
                     assert core.poll() is None
                     assert os.stat(path).st_ino == inode
-                    status = owner(path, op="workspace")
+                    status = owner(path)
                     assert status["pid"] == core.pid
                     if status["state"] == state and status["workspace"] not in retired:
                         return status["workspace"]

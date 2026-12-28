@@ -15,6 +15,16 @@ export interface UploadLeaseInfo {
   readonly commit?: { state: 'committed'; path: string } | { state: 'unknown' };
 }
 
+export type CoreInventoryUnknownReason = 'offline' | 'stopped' | 'unreachable' | 'incomplete' | 'changed';
+
+/** A read-only observation cannot authorize migration. A legacy service
+ * can be occupied even when it has no visible terminals. */
+export type CoreInventory = { host: string; instance: string } & (
+  | { state: 'unknown'; reason?: CoreInventoryUnknownReason }
+  | { state: 'legacy-empty'; live: 0; layoutVersion: number }
+  | { state: 'internal' | 'legacy-occupied'; live: number; layoutVersion: number }
+);
+
 export type MachineKind = 'local' | 'ssh';
 
 /** One machine: the record the hub keeps in its machines file. */

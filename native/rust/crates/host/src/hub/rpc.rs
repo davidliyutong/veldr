@@ -1,13 +1,6 @@
 use super::Call;
-use host_rpc::Peer;
+use host_rpc::exercise;
 use serde_json::{json, Value};
-use std::{
-    os::{fd::OwnedFd, unix::net::UnixStream},
-    process::{Command, Stdio},
-    time::Duration,
-};
-use tokio::time::timeout;
-
 // Use the shipped framing and decoder on both sides. No listener or fixture
 // method is registered in the product. The nested call exceeds the window:
 // waiting for its reply while dispatching must leave both readers running.
@@ -47,31 +40,4 @@ async fn typescript_service_contract() {
         false
     })
     .await;
-}
-
-pub(crate) async fn exercise(script: &str, run: impl AsyncFnOnce(Peer, host_rpc::Inbox) -> bool) {
-    let (here, there) = UnixStream::pair().unwrap();
-    let mut child = Command::new("bun")
-        .arg(format!(
-            "../../../../backend/hosts/bun/testdata/{script}.ts"
-        ))
-        .stdin(Stdio::from(OwnedFd::from(there.try_clone().unwrap())))
-        .stdout(Stdio::from(OwnedFd::from(there)))
-        .spawn()
-        .unwrap();
-    here.set_nonblocking(true).unwrap();
-    let (peer, messages) = Peer::connect(tokio::net::UnixStream::from_std(here).unwrap());
-    let result = timeout(Duration::from_secs(30), run(peer.clone(), messages)).await;
-    peer.close();
-    let exited = timeout(Duration::from_secs(5), async {
-        while child.try_wait().unwrap().is_none() {
-            tokio::time::sleep(Duration::from_millis(10)).await
-        }
-    })
-    .await;
-    if exited.is_err() {
-        let _ = child.kill();
-    }
-    assert!(child.wait().unwrap().success());
-    assert!(result.unwrap());
 }

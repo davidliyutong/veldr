@@ -14,7 +14,7 @@ The [same binary](../../native/veldr-holder/README.md) also supervises chat agen
 
 Each detached `veldr-holder` owns the PTY, its process group and the authoritative Ghostty terminal state. Programs can enter an alternate screen or enable mouse tracking once, long before they go quiet. A byte suffix cannot establish those modes, the cursor, or the state of a split control sequence. The holder consumes every write and answers queries exactly once, including while `termcore` is absent.
 
-Record ownership before spawning. If the database is full, refuse the launch. A live terminal can tolerate failed title or size updates. An unrecorded holder could be mistaken for an orphan on the next adoption. Give every terminal's program the core's socket and its own terminal id in its environment (`TERMINAL_VARS`): the shell integration, the product's command and the chat host find their terminal through them, and nothing fails visibly at spawn when they are missing.
+Record ownership before spawning. If the database is full, refuse the launch. A live terminal can tolerate failed title or size updates. An unrecorded holder could be mistaken for an orphan on the next adoption. Give every terminal's program the core's socket and its own terminal id in its environment (`TERMINAL_VARS`): the shell integration and the product's command find their terminal through them, and nothing fails visibly at spawn when they are missing.
 
 ### Whichever core answers is adopted
 
@@ -23,7 +23,7 @@ Always adopt the core answering on `hc.sock`. A connection with an inconclusive 
 Three generations interoperate without losing user terminals:
 - A live `herdr-core` on `hc.sock` is always adopted and never displaced.
 - A Generation-2 in-node TS server can release `node.lock` before it finishes detaching `hc.sock` on takeover. The successor waits for `termcore.lock` and checks again for holders before accepting clients. With holders left, standalone `termcore` adopts their `protocol.h` v1 sockets and `termcore-<hostid>.db` v1. A concurrent stop that removed the last holder stays in effect.
-- A standalone `termcore` matching the node's version and executable digests is reused without disconnecting viewers. On a change of build the outgoing node detaches it with `SIGTERM`, leaving its holders alive. The successor repeats the identity and version checks because the previous machine host may have died before detaching. A daemon still answering during its owner grace period needs a new owner or a verified replacement before clients arrive.
+- A standalone `termcore` matching the node’s version and executable digests is reused without disconnecting viewers. The retiring node releases its owner connection. The successor checks the live socket, daemon metadata and process identity again before detaching a different build. It waits for the core lock and reconnects surviving holders. An inconclusive identity blocks replacement.
 
 A retiring node never starts another core. A hub can still request one from the old node before it learns of the handover.
 
@@ -39,7 +39,7 @@ Keep terminal programs separate from the launching user's own multiplexers and c
 
 ### Backpressure from the slowest hop
 
-The Rust node and hub bind each native terminal stream to its authenticated session. The workspace negotiates attachment and receives control events. Its temporary absence must leave already authorized viewers and their individual sequence numbers intact. A viewer that falls behind resumes from a checkpoint without stalling the PTY or other viewers.
+The Rust node and hub bind each native terminal stream to its authenticated session. The workspace grants the attachment. When it ends, the client opens a new viewer over the retained transport and resumes from a checkpoint. The PTY and holder continue independently of that viewer’s credit.
 
 
 The holder drains the PTY independently of viewer credit. A successor `termcore` requests a contiguous suffix or receives a Ghostty checkpoint at a known position. A resize has its own position because output on either side belongs to different grids. `termcore`'s read-only replica serves reads and viewer checkpoints at the exact position it has forwarded. It never sends a second reply to a program.
@@ -68,7 +68,7 @@ Before stopping a legacy core, try to carry over the layout. Reserve addresses f
 
 ### Offline transition
 
-The [local migration command](../deployment.md#switching-an-idle-legacy-terminal-service) requires a drained legacy service. Even an idle hidden chat host occupies a terminal. A missing reply, an incomplete list or a changed core cannot establish emptiness. An inventory is advisory because the legacy protocol has no atomic drain.
+The [local migration command](../deployment.md#switching-an-idle-legacy-terminal-service) requires a drained legacy service. Even an idle hidden chat host from a legacy installation occupies a terminal. A missing reply, an incomplete list or a changed core cannot establish emptiness. An inventory is advisory because the legacy protocol has no atomic drain.
 
 Exclude active and [draining nodes](39-nodes.md#draining-nodes) through the instance locks. Keep older nodes, hubs and direct socket users disconnected. Refuse existing holders or pending internal recovery. Verify both executables and bind the import to the source process, socket, core, layout and terminal addresses.
 
@@ -80,7 +80,7 @@ Keep new functionality on the built-in core. Bundling, installing and launching 
 
 ## Invariants
 
-Preserve hc generation 1 interoperability, the [holder wire protocol and exit format](../../native/veldr-holder/protocol.h) and compatible database migrations. Keep the holder's stop frame stable even when other messages change. Hide the chat host only by its reserved name and label together.
+Preserve hc generation 1 interoperability, the [holder wire protocol and exit format](../../native/veldr-holder/protocol.h) and compatible database migrations. Keep the holder's stop frame stable even when other messages change. Hide a legacy chat terminal only by its reserved name and label together.
 
 ## Security
 

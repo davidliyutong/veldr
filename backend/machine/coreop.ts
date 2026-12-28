@@ -1,6 +1,5 @@
-// Op hc: the terminal core's status, install, ensure, start, restart and
-// stop (core.ts). The hub's choice (Header.core) applies only when no core
-// runs; a core that answers is adopted whatever it is.
+// Temporary herdr-core adapter. A new or changed terminal service always
+// requires the caller to retry through the native owner.
 import { Fail } from '#shared/lib/fail.ts';
 import { defaultRedactor } from '#shared/lib/redact.ts';
 import { classifySystemError } from '#shared/lib/syserr.ts';
@@ -34,8 +33,7 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
     if (e instanceof Fail) return e.code;
     return classifySystemError(e)?.code ?? fallback;
   };
-  if (h.action === 'status')
-    return writeLine(st, { ok: true, hc: await core.status(signal, pref, h.hc_inventory === true) } satisfies Reply);
+  if (h.action === 'status') return writeLine(st, { ok: true, hc: await core.status(signal, pref, h.hc_inventory) } satisfies Reply);
   return core.serialized(async () => {
     signal.throwIfAborted();
     if (core.handedOver && (h.action === 'ensure' || h.action === 'start' || h.action === 'restart'))
@@ -47,21 +45,13 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
         return ensure(conn, h, core, signal, failed);
       case 'start':
       case 'restart': {
-        const { state, decision } = await core.decide(pref, signal);
+        const decision = await core.decide(pref, signal);
         if (decision.action === 'refuse-occupied') {
           return failed(HCCode.StartFailed, new Fail(HCCode.StartFailed, 409, `terminal core socket is occupied (${decision.reason})`));
         }
         const kind = decision.kind;
         const running = decision.action === 'adopt';
-        if (kind === 'internal') {
-          try {
-            if (h.action === 'restart') await core.internal.restart(signal);
-            else await core.internal.ensureRunning(state, 'ensure', signal);
-          } catch (e) {
-            return failed(codeOf(e, HCCode.StartFailed), e);
-          }
-          break;
-        }
+        if (kind === 'internal') return failed(HCCode.StartFailed, new Error('terminal service changed'));
         // TEMPORARY herdr-core compatibility (AGENTS.md Rule 7): adopt running legacy core.
         if (running && h.action === 'start') break;
         const herdr = core.herdr;
@@ -83,9 +73,8 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
         break;
       }
       case 'stop':
-        // Ends the programs of whichever core runs.
         try {
-          await core.stop(signal);
+          await core.stopLegacy(signal);
         } catch (e) {
           return failed(e instanceof Fail && e.code === HCCode.NotInstalled ? e.code : HCCode.StopFailed, e);
         }
@@ -122,7 +111,7 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
  * the completed state. */
 async function ensure(conn: Conn, h: Header, core: TerminalCore, signal: AbortSignal, failed: Failed): Promise<void> {
   const pref = h.core ?? 'auto';
-  const { state, decision } = await core.decide(pref, signal);
+  const decision = await core.decide(pref, signal);
   if (decision.action === 'refuse-occupied') {
     return failed(HCCode.StartFailed, new Fail(HCCode.StartFailed, 409, `terminal core socket is occupied (${decision.reason})`), {
       hc_installed: false,
@@ -130,23 +119,7 @@ async function ensure(conn: Conn, h: Header, core: TerminalCore, signal: AbortSi
   }
   const kind = decision.kind;
   const running = decision.action === 'adopt';
-  if (kind === 'internal') {
-    let action: 'start' | 'restart' | undefined;
-    try {
-      signal.throwIfAborted();
-      action = await core.internal.ensureRunning(state, h.restart === true ? 'restart' : 'ensure', signal);
-    } catch (e) {
-      const sys = classifySystemError(e);
-      return failed(e instanceof Fail ? e.code : (sys?.code ?? HCCode.StartFailed), e, { hc_installed: false });
-    }
-    await writeLine(conn.stream, {
-      ok: true,
-      hc: await core.status(signal, pref),
-      hc_installed: false,
-      ...(action ? { hc_action: action } : {}),
-    } satisfies Reply);
-    return;
-  }
+  if (kind === 'internal') return failed(HCCode.StartFailed, new Error('terminal service changed'));
   // TEMPORARY herdr-core compatibility (AGENTS.md Rule 7): a reconnect is
   // never authority to rotate a running legacy executable or start a parallel core.
   if (running && !h.restart)

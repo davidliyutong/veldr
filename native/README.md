@@ -4,7 +4,7 @@ The helpers in this tree share wire protocols or ABIs with the hub. Ghostty is b
 
 | Helper | What it is | Platforms | Where it goes |
 | --- | --- | --- | --- |
-| `rust/` (`core`) | Rust entry point, hub and node linked with the [verified package](../docs/features/42-typescript-backend.md) | six POSIX targets and windows-amd64 | the installed executable |
+| `rust/` (`core`) | Rust entry point linking the [hub transports and device registry](../docs/features/46-remote-mode.md), [node services](../docs/features/39-nodes.md) on POSIX and the [verified package](../docs/features/42-typescript-backend.md) | six POSIX targets and windows-amd64 | the installed executable |
 | `veldr-holder/` | Zig process supervisor for one PTY with Ghostty VT or one agent with separate pipes ([21](../docs/features/21-terminal-core.md), [37](../docs/features/37-agent-chats.md)) | darwin, linux (glibc 2.17 and musl), amd64 and arm64 | a single platform payload for both modes |
 | `termcore/` (`termcore`) | Standalone Zig `hc` Gen 1 terminal core daemon with pure-Zig Ghostty VT and vendored SQLite ([21](../docs/features/21-terminal-core.md)) | darwin, linux (glibc 2.17 and musl), amd64 and arm64 | embedded per platform in the hub's executable |
 | `vt/` | Ghostty with helpers for isolated scrollback and reflow | WebAssembly | bundled with both clients (web UI and Mobile PWA) |

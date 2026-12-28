@@ -14,9 +14,7 @@ export function runtimeArgv(kind: ExternalRuntimeKind, bin: string, ...args: str
 
 const KEPT_NODE_OPTIONS = `${ENV_PREFIX}KEPT_NODE_OPTIONS`;
 
-// A runtime reads these variables before any script of ours, and only a
-// process between the terminal core and the runtime can take them out of the
-// terminal core's environment. exec keeps the terminal's process the host.
+// Sanitize before runtime startup. exec preserves the service PID through the wrapper.
 const CLEAN_START = `${UNSET_FOREIGN_RUNTIME_VARS}; if [ "\${NODE_OPTIONS+x}" ]; then export ${KEPT_NODE_OPTIONS}="$NODE_OPTIONS"; unset NODE_OPTIONS; fi; exec "$@"`;
 
 /** The command that runs argv without the variables that change what a

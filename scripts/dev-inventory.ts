@@ -463,7 +463,10 @@ function traceStates(start: string, links: ReadonlyMap<string, StateLink[]>, dec
 // A static reference can be type-only, a deferred import, a runtime use,
 // or a test. Keep these apart and do not execute the inspected modules.
 export function stateInventory(root: string) {
-  const files = inventorySources(root);
+  const native = ['native/rust/crates/*/src/**/*.rs', 'native/termcore/src/**/*.zig'].flatMap((pattern) =>
+    Array.from(new Bun.Glob(pattern).scanSync({ cwd: root }), (path) => path.replaceAll('\\', '/')),
+  );
+  const files = [...inventorySources(root), ...native].sort();
   const workspace = new Map([...workspaceExports(root), ...hostExports(root, 'test')]);
   const hostEntries = new Map([...workspace].filter(([name]) => name.startsWith('@host/')).map(([name, file]) => [file, name]));
   const known = new Set(files);
@@ -495,10 +498,10 @@ export function stateInventory(root: string) {
   const candidates: { path: string; signals: string[]; sites: StateSite[] }[] = [];
   for (const file of files) {
     const source = readFileSync(join(root, file), 'utf8');
-    const parsed = parseSource(source, file);
+    const parsed = /\.(?:rs|zig)$/.test(file) ? undefined : parseSource(source, file);
     const test = inventoryTest(file);
-    const refs = extractImports(parsed, undefined, test ? undefined : (line) => computedImports.push({ path: file, line }));
-    const calls = test ? [] : collectStateSites(parsed);
+    const refs = parsed ? extractImports(parsed, undefined, test ? undefined : (line) => computedImports.push({ path: file, line })) : [];
+    const calls = test || !parsed ? [] : collectStateSites(parsed);
     for (const ref of refs) {
       const target =
         workspace.get(ref.specifier) ??
@@ -519,7 +522,11 @@ export function stateInventory(root: string) {
     }
     if (test) continue;
     // Only standalone line comments can declare ownership.
-    const comments = parsed.comments?.filter((c) => c.type === 'CommentLine' && c.loc?.start.column === 0).map((c) => '//' + c.value) ?? [];
+    // Native owners declare their inputs in the leading comment block.
+    // Do not treat native source or string literals as TypeScript call sites.
+    const comments = parsed
+      ? (parsed.comments?.filter((c) => c.type === 'CommentLine' && c.loc?.start.column === 0).map((c) => '//' + c.value) ?? [])
+      : (source.match(/^(?:\/\/[^\n]*\n)*/)?.[0] ?? '').split('\n');
     let annotated: string | undefined;
     for (const match of comments.join('\n').matchAll(/^\/\/ @state(-input)?(?: (.*))?$/gm)) {
       const fields = (match[2] ?? '').split('|').map((x) => x.trim());

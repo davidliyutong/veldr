@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { actionNames, packageManifest, requireCompatible } from './package.ts';
+import { actionNames, packageManifest } from './package.ts';
 import { MAX_MODULE, MAX_NATIVE_MODULE, type Distribution } from './archive.ts';
 import { MACHINE_NATIVE_PLATFORMS, type MachineNativePlatform } from './native.ts';
 
@@ -62,13 +62,4 @@ export function encodeCatalog(owner: string, packages: readonly Distribution[]) 
   const body = Buffer.from(JSON.stringify(inventory));
   if (body.length > MAX_CATALOG_BYTES) throw Error('machine plugin catalog too large');
   return body;
-}
-
-export function decodeCatalog(raw: unknown, reserved: ReadonlySet<string>) {
-  const result = machineCatalog.parse(raw);
-  for (const m of result.entries) {
-    if (reserved.has(m.id)) throw Error('reserved machine id: ' + m.id);
-    requireCompatible(m);
-  }
-  return result;
 }

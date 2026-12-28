@@ -2,7 +2,7 @@
 // protocol.ts): the changes the explorer makes (new files and folders,
 // rename and move without replacing anything, copies, the trash, permanent
 // removal, saving an editor's text with a check that nobody changed the
-// file since it was loaded, uploads), the stat of the directories it shows,
+// file since it was loaded), the stat of the directories it shows,
 // what a selection holds (Properties, machine/usage.ts) and showing a path
 // in the system's file manager. Every path goes through
 // the agent's expansion, and nothing touches the root, the home directory
@@ -12,15 +12,15 @@ import { rm, stat as statAsync } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { BoundedEventQueue, MAX_WATCH_BACKLOG } from '../../../backend/shared/lib/bounded-event-queue.ts';
 import { Fail } from '../../../backend/shared/lib/fail.ts';
-import { ChunkReader, MAX_HEADER_LINE, writeLine, type Reply } from '../../../backend/shared/proto/agentproto/index.ts';
+import { MAX_HEADER_LINE, writeLine, type Reply } from '../../../backend/shared/proto/agentproto/index.ts';
 import { DirWatches, type DirWatchesOptions } from '../../../backend/machine/dirwatch.ts';
 import { refusal } from '../../../backend/machine/dispatch.ts';
 import { defineMachine, type ActionContext, type ActionStream, type Handlers } from '../../../backend/machine/feature.ts';
 import { Guard, codeOf, errCode, holds, within } from '../../../backend/machine/guard.ts';
 import { renameNoReplace } from '../../../backend/machine/sys/fs.ts';
 import { walkQueue } from '../../../backend/machine/sys/project.ts';
-import { LeasedUploadStore, type UploadFill } from '../../../backend/machine/uploads.ts';
-import { MAX_UPLOAD, MAX_WRITE, filesProtocol, watchCommand, type Entry, type FindResult, type Result, type Usage } from '../protocol.ts';
+import { receiveSave, type UploadFill } from './stage.ts';
+import { MAX_WRITE, filesProtocol, watchCommand, type FindResult, type Result, type Usage } from '../protocol.ts';
 import { Revealer, revealCommand } from './reveal.ts';
 import { precondition, saveErr, target, writeFile } from './save.ts';
 import { Stater, entryOf } from './stat.ts';
@@ -34,9 +34,6 @@ const { basename, dirname, extname, join } = posix;
 
 /** Bounds the paths of one trash, remove, move or copy. */
 export const MAX_PATHS = 1000;
-/** Expanded yamux receive window for bulk file uploads/writes (4 MiB). */
-const BULK_STREAM_WINDOW = 4 << 20;
-
 export interface FilesOptions {
   /** How long a stat waits for its paths. */
   statWaitMs?: number;
@@ -58,8 +55,6 @@ export interface FilesOptions {
   dataHome?: string;
   /** Maximum save body size in bytes (default MAX_WRITE; injectable for tests). */
   maxWrite?: number;
-  /** Maximum upload body size in bytes (default MAX_UPLOAD; injectable for tests). */
-  maxUpload?: number;
   /** How many files.find walks run at once, each until the calls it
    * started returned, and how long extras wait for a slot. */
   maxFinding?: number;
@@ -86,7 +81,7 @@ const made = (paths: string[], failed?: Record<string, string>): Result => ({
 });
 
 export const filesMachine = (o: FilesOptions = {}) =>
-  defineMachine(filesProtocol, (env) => {
+  defineMachine(filesProtocol, () => {
     const stater = new Stater({ waitMs: o.statWaitMs ?? 10_000, max: o.maxStatting ?? 8, stat: o.stat ?? ((p) => statAsync(p)) });
     const platform = o.platform ?? process.platform;
     const revealer = new Revealer({
@@ -97,7 +92,6 @@ export const filesMachine = (o: FilesOptions = {}) =>
     });
     const rename = o.rename ?? renameNoReplace;
     const maxWrite = o.maxWrite ?? MAX_WRITE;
-    const maxUpload = o.maxUpload ?? MAX_UPLOAD;
     const findWaitMs = o.findSlotWaitMs ?? 3_000;
     const find = walkQueue(Math.max(1, o.maxFinding ?? 4), findWaitMs, 429);
     const usage = walkQueue(Math.max(1, o.maxMeasuring ?? 2), findWaitMs, 429);
@@ -106,7 +100,6 @@ export const filesMachine = (o: FilesOptions = {}) =>
     const guardOf = (ctx: ActionContext) => new Guard({ home: ctx.home, base: ctx.base, expand: ctx.expand });
     // Shared by every watch stream of the agent (machine/watch.ts).
     const dirWatches = new DirWatches(o.watch);
-    const uploadStore = env.uploads ?? new LeasedUploadStore({ hostDir: env.host, baseDir: env.base, logger: env.logger });
 
     /** Runs f on every path: the paths it made, and the codes of those it
      * failed on. Upload preparation needs a per-path result even for one folder. */
@@ -170,21 +163,17 @@ export const filesMachine = (o: FilesOptions = {}) =>
       await precondition(abs, w);
       let replied = false;
       try {
-        const result = await uploadStore.receiveAndCommit({
-          path: abs,
-          mode: 'overwrite',
-          chunks: new ChunkReader(s.reader),
-          sendFile: s.stream.sendFile,
-          limit: maxWrite,
-          checkDir: (path) => void g.resolveSave(path),
-          onReady: async () => {
-            s.stream.growWindow?.(BULK_STREAM_WINDOW);
+        const stat = await receiveSave(
+          ctx.run,
+          s,
+          maxWrite,
+          async () => {
             await s.reply();
             replied = true;
           },
-          save: (src) => writeFile(abs, src, w, o.fill),
-        });
-        return answer(s, { paths: [abs], entry: entryOf(abs, result.stat) });
+          (src) => writeFile(g.resolveSave(abs), src, w, o.fill),
+        );
+        return answer(s, { paths: [abs], entry: entryOf(abs, stat) });
       } catch (err) {
         if (!replied) throw saveErr(err);
         return answer(s, saveErr(err));
@@ -338,44 +327,6 @@ export const filesMachine = (o: FilesOptions = {}) =>
 
         write,
         writeChecked: write,
-
-        upload: async (p, ctx, s) => {
-          const g = guardOf(ctx);
-          const mode = p.mode ?? (p.replace ? 'overwrite' : 'rename');
-          const initial = g.resolve(p.path);
-          const path = mode === 'overwrite' ? g.resolve(await target(initial)) : initial;
-          let replied = false;
-          let e: Entry;
-          try {
-            const result = await uploadStore.receiveAndCommit({
-              ...p,
-              path,
-              mode,
-              chunks: new ChunkReader(s.reader),
-              limit: maxUpload,
-              sendFile: s.stream.sendFile,
-              verifyPrefix: p.verifyPrefix ? s.stream : undefined,
-              onReady: async (lease) => {
-                s.stream.growWindow?.(BULK_STREAM_WINDOW);
-                await s.reply(lease ? { upload: lease } : undefined);
-                replied = true;
-              },
-              rename: o.rename,
-              fill: o.fill,
-              checkDir: (p2) => void g.resolve(p2),
-            });
-            e = entryOf(result.path, result.stat);
-          } catch (err) {
-            const fail = saveErr(err);
-            if (!replied) throw fail;
-            return answer(s, fail).catch(() => {});
-          }
-          return answer(s, { paths: [e.path], entry: e });
-        },
-
-        uploadQuery: async (p) => ({ lease: await uploadStore.query(p.uploadId) }),
-
-        uploadAbort: async (p) => ({ removed: await uploadStore.abort(p.uploadId) }),
 
         watch: async (_p, ctx, s) => {
           // The reply, then command lines from the hub and event lines to

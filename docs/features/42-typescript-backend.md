@@ -20,7 +20,7 @@ Build identity depends on the executable's digest. Sort embedded checksums and a
 
 ### Service ownership
 
-Each service owns one resident Bun process. Its lifetime includes periods with no active plugins. Workers isolate module state inside it. Keep catalog declaration separate from evaluation so even an empty machine inventory costs no plugin startup. The native service checks the current session, generation and registration. The host applies plugin-specific validation. Both sides of the [ordered pipe](../architecture.md#service-and-plugin-lifetimes) can service callbacks while waiting for replies.
+The workspace host stays resident. Machine extension workers isolate plugin state and start on the first admitted call. An idle machine host can exit while the node keeps its transports, local listeners, package inventory and terminal ownership. A separate TypeScript service runs chat agents. The native service checks the current session, generation and registration. The host applies plugin-specific validation. Both sides of the [ordered pipe](../architecture.md#service-and-plugin-lifetimes) can service callbacks while waiting for replies.
 
 The supervisor waits up to ten seconds for the handshake and grants two seconds for orderly exit. It must reap the old child before starting another. Three automatic restarts in a rolling minute exhaust the budget. Keep connections and diagnostics available for an explicit restart. An early loss of the private control pipe ends the host. Do not automatically retry a request whose outcome could have been committed.
 
@@ -38,7 +38,7 @@ Keep [yamux](02-multi-machine-transport.md) compatible with Node streams. Use RE
 
 ### The chat host
 
-The node confirms [host replacement](37-agent-chats.md#host-upgrades) because it can check the original process's start identity after the socket changes hands. A dropped connection alone cannot prove a restart.
+The TypeScript service launcher confirms [host replacement](37-agent-chats.md#host-upgrades) by checking the original process's start identity after the socket changes hands. A dropped connection alone cannot prove a restart.
 
 Run the [journal](37-agent-chats.md#the-chat-host) in a worker. A slow sync or unavailable mount on the host's event loop would stall every chat. Bound outstanding writes and fail a chat on overflow to avoid losing events.
 

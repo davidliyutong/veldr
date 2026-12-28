@@ -16,6 +16,7 @@ import {
   errMsg,
   exceedsLimit,
   isChannelControl,
+  restartClose,
   later,
   utf8Encoder,
   type ChannelControl,
@@ -258,7 +259,7 @@ export function channelClient(
     port.close();
     on.close?.(code, reason);
   };
-  const gone = () => ended(ABNORMAL, port.closeReason || '');
+  const gone = () => ended(restartClose(port.closeReason)?.code ?? ABNORMAL, port.closeReason || '');
   const post = channelWriter(port, gone);
   const ack = () => {
     clearTimeout(ackTimer);

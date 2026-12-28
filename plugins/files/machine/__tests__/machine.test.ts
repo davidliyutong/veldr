@@ -38,9 +38,8 @@ import { linkGuard } from '../../../../backend/machine/sys/fs.ts';
 import { machineOf, rig, tempHome, until, type Rig } from '../../../../backend/machine/testing.ts';
 import { MAX_STAT, MAX_WRITE, filesProtocol, type Entry, type Result, type Usage } from '../../protocol.ts';
 import { filesMachine, type FilesOptions } from '../index.ts';
-import { STAGING_DIR, UPLOAD_TEMP_PREFIX } from '../../../../backend/machine/pending.ts';
 import { withFileWrite } from '../../../../backend/machine/sys/file-identity.ts';
-import { copyUploadSource } from '../../../../backend/machine/uploads.ts';
+import { copyUploadSource } from '../stage.ts';
 
 /** An agent with the files feature on home, a session of the hub's. */
 interface Files {
@@ -49,14 +48,9 @@ interface Files {
   act: <K extends keyof typeof filesProtocol.actions & string>(action: K, params: object) => Promise<Result & Entry[]>;
   /** The code an action fails with, or "ok". */
   code: (action: keyof typeof filesProtocol.actions & string, params: object) => Promise<string>;
-  /** Runs write or upload: the reply, the text as chunks (with its end
+  /** Runs a save: the reply, the text as chunks (with its end
    * marker unless cut), the second line. */
-  send: (
-    action: 'write' | 'writeChecked' | 'upload',
-    params: object,
-    text: string | Buffer,
-    beforeFinish?: 'cut' | (() => void),
-  ) => Promise<Reply>;
+  send: (action: 'write' | 'writeChecked', params: object, text: string | Buffer, beforeFinish?: 'cut' | (() => void)) => Promise<Reply>;
   close(): Promise<void>;
 }
 
@@ -329,12 +323,10 @@ describe('protected paths', () => {
     // A link to a protected file is not written through.
     symlinkSync(inBase, `${f.home}/link`);
     expect((await f.send('write', { path: `${f.home}/link`, force: true }, '[]')).code).toBe('refused');
-    expect((await f.send('upload', { path: `${f.home}/link`, replace: true }, '[]')).code).toBe('refused');
     // Nor copied into through a link to the data directory.
     symlinkSync(f.base, `${f.home}/base-link`);
     expect(await f.code('copy', { paths: [`${f.home}/f`], dir: `${f.home}/base-link` })).toBe('refused');
     expect(existsSync(`${f.base}/f`)).toBe(false);
-    expect((await f.send('upload', { path: join(f.base, 'x') }, 'x')).code).toBe('refused');
     expect(read(inBase)).toBe('{}');
   });
 
@@ -362,7 +354,6 @@ describe('protected paths', () => {
     expect(read(join(f.base, 'vault.json'))).toBe('{}');
     for (const action of ['trash', 'remove'] as const) expect(await f.code(action, { paths: [settings] })).toBe('refused');
     expect(await f.code('rename', { path: settings, to: `${f.home}/x` })).toBe('refused');
-    expect((await f.send('upload', { path: settings, replace: true }, '{}')).code).toBe('refused');
     expect(read(settings)).toBe('{"a": 2}');
   });
 
@@ -653,20 +644,17 @@ describe('saving', () => {
     expect(read(file)).toBe('two');
   });
 
-  test('saves and replacing uploads refuse dangling links and loops', async () => {
+  test('saves refuse dangling links and loops', async () => {
     const f = await files();
     const missing = join(f.home, 'missing');
     const dangling = join(f.home, 'dangling');
     const loop = join(f.home, 'loop');
     symlinkSync('missing', dangling);
     symlinkSync('loop', loop);
-    for (const action of ['write', 'upload'] as const) {
-      const params = action === 'write' ? { force: true } : { replace: true };
-      expect((await f.send(action, { ...params, path: dangling }, 'text')).code).toBe('not_found');
-      const r = await f.send(action, { ...params, path: loop }, 'text');
-      expect(r.code).toBe('failed');
-      expect(r.error).toContain('ELOOP');
-    }
+    expect((await f.send('write', { force: true, path: dangling }, 'text')).code).toBe('not_found');
+    const r = await f.send('write', { force: true, path: loop }, 'text');
+    expect(r.code).toBe('failed');
+    expect(r.error).toContain('ELOOP');
     expect(existsSync(missing)).toBe(false);
   });
 
@@ -730,7 +718,7 @@ describe('saving', () => {
     ).toMatchObject({ ok: true });
   });
 
-  test.each(['write', 'force', 'upload'] as const)('%s rejects links swapped in after resolution', async (kind) => {
+  test.each(['write', 'force'] as const)('%s rejects links swapped in after resolution', async (kind) => {
     const f = await files();
     const shared = join(f.home, 'shared');
     const other = join(f.home, 'other');
@@ -741,8 +729,8 @@ describe('saving', () => {
     write(secret, 'secret');
     const send = async (swap: () => void) => {
       write(path, 'notes');
-      const params = kind === 'upload' ? { replace: true } : kind === 'force' ? { force: true } : { expect: loaded(path) };
-      const rep = await f.send(kind === 'upload' ? 'upload' : 'write', { path, ...params }, 'mine', swap);
+      const params = kind === 'force' ? { force: true } : { expect: loaded(path) };
+      const rep = await f.send('write', { path, ...params }, 'mine', swap);
       expect(rep.code).toBe('conflict');
       expect(read(secret)).toBe('secret');
     };
@@ -752,7 +740,7 @@ describe('saving', () => {
     });
     expect(readdirSync(shared)).toEqual(['notes.txt']);
     rmSync(path);
-    if (kind === 'upload' || linkGuard.refusedEverywhere) {
+    if (linkGuard.refusedEverywhere) {
       await send(() => {
         renameSync(shared, `${shared}.old`);
         symlinkSync(other, shared);
@@ -801,174 +789,8 @@ describe('saving', () => {
   });
 });
 
-describe('uploads', () => {
-  const left = (base: string) => (existsSync(join(base, STAGING_DIR)) ? readdirSync(join(base, STAGING_DIR)) : []);
-  const temps = (dir: string) => readdirSync(dir).filter((n) => n.startsWith(UPLOAD_TEMP_PREFIX));
-
-  test('an upload streams directly into the target directory (no staging copy), claims a free name, or replaces', async () => {
-    const f = await files();
-    const p = join(f.home, 'a.txt');
-    let staged = -1n;
-    let r = ok(
-      await f.send('upload', { path: p }, 'first', () => {
-        staged = inode(join(f.home, temps(f.home)[0]!));
-      }),
-    );
-    expect(inode(p)).toBe(staged);
-    expect([r.paths, read(p), r.entry?.size]).toEqual([[p], 'first', 5]);
-    r = ok(await f.send('upload', { path: p }, 'second'));
-    expect(r.paths).toEqual([join(f.home, 'a-1.txt')]);
-    expect([read(p), read(r.paths![0])]).toEqual(['first', 'second']);
-    write(join(f.home, '.env'), 'x');
-    expect(ok(await f.send('upload', { path: join(f.home, '.env') }, 'y')).paths).toEqual([join(f.home, '.env-1')]);
-
-    // Single-link replace swaps atomically in the target directory while preserving file mode.
-    const single = join(f.home, 'single.txt');
-    write(single, 'old-single');
-    chmodSync(single, 0o640);
-    const previous = inode(single);
-    r = ok(await f.send('upload', { path: single, replace: true }, 'new-single'));
-    expect(inode(single)).not.toBe(previous);
-    expect([r.paths, read(single), statSync(single).mode & 0o777]).toEqual([[single], 'new-single', 0o640]);
-
-    // Hard-linked replace rewrites in place so inode and hard links stay intact.
-    const other = join(f.home, 'other.txt');
-    linkSync(p, other);
-    const ino = inode(p);
-    for (const path of [p, other]) {
-      const text = `replaced ${path}`;
-      r = ok(await f.send('upload', { path, replace: true }, text));
-      expect([r.paths, r.entry?.path, read(p), read(other), inode(p)]).toEqual([[path], path, text, text, ino]);
-    }
-
-    // Replacing a directory fails with bad_params.
-    mkdirSync(join(f.home, 'dir'));
-    expect((await f.send('upload', { path: join(f.home, 'dir'), replace: true }, 'x')).code).toBe('bad_params');
-
-    // Direct same-filesystem uploads never needed ~/.veldr/staging and left no temp dotfiles.
-    expect(existsSync(join(f.base, STAGING_DIR))).toBe(false);
-    expect(temps(f.home)).toEqual([]);
-  });
-
-  test('new uploads respect umask, read-only files refuse replace, and read-only dirs fall back to 0700 staging', async () => {
-    const f = await files();
-    const oldMask = process.umask(0o027);
-    try {
-      ok(await f.send('upload', { path: join(f.home, 'umask.txt') }, 'hello'));
-    } finally {
-      process.umask(oldMask);
-    }
-    expect(statSync(join(f.home, 'umask.txt')).mode & 0o777).toBe(0o640);
-
-    if (process.geteuid?.() === 0) return;
-
-    // A read-only file cannot be overwritten via replace: true (even in a writable directory).
-    const roFile = join(f.home, 'ro.txt');
-    write(roFile, 'keep');
-    chmodSync(roFile, 0o444);
-    expect((await f.send('upload', { path: roFile, replace: true }, 'overwrite')).code).toBe('denied');
-    expect(read(roFile)).toBe('keep');
-    expect(temps(f.home)).toEqual([]);
-
-    // Replacing a writable file inside a read-only directory falls back to 0700 staging.
-    const roDir = join(f.home, 'rodir');
-    mkdirSync(roDir);
-    const inside = join(roDir, 'edit.txt');
-    write(inside, 'before');
-    chmodSync(roDir, 0o555);
-    try {
-      ok(await f.send('upload', { path: inside, replace: true }, 'after'));
-      expect(read(inside)).toBe('after');
-      expect((statSync(join(f.base, STAGING_DIR)).mode & 0o777).toString(8)).toBe('700');
-      expect(left(f.base)).toEqual([]);
-
-      let displaced = '';
-      const reply = await f.send('upload', { path: inside, replace: true }, 'not committed', () => {
-        displaced = join(f.base, STAGING_DIR, left(f.base)[0]!);
-        renameSync(displaced, displaced + '.old');
-        write(displaced, 'replacement');
-      });
-      expect([reply.code, read(inside), read(displaced)]).toEqual(['conflict', 'after', 'replacement']);
-    } finally {
-      chmodSync(roDir, 0o755);
-    }
-  });
-
-  test('EXDEV falls back to copy without leaving temp files, and maxUpload enforces too_large cleanly', async () => {
-    const exdev = (from: string) => {
-      throw Object.assign(new Error(`EXDEV: rename '${from}'`), { code: 'EXDEV' });
-    };
-    let copies = 0;
-    let swap: string | undefined;
-    const f = await files({
-      rename: exdev,
-      maxUpload: 32,
-      fill: async (fd, src) => {
-        copies++;
-        if (swap) {
-          renameSync(swap, swap + '.old');
-          write(swap, 'replacement');
-          throw new SysError(E('ENOSPC'), 'write');
-        }
-        await copyUploadSource(fd, src);
-      },
-    });
-    const p = join(f.home, 'cross.txt');
-    const r = ok(await f.send('upload', { path: p }, 'exact-32-bytes-payload-123456789'));
-    expect([r.paths, read(p), copies]).toEqual([[p], 'exact-32-bytes-payload-123456789', 1]);
-    expect(temps(f.home)).toEqual([]);
-
-    swap = join(f.home, 'replaced.txt');
-    expect((await f.send('upload', { path: swap }, 'rejected')).code).toBe('no_space');
-    expect(read(swap)).toBe('replacement');
-    expect(temps(f.home)).toEqual([]);
-
-    // Over maxUpload rejects with too_large and cleans up its temp file.
-    const over = await f.send('upload', { path: join(f.home, 'too-big.txt') }, 'x'.repeat(33));
-    expect(over.code).toBe('too_large');
-    expect(existsSync(join(f.home, 'too-big.txt'))).toBe(false);
-    expect(temps(f.home)).toEqual([]);
-  });
-
-  test('an upload cut short leaves nothing, the file there as it was', async () => {
-    const f = await files();
-    const p = join(f.home, 'big.bin');
-    write(p, 'old');
-    for (const replace of [false, true]) {
-      await f.send('upload', { path: p, replace }, 'x'.repeat(1000), 'cut');
-      await until(() => temps(f.home).length === 0 && left(f.base).length === 0, 'the upload temp file to go');
-      expect(read(p)).toBe('old');
-      expect(existsSync(join(f.home, 'big-1.bin'))).toBe(false);
-    }
-    // The agent still serves.
-    expect(ok(await f.send('upload', { path: p }, 'new')).paths).toEqual([join(f.home, 'big-1.bin')]);
-  });
-
-  test('a session that ends during an upload is served until the upload removed its 0600 temp file', async () => {
-    const t = tempHome();
-    const dirs = dirsOf(join(t.home, '.agent-base'));
-    makeDirs(dirs);
-    const agent = new Agent({ instance: '', dirs, logger: discard, features: [filesMachine({ platform: 'linux', dataHome: '' })] });
-    try {
-      const [a, b] = duplexPair();
-      const served = agent.serve(a, 'hub', '');
-      const s = new Session(b, () => b.destroy());
-      const { conn } = await open(machineOf(s), filesProtocol, 'upload', { path: join(t.home, 'big.bin') } as never);
-      await new ChunkWriter(conn.stream).write(Buffer.from('x'.repeat(1000)));
-      await until(() => temps(t.home).length === 1, 'the upload to create its temp file');
-      expect((statSync(join(t.home, temps(t.home)[0]!)).mode & 0o777).toString(8)).toBe('600');
-      expect(existsSync(join(dirs.base, STAGING_DIR))).toBe(false);
-      s.close();
-      await served;
-      expect(temps(t.home)).toEqual([]);
-      expect(existsSync(join(t.home, 'big.bin'))).toBe(false);
-    } finally {
-      await agent.close();
-      t.remove();
-    }
-  });
-
-  test('writes through hard links join the same queue for editor saves and uploads', async () => {
+describe('file ownership', () => {
+  test('writes through hard links join the same queue for editor saves', async () => {
     const observed: Promise<string>[] = [];
     const f = await files({
       fill: async (fd, src) => {
@@ -984,11 +806,8 @@ describe('uploads', () => {
     linkSync(path, alias);
     const other = openSync(alias, 'r+');
     try {
-      for (const action of ['write', 'upload'] as const) {
-        const params = action === 'write' ? { force: true } : { replace: true };
-        ok(await f.send(action, { path, ...params }, action));
-      }
-      expect(await Promise.all(observed)).toEqual(['write', 'upload']);
+      ok(await f.send('write', { path, force: true }, 'write'));
+      expect(await Promise.all(observed)).toEqual(['write']);
     } finally {
       closeSync(other);
     }

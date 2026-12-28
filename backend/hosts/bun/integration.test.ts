@@ -324,7 +324,7 @@ describe.skipIf(!RUN)(`a real terminal core (${CORE})`, () => {
     while (!out.includes('term-42 30 100')) {
       const m = await c.until('bin', 10_000);
       out += m.data as string;
-      c.send({ t: 'ack', s: sid, n: Buffer.byteLength(m.data as string, 'latin1') });
+      c.credit(sid, Buffer.byteLength(m.data as string, 'latin1'));
     }
     // A second client finds the terminal in its snapshot and watches it.
     const c2 = await client();
@@ -730,7 +730,7 @@ while :; do sleep 1; done
           if (m.t === 'closed' && m.s === sid) throw new Error(`${phase}: shell stream closed during probe`);
           if (m.bin !== sid || m.kind !== FrameKind.Data) continue;
           const bytes = m.data as string;
-          c.send({ t: 'ack', s: sid, n: bytes.length });
+          c.credit(sid, bytes.length);
           frames++;
           output += bytes;
           if (phase === 'after_sigkill' && output.includes(SECRET_VAL)) throw new Error('vault value reached the replacement shell');

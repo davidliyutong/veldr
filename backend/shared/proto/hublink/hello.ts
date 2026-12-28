@@ -8,7 +8,7 @@ const UTF8_DECODER = new TextDecoder('utf-8', { ignoreBOM: true });
 
 export const HUBLINK_PROLOGUE = UTF8_ENCODER.encode('hublink/1');
 export const HUBLINK_PROTO_VERSION = 1;
-export const HUBLINK_API_VERSION = 6;
+export const HUBLINK_API_VERSION = 7;
 
 export const FORWARD_CAPABILITY = 'forward.stream';
 export const PAIRING_REQUEST_CAPABILITY = 'pairing.request';

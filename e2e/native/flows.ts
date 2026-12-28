@@ -8,7 +8,7 @@ import { existsSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { smokeDesktop, type DesktopProbe } from '../../backend/scripts/desktop-smoke.ts';
-import { decodeFrame, encodeFrame, FrameKind } from '../../packages/hub-contract/src/terminal.ts';
+import { creditFrame, decodeFrame, encodeFrame, FrameKind } from '../../packages/hub-contract/src/terminal.ts';
 import { reconnected } from './reconnect.ts';
 import { runRemote } from './remote.ts';
 import { waitForLocal } from './workspace.ts';
@@ -73,7 +73,7 @@ function transfer(link: string, machine: string, scenario: Scenario): DesktopPro
             if (frame.kind === FrameKind.Resize) return;
             assert.equal(frame.stream, stream);
             text += Buffer.from(frame.payload).toString();
-            send({ t: 'ack', s: stream, n: frame.payload.length });
+            channel.send(creditFrame(stream, frame.payload.byteLength));
             if (text.includes('READY')) ready.resolve();
             if (sent && text.includes('ACK:17029')) echoed.resolve(performance.now() - sent);
             return;

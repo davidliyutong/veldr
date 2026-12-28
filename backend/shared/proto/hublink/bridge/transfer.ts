@@ -2,7 +2,7 @@
 // a redirect, a replacement body or a retried request cannot use it again.
 export interface BodyTransfer {
   workspace(discard?: boolean): void;
-  upload(channel: number, limit: number, declared: number | undefined, signal: AbortSignal): Promise<Uint8Array>;
+  upload(channel: number, limit: number, declared: number | undefined, leased: boolean, signal: AbortSignal): Promise<Uint8Array>;
   download(channel: number, length: number | undefined, signal: AbortSignal, progress: (sent: number) => void): Promise<void>;
 }
 

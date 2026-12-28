@@ -332,7 +332,12 @@ test('one Hub install synchronizes machine-only code to SSH nodes and withdraws 
     return { status: reply.status, value: await reply.json() };
   };
   const copies = async () =>
-    (await sshd.user(`find .${paths.slug}-${instance.name}/hosts -type f -path '*/node-plugins/*/sshhello/*'`))
+    // A release held by a draining node has an empty lock file beside its code.
+    (
+      await sshd.user(
+        `find .${paths.slug}-${instance.name}/hosts -type f -path '*/node-plugins/*/sshhello/*' ! \\( -name .lease -size 0 \\)`,
+      )
+    )
       .trim()
       .split('\n')
       .filter(Boolean);

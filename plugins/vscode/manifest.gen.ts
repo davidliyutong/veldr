@@ -8,6 +8,7 @@ export const manifest = {
   hub: { reload: false, defaultOff: true, requires: ['deps'] },
   operation: 'vscode',
   machine: true,
+  machineSockets: ['bridge.sock'],
   machineOrder: 155,
   shortcutSection: { id: 'code', order: 70 },
   shortcuts: [

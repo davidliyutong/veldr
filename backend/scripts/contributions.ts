@@ -83,6 +83,20 @@ const descriptor = pluginManifest.extend({
   editorExtensions: z.array(z.string().regex(/^[a-z0-9]+$/)).optional(),
   machine: z.union([z.boolean(), z.enum(['options', 'lazy'])]).optional(),
   machineOrder: z.int().nonnegative().optional(),
+  machineService: z
+    .strictObject({
+      socket: z.string().regex(/^[a-z][a-z0-9-]{0,5}\.sock$/),
+      connect: z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]*$/),
+    })
+    .optional(),
+  machineLinks: z
+    .array(z.string().regex(/^[a-z][a-z0-9-]{0,31}$/))
+    .max(8)
+    .optional(),
+  machineSockets: z
+    .array(z.string().regex(/^[a-z][a-z0-9-]{0,5}\.sock$/))
+    .max(8)
+    .optional(),
   exports: sides(z.string().regex(/^(?:protocol|hub\/contract|shared\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+)\.ts$/)),
   contracts: sides(z.string()),
   uiRequires: projectManifest.shape.uiRequires.default([]),
@@ -99,6 +113,8 @@ export function ordered(inputs: unknown[], side?: 'hub' | 'machine'): Builtin[] 
   activationOrder(entries.map((m) => (m.api ? { ...m, hub: packageHost(m, !!m.entrypoints?.hub) } : m)));
   validateDistribution(entries);
   const namespaces = new Set(byId.keys());
+  const commandLinks = new Set<string>();
+  const localSockets = new Set(['hc.sock', 'node.sock', 'env.sock', 'open.sock']);
   for (const e of entries) {
     if (!!e.api !== !!(e.version && e.engines && e.entrypoints)) throw Error('incomplete package description: ' + e.id);
     for (const target of ['hub', 'machine'] as const) {
@@ -116,6 +132,19 @@ export function ordered(inputs: unknown[], side?: 'hub' | 'machine'): Builtin[] 
       namespaces.add(alias);
     }
     const { id } = e;
+    if (e.machineService) {
+      const { socket } = e.machineService;
+      if (e.machine !== true || e.api || e.machineSockets?.length || localSockets.has(socket)) throw Error('invalid service: ' + id);
+      localSockets.add(socket);
+    }
+    for (const name of e.machineLinks ?? []) {
+      if (e.machine !== true || e.api || commandLinks.has(name)) throw Error('invalid command link for ' + id + ': ' + name);
+      commandLinks.add(name);
+    }
+    for (const name of e.machineSockets ?? []) {
+      if (e.machine !== true || e.api || localSockets.has(name)) throw Error('invalid socket for ' + id + ': ' + name);
+      localSockets.add(name);
+    }
     if (!!e.hub !== !!e.operation || (e.machineOrder !== undefined && !e.machine)) throw Error('missing host declaration: ' + id);
     if (e.shortcutSection && !e.shortcuts.some((shortcut) => shortcut.section === e.shortcutSection?.id))
       throw Error('unused keyboard section: ' + id);
@@ -894,6 +923,15 @@ export async function generate(root: string, check: boolean) {
     'const linked=core();',
     'return [' + hubs.map((e) => (e.api ? entry(e) : 'linked[' + linked.indexOf(e) + ']!')).join(',') + '];}',
   ].join('\n');
+  const services = nodes.filter((e) => e.machineService);
+  outputs['backend/hosts/machine/services.ts'] = [
+    "import type { ServiceSide } from '#machine/feature.ts';",
+    'export async function service(id:string): Promise<ServiceSide> {',
+    'switch(id) {',
+    ...services.map(({ id }) => `case '${id}':return (await import('../../../plugins/${id}/machine/index.ts')).${id}Machine();`),
+    "default: throw Error('undeclared machine service');",
+    '}}',
+  ].join('\n');
   const args = nodes.filter((e) => e.machine === 'options').map(({ id }) => `${id}: NonNullable<Parameters<typeof ${id}Machine>[0]>`);
   outputs['backend/hosts/machine/builtins.ts'] = [
     ...(nodes.some((e) => e.machine === 'lazy') ? ["import { onDemand } from '#machine/feature.ts';"] : []),
@@ -906,12 +944,14 @@ export async function generate(root: string, check: boolean) {
     ),
     `export async function builtins(${args.length ? `options: { ${args.join(',')} }` : ''}) {`,
     'return Promise.all([',
-    ...nodes.map(({ id, machine }) => {
-      const load = `import('../../../plugins/${id}/machine/index.ts').then(m => m.${id}Machine(${machine === 'options' ? 'options.' + id : ''}))`;
-      return machine === 'lazy'
-        ? `onDemand(${id}Protocol, () => ${load}),`
-        : `${load}.then(feature => {if (feature.protocol.id !== '${id}') throw new Error('invalid builtin ${id}');return feature;}),`;
-    }),
+    ...nodes
+      .filter((e) => !e.machineService)
+      .map(({ id, machine }) => {
+        const load = `import('../../../plugins/${id}/machine/index.ts').then(m => m.${id}Machine(${machine === 'options' ? 'options.' + id : ''}))`;
+        return machine === 'lazy'
+          ? `onDemand(${id}Protocol, () => ${load}),`
+          : `${load}.then(feature => {if (feature.protocol.id !== '${id}') throw new Error('invalid builtin ${id}');return feature;}),`;
+      }),
     ']); }',
   ].join('\n');
   // Workers must never import the hub composition root or its injected services.

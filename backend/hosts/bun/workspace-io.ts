@@ -3,22 +3,22 @@
 import { createReadStream, createWriteStream } from 'node:fs';
 import { workerData, parentPort, type MessagePort } from 'node:worker_threads';
 import { RpcPeer, RpcError } from '../../../packages/services/src/rpc.ts';
-import type { HostControl, WorkspaceControl } from '#shared/host/network.ts';
-import type { MachineEvent } from '#shared/host/machine-network.ts';
+import type { HostControl, WorkspaceControl, ServiceEvent } from '#shared/host/network.ts';
+import type { DeviceService } from '#shared/host/devices.ts';
 import type { StoreJob, StoreReply, Storage } from '#shared/store/service.ts';
 import { hostControl, pipePort, workerPort } from '../common/extension-pipe.ts';
 
 const { fd, storage } = workerData as { fd: number; storage: MessagePort };
 const input = createReadStream('', { fd, autoClose: false });
 const output = createWriteStream('', { fd: process.platform === 'win32' ? 1 : fd, autoClose: false });
-const service = new RpcPeer<HostControl & Storage, WorkspaceControl, never, MachineEvent>(
+const service = new RpcPeer<HostControl & Storage & DeviceService, WorkspaceControl, never, ServiceEvent>(
   pipePort(input, output),
   {
     network: (message, context) => workspace.call('network', message, context),
   },
   { reserveFor: hostControl, event: (event) => workspace.notify(event), closed: () => workspace.close() },
 );
-const workspace: RpcPeer<WorkspaceControl, HostControl, MachineEvent, never> = new RpcPeer(
+const workspace: RpcPeer<WorkspaceControl, HostControl, ServiceEvent, never> = new RpcPeer(
   workerPort(parentPort!),
   {
     loopback: (message, context) => service.call('loopback', message, context),
@@ -41,10 +41,15 @@ function serve(port: MessagePort) {
       serve(job.join);
       return;
     }
-    const { command, signal, bytes } = job;
+    const { signal } = job;
     let response: StoreReply;
     try {
-      response = { reply: await service.call('storage', { client, command }, { bytes }) };
+      response = {
+        reply:
+          'devices' in job
+            ? await service.call('devices', job.devices)
+            : await service.call('storage', { client, command: job.command }, { bytes: job.bytes }),
+      };
     } catch (e) {
       const detail = ((e instanceof RpcError && e.detail) || {}) as { errcode?: number; message?: string };
       response = { error: detail.message ?? (e as Error).message, errcode: detail.errcode };

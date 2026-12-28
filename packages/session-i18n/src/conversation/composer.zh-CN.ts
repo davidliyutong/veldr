@@ -48,7 +48,6 @@ export const composerZhCN: Record<keyof typeof composerEn, string> = {
   'conversation.error.lost': '与对话的连接中断了：操作可能已经完成。如果没有，请重试。',
   'conversation.error.not_attached': '此对话没有在这个窗口中打开。',
   'conversation.error.plugin_disabled': '对话功能已关闭。',
-  'conversation.error.no_terminal_core': '机器上运行对话的终端核心没有运行：请先启动它，然后重试。',
   'conversation.error.upgrading': '在智能体空闲之前，此机器的对话仍由另一个版本的应用运行：请稍后重试。',
   'conversation.error.not_running': '机器上现在没有运行对话，仅查看的窗口也不会启动它们。',
   'conversation.error.timeout': '机器没有及时响应。',

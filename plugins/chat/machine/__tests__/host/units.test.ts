@@ -61,8 +61,6 @@ describe("the agents' environment", () => {
     expect(agentEnv(user, { B: '2', A: '1', 'BAD=': 'x' }, '/work')).toEqual({
       PATH: '/p',
       HOME: '/h',
-      HC_SCOPE: 's',
-      HC_SOCKET: 'k',
       ANTHROPIC_API_KEY: 'k',
       PWD: '/work',
       A: '1',
@@ -282,7 +280,7 @@ describe("the host's log", () => {
   });
 });
 
-extendedDescribe("the host's end on the terminal core's signals", () => {
+extendedDescribe("the host's end on termination signals", () => {
   const HOST = join(import.meta.dir, '..', '..', '..', 'tests', 'fixtures', 'testdata', 'hostmain.ts');
 
   async function hostWithAgent(env: Record<string, string>) {

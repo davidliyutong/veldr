@@ -67,7 +67,7 @@ export interface ChatSourceHost {
    * and its terminal core starts (an attach refused meanwhile is waited out;
    * a disabled machine's is not tried again until the client wakes the
    * source). */
-  machine?(m: string): { status?: string; hcState?: string } | undefined;
+  machine?(m: string): { status?: string } | undefined;
   /** What the source tells of its chat as it goes (its link, the chat's
    * state, usage); undefined once it ended. */
   setLive(m: string, chat: string, patch: Partial<ChatLivePatch> | undefined): void;
@@ -862,8 +862,7 @@ export class ChatSourceCore implements ChatSource {
       return;
     }
     const ms = this.host.machine?.(this.m);
-    const transientCore = code === 'no_terminal_core' && !!ms && (ms.status !== 'ready' || ms.hcState === 'starting');
-    this.live({ link: code === 'offline' || code === 'lost' || transientCore ? 'offline' : 'failed', linkError: error });
+    this.live({ link: code === 'offline' || code === 'lost' ? 'offline' : 'failed', linkError: error });
     if (FINAL.has(code)) {
       this.fail(new CommandError(code, error.message));
       return;

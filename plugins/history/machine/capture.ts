@@ -19,7 +19,7 @@ import { HIDDEN_LABEL, hidden, validTerminal } from '../../../backend/shared/pro
 import { HistoryLimits } from '../shared/contract.ts';
 import { type HistoryCaptureParams, type HistoryCaptureResult } from '../protocol.ts';
 import { HCError, type Conn, type Stream, type Terminal } from '../../../backend/shared/proto/hc/index.ts';
-import { dialHC } from '../../../backend/machine/hidden.ts';
+import { dialHC } from '../../../backend/machine/hcConnection.ts';
 import type { Memory } from './memory.ts';
 import { PAINT_END, endOf, restoredByCore, screenHash, stripTitles } from './paint.ts';
 import { BusyError, LeaseLostError, NewerTablesError, Store, clamp, screenKey, type Meta } from './store.ts';

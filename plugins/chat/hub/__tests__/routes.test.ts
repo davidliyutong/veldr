@@ -393,7 +393,6 @@ describe('routes', () => {
       [chat.Code.Sleeping, 409],
       ['not_running', 409],
       ['upgrading', 503],
-      ['no_terminal_core', 503],
       [chat.Code.UnsafeFolder, 403],
     ] as const) {
       f.reqErr.set(chat.Op.Close, { code, message: 'm' });
@@ -463,7 +462,6 @@ describe('routes', () => {
       proto: chat.PROTO,
       version: 'v1.2.3',
       pid: 4242,
-      terminalId: 't3',
       startedAt: '2026-01-01T00:00:00Z',
       conns: 0,
       watchers: 0,
@@ -498,7 +496,6 @@ describe('routes', () => {
       pid: 4242,
       version: 'v1.2.3',
       proto: chat.PROTO,
-      terminalId: 't3',
       startedAt: '2026-01-01T00:00:00Z',
       liveAgents: 1,
       totalChats: 2,

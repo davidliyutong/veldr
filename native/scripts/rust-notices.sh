@@ -59,6 +59,7 @@ python3 - "$out" "${meta_files[@]}" <<'PY'
 import glob
 import json
 import os
+import re
 import sys
 
 out_dir, meta_paths = sys.argv[1], sys.argv[2:]
@@ -123,6 +124,8 @@ for name, version, pkg in crates:
             dst = os.path.join(crate_out, os.path.basename(src))
             with open(src, "rb") as sfh:
                 data = sfh.read().replace(b"\r\n", b"\n")
+                # scripts/notices.sh writes the closing Markdown fence immediately after this file.
+                data = re.sub(rb"(?m)[ \t]+$", b"", data).rstrip(b"\n") + b"\n"
             with open(dst, "wb") as dfh:
                 dfh.write(data)
             os.chmod(dst, 0o644)

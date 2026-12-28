@@ -7,7 +7,7 @@
 // so nothing of the user's (their instances, terminal cores, settings,
 // agents and shell startup files) is read or touched.
 //
-// The local machine's node and terminal core outlive the hub: remove()
+// The local node, terminal core and chat service outlive the hub. remove()
 // stops them as the instance's own (its name and home), waits until no
 // process with the home as its HOME is left (everything the instance
 // started has it: the environment is the home's), then removes the
@@ -119,6 +119,7 @@ export class TestHome {
   private async removeOnce(): Promise<void> {
     stopNodes(this.dir, this.name);
     stopTerminalCore(this.dir, this.name);
+    stopChat(this.dir, this.name);
     // A process started while the instance stopped (code-server's
     // extension host starts some) ends a moment later.
     const deadline = Date.now() + LINGER;
@@ -147,14 +148,14 @@ export class TestHome {
 /** The processes whose environment has HOME=home: an instance's, which
  * all run in its home's environment (TestHome.env), whoever their parent.
  * The commands are cut short. */
-export function processesOf(home: string): Array<{ pid: number; command: string }> {
+export function processesOf(home: string, limit = 200): Array<{ pid: number; command: string }> {
   const out: Array<{ pid: number; command: string }> = [];
   if (process.platform === 'linux') {
     for (const d of readdirSync('/proc')) {
       if (!/^\d+$/.test(d) || Number(d) === process.pid) continue;
       try {
         if (!readFileSync(`/proc/${d}/environ`, 'latin1').split('\0').includes(`HOME=${home}`)) continue;
-        out.push({ pid: Number(d), command: readFileSync(`/proc/${d}/cmdline`, 'latin1').replaceAll('\0', ' ').slice(0, 200) });
+        out.push({ pid: Number(d), command: readFileSync(`/proc/${d}/cmdline`, 'latin1').replaceAll('\0', ' ').slice(0, limit) });
       } catch {
         // gone, or another user's
       }
@@ -179,8 +180,23 @@ export function processesOf(home: string): Array<{ pid: number; command: string 
       .map((m) => Number(m[1])),
   );
   if (!pids.size) return out;
-  for (const m of ps(['-axww'])) if (pids.has(Number(m[1]))) out.push({ pid: Number(m[1]), command: m[2].slice(0, 200) });
+  for (const m of ps(['-axww'])) if (pids.has(Number(m[1]))) out.push({ pid: Number(m[1]), command: m[2].slice(0, limit) });
   return out;
+}
+
+/** The chat service can still own live agents after the terminal daemon
+ * exits. Select the service by both the disposable HOME and its own argv. */
+function stopChat(home: string, name: string) {
+  if (!/^e2e-[a-f0-9]+$/.test(name) || !existsSync(join(home, MARKER))) return;
+  const namespace = ' --base ' + join(home, '.' + paths.slug + '-' + name) + ' --run ';
+  for (const { pid, command } of processesOf(home, 4096)) {
+    if (!/(?: |\/)chat-host(?:\.mjs)? --base /.test(command) || !command.includes(namespace)) continue;
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ESRCH') throw e;
+    }
+  }
 }
 
 /** Stops the nodes of an instance of ours, with its own name and home. */
@@ -220,6 +236,7 @@ export function sweepLeftovers() {
     if (alive(owner.pid)) continue;
     stopNodes(home, owner.name);
     stopTerminalCore(home, owner.name);
+    stopChat(realpathSync(home), owner.name);
     rmSync(home, RM);
     rmSync(controlDir(owner.instance ?? owner.name), RM);
   }

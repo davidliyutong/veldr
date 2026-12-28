@@ -2,8 +2,8 @@
 // @state-input pairing-tables | Expire or consume pending requests only on a supported access schema
 // Released migrations remain intact. Only pending pairing requests are read or written.
 import { randomBytes } from 'node:crypto';
-import { featureAccess, type DB } from '#shared/store/index.ts';
-import { PairingTables, writablePairingTables } from '../devices/database.ts';
+import type { DB } from '#shared/store/index.ts';
+import { PairingTables } from '../devices/database.ts';
 import { normalizeX25519Pubkey } from '../devices/identity.ts';
 import { Fail } from '../fail.ts';
 import { sanitizeDeviceName, sanitizeRemote } from './pairingInput.ts';
@@ -113,12 +113,6 @@ function prunePendingRequests(db: DB, now: number): void {
 function deletePending(db: DB, id: string, pubkey: string): void {
   const deleted = db.run('DELETE FROM access_pending_pair_requests WHERE id = ? AND pubkey = ?', id, pubkey);
   if (!deleted.changes) throw new Fail('not_found', 404, 'pairing request no longer pending');
-}
-
-// Both approval paths consume the request in the device registration transaction.
-export function consumePairRequest(db: DB, id: string, pubkey: string): void {
-  const access = featureAccess(db, FEATURE, MIGRATIONS, 1);
-  deletePending(writablePairingTables(access), id, pubkey);
 }
 
 export class AccessStore extends PairingTables {

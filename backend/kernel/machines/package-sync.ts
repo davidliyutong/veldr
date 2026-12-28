@@ -20,8 +20,6 @@ export class SessionPackages {
   #sync?: Promise<void>;
   #retry?: ReturnType<typeof setTimeout>;
   #backoff = 1000;
-  #generation = 0;
-  #refresh?: () => void;
   private readonly session: Session;
   constructor(session: Session) {
     this.session = session;
@@ -35,7 +33,6 @@ export class SessionPackages {
         () => {
           clearTimeout(this.#retry);
           this.#desired = this.#installed = undefined;
-          this.#refresh = undefined;
         },
         { once: true },
       );
@@ -53,17 +50,7 @@ export class SessionPackages {
         this.#backoff = Math.min(60_000, this.#backoff * 2);
       });
     };
-    this.#refresh = refresh;
     refresh();
-  }
-
-  /** A replacement host could not re-admit its cache. A receipt still
-   * in flight from the previous generation no longer proves admission. */
-  invalidate() {
-    this.#generation++;
-    this.#installed = undefined;
-    this.#backoff = 1000;
-    this.#refresh?.();
   }
 
   status(node: { id: string; label: string; pid?: number }): PluginNode {
@@ -96,11 +83,10 @@ export class SessionPackages {
   async #ensure() {
     while (this.#desired && this.#installed !== this.#desired) {
       const target = this.#desired;
-      const generation = this.#generation;
       this.#sync ??= this.#push(target)
         .then(
           () => {
-            if (generation === this.#generation && !this.session.retired.aborted) {
+            if (!this.session.retired.aborted) {
               this.#installed = target;
               // A foreground request may repair a failed selection before
               // the scheduled retry. Publish that receipt immediately.
@@ -111,7 +97,7 @@ export class SessionPackages {
             }
           },
           (error) => {
-            if (generation === this.#generation && this.#desired === target) throw error;
+            if (this.#desired === target) throw error;
           },
         )
         .finally(() => {

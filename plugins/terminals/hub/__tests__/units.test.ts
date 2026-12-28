@@ -74,7 +74,6 @@ test('parseInbound: absent and null members are empty, a wrong type invalidates 
     observe: false,
     display: { bg: '#000' },
     focused: false,
-    n: 0,
     passive: false,
   });
   expect(parseInbound('null')).toMatchObject({ t: '', rid: 0 });

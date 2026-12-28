@@ -48,7 +48,7 @@ export function encodeFrame(channel: number, kind: number, payload: Uint8Array =
 }
 
 /** Reads one frame; null only when the stream ends between two frames. */
-export async function readFrame(r: Reader): Promise<Frame | null> {
+export async function readFrame(r: Pick<Reader, 'readHeader' | 'exactly'>): Promise<Frame | null> {
   const h = await r.readHeader(HEADER_LEN);
   if (h === null) return null;
   const n = h.readUInt32LE(5);

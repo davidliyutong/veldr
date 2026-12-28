@@ -11,13 +11,12 @@ Mobile PWA ────── WSS or WebRTC ──────────┘   
                                                     Yamux or authenticated QUIC
                                                       │
                                                Rust node (machine and namespace)
-                                                 ├─ Bun Machine Extension Host
+                                                 ├─ Bun Machine Extension Host (on demand)
                                                  │    └─ machine plugins and workers
-                                                 └─ hc.sock ── termcore or running herdr-core
-                                                                │
-                                                    termcore ── holder (PTY)
-                                                                └─ shell or hidden Chat Host
-                                                                            └─ holder (Pipe) ── agent group
+                                                 ├─ hc.sock ── termcore or running herdr-core
+                                                 │                └─ holder (PTY, built-in) ── shell
+                                                 └─ chat.sock ── TypeScript Chat Host
+                                                                  └─ holder (Pipe) ── agent group
 ```
 
 ## Product model
@@ -30,11 +29,11 @@ Each [paired device](features/08-web-access-and-security.md) has full control of
 
 ## Code layout
 
-The [Rust core](../native/rust/crates/host) owns both services. The [TypeScript backend](../backend/README.md) implements the commands and plugin hosts in one embedded Bun runtime. Each [plugin](features/27-plugins.md) owns its implementations, contract, translations and tests under `plugins/<id>/`. The build derives entry points from declarations. A plugin can add work without editing either service's dispatch loop.
+The [Rust executable](../native/rust/crates/host) composes independent services. The hub’s network service owns transport lifetimes. The node’s machine services own local endpoints, the terminal daemon, package storage and direct file I/O. Plugin-specific commands belong to the [TypeScript backend](../backend/README.md) and the [plugins](features/27-plugins.md) that declare them. A plugin adds features without edits to either service’s dispatch loop.
 
 The Electron shell in `desktop/` and React application in `renderer/` are siblings. The renderer assembles windows over the plugin host, workbench, state and core. State can emit a terminal launch without importing a plugin. The vault owns its warning subscription for one activation. Terminal startup always sends the workspace even when no subscriber is present.
 
-Pairing, authentication and revocation use one device registry. The hub and settings page share the [pairing states](../packages/hub-contract/src/pairing.ts) so a successful decision always carries a registered device ID.
+The [device registry](../native/rust/crates/device-registry) reads SQLite for Noise authentication. Final session admission checks the same key and pairing ID under a lock shared with revocation. The workspace owns pairing approval and a display snapshot. A new workspace reloads committed records. The hub and settings page share the [pairing states](../packages/hub-contract/src/pairing.ts).
 
 Work on one resource can share a [serial queue](../backend/shared/lib/wait.ts). Cancelling a waiter must leave later work behind its predecessor. Once a task starts, it owns the resource until cleanup finishes.
 
@@ -46,9 +45,9 @@ The shell stages renderer assets. Native helper protocols live with [native code
 
 ## Service and plugin lifetimes
 
-A service starts its extension host before any plugin is requested and keeps it when the catalog is empty. Service readiness, host handshake and plugin activation have separate lifetimes. A host can register only on its own private pipe. Publication precedes dispatch. A machine call also names the inventory and digest admitted on that session. Closing an activation ends admission immediately and reserves its resources until cleanup or confirmed process exit.
+The hub keeps its workspace host running. A request for a machine plugin or one of its local sockets starts the Machine Extension Host. Concurrent requests share a start. Idle exit waits for active operations and resources owned by plugins. Background detection, history and usage requests follow their usual schedules and can also wake the host. Terminal ownership, package selection, direct file transfers and the independent Chat Host stay with their own services.
 
-The [RPC peers](../packages/services/src/rpc.ts) keep reading during reverse calls. Batch acknowledgements bound bytes in flight. A broken pipe ends the generation. The supervisor reaps the old process before starting a fresh host, restores catalogs and subscriptions from snapshots and retains authenticated connections. An admitted stream can continue in Rust only while it needs no further authority from the lost host. A missing receipt calls for reconciliation, never automatic replay of input, process launches or writes.
+The [RPC peers](../packages/services/src/rpc.ts) keep reading during reverse calls. Batch acknowledgements bound bytes in flight. Supervisor messages and transfer grants have explicit framing. Rust routes plugin payloads as opaque bytes. A broken control pipe ends that host generation. The supervisor retains the namespace, authenticated transports, machine connections and independent transfers. The replacement host registers its own catalog and clients reopen their subscriptions. A missing receipt calls for reconciliation before another write, launch or input.
 
 ## The hub's two halves
 
@@ -79,9 +78,9 @@ Each hub owns its [plugin sources](features/27-plugins.md). A single-file execut
 
 Settings sends a reviewed package change to the selected hub or to this device’s shared process. The desktop inspects a picked ZIP locally before sending its bytes. The target resolves dependencies from its own sources. A remote catalog cannot grant local approval. The installer rechecks the archive, signer continuity and target snapshot in the catalog transaction. The Rust hub owns the [database connections](features/38-sqlite-state.md) for shared state and installed packages. The [package CLI](reference.md#plugin-packages) uses that same writer under the namespace lock offline and a private, authenticated local pipe when a hub owns the lock. The shared process serves installed UI modules by ID and ZIP digest to desktop windows. Only locally approved packages enter this catalog, even when the window selects a remote hub. A workspace part is paired with client code by the same digest. The workspace Extension Host owns a separate SQLite store and data directories per plugin. User configuration stays in the hub’s settings service.
 
-The hub reconciles enabled machine modules (and any platform-matched plugin native Rust N-API addons declared via `manifest.json` `"native"`) over each [node connection](features/39-nodes.md). An inventory names the applied releases. The node requests only missing or damaged modules and its own platform's native binary, then acknowledges the selection after verifying SHA-256 digests (`O_NOFOLLOW`, `0700` atomic extraction) and retiring superseded workers. Calls carry the selected ZIP digest and wait for admission on that same transport. The node starts a worker on first use and keeps its resources scoped to the session and release. Settings reports the last acknowledged selection for each live session separately from process activity. Only the shell can identify the renderer and local Extension Host attached to the requesting window.
+Each [node connection](features/39-nodes.md) admits an inventory of enabled machine modules. The [package store](../native/rust/crates/package-store) validates the catalog, requests missing or damaged bytes and checks module and platform-specific addon digests before publication. A call must match its session and selected release. Workers start on first use. Settings reports the last acknowledged selection separately from process activity. Only the shell can identify the renderer and local Extension Host attached to the requesting window.
 
-The shell runs the hub executable as a child process (`veldr desktop`, instance `desktop`, the default namespace) over a multiplex on stdio. The package control pipe is local to the account. No TCP port is required. The desktop multiplex and remote hublink share an HTTP/channel stream bridge (`backend/shared/proto/hublink/bridge`) and a bulk stream classifier (`classifyHttpStreamKind`). HTTP requests use the stream port directly. WebSockets cross renderer IPC on `MessageChannelMain` ports.
+The shell runs the hub executable as a child process (`veldr desktop`, instance `desktop`, the default namespace) over a multiplex on stdio. Supervisor requests use a reserved prefix on the private stdio control lane. A replacement workspace requests fresh startup settings from the shell. The service never stores or replays the original desktop message. The package control pipe is local to the account. No TCP port is required. The desktop multiplex and remote hublink share an HTTP/channel stream bridge (`backend/shared/proto/hublink/bridge`) and a bulk stream classifier (`classifyHttpStreamKind`). HTTP requests use the stream port directly. WebSockets cross renderer IPC on `MessageChannelMain` ports.
 
 The main window loads `https://<slug>.localhost/`, a secure context stable across launches. The [path classifier](../packages/hub-contract/src/path.ts) reserves [shell navigation and assets](../packages/desktop-contract/src/shellPaths.ts) for local reads. HTTP and WebSocket requests under `/api/ui` go to the built-in hub. Other hub traffic goes to the selected hub with the requesting frame's Origin. The shell rejects ambiguous destinations before forwarding ([16](features/16-desktop-packaging.md)).
 
@@ -101,7 +100,7 @@ The protocol between clients and hubs, in three layers ([46](features/46-remote-
 
 The [pairing protocol](../backend/shared/proto/pairing/request.ts) runs over a request stream. An unknown key can only request pairing. Approval registers the key. Only a new handshake can open a workspace session, so pending requests never inherit workspace access.
 
-Paired sessions and the built-in desktop use the same HTTP and WebSocket router. Hub API 6 separates local UI settings and capabilities from backend settings, effective plugin state and restart requests. The hello advertises the capabilities of the current hub catalog. Availability can change during a session without a new handshake. Noise and wire framing remain at protocol version 1.
+Paired sessions and the built-in desktop use the same HTTP and WebSocket router. Hub API 7 gives terminal credit its own binary frame. Noise and wire framing remain at protocol version 1. The hello advertises the current catalog’s capabilities. Availability can change during a session without a new handshake.
 
 ## Hub ↔ node protocol
 
@@ -119,7 +118,7 @@ A [SQLite edit](features/50-database-viewer.md) names the file observed by the p
 
 The backend publishes workspace events on `/ws`. The local shell follows UI events on `/api/ui/ws`. A plugin restart can end a [whiteboard session](features/51-whiteboard.md) while the page stays connected. Bind subscriptions to each activation so existing pages can rejoin and late replies cannot reach a replacement. Revoking a device closes its sessions and releases subscriptions.
 
-The desktop event, settings, chat and terminal channels share a connection lifecycle. Each attempt owns its callbacks. Disconnecting may schedule a retry. Explicit shutdown cancels it and discards queued commands. A reconnect invalidates pending reads even when a machine ID is reused.
+The desktop event, settings, chat and terminal channels share a connection lifecycle. Workspace replacement cancels dependent streams with `workspace_restarting` (channel close 1012). Clients resubscribe through their normal reconnect path. Each attempt owns its callbacks. Disconnecting may schedule a retry. Explicit shutdown cancels it and discards queued commands. A reconnect invalidates pending reads even when a machine ID is reused.
 
 Reconcile snapshots with events by revision. On a gap, request a fresh snapshot. The desktop and phone share this rule for [chat](features/37-agent-chats.md).
 
@@ -145,9 +144,9 @@ The [terminal protocol](features/22-terminal-protocol.md) carries checkpoints an
 
 The [agents plugin](features/35-agent-native-view.md) resolves session identity on the machine. Desktop and mobile share the binding contract. The hub invalidates session identity when observation stops, independently of the activity status. A saved layout can offer a previous conversation without claiming it is still active.
 
-The [chat host](features/37-agent-chats.md) runs coding agents headless in a hidden terminal, keeping sessions alive across connection and node replacement. Recognition requires both reserved name and label. A program can set its own label. Terminal listings, agent detection and history use the same exclusion rule.
+The [Chat Host](features/37-agent-chats.md) runs as a detached TypeScript service alongside the terminal core. The plugin’s launcher checks the service handshake and grants a connection by socket name and process identity. The node verifies the peer and relays opaque bytes. Starting or reaching this service requires neither a terminal nor the Machine Extension Host.
 
-Node generations serialize host transitions through the instance runtime lock. During handover, only the hub publishes a successor. If the acknowledgement is lost, it consults durable state before deciding whether to continue.
+A machine-local lock serializes Chat Host starts and upgrades across node generations. The launcher leaves a busy host in control of its agents until it can yield safely. If confirmation is lost, the hub reconciles with the service before retrying.
 
 ## Diagnostic evidence
 

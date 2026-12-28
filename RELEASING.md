@@ -16,7 +16,7 @@ Builds are reproducible for a given commit and toolchain, so a local `VERSION=vX
 
 Version numbers follow semantic versioning. Changes that require users to act (flags removed or renamed, data directories moved without migration, protocol changes between clients and the hub) are breaking.
 
-For the upgrade from 0.8 or earlier to Hub API 6 (which removes the device and user grants and moves model pricing routes under `/api/p/pricing`), tell users to update the hub, desktop clients and Mobile PWA together. Existing pairings remain valid. Every paired device gains full control of the hub and its machines. Users should revoke any pairing they no longer trust before upgrading.
+Hub API 7 changes the terminal credit frame. Tell users to update the hub, desktop clients and Mobile PWA together. For upgrades from 0.8 or earlier, also call out the removal of device and user grants and the move of model pricing routes under `/api/p/pricing`. Existing pairings remain valid. Every paired device gains full control of the hub and its machines. Users should revoke any pairing they no longer trust before upgrading.
 
 ## Terminal core transition
 

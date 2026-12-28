@@ -33,12 +33,6 @@ export async function builtins(options: { gui: NonNullable<Parameters<typeof gui
         if (feature.protocol.id !== 'vscode') throw new Error('invalid builtin vscode');
         return feature;
       }),
-    import('../../../plugins/chat/machine/index.ts')
-      .then((m) => m.chatMachine())
-      .then((feature) => {
-        if (feature.protocol.id !== 'chat') throw new Error('invalid builtin chat');
-        return feature;
-      }),
     import('../../../plugins/collab/machine/index.ts')
       .then((m) => m.collabMachine())
       .then((feature) => {

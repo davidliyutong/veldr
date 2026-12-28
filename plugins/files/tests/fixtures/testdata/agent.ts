@@ -173,6 +173,10 @@ export function fsAgent(plugin?: PluginHandler, root?: FsRootMap) {
           break;
         }
         case Op.FsWrite: {
+          if (h.guarded && plugin && !h.action) {
+            await plugin(h.op, { ...h }, conn);
+            break;
+          }
           if (h.action === 'query') {
             const id = h.upload_id ?? '';
             const rec = leases.get(id);
@@ -199,7 +203,7 @@ export function fsAgent(plugin?: PluginHandler, root?: FsRootMap) {
               await rm(rec.tmp, { force: true }).catch(() => {});
               leases.delete(id);
             }
-            await reply({ ok: true });
+            await reply({ ok: true, removed: !!rec });
             break;
           }
           const p = h.path ?? '';

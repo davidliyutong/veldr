@@ -10,7 +10,7 @@ import { HOLDER_BUILD_TIMEOUT_MS, testHolder, testTermcore } from '#shared/testd
 import type { Dirs } from '#shared/host/hostdirs.ts';
 import { parentOf } from '../sys/proc.ts';
 import { Conn, type Terminal } from '#shared/proto/hc/index.ts';
-import { InternalCore } from './backend.ts';
+import { TestDaemon } from './testdata/daemon.ts';
 import { encodeFrame, PtyMsgKind, spawnHolderV1, stopHolderV1At } from './testdata/holderV1.ts';
 import { TermcoreStore, newPersistedTerminal } from './store.ts';
 
@@ -47,7 +47,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('ve
   let holderBin = '';
   let coreBin = '';
   let seq = 0;
-  const cores: InternalCore[] = [];
+  const cores: TestDaemon[] = [];
   /** Holders and programs of this file's own tests, ended whatever a test did. */
   const pids: number[] = [];
   const servers: Server[] = [];
@@ -79,11 +79,9 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('ve
     if (o.reattachWaitsMs !== undefined) daemonArgs.push('--reattach-waits-ms', o.reattachWaitsMs.join(','));
     if (o.reattachLiveWaitMs !== undefined) daemonArgs.push('--reattach-live-wait-ms', String(o.reattachLiveWaitMs));
     if (o.finishedRetentionMs !== undefined) daemonArgs.push('--finished-retention-ms', String(o.finishedRetentionMs));
-    const core = new InternalCore({
+    const core = new TestDaemon({
       dirs,
       session: 's',
-      socket: posix.join(dirs.run, 'hc.sock'),
-      logger: () => {},
       holderBin,
       coreBin,
       dbPath: o.dbPath,
@@ -101,7 +99,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('ve
   }, HOLDER_BUILD_TIMEOUT_MS);
 
   afterEach(async () => {
-    for (const c of cores.splice(0)) await c.stop().catch(() => {});
+    for (const c of cores.splice(0).reverse()) await c.stop().catch(() => {});
     for (const s of servers.splice(0)) s.close();
     for (const pid of pids.splice(0)) {
       try {

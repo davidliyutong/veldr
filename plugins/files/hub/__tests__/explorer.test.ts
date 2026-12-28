@@ -238,12 +238,12 @@ describe('through the machine', () => {
     const path = String(params.path ?? '');
     if (action === 'writeChecked' && path === '/old')
       return reply({ ok: false, code: 'bad_params', error: 'unknown action "writeChecked"' });
-    if (action === 'write' || action === 'writeChecked' || action === 'upload') {
+    if (action === 'write' || action === 'writeChecked' || action === 'fs.write') {
       if (path === '/conflict')
         return reply({ ok: false, code: 'conflict', error: `conflict: ${JSON.stringify({ path, exists: true, size: 3, mtime: 7 })}` });
-      if (action === 'upload' && path === '/in/offset-err')
+      if (action === 'fs.write' && path === '/in/offset-err')
         return reply({ ok: false, code: 'offset_mismatch', error: 'upload offset mismatch: staged 0, requested 99', detail: '0' });
-      if (action === 'upload' && path === '/in/nospace-pre')
+      if (action === 'fs.write' && path === '/in/nospace-pre')
         return reply({ ok: false, code: 'no_space', error: 'no space left on device' });
       await reply({ ok: true });
       const parts: Buffer[] = [];
@@ -255,6 +255,8 @@ describe('through the machine', () => {
         return;
       }
       call.body = Buffer.concat(parts).toString();
+      if (action === 'fs.write')
+        return reply({ ok: true, stat: { name: 'f', path, size: call.body.length, mode: 0o644, mtime: 1, is_dir: false } });
       if (path === '/full') return reply({ ok: false, code: 'partial_write', error: 'partial_write: no_space' });
       return reply({ ok: true, plugin: { paths: [path], entry: { path, exists: true, size: call.body.length, mtime: 1 } } });
     }
@@ -437,8 +439,8 @@ describe('through the machine', () => {
     let res = await post('upload', 'file bytes', '?path=/in/f.bin&replace=1');
     expect([res.status, ((await res.json()) as { paths: string[] }).paths]).toEqual([200, ['/in/f.bin']]);
     expect(calls.at(-1)).toEqual({
-      action: 'upload',
-      params: { path: '/in/f.bin', replace: true, earlyReply: true },
+      action: 'fs.write',
+      params: { op: 'fs.write', path: '/in/f.bin', guarded: true, upload_mode: 'overwrite', early_reply: true },
       body: 'file bytes',
     });
     expect(lastAudit()).toMatchObject({ event: 'files.upload', path: '/in/f.bin', replace: true, size: 10, status: 200 });
@@ -565,14 +567,17 @@ describe('through the machine', () => {
     const dir = mkdtempSync(join(tmpdir(), 'files-copy-from-'));
     const received: Array<{ path: string; replace?: boolean; body: string }> = [];
     const twoPlugin: PluginHandler = async (action, params, conn) => {
-      if (action === 'upload') {
-        const p = params as { path: string; replace?: boolean };
+      if (action === 'fs.write') {
+        const p = params as { path: string; upload_mode: string };
         await writeLine(conn.stream, { ok: true } satisfies Reply);
         const chunks: Buffer[] = [];
         const cr = new ChunkReader(conn.reader);
         for (let b = await cr.read(); b !== null; b = await cr.read()) chunks.push(b);
-        received.push({ path: p.path, replace: p.replace, body: Buffer.concat(chunks).toString('utf8') });
-        await writeLine(conn.stream, { ok: true, plugin: { paths: [p.path] } } satisfies Reply);
+        received.push({ path: p.path, replace: p.upload_mode === 'overwrite', body: Buffer.concat(chunks).toString('utf8') });
+        await writeLine(conn.stream, {
+          ok: true,
+          stat: { path: p.path, name: 'src.txt', size: 21, mode: 0o644, mtime: 1, is_dir: false },
+        } satisfies Reply);
         return;
       }
       await writeLine(conn.stream, { ok: true, plugin: { paths: [] } } satisfies Reply);
@@ -599,7 +604,7 @@ describe('through the machine', () => {
           .split('\n')
           .map((l) => JSON.parse(l) as Record<string, unknown>);
         expect(lines.some((l) => l.t === 'sent' && l.sent === 21)).toBe(true);
-        expect(lines.at(-1)).toEqual({ t: 'done', result: { paths: ['/dst/src.txt'] } });
+        expect(lines.at(-1)).toMatchObject({ t: 'done', result: { paths: ['/dst/src.txt'], entry: { size: 21 } } });
         expect(received).toEqual([{ path: '/dst/src.txt', replace: true, body: 'hello across machines' }]);
         const audit = two.tc.audit.records().findLast((e) => e.event === 'files.copy_from');
         expect(audit).toMatchObject({

@@ -1107,7 +1107,7 @@ fn paused_bypass_queue_enforces_cap_and_credits_only_on_pop() {
     }
 
     // Push a bypass control message while paused: credit must NOT be sent before consumer pops it.
-    let ctrl_msg = br#"{"t":"credit","bytes":1024}"#;
+    let ctrl_msg = br#"{"t":"credit","n":1}"#;
     let f1 = encode_frame(FrameType::Data, 0, 1, 0, ctrl_msg).unwrap();
     engine.handle_incoming(LaneClass::Control, f1, false);
     assert!(matches!(

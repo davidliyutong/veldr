@@ -85,7 +85,8 @@ describe('pending pairing requests', () => {
       db.exec(
         "CREATE TRIGGER block_consumption BEFORE DELETE ON access_pending_pair_requests BEGIN SELECT RAISE(ABORT, 'dequeue failed'); END;",
       );
-      expect(() => access.approvePairRequest(req1.id)).toThrow('dequeue failed');
+      expect(() => access.approvePairRequest(req1.id)).toThrow('database_unavailable');
+      expect(access.listPendingPairRequests().map((r) => r.id)).toContain(req1.id);
       expect(access.devices.size).toBe(0);
       expect(Access.open(dbPath, { now: () => now }).devices.size).toBe(0);
       db.exec('DROP TRIGGER block_consumption');

@@ -1594,6 +1594,7 @@ describe('Cloud QR pairing lifecycle', () => {
           ioMeasureDiskUsage: async () => ({}),
           NativeDirWatch: class {},
           NativeSqliteReader: class {},
+          deviceRegistry: () => '[]',
         };
       },
     });

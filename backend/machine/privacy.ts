@@ -12,7 +12,7 @@ import { closeSync, openSync } from 'node:fs';
 import { posix } from 'node:path';
 import { Access, type PrivacyStatus } from '#shared/proto/agentproto/index.ts';
 import type { TerminalCore } from './core.ts';
-import { dialHC } from './hidden.ts';
+import { dialHC } from './hcConnection.ts';
 
 /** Folders under home only Full Disk Access opens that a Mac has without
  * the user's doing: the user's privacy database's, and Safari's. */

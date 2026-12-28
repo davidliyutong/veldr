@@ -2,17 +2,12 @@ mod cache;
 #[cfg(unix)]
 mod dial;
 mod hub;
-mod network;
+use hub_network as network;
 #[cfg(unix)]
 mod node;
 mod paths;
-#[cfg(unix)]
-mod session;
 mod startup;
 mod storage;
-#[cfg(unix)]
-mod transfer;
-mod transport;
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -34,6 +29,9 @@ struct Image<'a> {
     sha256: &'a str,
     #[serde(skip)]
     bytes: &'a [u8],
+    #[cfg(unix)]
+    #[serde(skip)]
+    record: &'a [u8],
 }
 
 // Verification faults in the whole embedded executable. Only a few pages
@@ -89,6 +87,10 @@ fn image() -> Result<Image<'static>> {
         .ok_or("invalid host record")?;
     let mut image: Image = serde_json::from_slice(&raw[..i])?;
     image.bytes = &raw[i + 1..];
+    #[cfg(unix)]
+    {
+        image.record = &raw[..i];
+    }
     if image.bytes.is_empty()
         || image.slug.is_empty()
         || !image
@@ -128,6 +130,10 @@ fn run() -> Result<i32> {
             .map(String::as_str)
             .unwrap_or("serve")
     };
+    #[cfg(unix)]
+    if let Some(code) = machine_services::command(role, args.get(2..).unwrap_or_default()) {
+        return Ok(code);
+    }
     if role == "version" {
         println!("{} {}", image.slug, image.version);
         return Ok(0);
@@ -179,8 +185,19 @@ fn run() -> Result<i32> {
     #[cfg(unix)]
     release_pages(image.bytes);
     #[cfg(unix)]
-    if role == "node" && args.get(2).is_none_or(|arg| arg.starts_with('-')) {
-        return node::run(&image, &cache, &exe, &build, &args[2..]);
+    if role == "node" {
+        match machine_services::admin::Options::parse(&args[2..]) {
+            Ok(Some(options)) => {
+                if let Some(result) = node::run(&image, &cache, &exe, &build, options)? {
+                    return Ok(result);
+                }
+            }
+            Ok(None) => (),
+            Err(error) => {
+                eprintln!("{} node: {error}", image.slug);
+                return Ok(2);
+            }
+        }
     }
     startup::launch(&image, &cache, &exe, &args, role, &build)
 }

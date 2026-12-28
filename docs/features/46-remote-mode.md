@@ -60,7 +60,9 @@ Probe quiet peers because transports can take minutes to detect loss. Deliver th
 
 ## Protocol boundaries
 
-[Upgrade together](../deployment.md#upgrading) for hublink protocol 1 and Hub API 6. L2 sessions require Noise IK. Built-in desktop stdio uses L0 and L1 directly. Check capabilities on the connection carrying the operation. Require `save.preconditions` for digest-guarded file writes and all direct index edits because index conditions travel inside the body. A capability describes the compiled protocol. A [plugin’s availability](27-plugins.md#hub-plugin-lifetimes) can change on that same connection.
+[Upgrade together](../deployment.md#upgrading) for hublink protocol 1 and Hub API 7. L2 sessions require Noise IK. Built-in desktop stdio uses L0 and L1 directly. Check capabilities on the connection carrying the operation. Require `save.preconditions` for digest-guarded file writes and all direct index edits because index conditions travel inside the body. A capability describes the compiled protocol. A [plugin’s availability](27-plugins.md#hub-plugin-lifetimes) can change on that same connection.
+
+A private management prefix is valid only on a direct same-user socket. A relay always enters Noise. The native listener keeps the last published policy through workspace replacement. It can authenticate a known device and respond to keepalive probes during that gap. Pairing approval and new business streams require a live workspace.
 
 The first read can contain a handshake and later frames. Preserve their order across receiver changes and replay a probed handshake only once. Bound both bytes and queued messages because even an empty frame takes memory. Apply backpressure at a full byte-stream or WebSocket input queue. Return the transport credit when handing a frame to its next bounded owner. Keeping it with retained payload slices can stall unrelated channels and fragmented messages. Charge pending stream opens and session messages to the session until the application takes them. Cancelling a stream can free an active slot while its opening payload still awaits delivery.
 

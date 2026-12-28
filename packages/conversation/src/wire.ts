@@ -84,10 +84,9 @@ export const HUB_CODES = Object.values(HubCode);
 /** The machine's codes of reaching its chat host (its agent's open
  * action): not_running, no chat host serves and the hub may not start
  * one on a passive read; upgrading, a chat host of another version
- * serves until its chats are idle; no_terminal_core, the terminal core
- * that runs the host does not run; start_failed, the host did not start;
+ * serves until its chats are idle; start_failed, the host did not start;
  * transport, the connection broke. */
-export const MACHINE_CODES = ['not_running', 'upgrading', 'no_terminal_core', 'start_failed', 'transport'] as const;
+export const MACHINE_CODES = ['not_running', 'upgrading', 'start_failed', 'transport'] as const;
 
 /** Every code of an error the page may receive: the host's, the
  * machine's, the hub's, and network when the page did not reach the

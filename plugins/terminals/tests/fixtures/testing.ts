@@ -23,6 +23,7 @@ import {
   type Reply,
   type TermEnvStageParams,
 } from '../../../../backend/shared/proto/agentproto/index.ts';
+import { creditFrame, encodeFrame as terminalFrame } from '../../../../packages/hub-contract/src/terminal.ts';
 import { encodeFrame, Kind, readFrame } from '../../../../backend/shared/proto/hc/wire.ts';
 import { pairDuplex } from '../../../../backend/shared/proto/yamux.ts';
 import { channelPair, type Channel } from '../../../../backend/kernel/channel.ts';
@@ -453,11 +454,11 @@ export class TestClient {
 
   /** A binary frame of stream s. */
   bin(s: number, kind: number, payload: string): void {
-    const b = Buffer.alloc(5 + Buffer.byteLength(payload, 'latin1'));
-    b.writeUInt32LE(s, 0);
-    b[4] = kind;
-    b.write(payload, 5, 'latin1');
-    this.ch.send(b);
+    this.ch.send(terminalFrame(s, kind, Buffer.from(payload, 'latin1')));
+  }
+
+  credit(s: number, bytes: number): void {
+    this.ch.send(creditFrame(s, bytes));
   }
 
   close(): void {

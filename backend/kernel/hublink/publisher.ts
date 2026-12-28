@@ -382,6 +382,7 @@ export class HubPublisher {
     await network?.publishRtc(d.cloudPublish ? d.cloudUrl : undefined, (connection, _, remote) =>
       hublink.acceptCore(connection, 'network', remote),
     );
+    await hublink.publishAdmission();
     await this.cloud.reconcile({
       url: d.cloudUrl,
       publish: d.cloudPublish,

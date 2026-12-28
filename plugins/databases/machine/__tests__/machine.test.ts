@@ -120,8 +120,10 @@ describe('databasesMachine (Node SQLite)', () => {
     const second = tempSqlite('CREATE TABLE b (id INTEGER)', join(work, 'second.db'));
     await actions.schema({ path: first }, ctx);
     await expect(actions.schema({ path: second }, ctx)).rejects.toMatchObject({ code: 'too_many_sessions' });
+    expect(await served.canSuspend?.()).toBe(false);
     clock += 3_000;
     await served.housekeep?.(new Date(clock));
+    expect(await served.canSuspend?.()).toBe(true);
     expect((await actions.schema({ path: second }, ctx)).objects[0]?.name).toBe('b');
   });
 });

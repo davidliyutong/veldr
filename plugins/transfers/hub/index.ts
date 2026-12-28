@@ -12,7 +12,7 @@ import { defineHubPlugin, type Context } from '../../../backend/plugin-api/plugi
 import { ERROR_CODE_HEADER, Fail, failOf } from '../../../backend/plugin-api/errors.ts';
 import { HubFileAction } from '../../../backend/plugin-api/access.ts';
 import { jsonBody } from '../../../backend/plugin-api/http.ts';
-import { agentBody, sendChunks, type Transfer } from '../../../backend/plugin-api/transfer.ts';
+import { agentBody, type Transfer } from '../../../backend/plugin-api/transfer.ts';
 import { FILE_CSP } from '../../../backend/plugin-api/transfer.ts';
 import type { Ctx, Env } from '../../../backend/plugin-api/http.ts';
 import type { Machine } from '../../../backend/plugin-api/machines.ts';
@@ -21,7 +21,16 @@ import { Downloads, DownloadCode, type Download } from './downloads.ts';
 import { archiveName, downloadPaths, uploadTarget } from './names.ts';
 import { MAX_UPLOAD } from '../../files/protocol.ts';
 import { TransferFail, attachment, failCode, serveFile, serveFileDirect } from './serve.ts';
-import { UPLOAD_ID_RE, parseResumableMeta, uploadFailure, contentLength } from '../../../backend/plugin-api/transfer.ts';
+import {
+  UPLOAD_ID_RE,
+  parseResumableMeta,
+  uploadFailure,
+  contentLength,
+  openUpload,
+  uploadBody,
+  queryUpload,
+  abortUpload,
+} from '../../../backend/plugin-api/transfer.ts';
 import { BULK_STREAM_WINDOW, copyFile, statStatus, checkTransferPaths } from '../../../backend/plugin-api/transfer.ts';
 
 /** How long a stat or a listing may take (a machine that does not answer). */
@@ -186,41 +195,7 @@ export const transfersPlugin = (o: FileTransfersOptions = {}) =>
         size,
         ...(meta.uploadId ? { uploadId: meta.uploadId, offset } : {}),
       });
-      if (size > maxUpload || (size >= 0 && offset + size > maxUpload)) {
-        throw new Fail('too_large', 413, `more than ${maxUpload} bytes`);
-      }
-      if (meta.totalBytes !== undefined && meta.totalBytes > maxUpload) {
-        throw new Fail('too_large', 413, `more than ${maxUpload} bytes`);
-      }
-      const remainingLimit = Math.max(0, maxUpload - offset);
-      let rep: Reply;
-      try {
-        const { reply: init, conn } = await m.open(
-          {
-            op: Op.FsWrite,
-            ...target,
-            early_reply: true,
-            ...(meta.uploadId ? { upload_id: meta.uploadId } : {}),
-            ...(meta.offset !== undefined ? { offset: meta.offset } : {}),
-            ...(meta.totalBytes !== undefined ? { total_bytes: meta.totalBytes } : {}),
-            ...(meta.sourceFingerprint ? { source_fingerprint: meta.sourceFingerprint } : {}),
-            ...(meta.mode ? { upload_mode: meta.mode } : {}),
-            ...(meta.mtimeMs !== undefined ? { mtime_ms: meta.mtimeMs } : {}),
-          },
-          { signal: c.req.raw.signal },
-        );
-        if (offset > 0 && !init.upload) {
-          conn.reader.release();
-          conn.stream.destroy();
-          throw new Fail('outdated', 409, "the machine's node does not support resumable uploads");
-        }
-        rep = await sendChunks(conn, c.req.raw, remainingLimit, { earlyReply: true });
-      } catch (e) {
-        if (e instanceof Fail) throw e;
-        if (e instanceof AgentError && e.reply) throw uploadFailure(e.reply, false);
-        throw new Fail('transport', 502, (e as Error).message);
-      }
-      if (!rep.ok) throw uploadFailure(rep, false);
+      const rep = await uploadBody(m, target, meta, c.req.raw, maxUpload);
       noteMutated(rep.stat?.path ?? target.path);
       noStore(c);
       return c.json(rep.stat ?? null);
@@ -229,33 +204,9 @@ export const transfersPlugin = (o: FileTransfersOptions = {}) =>
     // Queries persisted byte offset and lease expiry of a resumable upload.
     one.get('/uploads/:uploadId', async (c) => {
       const uploadId = c.req.param('uploadId') ?? '';
-      if (!UPLOAD_ID_RE.test(uploadId)) throw new Fail('bad_request', 400, 'invalid uploadId');
-      let rep: Reply;
-      try {
-        rep = await c.var.machine.request(
-          { op: Op.FsWrite, action: 'query', upload_id: uploadId },
-          { signal: c.req.raw.signal, timeoutMs: STAT_MS },
-        );
-      } catch (e) {
-        if (e instanceof Fail) throw e;
-        if (e instanceof AgentError && e.reply) {
-          const code = e.reply.code;
-          if (!code || code === 'not_found' || code === 'bad_params') {
-            throw new Fail('not_found', 404, e.reply.error ?? 'upload not found');
-          }
-          throw new Fail(code, 502, e.reply.error ?? e.message, { detail: e.reply.detail });
-        }
-        throw new Fail('transport', 502, (e as Error).message);
-      }
-      if (!rep.upload) throw new Fail('not_found', 404, 'upload not found');
+      const result = await queryUpload(c.var.machine, uploadId, c.req.raw.signal);
       noStore(c);
-      return c.json({
-        uploadId: rep.upload.upload_id,
-        offset: rep.upload.offset,
-        totalBytes: rep.upload.total_bytes,
-        leaseExpiresAt: rep.upload.lease_expires_at,
-        commit: rep.upload.commit,
-      });
+      return c.json(result);
     });
 
     // Explicitly aborts and immediately deletes a resumable upload's staged file.
@@ -263,16 +214,9 @@ export const transfersPlugin = (o: FileTransfersOptions = {}) =>
       const uploadId = c.req.param('uploadId') ?? '';
       if (!UPLOAD_ID_RE.test(uploadId)) throw new Fail('bad_request', 400, 'invalid uploadId');
       ctx.audit.log(c.var.who, 'file.upload.abort', { machine: c.var.machine.id, uploadId });
-      try {
-        await c.var.machine.request(
-          { op: Op.FsWrite, action: 'abort', upload_id: uploadId },
-          { signal: c.req.raw.signal, timeoutMs: STAT_MS },
-        );
-      } catch (e) {
-        if (e instanceof Fail) throw e;
-        if (!(e instanceof AgentError)) throw new Fail('transport', 502, (e as Error).message);
-      }
+      await abortUpload(c.var.machine, uploadId, c.req.raw.signal);
       noStore(c);
+      // The transfer endpoint acknowledges repeat cancellation identically.
       return c.json({ removed: true });
     });
 
@@ -321,24 +265,16 @@ export const transfersPlugin = (o: FileTransfersOptions = {}) =>
               size: opened.stat.size,
               ...(uploadId ? { uploadId, offset } : {}),
             });
-            try {
-              const { reply: init, conn } = await m.open(
-                {
-                  op: Op.FsWrite,
-                  ...target,
-                  early_reply: true,
-                  ...(uploadId ? { upload_id: uploadId, offset, total_bytes: opened.stat.size } : {}),
-                  ...(effectiveFp ? { source_fingerprint: effectiveFp } : {}),
-                  ...(offset > 0 ? { verify_prefix: true } : {}),
-                },
-                options,
-              );
-              return { conn, offset: init.upload?.offset, prefix: init.prefix_sha256 };
-            } catch (e) {
-              if (e instanceof Fail) throw e;
-              if (e instanceof AgentError && e.reply) throw uploadFailure(e.reply, false);
-              throw new Fail('transport', 502, (e as Error).message);
-            }
+            return openUpload(
+              m,
+              target,
+              {
+                ...(uploadId ? { uploadId, offset, totalBytes: opened.stat.size } : {}),
+                sourceFingerprint: effectiveFp,
+              },
+              options,
+              offset > 0,
+            );
           },
           (rep) => {
             if (!rep.ok) throw uploadFailure(rep, false);

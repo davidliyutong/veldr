@@ -123,7 +123,6 @@ describe('wire', () => {
       [chat.Code.TooLarge]: 413,
       [NOT_RUNNING]: 409,
       upgrading: 503,
-      no_terminal_core: 503,
       [chat.Code.UnsafeFolder]: 403,
       offline: 409,
       timeout: 504,

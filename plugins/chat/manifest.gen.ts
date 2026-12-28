@@ -7,6 +7,7 @@ export const manifest = {
   hub: { machineState: true, reload: false, requires: ['providers', 'deps'], provides: ['control', 'states'] },
   operation: 'chat',
   machine: true,
+  machineService: { socket: 'chat.sock', connect: 'open' },
   machineOrder: 160,
   shortcuts: [{ id: 'chat.new', section: 'tab', order: 40 }],
   exports: { hub: ['hub/contract.ts', 'protocol.ts'] },

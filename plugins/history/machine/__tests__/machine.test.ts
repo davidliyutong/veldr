@@ -990,7 +990,7 @@ describe('writers and the lease', () => {
       void p.catch(() => {});
       try {
         await Bun.sleep(100);
-        expect((await r.session.request({ op: Op.Hello }, { timeoutMs: 2000 })).ok).toBe(true);
+        expect((await r.session.request({ op: Op.Logs }, { timeoutMs: 2000 })).ok).toBe(true);
         expect(done).toBe(false);
         ac.abort(new Error('capture cancelled'));
         await expect(p).rejects.toThrow();

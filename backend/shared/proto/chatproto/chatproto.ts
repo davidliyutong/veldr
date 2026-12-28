@@ -390,7 +390,6 @@ export interface HostStatus {
   pid: number;
   /** Permission modes this host supports (HostInfo.modes). */
   modes?: Mode[];
-  terminalId?: string;
   /** RFC 3339. */
   startedAt: string;
   socket?: string;

@@ -16,6 +16,9 @@
   },
   "operation": "vscode",
   "machine": true,
+  "machineSockets": [
+    "bridge.sock"
+  ],
   "machineOrder": 155,
   "shortcutSection": {
     "id": "code",

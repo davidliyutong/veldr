@@ -1,5 +1,5 @@
 // 3-tier JS runtime resolution, managed js-runtime store, chat-host.mjs
-// staging, hidden-terminal cross-tier upgrade matching, and extended real
+// staging, and extended real
 // Node (>=22.13.0) + Bun (>=1.4.0) smoke tests of the standalone chat-host.mjs bundle.
 import { afterEach, describe, expect, test } from 'bun:test';
 import { spawn, spawnSync } from 'node:child_process';
@@ -10,11 +10,10 @@ import { dirname, join } from 'node:path';
 import { prepareHolder } from '../../../../backend/machine/holder.ts';
 import { gzipSync } from 'node:zlib';
 import * as transport from '../../../../backend/kernel/agent.ts';
-import { isHelper } from '../../../../backend/machine/hidden.ts';
 import { machineOf, rig } from '../../../../backend/machine/testing.ts';
 import { buildChatHostBundle, SDK_MARKER, verifyChatHostBundle } from '../../../../backend/scripts/chat-host-bundle.ts';
 import { JS_RUNTIME, JS_RUNTIME_DIR, type JsRuntimePlatform } from '../../../../backend/shared/artifacts/pins/js-runtime.ts';
-import { ChunkWriter, CHAT_HOST_NAME, HIDDEN_LABEL, hiddenValue, readLine } from '../../../../backend/shared/proto/agentproto/index.ts';
+import { ChunkWriter, readLine } from '../../../../backend/shared/proto/agentproto/index.ts';
 import * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
 import { Reader, write } from '../../../../backend/shared/lib/streamio.ts';
 import { extendedDescribe } from '../../../../backend/shared/testdata/extended.ts';
@@ -252,7 +251,7 @@ describe('Tier 2 managed JsRuntimeStore lifecycle', () => {
   });
 });
 
-describe('chat-host.mjs staging, 3-tier resolution, hidden upgrade contract, and verification', () => {
+describe('chat-host.mjs staging, 3-tier resolution, and verification', () => {
   test('stages chat-host.mjs atomically with 0600 permissions from env override or carried gzip', async () => {
     const dir = tempDir('jsrt-stage-');
     const hostDir = join(dir, 'host');
@@ -350,42 +349,6 @@ describe('chat-host.mjs staging, 3-tier resolution, hidden upgrade contract, and
       probeRuntime: async () => ({ kind: 'bun', bin: '/usr/local/bin/bun', version: '1.4.5', source: 'path' }),
     });
     expect(t3NoBundle).toMatchObject({ tier: 3, why: 'no_bundle' });
-  });
-
-  test('isHelper preserves hidden-terminal identity across built-in <-> standalone chat-host.mjs transitions', () => {
-    const label = hiddenValue(CHAT_HOST_NAME);
-    const builtin = ['/a/veldr', 'chat-host', '--base', '/d', '--run', '/r'];
-    const standalone = ['/usr/local/bin/node', '/d/hosts/h1/chat-host.mjs', '--base', '/d', '--run', '/r'];
-    const wrapped = cleanStart(
-      runtimeArgv('bun', '/d/deps/js-runtime/1.4.5/bun', '/d/hosts/h1/chat-host.mjs', '--base', '/d', '--run', '/r'),
-    );
-    const signed = [...wrapped, '--holder-sha256', '1'.repeat(64)];
-    const otherRun = ['/usr/local/bin/node', '/d/hosts/h1/chat-host.mjs', '--base', '/d', '--run', '/other'];
-
-    const term = (argv: string[], labels: Record<string, string>) => ({
-      address: '1',
-      state: 'live' as const,
-      name: CHAT_HOST_NAME,
-      cwd: '/',
-      cols: 80,
-      rows: 24,
-      created_ms: 0,
-      screen: '',
-      labels,
-      argv,
-    });
-
-    expect(isHelper(term(builtin, { [HIDDEN_LABEL]: label }), CHAT_HOST_NAME, signed)).toBe(true);
-    expect(isHelper(term(signed, { [HIDDEN_LABEL]: label }), CHAT_HOST_NAME, [...wrapped, '--holder-sha256', '2'.repeat(64)])).toBe(true);
-    expect(isHelper(term(signed, { [HIDDEN_LABEL]: label }), CHAT_HOST_NAME, otherRun)).toBe(false);
-    expect(isHelper(term(builtin, { [HIDDEN_LABEL]: label }), CHAT_HOST_NAME, standalone)).toBe(true);
-    expect(isHelper(term(standalone, { [HIDDEN_LABEL]: label }), CHAT_HOST_NAME, builtin)).toBe(true);
-    for (const other of [builtin, standalone]) {
-      expect(isHelper(term(other, { [HIDDEN_LABEL]: label }), CHAT_HOST_NAME, wrapped)).toBe(true);
-      expect(isHelper(term(wrapped, { [HIDDEN_LABEL]: label }), CHAT_HOST_NAME, other)).toBe(true);
-    }
-    expect(isHelper(term(otherRun, { [HIDDEN_LABEL]: label }), CHAT_HOST_NAME, standalone)).toBe(false);
-    expect(isHelper(term(standalone, {}), CHAT_HOST_NAME, standalone)).toBe(false);
   });
 
   test('verifyChatHostBundle rejects SDK_MARKER, static Agent SDK imports, bun:* imports, Bun.* globals, and bare specifiers', () => {

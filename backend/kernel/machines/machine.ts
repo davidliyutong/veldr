@@ -834,14 +834,14 @@ export class Machine {
           } catch {
             return;
           }
-          void this.serveStream(sess, { stream, reader: new Reader(stream) }, drained);
+          void this.serveStream({ stream, reader: new Reader(stream) }, drained);
         }
       };
       void loop();
     });
   }
 
-  private async serveStream(sess: Session, conn: AgentStream, drained: () => void): Promise<void> {
+  private async serveStream(conn: AgentStream, drained: () => void): Promise<void> {
     const timer = setTimeout(() => conn.stream.destroy(new Error('no header in time')), this.timing.headerTimeoutMs);
     let h: Header;
     try {
@@ -851,12 +851,6 @@ export class Machine {
       return;
     } finally {
       clearTimeout(timer);
-    }
-    if (h.op === Op.PluginRefresh) {
-      sess.packages.invalidate();
-      await writeLine(conn.stream, { ok: true } satisfies Reply).catch(() => {});
-      closeStream(conn.stream);
-      return;
     }
     if (h.op === Op.NodeDrain) {
       await writeLine(conn.stream, { ok: true } satisfies Reply).catch(() => {});

@@ -24,7 +24,7 @@ See [architecture](architecture.md) for how the components fit together.
 - **[Coding agent](features/35-agent-native-view.md)** — a program that works in a terminal or headless chat. Its **session** is a conversation recorded on the machine.
 - **[Agent status](features/25-agent-detection.md)** — whether an agent is working, blocked on input, done with a turn or idle. **[Attention](features/07-agent-native-workflow.md)** lists agents and chats waiting for the user.
 - **[Chat](features/37-agent-chats.md)** — a conversation with a headless agent. The **chat host** runs those agents and keeps their journal in the machine's namespace.
-- **Hidden terminal** — an internal terminal such as the chat host's, identified by its reserved name and label together.
+- **Hidden terminal** — a terminal used by an older chat host, identified by its reserved name and label together.
 - **ACP** — Agent Client Protocol, used by several coding agents over stdio.
 - **[Full mode](features/37-agent-chats.md#what-an-agent-may-do)** — an agent permission mode available only when enabled for the machine. Device pairing alone leaves that choice unchanged.
 

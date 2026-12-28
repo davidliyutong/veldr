@@ -40,22 +40,19 @@ export interface HubStart {
 /** The main process's messages to the hub; request and channel carry a
  * bridged stream port. */
 export type ToHub =
+  | ToSupervisor
   | { t: 'start'; start: HubStart }
   | { t: 'request'; head: RequestHead }
   | { t: 'channel'; head: ChannelHead }
   | { t: 'rpc_res'; res: DesktopRpcResponse }
-  | { t: 'rpc_event'; event: DesktopRpcEvent }
-  | { t: 'workspace'; details?: boolean }
-  | { t: 'restartWorkspace'; generation: number }
-  | { t: 'stop' };
+  | { t: 'rpc_event'; event: DesktopRpcEvent };
+
+export type ToSupervisor = { t: 'workspace'; details?: boolean } | { t: 'restartWorkspace'; generation: number } | { t: 'stop' };
 
 /** The hub process's: started, or why not, plus hub->desktop RPC calls. */
 export type { WorkspaceReport } from '../../shared/host/report.ts';
 import type { WorkspaceReport } from '../../shared/host/report.ts';
-export type FromHub =
-  | { t: 'workspaceBusy' }
-  | { t: 'workspacePaused'; generation: number }
-  | { t: 'workspace'; report: WorkspaceReport }
-  | { t: 'ready' }
-  | { t: 'failed'; message: string }
-  | { t: 'rpc'; req: DesktopRpcRequest };
+export type FromSupervisor =
+  { t: 'workspaceBusy' } | { t: 'workspacePaused'; generation: number } | { t: 'workspace'; report: WorkspaceReport };
+
+export type FromHub = FromSupervisor | { t: 'ready' } | { t: 'failed'; message: string } | { t: 'rpc'; req: DesktopRpcRequest };

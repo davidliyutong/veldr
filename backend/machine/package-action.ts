@@ -11,6 +11,7 @@ export type PackageWorkerData = { kind: 'plugin'; target: MachineTarget; module:
 export type PackageActions = {
   invoke(signal: AbortSignal, action: string, params: unknown, trace?: string): Promise<unknown>;
   housekeep(signal: AbortSignal, now: number): Promise<void>;
+  canSuspend(signal: AbortSignal): Promise<boolean>;
   dispose(signal: AbortSignal): Promise<void>;
 };
 
@@ -54,6 +55,11 @@ export class MachineProgram {
     return result;
   }
 
+  async canSuspend(signal: AbortSignal) {
+    if (!this.#worker || !this.module.api || this.#stop.signal.aborted) return true;
+    return this.#worker.request('canSuspend', signal);
+  }
+
   async housekeep(now: Date) {
     if (!this.#worker || this.#stop.signal.aborted) return;
     const signal = AbortSignal.any([this.#stop.signal, AbortSignal.timeout(8000)]);
@@ -72,5 +78,43 @@ export class MachineProgram {
       await worker.request('dispose', AbortSignal.timeout(1500)).catch(() => {});
       await worker.close();
     }
+  }
+}
+
+export class PackageWorkers {
+  #programs = new Map<string, MachineProgram>();
+  /** Only the private node channel can supply a verified release. Keep
+   * workers that were actually used, never a copy of the transport catalog. */
+  load(module: MachineModule, directory: string) {
+    const active = this.#programs.get(module.id);
+    if (!active) this.#programs.set(module.id, new MachineProgram(module, directory));
+    else if (active.directory !== directory) throw new Error('worker was not withdrawn');
+  }
+
+  async withdraw(ids: string[]) {
+    await Promise.all(
+      ids.map(async (id) => {
+        const worker = this.#programs.get(id);
+        this.#programs.delete(id);
+        await worker?.close();
+      }),
+    );
+  }
+
+  get(id: string) {
+    const program = this.#programs.get(id);
+    if (!program) throw new Fail('plugin_not_installed', 409);
+    return program;
+  }
+  async canSuspend(signal: AbortSignal) {
+    return (await Promise.all([...this.#programs.values()].map((program) => program.canSuspend(signal)))).every(Boolean);
+  }
+
+  async housekeep(now: Date) {
+    await Promise.all([...this.#programs.values()].map((program) => program.housekeep(now)));
+  }
+
+  async close() {
+    await this.withdraw([...this.#programs.keys()]);
   }
 }

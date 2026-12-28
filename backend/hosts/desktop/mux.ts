@@ -26,7 +26,7 @@ import { NativeStreamEvents, acceptNativeStream, NativeHublinkMuxAdapter } from 
 import { stdioTransport } from '../../shared/proto/hublink/stdio';
 import { HublinkStreamPort } from '../../shared/proto/hublink/streamport';
 import type { LaneClass } from '../../shared/proto/hublink/transport';
-import type { FromHub, ToHub } from './control';
+import type { FromHub, FromSupervisor, ToHub, ToSupervisor } from './control';
 
 /** Hard cap on a single logical message over the desktop stdio bridge.
  * Channel messages above maxMessage (default MAX_MESSAGE = 64 MiB) are rejected
@@ -465,18 +465,36 @@ export function createStdioMux(
   return makeMux(role, readable, writable, opts, handlers).mux;
 }
 
+function supervises(m: ToHub): m is ToSupervisor {
+  return m.t === 'workspace' || m.t === 'restartWorkspace' || m.t === 'stop';
+}
+
+function supervisorEvent(m: FromHub): m is FromSupervisor {
+  return m.t === 'workspace' || m.t === 'workspacePaused' || m.t === 'workspaceBusy';
+}
+
 /** Main process side of the hublink stdio multiplex to the spawned hub binary. */
 export function muxParent(
   readable: NodeJS.ReadableStream | NativeTransportProcess,
   writable: NodeJS.WritableStream | undefined,
   opts: MuxOptions = {},
 ) {
+  // Only the desktop owns its startup settings. The supervisor can ask
+  // for them again over private stdio after a workspace generation ends.
+  let startup: Extract<ToHub, { t: 'start' }> | undefined;
   const listeners: Array<(m: FromHub) => void> = [];
   const { mux, maxMessage, maxFrame } = makeMux('initiator', readable, writable, opts, {
     onSessionMessage(payload) {
       try {
-        const m = JSON.parse(Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString('utf8')) as FromHub;
-        if (m && typeof m === 'object' && typeof m.t === 'string') {
+        const control = payload[0] === 0;
+        const data = control ? payload.subarray(1) : payload;
+        const m = JSON.parse(Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('utf8')) as
+          FromHub | { t: 'requestStartup' };
+        if (m?.t === 'requestStartup') {
+          if (control && startup) mux.sendSessionMessage(Buffer.from(JSON.stringify(startup)));
+          return;
+        }
+        if (m && typeof m === 'object' && typeof m.t === 'string' && control === supervisorEvent(m)) {
           for (const fn of listeners) fn(m);
         }
       } catch {
@@ -491,9 +509,12 @@ export function muxParent(
     },
     send(m: ToHub, withPort = false): Port | undefined {
       if (mux.closed) throw new Error('stdio mux closed');
-      const body = Buffer.from(JSON.stringify(m), 'utf8');
+      const supervisor = supervises(m);
+      const body = Buffer.from((supervisor ? '\0' : '') + JSON.stringify(m), 'utf8');
       if (body.byteLength > maxFrame) throw new Error(`control frame too large: ${body.byteLength}`);
       if (!withPort) {
+        if (m.t === 'start') startup = structuredClone(m);
+        if (m.t === 'stop') startup = undefined;
         mux.sendSessionMessage(body);
         return undefined;
       }
@@ -529,6 +550,8 @@ export function muxChild(
     {
       onSessionMessage(payload) {
         try {
+          // In-process transports have no native supervisor.
+          if (payload[0] === 0) payload = payload.subarray(1);
           const m = JSON.parse(Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString('utf8')) as ToHub;
           if (!m || typeof m !== 'object' || typeof m.t !== 'string') return;
           for (const fn of listeners) fn({ data: m, ports: [] });
@@ -564,7 +587,7 @@ export function muxChild(
     postMessage(m: FromHub): void {
       if (mux.closed) return;
       try {
-        mux.sendSessionMessage(Buffer.from(JSON.stringify(m), 'utf8'));
+        mux.sendSessionMessage(Buffer.from((supervisorEvent(m) ? '\0' : '') + JSON.stringify(m), 'utf8'));
       } catch {
         // parent pipe gone
       }

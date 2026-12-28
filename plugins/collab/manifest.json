@@ -12,6 +12,9 @@
   },
   "operation": "collab",
   "machine": true,
+  "machineSockets": [
+    "collab.sock"
+  ],
   "machineOrder": 170,
   "shortcuts": [
     {

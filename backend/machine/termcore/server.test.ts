@@ -1,84 +1,17 @@
-import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from 'bun:test';
-import { spawn, type ChildProcess } from 'node:child_process';
-import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { connect, type Server } from 'node:net';
+import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { dirsOf, makeDirs } from '#shared/host/hostdirs.ts';
-import { Fail } from '#shared/lib/fail.ts';
-import { HCCode } from '#shared/proto/agentproto/index.ts';
 import { Conn, HCError, type Terminal } from '#shared/proto/hc/index.ts';
 import { HOLDER_BUILD_TIMEOUT_MS, testHolder, testTermcore } from '#shared/testdata/ptyHolder.ts';
-import { tempDir } from '#shared/testdata/tempdir.ts';
 import { until } from '../testing.ts';
-import * as coresocket from '../coresocket.ts';
 import { listenUnix } from '../sockets.ts';
-import { InternalCore } from './backend.ts';
+import { TestDaemon } from './testdata/daemon.ts';
 
-describe('InternalCore socket occupancy guard', () => {
-  const servers: Server[] = [];
-
-  afterEach(async () => {
-    for (const s of servers.splice(0)) await new Promise<void>((r) => s.close(() => r()));
-  });
-
-  test('InternalCore.start() runs prepareCoreSocket once and rejects occupied socket with 409 before touching binaries or pty-exec', async () => {
-    const spy = spyOn(coresocket, 'prepareCoreSocket');
-    try {
-      const root = tempDir('/tmp/tcs-');
-      const dirs = dirsOf(join(root, '.s'));
-      makeDirs(dirs);
-      const sock = join(dirs.run, 'hc.sock');
-      const execDir = join(dirs.run, 'pty-exec');
-      mkdirSync(execDir, { recursive: true, mode: 0o700 });
-      const oldExecSock = join(execDir, 'old.sock');
-      const staleExec = await listenUnix(oldExecSock, (c) => c.destroy());
-      await new Promise<void>((r) => staleExec.server.close(() => r()));
-      const elevenMinAgo = new Date(Date.now() - 11 * 60_000);
-      utimesSync(oldExecSock, elevenMinAgo, elevenMinAgo);
-
-      let probes = 0;
-      const live = await listenUnix(sock, (c) => {
-        probes++;
-        c.on('error', () => {});
-        c.destroy();
-      });
-      servers.push(live.server);
-
-      const ic = new InternalCore({
-        dirs,
-        session: 's',
-        socket: sock,
-        logger: () => {},
-        holderBin: process.execPath,
-        coreBin: process.execPath,
-      });
-      let err: unknown;
-      try {
-        await ic.start();
-      } catch (e) {
-        err = e;
-      }
-      expect(err).toBeInstanceOf(Fail);
-      expect((err as Fail).code).toBe(HCCode.StartFailed);
-      expect((err as Fail).status).toBe(409);
-      expect(spy).toHaveBeenCalledTimes(1);
-      expect(probes).toBe(1);
-      expect(ic.running).toBe(false);
-      // Occupied socket must fail BEFORE starting termcore or pruning exec sockets.
-      expect(existsSync(oldExecSock)).toBe(true);
-    } finally {
-      spy.mockRestore();
-    }
-  });
-});
-
-describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('InternalCore standalone lifecycle', () => {
+describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('Standalone Zig termcore', () => {
   let tmpRoot = '';
   let holderBin = '';
   let coreBin = '';
-  const cores: InternalCore[] = [];
 
   beforeAll(() => {
     tmpRoot = mkdtempSync('/tmp/tcsx-');
@@ -86,94 +19,23 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
     coreBin = testTermcore(tmpRoot);
   }, HOLDER_BUILD_TIMEOUT_MS);
 
-  afterEach(async () => {
-    for (const c of cores.splice(0)) await c.stop().catch(() => {});
-  });
-
   afterAll(() => {
     if (tmpRoot) rmSync(tmpRoot, { recursive: true, force: true });
   });
 
-  test('clean start and stale refused socket recovery each invoke prepareCoreSocket once', async () => {
-    const spy = spyOn(coresocket, 'prepareCoreSocket');
-    try {
-      const root1 = join(tmpRoot, 'd1');
-      const dirs1 = dirsOf(join(root1, '.s'));
-      makeDirs(dirs1);
-      const sock1 = join(dirs1.run, 'hc.sock');
-      const ic1 = new InternalCore({ dirs: dirs1, session: 's', socket: sock1, logger: () => {}, holderBin, coreBin });
-      cores.push(ic1);
-      await ic1.start();
-      expect(spy).toHaveBeenCalledTimes(1);
-      expect(ic1.running).toBe(true);
-      await ic1.stop();
-      expect(ic1.running).toBe(false);
-
-      spy.mockClear();
-      const stale = await listenUnix(sock1, (c) => c.destroy());
-      await new Promise<void>((r) => stale.server.close(() => r()));
-      const icStale = new InternalCore({ dirs: dirs1, session: 's', socket: sock1, logger: () => {}, holderBin, coreBin });
-      cores.push(icStale);
-      await icStale.start();
-      expect(spy).toHaveBeenCalledTimes(1);
-      expect(icStale.running).toBe(true);
-      await icStale.stop();
-    } finally {
-      spy.mockRestore();
-    }
-  });
-
-  /** A daemon started without a node, on directories of its own. */
-  class Daemon {
-    readonly dir: string;
-    readonly child: ChildProcess;
-    readonly exited: Promise<unknown[]>;
-    private readonly conns: Conn[] = [];
+  class Daemon extends TestDaemon {
     constructor(name: string, args: string[] = []) {
-      this.dir = join(tmpRoot, name);
-      mkdirSync(join(this.dir, 'run'), { recursive: true, mode: 0o700 });
-      const own = ['--sock', this.sock, '--db', this.db, '--holder-bin', holderBin, '--session', 's', '--home', this.dir];
-      this.child = spawn(coreBin, [...own, ...this.dirArgs, '--heartbeat-ms', '0', ...args], { stdio: ['ignore', 'ignore', 'pipe'] });
-      this.exited = once(this.child, 'exit');
+      const dir = join(tmpRoot, name);
+      super({
+        dirs: { home: dir, base: dir, run: join(dir, 'run') },
+        session: 's',
+        dbPath: join(dir, 't.db'),
+        holderBin,
+        coreBin,
+        daemonArgs: ['--heartbeat-ms', '0', ...args],
+      });
+      this.launch();
       daemons.push(this);
-    }
-    get sock() {
-      return join(this.dir, 'run', 'hc.sock');
-    }
-    get db() {
-      return join(this.dir, 't.db');
-    }
-    get dirArgs() {
-      return ['--pty-dir', join(this.dir, 'run', 'pty'), '--exec-dir', join(this.dir, 'run', 'exec')];
-    }
-    get running() {
-      return this.child.exitCode === null && this.child.signalCode === null;
-    }
-    async dial(): Promise<Conn> {
-      for (const until = Date.now() + 10_000; ; await Bun.sleep(20)) {
-        const s = connect(this.sock);
-        try {
-          await once(s, 'connect');
-          const { conn } = await Conn.dial(s, AbortSignal.timeout(5000));
-          this.conns.push(conn);
-          return conn;
-        } catch (e) {
-          if (Date.now() > until || !this.running) throw e;
-        }
-      }
-    }
-    async detach(): Promise<void> {
-      for (const c of this.conns.splice(0)) c.close();
-      if (this.running) this.child.kill('SIGTERM');
-      await this.exited;
-    }
-    /** `termcore --stop-all` over what the daemon left. */
-    async stopAll(): Promise<{ code: unknown; stderr: string }> {
-      const p = spawn(coreBin, ['--stop-all', ...this.dirArgs], { stdio: ['ignore', 'ignore', 'pipe'] });
-      let stderr = '';
-      p.stderr.on('data', (d: Buffer) => (stderr += d.toString()));
-      const [code] = await once(p, 'close');
-      return { code, stderr };
     }
   }
   const daemons: Daemon[] = [];
@@ -217,7 +79,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
     expect(await refusal(conn.call('doc.set', { name: 'deep', value: JSON.parse(nested(20_000)) }, answer()))).toBe('usage');
     await first.detach();
 
-    const db = new DatabaseSync(first.db);
+    const db = new DatabaseSync(first.dbPath);
     db.prepare('UPDATE docs SET value = ?').run(JSON.stringify({ title: cut }));
     db.prepare("INSERT INTO docs VALUES ('deep', ?, 1, 0)").run(nested(20_000));
     db.prepare('UPDATE terminals SET labels_json = ?').run(JSON.stringify({ name: cut, kept: 'yes' }));
@@ -259,7 +121,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('In
     const d = new Daemon('del');
     const conn = await d.dial();
     const t = await run(conn, 'exit 0');
-    const db = new DatabaseSync(d.db);
+    const db = new DatabaseSync(d.dbPath);
     try {
       db.exec("CREATE TRIGGER keep BEFORE DELETE ON terminals BEGIN SELECT RAISE(ABORT, 'no'); END");
       const remove = () => conn.call('terminal.rm', { terminal: t.address, force: true }, answer());

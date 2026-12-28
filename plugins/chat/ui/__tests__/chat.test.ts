@@ -130,7 +130,7 @@ describe('the chat plugin', () => {
     // failed and transport: what failed says it in its message.
     for (const code of P.ERROR_CODES.filter((c) => c !== 'failed' && c !== 'transport'))
       expect(hasMessage(`conversation.error.${code}`) || hasMessage(`chat.error.${code}`), code).toBe(true);
-    for (const code of ['not_allowed', 'not_running', 'upgrading', 'no_terminal_core', 'start_failed', 'lost', 'not_attached'])
+    for (const code of ['not_allowed', 'not_running', 'upgrading', 'start_failed', 'lost', 'not_attached'])
       expect(P.ERROR_CODES, code).toContain(code);
   });
 

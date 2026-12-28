@@ -140,7 +140,7 @@ export interface HostOptionsBase<THost = unknown> {
   client: ClientInfo;
   /** Ends the host gracefully. */
   signal?: AbortSignal;
-  /** Subscribes to the signals the terminal core sends to end the host
+  /** Subscribes to termination signals
    * (SIGHUP, SIGTERM, SIGINT): on the first, every agent's process group
    * gets SIGTERM and the adapters end their agents; what is left gets
    * SIGKILL at the next signal, or killAfter later at the latest. Returns

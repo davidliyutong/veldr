@@ -1,6 +1,5 @@
 // The host's log file in the instance's data directory, one for each host
-// of a shared home (hostFile: chat-host-<host>.log): what the host logs,
-// kept off the hidden PTY and its replayable history. The log is
+// of a shared home (hostFile: chat-host-<host>.log): the log is
 // started again once it reaches LOG_MAX bytes, the one before kept
 // (chat-host.old-<host>.log); the files of other hosts nobody wrote for 30
 // days go when a host opens its own. Lines are written in order by the
@@ -124,7 +123,7 @@ export class LogFile {
   }
 }
 
-// Do not fall back to stderr. It is the hidden terminal's scrollback.
+// Do not fall back to stderr.
 export function hostLogger(prefix: string, file: LogFile | null): Logger {
   return (line) => file?.write(`${prefix}${stamp()} ${line}\n`);
 }

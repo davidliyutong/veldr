@@ -1,5 +1,4 @@
-import type { MachineEvent } from '#shared/host/machine-network.ts';
-import { bindNetwork, network, type Supervisor, type HostControl, type WorkspaceControl } from '#shared/host/network.ts';
+import { bindNetwork, network, type Supervisor, type HostControl, type ServiceEvent, type WorkspaceControl } from '#shared/host/network.ts';
 import { RpcPeer } from '../../../packages/services/src/rpc.ts';
 import { hostControl, workerPort } from '../common/extension-pipe.ts';
 import { MessageChannel, Worker } from 'node:worker_threads';
@@ -46,7 +45,8 @@ function bootstrap() {
   }
   bindExecutable(context);
   if (context.machine === true) {
-    if (role !== 'machine-host' || windows || context.parent !== process.ppid) throw Error('invalid machine host owner');
+    if (!['machine-host', 'machine-service'].includes(role) || windows || context.parent !== process.ppid)
+      throw Error('invalid machine host owner');
     machineOwner = context.parent;
   }
   const supervised = ['serve', 'desktop', 'plugin'].includes(role);
@@ -62,7 +62,7 @@ function bootstrap() {
       console.error(error);
       process.exit(1);
     });
-    supervisor = new RpcPeer<HostControl, WorkspaceControl, never, MachineEvent>(
+    supervisor = new RpcPeer<HostControl, WorkspaceControl, never, ServiceEvent>(
       workerPort(worker),
       { network: (event, { bytes }) => network!.receive(event, bytes) },
       {

@@ -1,24 +1,7 @@
-// The chat feature's machine side (docs/features/37-agent-chats.md): the
-// relay between the hub and this machine's chat host (machine/host/), which
-// runs coding agents headless and keeps their conversations. Its one action:
-//
-//   - open {start?}: a connection to the chat host's socket (<run
-//     dir>/chat.sock) for the hub. After the reply the stream carries the
-//     host's bytes both ways, the host's hello first, until either side
-//     closes; one open is one connection to the host.
-//
-// The host is no child of the agent: when no host serves the socket, the
-// agent has the instance's terminal core run one, this build's own
-// executable, as a terminal no client shows (MachineEnv.runHidden). It then
-// lives as the user's terminals do, while agents, ssh sessions and hubs
-// come and go, and ends by itself when it has had nothing to do for a
-// while, when the terminal core stops, or when the agent of a newer build
-// asks it to make way (never one of an older build: two hubs of different
-// builds that reach one machine do not take turns). A host's terminal that
-// holds the host's name while nothing serves the socket for longer than a
-// host takes to end is stuck: the agent has the terminal core kill it
-// (MachineEnv.killHidden) and starts another. Nothing listens on the
-// machine for the hub: the hub opens a stream per connection.
+// The Chat Host owns conversations independently of the node. This
+// activator serializes startup and upgrades, then grants the node a direct
+// connection to the verified service. Only an authorized upgrade may keep
+// the activator alive while the old host finishes a turn.
 import { prepareHolder } from '../../../backend/machine/holder.ts';
 import { closeSync, constants, openSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
@@ -27,13 +10,12 @@ import { detectHostJsRuntimePlatform } from '../../../backend/shared/artifacts/p
 import { Fail } from '../../../backend/shared/lib/fail.ts';
 import { Reader, write } from '../../../backend/shared/lib/streamio.ts';
 import { sleep } from '../../../backend/shared/lib/wait.ts';
-import { CHAT_HOST_NAME, VERSION, olderVersion } from '../../../backend/shared/proto/agentproto/index.ts';
+import { VERSION, olderVersion } from '../../../backend/shared/proto/agentproto/index.ts';
 import * as chat from '../../../backend/shared/proto/chatproto/index.ts';
-import { closeStream } from '../../../backend/shared/proto/yamux.ts';
 import { ChunkReader, writeLine } from '../../../backend/shared/proto/agentproto/index.ts';
-import { defineMachine, type ActionStream } from '../../../backend/machine/feature.ts';
+import { defineService } from '../../../backend/machine/feature.ts';
 import { tryLock } from '../../../backend/machine/sys/fs.ts';
-import { startToken } from '../../../backend/machine/sys/proc.ts';
+import { peerCred, socketFd, startToken } from '../../../backend/machine/sys/proc.ts';
 import { selfCommand } from '../../../backend/machine/self.ts';
 import { CLAUDE_SDK, type NpmTarball } from '../shared/claudesdk.ts';
 import { GROUPS_DIR, sweepGroups, type SweepTiming } from './groups.ts';
@@ -45,6 +27,7 @@ import {
   probeJsRuntime,
   readActiveJsRuntimePin,
   resolveChatHostLaunch,
+  runtimeFailures,
   sameJsRuntimePin,
   writeActiveJsRuntimePin,
   type JsRuntimeWirePin,
@@ -57,9 +40,6 @@ import { NOT_RUNNING, chatProtocol } from '../protocol.ts';
 export const OpenCode = {
   /** No chat host serves, and the open was not to start one. */
   NotRunning: NOT_RUNNING,
-  /** The instance's terminal core does not run, and the chat host runs as
-   * one of its terminals. */
-  NoTerminalCore: 'no_terminal_core',
   /** The chat host did not start, or did not serve in time. */
   StartFailed: 'start_failed',
   /** A chat host of another build serves, speaks another protocol than
@@ -70,18 +50,8 @@ export const OpenCode = {
 
 /** The times of open, which tests shorten. */
 export interface ChatMachineTiming {
-  /** How long a host has to serve once the terminal core was asked to run
-   * it, and how often its socket is tried. */
   startMs: number;
   pollMs: number;
-  /** How long after the terminal core was asked it is asked again, each
-   * time twice as long up to askMaxMs: the host's name may still be that of
-   * a host that ends, and the terminal core then starts nothing. */
-  askAgainMs: number;
-  askMaxMs: number;
-  /** How long a host takes to end at the most: an old host that makes way
-   * is waited for this long, and a name taken this long past startMs while
-   * nothing serves is a stuck host's. */
   stopGraceMs: number;
   /** How often an old host's process is looked for. */
   goneMs: number;
@@ -98,8 +68,6 @@ export interface ChatMachineTiming {
 export const CHAT_MACHINE_TIMING: ChatMachineTiming = {
   startMs: 15_000,
   pollMs: 100,
-  askAgainMs: 500,
-  askMaxMs: 2000,
   stopGraceMs: chat.STOP_GRACE_MS,
   goneMs: 50,
   dialMs: 1000,
@@ -107,9 +75,6 @@ export const CHAT_MACHINE_TIMING: ChatMachineTiming = {
   shutdownMs: 10_000,
   idleGraceMs: 1000,
 };
-
-/** How long a runtime a host did not serve with is left out. */
-const RUNTIME_AVOID_MS = 60 * 60_000;
 
 /** An external runtime with which no host came to serve. */
 class RuntimeFailed extends Error {}
@@ -159,8 +124,6 @@ interface HostConn {
   sock: Socket;
   /** What came after the hello (the rest of the socket's stream). */
   reader: Reader;
-  /** The host's first line with its newline, as it came. */
-  hello: Buffer;
   info: chat.HostInfo;
   token: string | null;
 }
@@ -187,7 +150,14 @@ function dial(path: string, t: ChatMachineTiming): Promise<HostConn> {
       reader.line(MAX_HELLO).then(
         (line) => {
           if (done) return;
-          let hello: { host?: { proto?: unknown; version?: unknown; pid?: unknown; modes?: unknown } } | null = null;
+          let hello: {
+            host?: {
+              proto?: unknown;
+              version?: unknown;
+              pid?: unknown;
+              modes?: unknown;
+            };
+          } | null = null;
           try {
             hello = JSON.parse(line);
           } catch {
@@ -197,6 +167,12 @@ function dial(path: string, t: ChatMachineTiming): Promise<HostConn> {
           if (!h || typeof h.proto !== 'number' || h.proto < 1)
             return fail(new Error(`the chat host's first line is no hello: ${JSON.stringify(line.slice(0, 120))}`));
           const pid = typeof h.pid === 'number' && Number.isSafeInteger(h.pid) && h.pid > 1 && h.pid <= 0x7fffffff ? h.pid : 0;
+          try {
+            const peer = peerCred(socketFd(sock));
+            if (peer.uid !== process.getuid!() || peer.pid !== pid) return fail(new Error('service identity changed'));
+          } catch (e) {
+            return fail(e as Error);
+          }
           const modes = Array.isArray(h.modes) ? chat.MODES.filter((m) => (h.modes as unknown[]).includes(m)) : undefined;
           done = true;
           clearTimeout(timer);
@@ -204,8 +180,12 @@ function dial(path: string, t: ChatMachineTiming): Promise<HostConn> {
           resolve({
             sock,
             reader,
-            hello: Buffer.from(line + '\n', 'utf8'),
-            info: { proto: h.proto, version: typeof h.version === 'string' ? h.version : '', pid, ...(modes ? { modes } : {}) },
+            info: {
+              proto: h.proto,
+              version: typeof h.version === 'string' ? h.version : '',
+              pid,
+              ...(modes ? { modes } : {}),
+            },
             token: pid ? startToken(pid) : null,
           });
         },
@@ -344,44 +324,20 @@ async function gone({ info: { pid }, token }: HostConn, ms: number, t: ChatMachi
   }
 }
 
-/** Copies both ways between the hub's stream (after the reply) and the
- * host's connection, and closes both once either side ends. */
-function relay(s: ActionStream, h: HostConn, signal: AbortSignal): Promise<void> {
-  const st = s.stream;
-  const fromHub = s.reader.release();
-  const fromHost = h.reader.release();
-  return new Promise((resolve) => {
-    let done = false;
-    const end = () => {
-      if (done) return;
-      done = true;
-      signal.removeEventListener('abort', end);
-      fromHub.unpipe(h.sock);
-      fromHost.unpipe(st);
-      h.sock.destroy();
-      closeStream(st);
-      resolve();
-    };
-    signal.addEventListener('abort', end, { once: true });
-    h.sock.on('error', end).on('end', end).on('close', end);
-    fromHost.on('error', end).on('end', end);
-    fromHub.on('error', end).on('end', end);
-    st.on('close', end);
-    fromHub.pipe(h.sock, { end: false });
-    fromHost.pipe(st, { end: false });
-    if (signal.aborted) end();
-  });
-}
-
 export function chatMachine(o: ChatMachineOptions = {}) {
   const t: ChatMachineTiming = { ...CHAT_MACHINE_TIMING, ...o.timing };
   const version = () => o.version ?? VERSION;
-  return defineMachine(chatProtocol, (env) => {
+  return defineService(chatProtocol, (env) => {
     const path = posix.join(env.run, chat.SOCKET_NAME);
     // Anthropic's Agent SDK in the instance's data directory, which this
     // build's chat host loads for Claude Code's chats.
     const defaultPin = o.sdkPin ?? CLAUDE_SDK;
-    const sdk = new SdkStore({ base: env.base, logger: env.logger, pin: defaultPin, downloadMs: o.sdkDownloadMs });
+    const sdk = new SdkStore({
+      base: env.base,
+      logger: env.logger,
+      pin: defaultPin,
+      downloadMs: o.sdkDownloadMs,
+    });
     const sdkStores = new Map<string, SdkStore>();
     const storeForPin = (rawPin: unknown): SdkStore => {
       if (rawPin === undefined) return sdk;
@@ -391,15 +347,17 @@ export function chatMachine(o: ChatMachineOptions = {}) {
       const key = sdkPinKey(pin);
       let s = sdkStores.get(key);
       if (!s) {
-        s = new SdkStore({ base: env.base, logger: env.logger, pin, downloadMs: o.sdkDownloadMs });
+        s = new SdkStore({
+          base: env.base,
+          logger: env.logger,
+          pin,
+          downloadMs: o.sdkDownloadMs,
+        });
         sdkStores.set(key, s);
       }
       return s;
     };
     const builtinCommand = o.command ?? selfCommand;
-    /** Runtimes no host served with, by executable, until when. */
-    const failedRuntimes = new Map<string, number>();
-    const failedLately = (bin: string) => (failedRuntimes.get(bin) ?? 0) > Date.now();
     /** The host started last is the built-in one for want of a runtime,
      * which the next open that may start a host tells the hub once. */
     let needsRuntime = false;
@@ -442,9 +400,7 @@ export function chatMachine(o: ChatMachineOptions = {}) {
       }
       return { store: s };
     };
-    // Held while a host is started or replaced: the streams the hub opens
-    // at the same time find the host the first of them started, instead
-    // of each asking the terminal core for one. One start at a time.
+    // Coalesce concurrent starts within one plugin generation.
     let connecting: Promise<unknown> = Promise.resolve();
     let deferred: DeferredHost | undefined;
 
@@ -453,7 +409,12 @@ export function chatMachine(o: ChatMachineOptions = {}) {
       deferred = undefined;
     }
     function defer(info: chat.HostInfo, token: string) {
-      const pending: DeferredHost = { info, token, stop: new AbortController(), watching: info.proto === chat.PROTO };
+      const pending: DeferredHost = {
+        info,
+        token,
+        stop: new AbortController(),
+        watching: info.proto === chat.PROTO,
+      };
       deferred = pending;
       if (info.proto !== chat.PROTO) return;
       const signal = AbortSignal.any([env.signal, pending.stop.signal]);
@@ -598,8 +559,7 @@ export function chatMachine(o: ChatMachineOptions = {}) {
       try {
         again = await dial(path, t);
       } catch {
-        // Losing the socket after a refusal or a lost acknowledgement
-        // cannot authorize the stuck-terminal recovery in start().
+        // A missing socket after a refusal cannot authorize another launch.
         throw upgrading(h.info);
       }
       if (again.info.proto !== chat.PROTO) {
@@ -609,14 +569,8 @@ export function chatMachine(o: ChatMachineOptions = {}) {
       return again;
     }
 
-    /** Has the terminal core run a chat host of this build and returns a
-     * connection to it once it serves: once a host says hello that is not
-     * the one of pid old, which made way and may still answer while it
-     * ends. A name that stays taken past startMs while nothing serves is
-     * waited for until a host that ends would have ended (stopGraceMs);
-     * then the terminal that holds it is killed (killHidden), and the
-     * terminal core asked again. */
     async function start(signal: AbortSignal, old?: HostConn): Promise<HostConn> {
+      const failed = runtimeFailures(env.run);
       const launch = await resolveChatHostLaunch({
         base: env.base,
         host: env.host,
@@ -630,7 +584,7 @@ export function chatMachine(o: ChatMachineOptions = {}) {
         probeRuntime: o.probeRuntime,
         managedPin: o.runtimePin,
         verifyExecutable: o.verifyRuntimeExecutable,
-        avoid: failedLately,
+        avoid: failed.avoid,
       });
       if (launch.tier === 3) {
         needsRuntime = launch.why === 'no_runtime';
@@ -644,97 +598,51 @@ export function chatMachine(o: ChatMachineOptions = {}) {
         return await serveWith([...launch.argv, '--holder-sha256', holder.digest], signal, old, true);
       } catch (e) {
         if (!(e instanceof RuntimeFailed)) throw e;
-        failedRuntimes.set(bin, Date.now() + RUNTIME_AVOID_MS);
+        failed.record(bin);
         env.logger(`chat: no host served with ${kind} ${version} (${bin}): ${e.message}; starting the built-in one`);
       }
       return serveWith([...builtinCommand(), 'chat-host', '--base', env.base, '--run', env.run], signal, old);
     }
 
-    /** Runs argv as the hidden terminal until a host serves (start). With
-     * trial, RuntimeFailed once argv twice ended without serving, or startMs
-     * passed: what still holds the name then is for the next call. */
     async function serveWith(argv: string[], signal: AbortSignal, old?: HostConn, trial = false): Promise<HostConn> {
-      const began = Date.now();
-      let deadline = began + t.startMs;
-      let ask = Date.now();
-      let wait = t.askAgainMs;
-      let phase: 'starting' | 'held' | 'killed' = 'starting';
-      let ends = 0;
-      let asked = false;
-      for (;;) {
-        signal.throwIfAborted();
-        if (Date.now() >= ask) {
-          // Once may be a host that took the name's turn and ended.
-          if (trial && asked && !(await env.killHidden(CHAT_HOST_NAME, argv, false, signal).catch(() => true)) && ++ends >= 2)
-            throw new RuntimeFailed('it ended without serving');
-          asked = true;
-          try {
-            await env.runHidden(CHAT_HOST_NAME, argv, signal);
-          } catch (e) {
-            if (e instanceof Fail && e.code === OpenCode.NoTerminalCore) throw e;
-            throw new Fail(OpenCode.StartFailed, 500, (e as Error).message);
-          }
-          ask = Date.now() + wait;
-          wait = Math.min(2 * wait, t.askMaxMs);
-        }
-        let last: Error | null = null;
+      for (let attempt = 0; ; attempt++) {
+        const child = await env.launchService(argv, signal).catch((e) => {
+          signal.throwIfAborted();
+          if (trial) throw new RuntimeFailed(e.message);
+          throw new Fail(OpenCode.StartFailed, 500, e.message);
+        });
+        const until = Date.now() + t.startMs;
+        let ready = false;
         try {
-          const h = await dial(path, t);
-          // The host that made way, still ending.
-          if (old && h.info.pid === old.info.pid && (!old.token || !h.token || old.token === h.token)) h.sock.destroy();
-          else {
-            // Another agent (of another build) may have started it.
-            if (h.info.proto !== chat.PROTO) {
-              h.sock.destroy();
-              throw upgrading(h.info);
-            }
-            return h;
-          }
-        } catch (e) {
-          if (e instanceof Fail) throw e;
-          last = e as Error;
-        }
-        if (Date.now() >= deadline) {
-          if (trial) throw new RuntimeFailed(`nothing served within ${Math.round(t.startMs / 1000)} s`);
-          let next = 0;
-          if (!old && phase === 'starting') {
-            try {
-              if (await env.killHidden(CHAT_HOST_NAME, argv, false, signal)) {
-                phase = 'held';
-                next = began + t.startMs + t.stopGraceMs - Date.now();
+          while (Date.now() < until) {
+            signal.throwIfAborted();
+            const h = await dial(path, t).catch(() => undefined);
+            if (h) {
+              if (!old || h.info.pid !== old.info.pid || (old.token && h.token && h.token !== old.token)) {
+                ready = h.info.pid === child.pid;
+                if (h.info.proto !== chat.PROTO) {
+                  h.sock.destroy();
+                  throw upgrading(h.info);
+                }
+                return h;
               }
-            } catch {
-              // not the host's: nothing to wait for
+              h.sock.destroy();
             }
-          } else if (phase === 'held') {
-            let ok = false;
-            let failed: Error | null = null;
-            try {
-              ok = await env.killHidden(CHAT_HOST_NAME, argv, true, signal);
-            } catch (e) {
-              failed = e as Error;
-            }
-            if (ok)
-              env.logger(
-                `chat: the host's terminal held its name and served nothing for ${Math.round((Date.now() - began) / 1000)} s: killed`,
-              );
-            else if (failed) env.logger(`chat: a stuck host's terminal: ${failed.message}`);
-            if (ok || !failed) {
-              // The name is free: once more.
-              phase = 'killed';
-              next = t.startMs;
-              ask = Date.now();
-              wait = t.askAgainMs;
-            }
+            if (child.exitCode !== null || child.signalCode !== null) break;
+            await sleep(t.pollMs, signal);
           }
-          if (next <= 0) {
-            env.logger(`chat: the host does not serve ${path}: ${last?.message ?? 'no answer'}`);
-            throw new Fail(OpenCode.StartFailed, 500, `the chat host did not serve within ${Math.round((Date.now() - began) / 1000)} s`);
+        } finally {
+          // Only the child we started can be abandoned. Never signal a PID
+          // observed through a stale socket or another node's handshake.
+          if (!ready && child.exitCode === null && child.signalCode === null) {
+            const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+            child.kill('SIGKILL');
+            await exited;
           }
-          deadline = Date.now() + next;
         }
-        if (signal.aborted) throw new Fail(OpenCode.StartFailed, 500, 'the agent stops');
-        await sleep(t.pollMs, signal);
+        const reason = 'chat service failed before the readiness handshake';
+        if (trial) throw new RuntimeFailed(reason);
+        if (attempt) throw new Fail(OpenCode.StartFailed, 500, reason);
       }
     }
 
@@ -762,6 +670,7 @@ export function chatMachine(o: ChatMachineOptions = {}) {
     }
 
     return {
+      canSuspend: () => !deferred && !restarting,
       actions: {
         restart: async (_p, ctx) => {
           if (!restarting) {
@@ -774,24 +683,16 @@ export function chatMachine(o: ChatMachineOptions = {}) {
           }
           return restarting;
         },
-        // Makes sure a chat host serves (with start, else it takes one that
-        // serves), answers, and then carries bytes both ways between the
-        // stream and a connection to the host until either side ends: the
-        // host's first line, which says who it is, comes first, as the host
-        // wrote it.
-        open: async (p, ctx, s) => {
+        open: async (p, ctx) => {
           const h = p.start === false ? await serving() : await connectHost(ctx.signal);
           try {
+            if (!h.token) throw upgrading(h.info);
             const tell = p.start !== false && needsRuntime;
             if (tell) needsRuntime = false;
-            await s.reply({ needsRuntime: tell });
-            await write(s.stream, h.hello);
-          } catch {
+            return { socket: chat.SOCKET_NAME, pid: h.info.pid, token: h.token, result: { needsRuntime: tell } };
+          } finally {
             h.sock.destroy();
-            closeStream(s.stream);
-            return;
           }
-          await relay(s, h, ctx.signal);
         },
         // Whether the Agent SDK is installed; with url, the machine's own
         // download of it, checked as an upload is (fetched when it was).
@@ -803,14 +704,21 @@ export function chatMachine(o: ChatMachineOptions = {}) {
           }
           if (!p.url) return { installed: false, version: store.pin.version };
           try {
-            const fetched = await store.fetch(p.url, { env: ctx.environ(), signal: ctx.signal });
+            const fetched = await store.fetch(p.url, {
+              env: ctx.environ(),
+              signal: ctx.signal,
+            });
             if (p.pin !== undefined) await writeActiveSdkPin(env.base, store.pin, defaultPin);
             return fetched
               ? { installed: true, fetched: true, version: store.pin.version }
               : { installed: true, version: store.pin.version };
           } catch (e) {
             if (e instanceof Fail) throw e;
-            return { installed: false, version: store.pin.version, error: (e as Error).message };
+            return {
+              installed: false,
+              version: store.pin.version,
+              error: (e as Error).message,
+            };
           }
         },
         // The tarball in chunks after the reply, installed, then a second
@@ -833,11 +741,23 @@ export function chatMachine(o: ChatMachineOptions = {}) {
         // Checks Tier 1 external runtime (node >= 22.13 / bun >= 1.4) first, then
         // Tier 2 managed js-runtime; installs via url when online and missing.
         runtime: async (p, ctx) => {
+          const { avoid } = runtimeFailures(env.run);
           const probed = await (o.probeRuntime
             ? o.probeRuntime(ctx.signal)
-            : probeJsRuntime({ env: ctx.environ(), home: env.home, signal: ctx.signal, logger: env.logger, avoid: failedLately }));
-          if (probed && !failedLately(probed.bin)) {
-            return { ready: true, tier: 1, kind: probed.kind, version: probed.version };
+            : probeJsRuntime({
+                env: ctx.environ(),
+                home: env.home,
+                signal: ctx.signal,
+                logger: env.logger,
+                avoid,
+              }));
+          if (probed && !avoid(probed.bin)) {
+            return {
+              ready: true,
+              tier: 1,
+              kind: probed.kind,
+              version: probed.version,
+            };
           }
           const resolved = storeForRuntimePin(p.pin);
           if (resolved.mismatch) {
@@ -849,17 +769,35 @@ export function chatMachine(o: ChatMachineOptions = {}) {
           }
           const store = resolved.store;
           if (!store) {
-            return { ready: false, tier: 3, kind: 'builtin', error: 'no managed js-runtime pin for this platform' };
+            return {
+              ready: false,
+              tier: 3,
+              kind: 'builtin',
+              error: 'no managed js-runtime pin for this platform',
+            };
           }
           if (await store.installed()) {
             if (p.pin !== undefined) await writeActiveJsRuntimePin(env.base, store.pin, defaultRuntimePin);
-            return { ready: true, tier: 2, kind: 'managed', version: store.pin.version, platform: store.pin.platform };
+            return {
+              ready: true,
+              tier: 2,
+              kind: 'managed',
+              version: store.pin.version,
+              platform: store.pin.platform,
+            };
           }
           if (!p.url) {
-            return { ready: false, version: store.pin.version, platform: store.pin.platform };
+            return {
+              ready: false,
+              version: store.pin.version,
+              platform: store.pin.platform,
+            };
           }
           try {
-            const fetched = await store.fetch(p.url, { env: ctx.environ(), signal: ctx.signal });
+            const fetched = await store.fetch(p.url, {
+              env: ctx.environ(),
+              signal: ctx.signal,
+            });
             if (p.pin !== undefined) await writeActiveJsRuntimePin(env.base, store.pin, defaultRuntimePin);
             return {
               ready: true,
@@ -871,7 +809,12 @@ export function chatMachine(o: ChatMachineOptions = {}) {
             };
           } catch (e) {
             if (e instanceof Fail) throw e;
-            return { ready: false, version: store.pin.version, platform: store.pin.platform, error: (e as Error).message };
+            return {
+              ready: false,
+              version: store.pin.version,
+              platform: store.pin.platform,
+              error: (e as Error).message,
+            };
           }
         },
         // Hub-uploaded verified js-runtime archive in chunks (offline transfer).
@@ -904,7 +847,11 @@ export function chatMachine(o: ChatMachineOptions = {}) {
         await sdk.prune(now, active?.version ?? '');
         const activeRuntime = await readActiveJsRuntimePin(env.base);
         if (defaultRuntimeStore) await defaultRuntimeStore.prune(now, activeRuntime?.version ?? '');
-        await sweepGroups({ dir: posix.join(env.run, GROUPS_DIR), logger: env.logger, timing: o.groupsTiming });
+        await sweepGroups({
+          dir: posix.join(env.run, GROUPS_DIR),
+          logger: env.logger,
+          timing: o.groupsTiming,
+        });
       },
     };
   });

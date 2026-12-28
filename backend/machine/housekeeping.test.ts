@@ -4,7 +4,6 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import { extended } from '#shared/testdata/extended.ts';
 import {
   existsSync,
-  lstatSync,
   lutimesSync,
   mkdirSync,
   readdirSync,
@@ -24,20 +23,9 @@ import { HOLDER_PINS } from '#shared/host/holder.ts';
 import { HOLDER_BIN } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
 import { prepareHolder, pruneHolderPins } from './holder.ts';
-import { cleanEnv, hiddenEnv } from './env.ts';
+import { cleanEnv } from './env.ts';
 import { TerminalCore } from './core.ts';
-import { housekeepOnce, ownDirs, pruneHosts, pruneOlder, pruneStaged, pruneTermcoreDBs } from './housekeeping.ts';
-import {
-  leaseNotePath,
-  notePending,
-  PENDING_DIR,
-  readLeaseNote,
-  STAGING_DIR,
-  STAGING_RETENTION_MS,
-  sweepPending,
-  UPLOAD_TEMP_PREFIX,
-} from './pending.ts';
-import { fileIdentity } from './sys/file-identity.ts';
+import { housekeepOnce, pruneHosts, pruneOlder, pruneStaged, pruneTermcoreDBs } from './housekeeping.ts';
 import { pruneTempSockets } from './sockets.ts';
 import { FDA_SCRIPT, accessOf, filesAccess, privacyStatus, terminalsAccess } from './privacy.ts';
 import { FakeCore } from './testdata/fakehc.ts';
@@ -51,30 +39,16 @@ const age = (p: string, ms: number) => {
   utimesSync(p, t, t);
 };
 
-const uploadNote = (path: string) => ({
-  path,
-  fileId: fileIdentity(lstatSync(path, { bigint: true })),
-  pid: process.pid,
-  start: 'other-start',
-});
-
 describe('housekeeping', () => {
-  test('old uploads go; this build and this host are touched', async () => {
+  test('old code-server logs go and recent ones stay', async () => {
     const base = join(h.home, '.x');
     const host = join(base, 'hosts', 'me');
-    mkdirSync(join(base, 'uploads', 'old'), { recursive: true });
-    mkdirSync(join(base, 'uploads', 'new'), { recursive: true });
-    mkdirSync(host, { recursive: true });
-    const build = join(h.home, '.x', 'agent', 'v1');
-    mkdirSync(build, { recursive: true });
-    age(join(base, 'uploads', 'old'), 8 * DAY);
-    age(build, 10 * DAY);
-    age(host, 10 * DAY);
-    await housekeepOnce(base, host, discard, new Date(), ownDirs(join(build, 'veldr')));
-    expect(existsSync(join(base, 'uploads', 'old'))).toBe(false);
-    expect(existsSync(join(base, 'uploads', 'new'))).toBe(true);
-    for (const d of [build, host]) expect(Date.now() - statSync(d).mtimeMs).toBeLessThan(DAY);
-    expect(ownDirs('/home/u/src/machine/main.ts')).toEqual([]);
+    mkdirSync(join(host, 'cs-data', 'logs', 'old'), { recursive: true });
+    mkdirSync(join(host, 'cs-data', 'logs', 'new'), { recursive: true });
+    age(join(host, 'cs-data', 'logs', 'old'), 8 * DAY);
+    await housekeepOnce(base, host, discard);
+    expect(existsSync(join(host, 'cs-data', 'logs', 'old'))).toBe(false);
+    expect(existsSync(join(host, 'cs-data', 'logs', 'new'))).toBe(true);
   });
 
   extended('concurrent first users of a holder pin share one publication', async () => {
@@ -161,25 +135,9 @@ describe('housekeeping', () => {
     expect(existsSync(join(dir, 'alpha-2-11223344', 'node.log'))).toBe(true);
     expect(existsSync(join(dir, 'solo-55667788'))).toBe(false);
   });
-
-  test('housekeepOnce wires sweepPending against host/pending', async () => {
-    const base = join(h.home, '.hk-pend');
-    const host = join(base, 'hosts', 'me');
-    const user = join(h.home, '.hk-pend-user');
-    mkdirSync(join(host, PENDING_DIR), { recursive: true });
-    mkdirSync(user, { recursive: true });
-    const tmp = join(user, `${UPLOAD_TEMP_PREFIX}deadbeef`);
-    writeFileSync(tmp, 'partial');
-    const note = join(host, PENDING_DIR, '0000000000000001.json');
-    writeFileSync(note, JSON.stringify(uploadNote(tmp)));
-    age(note, 2 * DAY);
-    await housekeepOnce(base, host, discard, new Date(), []);
-    expect(existsSync(tmp)).toBe(false);
-    expect(existsSync(note)).toBe(false);
-  });
 });
 
-test("another host's terminal core state goes with its directory, after 180 days unused; this host's is touched", async () => {
+test("another host's terminal core state goes with its directory, after 180 days unused; this host's stays", async () => {
   const base = join(h.home, '.tc');
   mkdirSync(base, { recursive: true });
   for (const f of ['termcore-me.db', 'termcore-me.db-wal', 'termcore-old.db', 'termcore-old.db-shm', 'termcore-new.db'])
@@ -198,90 +156,7 @@ test("another host's terminal core state goes with its directory, after 180 days
   expect(existsSync(join(base, 'termcore-new.db'))).toBe(true);
   // 40 days: its host's veldr-holders may still run.
   expect(existsSync(join(base, 'termcore-idle.db'))).toBe(true);
-  expect(Date.now() - statSync(join(base, 'termcore-me.db')).mtimeMs).toBeLessThan(DAY);
-});
-
-// What the sweep of uploads' temporary files removes: a regular file of
-// this user named as they are, whose writer is gone; never a running
-// writer's, another name, or what a link names; a note it cannot read
-// goes after a day.
-test("uploads' temporary files whose writers are gone go, and nothing else", async () => {
-  const host = join(h.home, '.pend', 'host');
-  const dir = join(h.home, '.pend', 'user');
-  mkdirSync(join(host, PENDING_DIR), { recursive: true });
-  mkdirSync(dir, { recursive: true });
-  const left = join(dir, `${UPLOAD_TEMP_PREFIX}0a`);
-  const live = join(dir, `${UPLOAD_TEMP_PREFIX}0b`);
-  const other = join(dir, 'report.txt');
-  const link = join(dir, `${UPLOAD_TEMP_PREFIX}0c`);
-  for (const p of [left, live, other]) writeFileSync(p, 'x');
-  symlinkSync(other, link);
-  await notePending(host, { ...uploadNote(live), start: null });
-  const legacy = join(dir, `${UPLOAD_TEMP_PREFIX}legacy`);
-  writeFileSync(legacy, 'unverified');
-  const oldNote = join(host, PENDING_DIR, '0000000000000002.json');
-  writeFileSync(oldNote, JSON.stringify({ path: legacy, pid: process.pid, start: 'other-start' }));
-  age(oldNote, 2 * DAY);
-  for (const path of [left, other, link]) await notePending(host, uploadNote(path));
-  writeFileSync(join(host, PENDING_DIR, 'torn.json'), '{"pa');
-  writeFileSync(join(host, PENDING_DIR, 'old.json'), '{"pa');
-  age(join(host, PENDING_DIR, 'old.json'), 2 * DAY);
-  await sweepPending(host, discard);
-  expect([existsSync(left), existsSync(live), existsSync(other), lstatSync(link).isSymbolicLink()]).toEqual([false, true, true, true]);
-  expect(existsSync(legacy)).toBe(true);
-  // The running writer's note and the torn one stay.
-  expect(readdirSync(join(host, PENDING_DIR)).length).toBe(2);
-  expect(readdirSync(join(host, PENDING_DIR))).toContain('torn.json');
-});
-
-test('an incomplete or unknown lease cannot be swept as a transient upload', async () => {
-  const host = join(h.home, '.bad-lease');
-  mkdirSync(join(host, PENDING_DIR), { recursive: true });
-  const path = join(host, `${UPLOAD_TEMP_PREFIX}keep`);
-  const uploadId = 'upload-id';
-  const note = leaseNotePath(host, uploadId);
-  writeFileSync(path, 'keep');
-  const file = uploadNote(path);
-  const lease = { ...file, uploadId, leaseUntil: 1, stagedBytes: 4, mode: 'rename', targetPath: join(host, 'target') };
-  for (const invalid of [
-    file,
-    { ...file, uploadId },
-    { ...lease, uploadId: undefined },
-    { ...lease, leaseUntil: 'expired' },
-    { ...lease, uploadId: 'different-id' },
-    { ...lease, future: true },
-  ]) {
-    writeFileSync(note, JSON.stringify(invalid));
-    age(note, 2 * DAY);
-    expect(await readLeaseNote(host, uploadId)).toBeNull();
-    await sweepPending(host, discard);
-    expect(existsSync(note)).toBe(false);
-    expect(existsSync(path)).toBe(true);
-  }
-});
-
-test('private staging reclaims only the recorded file after seven days', async () => {
-  const base = join(h.home, '.private-upload');
-  const host = join(base, 'host');
-  const dir = join(base, STAGING_DIR);
-  mkdirSync(dir, { recursive: true });
-  const old = join(dir, `${UPLOAD_TEMP_PREFIX}old`);
-  const recent = join(dir, `${UPLOAD_TEMP_PREFIX}recent`);
-  const replaced = join(dir, `${UPLOAD_TEMP_PREFIX}replaced`);
-  const untracked = join(dir, 'upload-00000001');
-  const elsewhere = join(base, 'keep');
-  for (const file of [old, recent, replaced, untracked, elsewhere]) {
-    writeFileSync(file, 'data');
-    if (file !== recent) age(file, STAGING_RETENTION_MS + DAY);
-    if (file !== untracked && file !== elsewhere) await notePending(host, { ...uploadNote(file), private: true });
-  }
-  renameSync(replaced, replaced + '.old');
-  writeFileSync(replaced, 'replacement');
-  age(replaced, STAGING_RETENTION_MS + DAY);
-  await sweepPending(host, discard);
-  expect([old, recent, replaced, untracked, elsewhere].map(existsSync)).toEqual([false, true, true, true, true]);
-  await sweepPending(host, discard, Date.now() + STAGING_RETENTION_MS + DAY);
-  expect(existsSync(recent)).toBe(false);
+  expect(existsSync(join(base, 'termcore-me.db'))).toBe(true);
 });
 
 // A socket listenUnix bound under its temporary name and a process that
@@ -410,12 +285,6 @@ describe('the environment of what the agent starts', () => {
       CODEX_HOME: '/h',
     });
     expect(env).toEqual({ PATH: '/bin', VELDR_DEBUG: '1', CLAUDE_CONFIG_DIR: '/c', CODEX_HOME: '/h' });
-    expect(hiddenEnv({ HOME: '/h', OPENAI_API_KEY: 'k', LC_CTYPE: 'C', XDG_DATA_HOME: '/d', SHELL: '/bin/sh' })).toEqual({
-      HOME: '/h',
-      LC_CTYPE: 'C',
-      XDG_DATA_HOME: '/d',
-      SHELL: '/bin/sh',
-    });
   });
 });
 

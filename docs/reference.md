@@ -22,10 +22,10 @@ The hub's executable is also the machine build of its platform ([42](features/42
 - `veldr node dial [--instance NAME] [--client ID]` connects the Hub to a machine over SSH and starts its Node if needed. With `--probe` it only reports the current listener generation. It never starts a Node or a terminal core in this mode.
 - `veldr node restart-host [--instance NAME]` replaces the running Node’s machine extension host. Use it after the automatic restart limit is reached.
 - `veldr node migrate-terminal-core [--instance NAME]` imports a drained legacy service's layout and stops that service. Run locally with all hubs disconnected. See [deployment](deployment.md#switching-an-idle-legacy-terminal-service).
-- `veldr node stop [--instance NAME] [--terminal-core]`: stops the instance's nodes; `--terminal-core` also stops its terminal core, ending its terminals.
+- `veldr node stop [--instance NAME] [--terminal-core]` stops the instance's nodes. `--terminal-core` also ends its terminals. Neither stops the [independent chat host](features/37-agent-chats.md#the-chat-host).
 - `veldr open [-g] PATH[:LINE[:COL]]...`, or `veldr PATH...`: in a terminal the product started, shows files in an editor and folders in the file explorer of the window that shows the terminal ([49](features/49-terminal-command.md)).
 - `veldr mcp [--instance NAME] [--socket PATH]`: the variable vault's MCP server on stdio for coding agents ([30](features/30-variable-vault.md)).
-- `veldr chat-host`, `veldr collab-mcp`, `veldr term-env`, `veldr ssh-askpass`: internal, started by the node, the chat host, the terminal core and ssh.
+- `veldr chat-host`, `veldr collab-mcp`, `veldr term-env`, `veldr ssh-askpass` are internal commands started by the machine service launcher, the chat host, the terminal core and SSH respectively.
 - `veldr-gui gui-wm`, `gui-probe`, `gui-keep`, `gui-wl`: the GUI helper of program windows on Linux machines, started by the node ([14](features/14-gui-windows.md)).
 
 The terminals the product starts find `~/.veldr[-<instance>]/bin` first in `PATH`, with `veldr` and `veldr-mcp`; add that directory to `PATH` to have them in other shells.

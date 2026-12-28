@@ -1,9 +1,5 @@
-// The agent of an instance on a machine: what the sessions of a node share
-// (its terminal core, its sockets, its features' machine sides), each
-// session serving the streams of one hub over yamux (serve). A node
-// (node.ts) runs one agent and hands it every client that connects.
-import { realpath } from 'node:fs/promises';
-import { hostname, userInfo } from 'node:os';
+// One Machine Extension Host serves plugin sessions attached by its node.
+// The Rust node owns the transports and native operations.
 import { posix } from 'node:path';
 import type { Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
@@ -12,50 +8,33 @@ import type { Logger } from '#shared/lib/log.ts';
 import { raceTimeout } from '#shared/lib/process-lifecycle.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { waitForResource } from '#shared/lib/wait.ts';
-import {
-  Op,
-  VERSION,
-  readLine,
-  writeLine,
-  yamuxConfig,
-  type Header,
-  type Info,
-  type NodeInfo,
-  type Reply,
-} from '#shared/proto/agentproto/index.ts';
+import { Op, readLine, writeLine, yamuxConfig, type Header, type NodeInfo, type Reply } from '#shared/proto/agentproto/index.ts';
 import { isStreamMux, type MuxStream, type StreamMux } from '#shared/proto/mux.ts';
 import { createYamux, closeStream } from '#shared/proto/yamux.ts';
 import { servePlugin, type Running } from './dispatch.ts';
 import { createPluginNativeLoader } from '#shared/plugins/native.ts';
-import { NodePackages, reapPackages } from './package-sync.ts';
+import { PackageWorkers } from './package-action.ts';
 import { expandPath } from './paths.ts';
 import { cleanEnv } from './env.ts';
 import type { ActionContext, MachineEnv, MachineSession, MachineSide, OpHandler } from './feature.ts';
-import { FS_CALLS, serveArchive, serveFS, type FsCalls } from './fsops.ts';
+import { serveArchive } from './fsops.ts';
 import { TerminalCore } from './core.ts';
 import { serveHC } from './coreop.ts';
 import { pipeUnix } from './pipe.ts';
-import { killHidden, runHidden } from './hidden.ts';
+import { launchService } from './service.ts';
 import { housekeep } from './housekeeping.ts';
 import { boundLogs } from './logbound.ts';
 import { serveLogs } from './logs.ts';
-import { linkCLI, serveOpen } from './open.ts';
+import { serveOpen } from './open.ts';
 import { privacyStatus } from './privacy.ts';
-import { TermEnvStore, serveTermEnv, serveTermEnvOp } from './termenv.ts';
-import { defaultShell } from './shell.ts';
 import type { Conn } from './stream.ts';
-import { onMusl } from './sys/libc.ts';
-import { hostKeyFingerprints } from './hostkeys.ts';
-import { LeasedUploadStore } from './uploads.ts';
 
 /** How long a stream's header may take. */
 const HEADER_MS = 30_000;
 /** How long a session that ended waits for its requests, and the agent's
  * close for what it runs. */
 export const DRAIN_MS = 5000;
-/** How long the agent's close waits for its features' ends (Served.close,
- * all at once) and then for its terminal core's: a node that ends exits
- * once it returns, whatever still hangs. */
+/** All features close concurrently within this deadline. */
 export const CLOSE_MS = 15_000;
 
 /** The ops of features, refused as an unknown plugin is when no feature of
@@ -76,7 +55,7 @@ export const unknownPlugin = (id: string): Reply => ({
 
 /** One hub's session of the agent. */
 export class AgentSession implements MachineSession {
-  readonly packages = new NodePackages();
+  readonly packages: PackageWorkers;
   readonly id: number;
   /** Names the hub (its process), the same for its sessions after
    * reconnects. */
@@ -88,7 +67,8 @@ export class AgentSession implements MachineSession {
   /** Its pipes to unix sockets (dial-unix), by path. */
   private readonly pipes = new Map<string, { open: number; last: number }>();
 
-  constructor(id: number, mux: StreamMux, client: string, sshConn: string) {
+  constructor(id: number, mux: StreamMux, client: string, sshConn: string, programs = new PackageWorkers()) {
+    this.packages = programs;
     this.id = id;
     this.mux = mux;
     this.client = client;
@@ -166,8 +146,6 @@ export interface AgentOptions {
   logCheckMs?: number;
   /** How often its sockets are checked (sockets.ts). */
   socketWatchMs?: number;
-  /** The file system calls of the fs ops (tests replace them). */
-  fs?: Partial<FsCalls>;
   /** Reads a connection's peer credentials (tests give another). */
   peerCred?: (c: Socket) => { pid: number; uid: number };
   /** The herdr-core this build carries (tests give one). */
@@ -180,19 +158,10 @@ export interface AgentOptions {
   ptyHolderBin?: string;
   /** A termcore daemon to run instead of the installed one (tests). */
   termcoreBin?: string;
-  /** Runs when one of its sessions ended (the node counts the sessions
-   * that did not come through its socket, a QUIC one's, as its clients). */
-  onSessionEnd?: () => void;
   onSessionChange?: (count: number) => void;
-  nodePid?: number;
-  /** How long close waits for the features and the terminal core
+  /** How long close waits for the features
    * (CLOSE_MS). */
   closeMs?: number;
-  /** The executable the commands of <data dir>/bin run (the product's
-   * command in terminals, linkCLI, and feature commands such as the vault's
-   * MCP server): this build's, when it is a compiled executable; none for a
-   * run from the sources, whose entry module is no program. */
-  exe?: string;
 }
 
 export class Agent {
@@ -207,30 +176,18 @@ export class Agent {
   private readonly running = new Set<Promise<unknown>>();
   private readonly sessions = new Set<AgentSession>();
   // Draining sessions still hold their package files until worker shutdown.
-  private readonly packageSessions = () => [...this.sessions];
   private seq = 0;
   private privacyOp: Promise<unknown> = Promise.resolve();
-  private readonly fs: FsCalls;
-  private readonly termEnvs = new TermEnvStore();
-  /** <data dir>/bin when the agent links its commands there (Info.cli_dir). */
-  private readonly binDir: string | undefined;
-  private readonly exe?: string;
-  private readonly onSessionEnd?: () => void;
   private readonly onSessionChange?: (count: number) => void;
-  private readonly nodePid: number;
   private readonly closeMs: number;
   private readonly logPaths: readonly string[];
-  readonly uploads: LeasedUploadStore;
 
-  constructor(o: AgentOptions, deferStart?: (activate: () => void) => void) {
+  constructor(o: AgentOptions) {
     this.instance = o.instance;
     this.dirs = o.dirs;
     this.logger = o.logger;
-    this.onSessionEnd = o.onSessionEnd;
     this.onSessionChange = o.onSessionChange;
-    this.nodePid = o.nodePid ?? process.pid;
     this.closeMs = o.closeMs ?? CLOSE_MS;
-    this.uploads = new LeasedUploadStore({ hostDir: o.dirs.host, baseDir: o.dirs.base, logger: o.logger });
     this.hc = new TerminalCore(o.instance, o.dirs, {
       carryHC: o.carryHC,
       carryPtyHolder: o.carryPtyHolder,
@@ -239,8 +196,6 @@ export class Agent {
       termcoreBin: o.termcoreBin,
       logger: o.logger,
     });
-    this.fs = { ...FS_CALLS, ...o.fs };
-    this.exe = o.exe;
     for (const side of o.features) {
       const served = side.start(this.env(side.protocol.id));
       this.features.set(side.protocol.id, { protocol: side.protocol, served });
@@ -248,50 +203,27 @@ export class Agent {
     }
     const logs = [posix.join(o.dirs.host, 'node.log'), ...[...this.features.values()].flatMap((f) => f.served.logs ?? [])];
     this.logPaths = [...logs, this.hc.internal.logPath];
-    this.binDir = this.exe ? posix.join(o.dirs.base, 'bin') : undefined;
-    // A successor prepares its features before requesting takeover, but
-    // may not publish sockets, reap files or change CLI links yet.
-    const start = () => {
-      const signal = this.stop.signal;
-      this.spawn(
-        housekeep({
-          base: o.dirs.base,
-          host: o.dirs.host,
-          run: o.dirs.run,
-          logger: o.logger,
-          signal,
-          everyMs: o.housekeepMs,
-          isUploadActive: this.uploads.isActive,
-          extra: [
-            async (now) => {
-              await Promise.all(this.liveSessions().map((session) => session.packages.housekeep(now)));
-            },
-            (now) => reapPackages(this.dirs.host, this.packageSessions, now),
-            ...[...this.features.values()].flatMap((f) => (f.served.housekeep ? [f.served.housekeep.bind(f.served)] : [])),
-          ],
-        }),
-      );
-      // The node's log (dial.ts startNode) and the logs of what features
-      // start in sessions of their own grow while those run.
-      this.spawn(boundLogs({ paths: () => logs, signal, logger: o.logger, everyMs: o.logCheckMs }));
-      this.spawn(serveTermEnv(this, this.termEnvs, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
-      this.spawn(serveOpen(this, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
-      if (this.exe) this.spawn(this.linkCommands(this.exe));
-    };
-    if (deferStart) deferStart(start);
-    else start();
-  }
-
-  /** Points <data dir>/bin's command at exe (its links resolved): the
-   * product's command, which the terminals find in PATH. */
-  private async linkCommands(exe: string): Promise<void> {
-    const dir = posix.join(this.dirs.base, 'bin');
-    const real = await realpath(exe).catch(() => exe);
-    try {
-      await linkCLI(dir, real);
-    } catch (e) {
-      this.logger(`open: ${(e as Error).message}`);
-    }
+    const signal = this.stop.signal;
+    this.spawn(
+      housekeep({
+        base: o.dirs.base,
+        host: o.dirs.host,
+        run: o.dirs.run,
+        logger: o.logger,
+        signal,
+        everyMs: o.housekeepMs,
+        extra: [
+          async (now) => {
+            await Promise.all(this.liveSessions().map((session) => session.packages.housekeep(now)));
+          },
+          ...[...this.features.values()].flatMap((f) => (f.served.housekeep ? [f.served.housekeep.bind(f.served)] : [])),
+        ],
+      }),
+    );
+    // The node's log and the logs of what features
+    // start in sessions of their own grow while those run.
+    this.spawn(boundLogs({ paths: () => logs, signal, logger: o.logger, everyMs: o.logCheckMs }));
+    this.spawn(serveOpen(this, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
   }
 
   private spawn(p: Promise<unknown>): void {
@@ -300,11 +232,10 @@ export class Agent {
   }
 
   /** Ends what the agent runs, waiting at most DRAIN_MS, then what its
-   * features own (Served.close) and its terminal core, each waited for at
+   * features own (Served.close) each waited for at
    * most closeMs: one that hangs is named in the log and left. */
   async close(): Promise<void> {
     this.stop.abort();
-    this.termEnvs.clear();
     for (const s of this.sessions) s.mux.close();
     await raceTimeout(Promise.allSettled(this.running), DRAIN_MS);
     const open = new Set<string>();
@@ -320,13 +251,14 @@ export class Agent {
     });
     if (!(await raceTimeout(Promise.all(ends), this.closeMs)))
       this.logger(`close: ${[...open].join(', ')} did not end within ${this.closeMs / 1000} s`);
-    this.hc.release();
   }
 
-  /** How many sessions it serves, those that came another way than its
-   * node's socket (a QUIC one's) included. */
-  get sessionCount(): number {
-    return this.sessions.size;
+  async canSuspend(signal: AbortSignal): Promise<boolean> {
+    if (this.hc.handedOver) return false;
+    for (const { served } of this.features.values()) {
+      if (served.canSuspend && !(await served.canSuspend())) return false;
+    }
+    return (await Promise.all(this.liveSessions().map((s) => s.packages.canSuspend(signal)))).every(Boolean);
   }
 
   get signal(): AbortSignal {
@@ -339,13 +271,6 @@ export class Agent {
 
   /** What the machine sides of features get. */
   env(pluginId?: string): MachineEnv {
-    const hidden = (signal?: AbortSignal) => ({
-      sock: this.hc.socket,
-      home: this.dirs.home,
-      environ: cleanEnv(),
-      logger: this.logger,
-      signal,
-    });
     const loadNativeAddon = pluginId
       ? createPluginNativeLoader({ pluginId })
       : <T = Record<string, unknown>>(): T => {
@@ -357,46 +282,15 @@ export class Agent {
       base: this.dirs.base,
       host: this.dirs.host,
       run: this.dirs.run,
-      exe: this.exe,
       logger: this.logger,
       expand: (p) => this.expand(p),
       environ: () => cleanEnv(),
       hcSocket: this.hc.socket,
       coreKind: (signal) => this.hc.running(signal),
-      runHidden: (name, argv, signal) => runHidden(name, argv, hidden(signal)),
-      killHidden: (name, argv, kill, signal) => killHidden(name, argv, kill, hidden(signal)),
+      launchService: (argv, signal) => launchService(argv, this.dirs.home, cleanEnv(), signal),
       sessions: () => this.liveSessions(),
       signal: this.stop.signal,
-      uploads: this.uploads,
       loadNativeAddon,
-    };
-  }
-
-  info(): Info {
-    let user = process.env.USER ?? '';
-    try {
-      user = userInfo().username || user;
-    } catch {
-      // as the environment says
-    }
-    return {
-      pid: this.nodePid,
-      version: VERSION,
-      os: process.platform,
-      arch: process.arch === 'x64' ? 'amd64' : process.arch,
-      ...(onMusl() ? { libc: 'musl' as const } : {}),
-      hostname: hostname(),
-      home: this.dirs.home,
-      user,
-      data_dir: this.dirs.base,
-      run_dir: this.dirs.run,
-      upload_dir: posix.join(this.dirs.base, 'uploads'),
-      shell: defaultShell(),
-      ...(this.binDir ? { cli_dir: this.binDir } : {}),
-      ...(() => {
-        const keys = hostKeyFingerprints();
-        return keys.length ? { host_keys: keys } : {};
-      })(),
     };
   }
 
@@ -409,9 +303,9 @@ export class Agent {
    * already-established StreamMux such as QuicMux) until it ends: the hub's
    * process is client ("" when unknown), and it came through the ssh session
    * sshConn ("" for the local machine). */
-  async serve(conn: Duplex | StreamMux, client: string, sshConn: string): Promise<void> {
+  async serve(conn: Duplex | StreamMux, client: string, sshConn: string, programs?: PackageWorkers): Promise<void> {
     const mux: StreamMux = isStreamMux(conn) ? conn : createYamux(conn, false, yamuxConfig);
-    const s = new AgentSession(++this.seq, mux, client, sshConn);
+    const s = new AgentSession(++this.seq, mux, client, sshConn, programs);
     this.sessions.add(s);
     this.onSessionChange?.(this.sessions.size);
     const ended = new AbortController();
@@ -436,30 +330,23 @@ export class Agent {
       ended.abort();
       mux.close();
       this.stop.signal.removeEventListener('abort', onStop);
-      await raceTimeout(Promise.allSettled([...requests, s.packages.close(this.packageSessions)]), DRAIN_MS);
+      await raceTimeout(Promise.allSettled([...requests, s.packages.close()]), DRAIN_MS);
       this.sessions.delete(s);
       this.onSessionChange?.(this.sessions.size);
-      this.onSessionEnd?.();
     }
   }
 
-  /** Tells the hubs of the agent's sessions that the node next serves the
-   * instance now (op node.drain), after giving it what the features run
-   * for the instance (Served.handOver). */
-  drain(next?: NodeInfo): void {
+  /** Native streams drain at the node. Only tell plugins that their
+   * machine resources now belong to another generation. */
+  retire(next: NodeInfo): void {
     this.hc.retire();
-    if (next)
-      for (const [id, f] of this.features)
-        try {
-          f.served.handOver?.(next);
-        } catch (e) {
-          this.logger(`${id}: hand over: ${(e as Error).message}`);
-        }
-    for (const s of this.liveSessions())
-      void s
-        .ask({ op: Op.NodeDrain }, 15_000)
-        .then(({ conn }) => closeStream(conn.stream))
-        .catch(() => {});
+    for (const [id, f] of this.features) {
+      try {
+        f.served.handOver?.(next);
+      } catch (e) {
+        this.logger(`${id}: hand over: ${(e as Error).message}`);
+      }
+    }
   }
 
   private ctx(s: AgentSession, signal: AbortSignal, taskTrace?: string, pluginId?: string): ActionContext {
@@ -490,27 +377,6 @@ export class Agent {
     let close = true;
     try {
       switch (h.op) {
-        case Op.Hello:
-          await writeLine(stream, { ok: true, info: this.info(), ...(s.sshConn ? { ssh: s.sshConn } : {}) } satisfies Reply);
-          break;
-        case Op.FsStat:
-        case Op.FsList:
-        case Op.FsRead:
-        case Op.FsWrite: {
-          if (h.op === Op.FsWrite && (h.action === 'query' || h.action === 'abort')) {
-            await serveFS(conn, h, '', this.fs, this.dirs.host, this.uploads);
-            break;
-          }
-          let path: string;
-          try {
-            path = this.expand(h.path ?? '');
-          } catch (e) {
-            await fail(e);
-            break;
-          }
-          await serveFS(conn, h, path, this.fs, this.dirs.host, this.uploads);
-          break;
-        }
         case Op.FsArchive:
           await serveArchive(conn, h, (p) => this.expand(p));
           break;
@@ -521,10 +387,6 @@ export class Agent {
         case Op.HC:
           await serveHC(conn, h, this.hc, signal);
           break;
-        case Op.HCAPI:
-          close = false;
-          await pipeUnix(conn, this.hc.socket);
-          break;
         case Op.Privacy: {
           const run = () => privacyStatus(this.dirs.home, this.hc, signal);
           const p = this.privacyOp.then(run, run);
@@ -532,16 +394,12 @@ export class Agent {
           await writeLine(stream, { ok: true, privacy: await p } satisfies Reply);
           break;
         }
-        case Op.TermEnv:
-          await serveTermEnvOp(conn, h, this.termEnvs, signal);
-          break;
-        case Op.PluginSync:
-          await s.packages.sync(this.dirs.host, conn, h, new Set(this.features.keys()), this.packageSessions, signal).catch(fail);
-          break;
-        case Op.Plugin:
+        case Op.Plugin: {
           close = false;
-          await servePlugin(conn, h, this.features, (sig) => this.ctx(s, sig, h.task_trace, h.plugin), signal, this.logger, s.packages);
+          const context = (sig: AbortSignal) => this.ctx(s, sig, h.task_trace, h.plugin);
+          await servePlugin(conn, h, this.features, context, signal, this.logger, { programs: s.packages, context });
           break;
+        }
         case Op.Logs:
           await serveLogs(conn, h, this.logPaths);
           break;

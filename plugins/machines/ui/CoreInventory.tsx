@@ -8,21 +8,13 @@ import { answer, request } from '@host/http';
 import type { MachineState } from '@host/machine';
 import { useStore } from '@host/windowState';
 import { observeCore } from './coreActivity';
+import type { CoreInventory as Inventory } from '@workspace/hub-contract/machine';
 import { when } from '@workspace/ui/time';
 
-type Snapshot = {
-  host: string;
-  instance: string;
-  state: 'legacy-empty' | 'legacy-occupied' | 'internal';
-  live: number;
-  chatHosts: number;
-  layoutVersion: number;
-  chatActivity: 'busy' | 'idle' | 'unknown';
-};
+type Snapshot = Exclude<Inventory, { state: 'unknown' }>;
 const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
 
-// Older nodes can answer a status request without an inventory. Never
-// infer zero occupancy from the service being stopped or a partial reply.
+// An incomplete observation cannot establish that a service is empty.
 function snapshot(reply: { running?: boolean; kind?: string; inventory?: Partial<Snapshot> }): Snapshot | undefined {
   const v = reply?.inventory;
   if (
@@ -32,21 +24,14 @@ function snapshot(reply: { running?: boolean; kind?: string; inventory?: Partial
     !v.host ||
     typeof v.instance !== 'string' ||
     !count(v.live) ||
-    !count(v.chatHosts) ||
     !count(v.layoutVersion)
   )
     return;
-  const state =
-    reply.kind === 'internal'
-      ? 'internal'
-      : reply.kind === 'herdr-core'
-        ? v.live || v.chatHosts
-          ? 'legacy-occupied'
-          : 'legacy-empty'
-        : undefined;
-  if (!state || v.state !== state) return;
-  const chatActivity = v.chatHosts === 1 && (v.chatActivity === 'busy' || v.chatActivity === 'idle') ? v.chatActivity : 'unknown';
-  return { state, host: v.host, instance: v.instance, layoutVersion: v.layoutVersion, live: v.live, chatHosts: v.chatHosts, chatActivity };
+  const counts = { host: v.host, instance: v.instance, layoutVersion: v.layoutVersion };
+  if (reply.kind === 'internal' && v.state === 'internal') return { ...counts, state: v.state, live: v.live };
+  if (reply.kind !== 'herdr-core') return;
+  if (v.state === 'legacy-empty' && v.live === 0) return { ...counts, state: v.state, live: 0 };
+  if (v.state === 'legacy-occupied') return { ...counts, state: v.state, live: v.live };
 }
 
 type Check = { kind: 'checking'; at: number };
@@ -128,10 +113,7 @@ export function CoreInventory({ machine: m, busy }: { machine: MachineState; bus
                     version: v.layoutVersion,
                   })}
                 </div>
-                <div>
-                  {t('core.inventory.counts', { live: v.live, hosts: v.chatHosts })}
-                  {v.chatHosts > 0 && <> · {t(`core.inventory.chat.${v.chatActivity}`)}</>}
-                </div>
+                <div>{t('core.inventory.counts', { live: v.live })}</div>
                 {v.state !== 'internal' && <div>{t('core.inventory.drain')}</div>}
               </>
             )}

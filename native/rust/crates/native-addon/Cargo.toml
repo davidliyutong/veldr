@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 bytes = "1"
+device-registry = { path = "../device-registry" }
 serde_json = "1"
 machine-io = { path = "../machine-io" }
 machine-sys = { path = "../machine-sys" }

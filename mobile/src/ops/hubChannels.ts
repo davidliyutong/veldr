@@ -13,7 +13,16 @@
 // one of them, with `terminal.channelClosed`, when it closed the whole
 // channel (the codes `channel_closed`).
 import { uncertainChatAck } from '@workspace/conversation/chatProtocol';
-import { isSyncKind, type TerminalSync, type Display, decodeFrame, encodeFrame, frameGrid, FrameKind } from '@workspace/terminal/protocol';
+import {
+  isSyncKind,
+  type TerminalSync,
+  type Display,
+  creditFrame,
+  decodeFrame,
+  encodeFrame,
+  frameGrid,
+  FrameKind,
+} from '@workspace/terminal/protocol';
 import { ChannelPermissions, optionDecision, preferredOption } from '../model/approvals.ts';
 import type { HublinkChannel } from '../transport/bridge.ts';
 import {
@@ -478,7 +487,7 @@ export class TermChannel extends JsonChannel {
     const due = [...this.unacked];
     this.unacked.clear();
     for (const [s, n] of due) {
-      if (this.attachments.getByBinding(s)) void this.send(JSON.stringify({ t: 'ack', s, n })).catch(() => {});
+      if (this.attachments.getByBinding(s)) void this.send(creditFrame(s, n)).catch(() => {});
     }
   }
 

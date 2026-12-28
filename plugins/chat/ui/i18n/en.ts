@@ -157,7 +157,6 @@ export const en = {
   'chat.reason.not_implemented': 'this version has no chats',
   'chat.reason.network': 'the app’s server cannot be reached',
   'chat.reason.not_allowed': 'the machine does not allow full access',
-  'chat.reason.no_terminal_core': 'the machine’s terminal core is not running',
   'chat.reason.upgrading': 'another version of the app runs the machine’s chats until they are idle; try again later',
   'chat.reason.not_running': 'no chat host is running on this machine',
   'chat.reason.timeout': 'the machine did not answer in time',

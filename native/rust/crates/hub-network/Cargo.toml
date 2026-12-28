@@ -1,0 +1,28 @@
+[package]
+name = "hub-network"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+device-registry = { path = "../device-registry" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+host-rpc = { path = "../host-rpc" }
+tokio = { version = "1", features = ["rt", "net", "fs", "io-util", "macros", "time", "sync","io-std"] }
+bytes = "1"
+tokio-util = { version = "0.7", features = ["io"] }
+net-wss = { path = "../net-wss" }
+net-process = { path = "../net-process" }
+net-splice = { path = "../net-splice" }
+net-rtc = { path = "../net-rtc" }
+net-hublink = { path = "../net-hublink" }
+net-quic = { path = "../net-quic" }
+net-yamux = { path = "../net-yamux" }
+net-machine = { path = "../net-machine" }
+
+[dev-dependencies]
+host-rpc = { path = "../host-rpc", features = ["test-support"] }

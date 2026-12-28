@@ -64,7 +64,9 @@ export async function open<P extends Protocol, K extends keyof P['actions'] & st
   let body: Uint8Array | undefined;
   const encoded = Buffer.from(JSON.stringify(def.params.parse(params)));
   if (encoded.length > MAX_BODY) throw new Fail('too_large', 400, `params of ${encoded.length} bytes`);
-  if (encoded.length > MAX_INLINE) {
+  if (def.transfer === 'service') {
+    h.service_start = JSON.parse(encoded.toString('utf8')).start !== false;
+  } else if (encoded.length > MAX_INLINE) {
     h.params_length = encoded.length;
     body = encoded;
   } else h.params = JSON.parse(encoded.toString('utf8'));

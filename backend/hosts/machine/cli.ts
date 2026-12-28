@@ -5,15 +5,13 @@
 //
 // A machine runs them from the executable the hub deployed
 // (~/.<slug>/agent/<version>/<slug>), the same program as the hub's.
-import { closeSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { HUB_BIN } from '#shared/lib/brand.ts';
 import { dirsFor, makeRun } from '#shared/host/hostdirs.ts';
 import { stderrLogger } from '#shared/lib/log.ts';
 import { preloadNativeAddon } from '#shared/native/index.ts';
-import { stopNodes } from '#machine/dial.ts';
 import { TerminalCore } from '#machine/core.ts';
-import { holdNodeLease } from '#machine/corelease.ts';
+import { withDrainedNodes } from '#machine/corelease.ts';
 import { migrateTerminalCore } from '#machine/coremigration.ts';
 
 const USAGE = `usage: ${HUB_BIN} node [dial | stop | restart-host | migrate-terminal-core] [--instance NAME] [--client ID] [--takeover] [--terminal-core]\n`;
@@ -64,18 +62,16 @@ export async function nodeCommand(argv: string[]): Promise<number> {
     }
     case 'stop': {
       try {
-        const n = await stopNodes(instance);
-        process.stdout.write(`stopped ${n} node(s)\n`);
-        if (flags['terminal-core']) {
-          const dirs = dirsFor(instance);
-          makeRun(dirs.run);
-          const lease = holdNodeLease(dirs.run);
-          try {
-            if (await new TerminalCore(instance, dirs, { logger }).stop()) process.stdout.write('stopped the terminal core\n');
-          } finally {
-            closeSync(lease);
-          }
-        }
+        // Only a running herdr-core reaches this adapter. A new native
+        // generation or a different occupant cannot inherit this request.
+        if (!flags['terminal-core']) return 2;
+        const dirs = dirsFor(instance);
+        makeRun(dirs.run);
+        await withDrainedNodes(dirs.run, async () => {
+          const core = new TerminalCore(instance, dirs, { logger });
+          await core.stopLegacy();
+          process.stdout.write('stopped the terminal core\n');
+        });
         return 0;
       } catch (e) {
         logger((e as Error).message);

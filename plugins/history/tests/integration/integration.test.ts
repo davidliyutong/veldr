@@ -9,7 +9,7 @@ import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { HistoryGeneration } from '../../shared/contract.ts';
 import type { Terminal } from '../../../../backend/shared/proto/hc/index.ts';
 import { call } from '../../../../backend/kernel/agent.ts';
-import { dialHC } from '../../../../backend/machine/hidden.ts';
+import { dialHC } from '../../../../backend/machine/hcConnection.ts';
 import { herdrRig, machineOf, type Rig } from '../../../../backend/machine/testing.ts';
 import { historyMachine } from '../../machine/index.ts';
 import { restoredByCore } from '../../machine/paint.ts';

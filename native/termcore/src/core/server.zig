@@ -1,6 +1,6 @@
-//! Standalone `hc` Generation 1 terminal core daemon (`Server`), porting
-//! `backend/machine/termcore/server.ts` onto a single-threaded POSIX `poll()`
-//! event loop with pure-Zig Ghostty VT and SQLite WAL persistence.
+// @state terminal-adoption | Host, address and holder connection | holder loss, core restart or exit | reconcile the recorded program before replay | detach on shutdown and reap confirmed exits | Connected holder, replay cursor and exit evidence
+// @state-input terminal-records | An adopted process keeps its original address and recorded stop intent
+//! Standalone hc daemon with a single-threaded POSIX poll loop.
 const std = @import("std");
 const c = std.c;
 const proto = @import("../common/proto.zig");
@@ -2298,6 +2298,30 @@ pub const Server = struct {
             cli.owner = true;
             if (self.ownership != .unmanaged) self.ownership = .owned;
             cli.replyRaw(id_json, "{}");
+            return;
+        }
+        if (std.mem.eql(u8, method, "core.inventory")) {
+            // Keep terminal records and the document body inside the daemon.
+            const st = &(self.store orelse {
+                cli.fail(id_json, "unavailable", "terminal core is stopped", -32000);
+                return;
+            });
+            const name = json.getString(params_obj, "name") orelse "";
+            if (name.len == 0) {
+                cli.fail(id_json, "usage", "doc name is required", -32000);
+                return;
+            }
+            const version = st.documentVersion(name) catch |err| {
+                cli.fail(id_json, mapStoreErrKind(err), "inventory failed", -32000);
+                return;
+            };
+            var live: usize = 0;
+            for (self.terminals.values()) |term| {
+                if (std.mem.eql(u8, term.meta.state, "live")) live += 1;
+            }
+            var buf: [96]u8 = undefined;
+            const body = std.fmt.bufPrint(&buf, "{{\"live\":{d},\"version\":{d}}}", .{ live, version }) catch return;
+            cli.replyRaw(id_json, body);
             return;
         }
         if (std.mem.eql(u8, method, "core.prune")) {

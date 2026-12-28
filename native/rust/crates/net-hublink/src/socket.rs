@@ -1,5 +1,5 @@
 //! Local management and Noise share exactly one private listener. Only a
-//! direct, same-user connection whose first message is a JSON object can
+//! direct, same-user connection with an explicit management prefix can
 //! have the management capability. A relay can never select that variant.
 use crate::{
     detect_relay_prefix, encode_length_prefixed, spawn_byte_stream_transport_watched,
@@ -23,7 +23,8 @@ use tokio::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_OWNER_BYTES: usize = 16 * 1024;
+const MANAGEMENT: &[u8] = b"HLCTRL\x01\x00";
+const MAX_OWNER_BYTES: usize = 16 * 1024 + MANAGEMENT.len();
 static SERIAL: AtomicU32 = AtomicU32::new(0);
 
 pub enum Incoming {
@@ -77,18 +78,15 @@ async fn classify(mut stream: UnixStream) -> io::Result<Incoming> {
         if length > MIN_MAX_MESSAGE {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        if (2..=MAX_OWNER_BYTES).contains(&length) {
+        if (MANAGEMENT.len() + 1..=MAX_OWNER_BYTES).contains(&length) {
             if bytes.len() < 4 + length {
                 let offset = bytes.len();
                 bytes.resize(length + 4, 0);
                 stream.read_exact(&mut bytes[offset..]).await?;
             }
-            let msg = &bytes[4..length + 4];
-            if msg.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{')
-                && serde_json::from_slice::<serde_json::Value>(msg).is_ok_and(|v| v.is_object())
-            {
+            if bytes[4..length + 4].starts_with(MANAGEMENT) {
                 return Ok(Incoming::Management {
-                    message: bytes.freeze().slice(4..length + 4),
+                    message: bytes.freeze().slice(4 + MANAGEMENT.len()..length + 4),
                     reply: Reply(stream),
                 });
             }
@@ -189,7 +187,9 @@ mod tests {
 
     #[tokio::test]
     async fn only_a_direct_local_command_can_receive_a_management_reply() {
-        let frame = encode_length_prefixed(br#"{"op":"devices"}"#, None).unwrap();
+        // The transport does not decode the owner's payload.
+        let payload = b"opaque owner message";
+        let frame = encode_length_prefixed(&[MANAGEMENT, payload].concat(), None).unwrap();
         for relay in [true, false] {
             let (mut client, peer) = UnixStream::pair().unwrap();
             let read = tokio::spawn(classify(peer));
@@ -203,11 +203,11 @@ mod tests {
             match read.await.unwrap().unwrap() {
                 Incoming::Management { message, reply } => {
                     assert!(!relay);
-                    assert_eq!(message, frame[4..]);
+                    assert_eq!(message, &payload[..]);
                     reply.send(&message).await.unwrap();
                     let mut data = vec![];
                     client.read_to_end(&mut data).await.unwrap();
-                    assert_eq!(data, frame);
+                    assert_eq!(data, encode_length_prefixed(payload, None).unwrap());
                 }
                 Incoming::Session { relayed, socket } => {
                     assert!(relay && relayed);

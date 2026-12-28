@@ -36,7 +36,10 @@ import {
   type ResumableMeta,
   parseResumableMeta,
   uploadFailure,
-  remapUploadFail,
+  openUpload,
+  uploadBody,
+  queryUpload,
+  abortUpload,
   contentLength,
   wholeNumber,
 } from '../../../backend/plugin-api/transfer.ts';
@@ -96,8 +99,6 @@ export function uploadParams(q: URLSearchParams, headers?: Headers): { path: str
   return { path, ...(q.get('replace') === '1' ? { replace: true as const } : {}), ...meta };
 }
 
-/** The status of a failure the agent answered with code, as for every
- * action (offline 409, transport 502, not_found 404, others 400). */
 /** A save refused because the file changed since the editor loaded it:
  * 409 with the file's state now (current), which the editor offers to
  * reload or overwrite. */
@@ -126,37 +127,37 @@ export function conflictOf(message: string): Entry {
   return r.success ? r.data : { path: '', exists: false, size: 0, mtime: 0 };
 }
 
-/** Runs an action that takes a body (write, upload): its reply, the body as
- * chunks, then the line with the result. */
+function uploaded(rep: Reply): Result {
+  if (!rep.ok) throw uploadFailure(rep, true);
+  const st = rep.stat;
+  if (!st?.path) throw new Fail('invalid_result', 502, 'missing upload stat');
+  return {
+    paths: [st.path],
+    entry: { path: st.path, exists: true, size: st.size, mtime: st.mtime, ...(st.is_dir ? { is_dir: true } : { stamp: st.stamp }) },
+  };
+}
+
+/** A conditional save uses the plugin's own preconditions and receipt. */
 async function send(
   open: Context['open'],
   m: Machine,
-  action: 'write' | 'writeChecked' | 'upload',
+  action: 'write' | 'writeChecked',
   params: Record<string, unknown> & { path: string },
   body: Uint8Array | Request,
   limit: number,
   signal: AbortSignal,
-  opts: { earlyReply?: boolean; offset?: number } = {},
 ): Promise<Result> {
-  const wireParams = opts.earlyReply ? { ...params, earlyReply: true } : params;
-  let init: unknown;
   let conn: AgentStream;
   try {
-    ({ result: init, conn } = await open(m, filesProtocol, action, wireParams as never, { signal }));
+    ({ conn } = await open(m, filesProtocol, action, params as never, { signal }));
   } catch (e) {
     if (action === 'writeChecked' && e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message))
       throw new Fail('outdated', 400, "the machine's node cannot verify file digests");
-    if (action === 'upload') remapUploadFail(e);
     throw e;
-  }
-  if ((opts.offset ?? 0) > 0 && !(init as { upload?: unknown }).upload) {
-    conn.reader.release();
-    conn.stream.destroy();
-    throw new Fail('outdated', 409, "the machine's node does not support resumable uploads");
   }
   let rep: Reply;
   try {
-    rep = await sendChunks(conn, body, limit, { earlyReply: opts.earlyReply, signal });
+    rep = await sendChunks(conn, body, limit, { signal });
   } catch (e) {
     if (e instanceof Fail) throw e;
     throw new Fail('transport', 502, (e as Error).message);
@@ -391,7 +392,7 @@ export const filesPlugin = (o: FilesOptions = {}) =>
     // Copies a file directly from another machine into a folder on this
     // machine (as /p/files/upload, supporting replace=true and resumable
     // uploadId/offset): reads Op.FsRead on the source machine and pipes
-    // straight into files.upload on this machine, streaming NDJSON progress.
+    // into a guarded Op.FsWrite, streaming NDJSON progress.
     api.post(
       '/copy-from',
       jsonBody(
@@ -427,27 +428,22 @@ export const filesPlugin = (o: FilesOptions = {}) =>
           { from, fromPath, offset, maxUpload, uploadId, sourceFingerprint },
           async (opened, effectiveFp, options) => {
             c.var.audit.size = opened.stat.size;
-            const params = {
-              path,
-              ...(replace ? { replace: true } : {}),
-              earlyReply: true,
-              ...(uploadId ? { uploadId, offset, totalBytes: opened.stat.size } : {}),
-              ...(effectiveFp ? { sourceFingerprint: effectiveFp } : {}),
-              ...(offset > 0 ? { verifyPrefix: true } : {}),
-            };
-            try {
-              const { result: init, conn } = await ctx.open(c.var.machine, filesProtocol, 'upload', params, options);
-              return { conn, offset: init.upload?.offset, prefix: init.upload?.prefixSha256 };
-            } catch (e) {
-              remapUploadFail(e);
-            }
+            return openUpload(
+              c.var.machine,
+              { path, guarded: true },
+              {
+                mode: replace ? 'overwrite' : 'rename',
+                ...(uploadId ? { uploadId, offset, totalBytes: opened.stat.size } : {}),
+                sourceFingerprint: effectiveFp,
+              },
+              options,
+              offset > 0,
+            );
           },
           (rep) => {
-            if (!rep.ok) throw uploadFailure(rep, true);
-            const parsed = result.safeParse(rep.plugin ?? {});
-            if (!parsed.success) throw new Fail('invalid_result', 502, `files.copy_from: ${parsed.error.message}`);
-            noteMutated([path, ...(parsed.data.paths ?? [])]);
-            return { t: 'done', result: parsed.data };
+            const result = uploaded(rep);
+            noteMutated([path, ...(result.paths ?? [])]);
+            return { t: 'done', result };
           },
         );
       },
@@ -461,7 +457,6 @@ export const filesPlugin = (o: FilesOptions = {}) =>
       const noteMutated = afterWrite(c.var.machine);
       const p = uploadParams(queryOf(c), c.req.raw.headers);
       const size = contentLength(c.req.raw);
-      const offset = p.offset ?? 0;
       auditTargets(c.var.audit, p);
       c.var.audit.size = size;
       if (p.replace || p.mode === 'overwrite') c.var.audit.replace = true;
@@ -473,14 +468,15 @@ export const filesPlugin = (o: FilesOptions = {}) =>
         paths: [p.path],
         settingsPath: ctx.settings.path,
       });
-      if (size > maxUpload || (size >= 0 && offset + size > maxUpload) || (p.totalBytes !== undefined && p.totalBytes > maxUpload)) {
-        throw new Fail('too_large', 413, `more than ${maxUpload} bytes`);
-      }
-      const remainingLimit = Math.max(0, maxUpload - offset);
-      const r = await send(ctx.open, c.var.machine, 'upload', p, c.req.raw, remainingLimit, c.req.raw.signal, {
-        earlyReply: true,
-        offset,
-      });
+      const r = uploaded(
+        await uploadBody(
+          c.var.machine,
+          { path: p.path, guarded: true },
+          { ...p, mode: p.mode ?? (p.replace ? 'overwrite' : 'rename') },
+          c.req.raw,
+          maxUpload,
+        ),
+      );
       noteMutated([p.path, ...(r.paths ?? [])]);
       noStore(c);
       return c.json(r);
@@ -489,37 +485,17 @@ export const filesPlugin = (o: FilesOptions = {}) =>
     // Queries persisted byte offset and lease expiry of a resumable explorer upload.
     api.get('/uploads/:uploadId', async (c) => {
       const uploadId = c.req.param('uploadId') ?? '';
-      if (!UPLOAD_ID_RE.test(uploadId)) throw new Fail('bad_request', 400, 'invalid uploadId');
-      let res;
-      try {
-        res = await ctx.call(c.var.machine, filesProtocol, 'uploadQuery', { uploadId }, { signal: c.req.raw.signal });
-      } catch (e) {
-        if (e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message)) {
-          throw new Fail('not_found', 404, 'upload not found');
-        }
-        throw e;
-      }
-      if (!res.lease) throw new Fail('not_found', 404, 'upload not found');
+      const result = await queryUpload(c.var.machine, uploadId, c.req.raw.signal);
       noStore(c);
-      return c.json(res.lease);
+      return c.json(result);
     });
 
-    // Explicitly aborts and deletes a resumable explorer upload's staged temp file.
     api.delete('/uploads/:uploadId', async (c) => {
       const uploadId = c.req.param('uploadId') ?? '';
-      if (!UPLOAD_ID_RE.test(uploadId)) throw new Fail('bad_request', 400, 'invalid uploadId');
       c.var.audit.uploadId = uploadId;
-      try {
-        const res = await ctx.call(c.var.machine, filesProtocol, 'uploadAbort', { uploadId }, { signal: c.req.raw.signal });
-        noStore(c);
-        return c.json(res);
-      } catch (e) {
-        if (e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message)) {
-          noStore(c);
-          return c.json({ removed: false });
-        }
-        throw e;
-      }
+      const result = await abortUpload(c.var.machine, uploadId, c.req.raw.signal);
+      noStore(c);
+      return c.json(result);
     });
 
     // Reveal in Finder: only for the hub's own machine (its agent runs on

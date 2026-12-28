@@ -10,7 +10,7 @@ import { digest, shippedArchiveName } from '../shared/plugins/archive.ts';
 import { EMBEDDED_DIGESTS_NAME } from '../shared/native/index.ts';
 import { HOLDER_BIN } from '../shared/lib/brand.ts';
 import { CHAT_HOST_EMBED_NAME } from './chat-host-bundle.ts';
-import { packHost } from './host-package.ts';
+import { machineServiceManifest, packHost } from './host-package.ts';
 
 function executable(key: string, name: string) {
   const head = Buffer.alloc(128);
@@ -81,6 +81,7 @@ export async function syntheticCore(slug: string, key: string, options: { holder
   embed(CHAT_HOST_EMBED_NAME, Buffer.from(options.chat ?? 'export const chat=true'));
   assets[EMBEDDED_DIGESTS_NAME] = Buffer.from(JSON.stringify(sums));
   assets[iconFile] = gzipSync('icons');
+  assets['machine-services.bin'] = machineServiceManifest();
   assets['plugin-rpc.bin'] = Buffer.from('export const rpc=true');
   assets['payload.tar'] = Buffer.from(
     await new Bun.Archive({

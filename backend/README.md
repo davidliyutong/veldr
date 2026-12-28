@@ -1,6 +1,6 @@
 # backend
 
-The [Rust executable](../native/rust/crates/host) runs the hub (`serve` and `desktop`) and, on Linux and macOS, the node. This directory supplies one embedded Bun program for both resident extension hosts, the Chat Host and command handlers. See [the service boundaries](../docs/architecture.md#service-and-plugin-lifetimes) and [the single package](../docs/features/42-typescript-backend.md).
+The [Rust executable](../native/rust/crates/host) runs the hub (`serve` and `desktop`) and, on Linux and macOS, the node. This directory supplies one embedded Bun program for the resident workspace host, the on-demand machine host, the Chat Host and command handlers. See [the service boundaries](../docs/architecture.md#service-and-plugin-lifetimes) and [the single package](../docs/features/42-typescript-backend.md).
 
 ## Layers
 
@@ -8,7 +8,7 @@ Each layer imports only from the layers before it in this list:
 
 1. `shared/`: what the hub and the machine side share: wire protocols, libraries, state, the coding agents' kinds.
 2. `kernel/`: the hub's machinery, no feature.
-3. `machine/`: the machine side's machinery: the machine plugin environment, system calls (`sys/`), the terminal core.
+3. `machine/`: the machine side's machinery: the machine plugin environment, system calls (`sys/`) and temporary herdr-core adapter.
 4. `plugin-api/` exposes the hub services available to plugin code.
 5. The server modules of each package under `../plugins/`.
 6. `hosts/` assembles the command line, the workspace and machine hosts, and the desktop control bridge.

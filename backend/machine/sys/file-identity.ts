@@ -1,5 +1,6 @@
 import { fstatSync, lstatSync, unlinkSync, type BigIntStats } from 'node:fs';
 import { sameFile, type FileId } from '#shared/host/regular.ts';
+import { tryLock, unlock } from './fs.ts';
 import { Fail } from '#shared/lib/fail.ts';
 
 export const notRegular = (path: string) => new Fail('bad_params', 400, `${path} is not a regular file`);
@@ -17,7 +18,16 @@ export async function withFileWrite<T>(path: string, fd: number, work: () => Pro
   if (!file.isFile()) throw notRegular(path);
   const key = `${file.dev}:${file.ino}`;
   const prior = writes.get(key) ?? Promise.resolve();
-  const current = prior.then(work, work);
+  const run = async () => {
+    // Native uploads in this node and a draining predecessor share flock.
+    if (!tryLock(fd)) throw new Fail('busy', 409, 'another writer holds the file');
+    try {
+      return await work();
+    } finally {
+      unlock(fd);
+    }
+  };
+  const current = prior.then(run, run);
   writes.set(key, current);
   try {
     return await current;

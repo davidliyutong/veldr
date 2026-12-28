@@ -7,6 +7,8 @@ pub mod error;
 pub mod exec;
 pub mod fs;
 pub mod proc;
+#[cfg(unix)]
+pub mod service;
 
 pub use dir_pool::{
     DirBatch, DirEntry, DirKind, DirPool, DirPoolConfig, DirReader, DEFAULT_DIR_POOL_IDLE_MS,

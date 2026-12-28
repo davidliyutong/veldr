@@ -1,0 +1,18 @@
+[package]
+name = "terminal-service"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+machine-sys = { path = "../machine-sys" }
+machine-io = { path = "../machine-io" }
+tokio = { version = "1", features = ["io-util", "net", "time", "sync", "rt", "macros", "process"] }
+getrandom = "0.4"
+hex = "0.4"
+zeroize = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

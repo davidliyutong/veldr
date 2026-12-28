@@ -69,9 +69,10 @@ pub use session::{
     DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_REJECT_CLOSE_DELAY,
 };
 pub use stream::{
-    bridge_control_bypass, is_bypass_bridge_control, BypassPredicate, InboundMessage, MuxStream,
-    MuxStreamHandle, MuxStreamIo, OpenStreamOptions, StreamEvent, StreamSendOptions, AUX_CHUNK,
-    AUX_JSON, BRIDGE_BULK_WINDOW, BRIDGE_WINDOW, MAX_BYPASS_CONTROL_BYTES,
+    bridge_control_bypass, is_bypass_bridge_control, BridgeControl, BypassPredicate,
+    InboundMessage, MuxStream, MuxStreamHandle, MuxStreamIo, OpenStreamOptions, StreamEvent,
+    StreamSendOptions, AUX_CHUNK, AUX_JSON, BRIDGE_BULK_WINDOW, BRIDGE_WINDOW,
+    MAX_BYPASS_CONTROL_BYTES,
 };
 pub use transport::{
     memory_transport_pair, BoundedLaneQueue, L0Event, L0Sender, L0Transport, LaneClass,

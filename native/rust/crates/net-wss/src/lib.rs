@@ -26,7 +26,7 @@ pub use wire::Connected;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub max_message: usize,
     pub high: usize,
@@ -124,6 +124,7 @@ impl Server {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct Listen {
     pub host: String,
     pub port: u16,
@@ -132,6 +133,13 @@ pub struct Listen {
     pub key: Vec<u8>,
     pub max_connections: usize,
     pub limits: Limits,
+}
+
+impl Drop for Listen {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.key.zeroize();
+    }
 }
 
 fn check_path(

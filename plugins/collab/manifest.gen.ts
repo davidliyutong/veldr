@@ -6,6 +6,7 @@ export const manifest = {
   hub: { machineState: true, reload: false, uses: ['chat', 'terminals'] },
   operation: 'collab',
   machine: true,
+  machineSockets: ['collab.sock'],
   machineOrder: 170,
   shortcuts: [{ id: 'view.panel.collab', section: 'view', order: 60 }],
   exports: { machine: ['protocol.ts'], hub: ['protocol.ts'] },

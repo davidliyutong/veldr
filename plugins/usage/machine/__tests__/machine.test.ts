@@ -465,8 +465,9 @@ describe('a session', () => {
       expand: (p) => p,
       environ: () => ({}),
       coreKind: async () => null,
-      runHidden: async () => {},
-      killHidden: async () => false,
+      launchService: async () => {
+        throw Error('unexpected service launch');
+      },
       sessions: () => [],
       signal: ac.signal,
     });

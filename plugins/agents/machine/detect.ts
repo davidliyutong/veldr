@@ -13,7 +13,7 @@ import type { Conn as HCConn, Events, Subscribed } from '../../../backend/shared
 import { Resolver } from '../../../backend/machine/agents/sessions.ts';
 import type { SessionChoices } from './choices.ts';
 import type { ActionContext, OpHandler } from '../../../backend/machine/feature.ts';
-import { dialHC } from '../../../backend/machine/hidden.ts';
+import { dialHC } from '../../../backend/machine/hcConnection.ts';
 import type { Conn } from '../../../backend/machine/stream.ts';
 import { Detector, type Clock, type DetectTiming, type DetectorOptions, type SessionResolver } from './detector.ts';
 

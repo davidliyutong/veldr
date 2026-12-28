@@ -834,11 +834,14 @@ describe('downloads panel', () => {
     s2.destroy();
     const del = await fetch(`${fc.url}/api/m/local/uploads/${abortId}`, { method: 'DELETE' });
     expect(del.status).toBe(200);
+    expect(await del.json()).toEqual({ removed: true });
+    const repeated = await fetch(`${fc.url}/api/m/local/uploads/${abortId}`, { method: 'DELETE' });
+    expect(await repeated.json()).toEqual({ removed: true });
     expect((await fetch(`${fc.url}/api/m/local/uploads/${abortId}`)).status).toBe(404);
     expect(existsSync(join(into, 'aborted.bin'))).toBe(false);
   });
 
-  test('GET /uploads/:uploadId maps transport/timeout and non-not_found AgentErrors to 502 while preserving 404 for missing or legacy nodes', async () => {
+  test('GET /uploads/:uploadId maps transport/timeout and non-not_found AgentErrors to 502 while preserving 404 only for a missing lease', async () => {
     const dial = agentDialer({
       serve: async (h, conn) => {
         const st = conn.stream;
@@ -847,11 +850,11 @@ describe('downloads panel', () => {
             case 'missing-lease-01':
               await writeLine(st, { ok: false, code: 'not_found', error: 'upload not found' });
               break;
-            case 'legacy-nocode-01':
-              await writeLine(st, { ok: false, error: 'path required' });
+            case 'malformed-answer':
+              await writeLine(st, { ok: false, error: 'missing code' });
               break;
-            case 'legacy-badprm-01':
-              await writeLine(st, { ok: false, code: 'bad_params', error: 'unknown action "query"' });
+            case 'rejected-query':
+              await writeLine(st, { ok: false, code: 'bad_params' });
               break;
             case 'agent-denied-001':
               await writeLine(st, { ok: false, code: 'denied', error: 'permission denied' });
@@ -879,12 +882,12 @@ describe('downloads panel', () => {
     try {
       await waitFor('local ready', () => machines.get('local')!.ready);
 
-      // Missing lease and pre-Plan-05 node rejections -> 404 not_found.
-      for (const id of ['missing-lease-01', 'legacy-nocode-01', 'legacy-badprm-01']) {
+      const missing = await tc.request('GET', '/api/m/local/uploads/missing-lease-01');
+      expect([missing.status, ((await missing.json()) as { error: string }).error]).toEqual([404, 'not_found']);
+      for (const id of ['malformed-answer', 'rejected-query']) {
         const res = await tc.request('GET', `/api/m/local/uploads/${id}`);
-        expect([id, res.status, ((await res.json()) as { error: string }).error]).toEqual([id, 404, 'not_found']);
+        expect(res.status).toBe(502);
       }
-
       // Other AgentError codes -> 502 (never misclassified as 404).
       const deniedRes = await tc.request('GET', '/api/m/local/uploads/agent-denied-001');
       expect([deniedRes.status, ((await deniedRes.json()) as { error: string }).error]).toEqual([502, 'denied']);
@@ -928,25 +931,7 @@ describe('downloads panel', () => {
       let cutNextReadAt = -1;
       let cutStageCount = 0;
       let legacyRead = false;
-      const seenPluginFps: string[] = [];
-      const baseServe = fsAgent(
-        async (action, params, conn) => {
-          if (action === 'upload') {
-            if (typeof params.sourceFingerprint === 'string') seenPluginFps.push(params.sourceFingerprint);
-            if (seenPluginFps.length >= 2 && seenPluginFps[0] !== seenPluginFps[1]) {
-              await writeLine(conn.stream, { ok: false, code: 'upload_mismatch', error: 'upload source file changed' });
-              conn.reader.release();
-              closeStream(conn.stream);
-              return;
-            }
-            await writeLine(conn.stream, { ok: true, plugin: { upload: { uploadId: params.uploadId, offset: 0 } } });
-            conn.reader.release();
-            conn.stream.destroy();
-          }
-        },
-        { posix: REMOTE, local: tmp },
-      );
-
+      const baseServe = fsAgent(undefined, { posix: REMOTE, local: tmp });
       const dial = agentDialer({
         info: { ...TEST_INFO, upload_dir: `${REMOTE}/uploads` },
         serve: async (h, conn) => {
@@ -1054,7 +1039,8 @@ describe('downloads panel', () => {
         writeFileSync(srcFile, 'AAAAABBBBB');
         utimesSync(srcFile, t0, t0);
         const pUid = 'copy-ver-plug-001';
-        await postJson('/api/m/far/p/files/copy-from', {
+        cutNextReadAt = 5;
+        const interrupted = await postJson('/api/m/far/p/files/copy-from', {
           from: 'local',
           fromPath: `${REMOTE}/src/same-size.bin`,
           path: `${REMOTE}/dst/p.bin`,
@@ -1062,6 +1048,9 @@ describe('downloads panel', () => {
           offset: 0,
           sourceFingerprint: clientFp,
         });
+        await interrupted.text();
+        const staged = await tc.request('GET', `/api/m/far/p/files/uploads/${pUid}`);
+        expect(await staged.json()).toMatchObject({ offset: 5 });
         writeFileSync(srcFile, 'ZZZZZZZZZZ');
         utimesSync(srcFile, t1, t1);
         const pResumed = await postJson('/api/m/far/p/files/copy-from', {
@@ -1074,8 +1063,7 @@ describe('downloads panel', () => {
         });
         expect(pResumed.status).toBe(409);
         expect(((await pResumed.json()) as { error: string }).error).toBe('upload_mismatch');
-        expect(seenPluginFps).toHaveLength(2);
-        expect(seenPluginFps[0]).not.toBe(seenPluginFps[1]);
+        expect(existsSync(join(tmp, 'dst', 'p.bin'))).toBe(false);
 
         // 4. Unmodified source file resumes cleanly to exact bytes.
         const okUid = 'copy-ver-ok-00001';

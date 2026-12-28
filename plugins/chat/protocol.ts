@@ -1,8 +1,7 @@
 // The chat feature's action on a machine (docs/features/37-agent-chats.md),
 // as the machine side serves it (features/chat/machine): open gives a
-// stream to the machine's chat host (a hidden terminal of the machine's
-// terminal core, which the machine side starts, replaces when it is of
-// another build, and never lets the hub name). After the reply the stream
+// stream to the machine's chat host (an independent service whose
+// private socket is selected by the machine plugin). After the reply the stream
 // carries the chat host's protocol (#shared/proto/chatproto) as it is, the
 // host's Hello first.
 import { z } from '../../backend/shared/vendor/zod.ts';
@@ -44,7 +43,12 @@ export const chatProtocol = defineProtocol('chat', {
    * upgrading while a host of another build makes way. needsRuntime: the
    * host it started is the built-in one because the machine has no runtime
    * for the standalone one (runtime below); told once per start. */
-  open: { params: z.object({ start: z.boolean().optional() }), result: z.object({ needsRuntime: z.boolean().optional() }), stream: true },
+  open: {
+    transfer: 'service',
+    params: z.object({ start: z.boolean().optional() }),
+    result: z.object({ needsRuntime: z.boolean().optional() }),
+    stream: true,
+  },
   /** Only confirmed by a different, compatible host after the old one exited. */
   restart: {
     params: z.object({}),

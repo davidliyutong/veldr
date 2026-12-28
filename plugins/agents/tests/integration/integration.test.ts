@@ -13,7 +13,7 @@ import { Op, SessionFrom, readLine, type DetectEvent } from '../../../../backend
 import type { Terminal } from '../../../../backend/shared/proto/hc/index.ts';
 import { call } from '../../../../backend/kernel/agent.ts';
 import { closeStream, type AgentStream } from '../../../../backend/kernel/machines/transport/session.ts';
-import { dialHC } from '../../../../backend/machine/hidden.ts';
+import { dialHC } from '../../../../backend/machine/hcConnection.ts';
 import { herdrRig, machineOf, type Rig } from '../../../../backend/machine/testing.ts';
 import { agentsMachine } from '../../machine/index.ts';
 import { agentsProtocol } from '../../protocol.ts';

@@ -2,6 +2,7 @@
 // not need to run to exercise the desktop wire, file grants and receipts.
 import { replace, waitForLocal } from './workspace.ts';
 import assert from 'node:assert/strict';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -31,13 +32,32 @@ export const check: DesktopProbe = async (home, request, signal, _channel, core)
   const write = await success('POST', upload(file) + '&uploadId=' + lease, source, [['content-length', String(source.length)]]);
   await write.json();
   assert.equal(hash(readFileSync(file)), expected);
+  let uploaded = source.length;
   const get = await success('GET', download);
   if (process.argv.includes('--replace')) {
     const input = get.body!.getReader();
     const first = await input.read();
     assert.ok(first.value?.length);
     const received = createHash('sha256').update(first.value!);
+    // Hold a leased writer and a download across the very same crash.
+    // The native writer has no HTTP handler to acknowledge its commit.
+    const target = join(home, 'in-flight.bin');
+    const id = 'in-flight-upload';
+    let writer!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        writer = c;
+        writer.enqueue(source.subarray(0, 65536));
+      },
+    });
+    const result = request('POST', upload(target) + '&uploadId=' + id, body, [['content-length', String(source.length)]]).then(
+      (res) => res.status,
+      (error) => String(error),
+    );
+    while ((await core.report()).traffic.uploads! < uploaded + 65536) await delay(50, undefined, { signal });
     const dial = await replace(core);
+    writer.enqueue(source.subarray(65536));
+    writer.close();
     for (;;) {
       const chunk = await input.read();
       if (chunk.done) break;
@@ -47,6 +67,11 @@ export const check: DesktopProbe = async (home, request, signal, _channel, core)
     // Existing native grants stay usable before the machine's new manifest
     // is ready. A fresh request needs the new business binding.
     await waitForLocal(request, signal);
+    assert.match(String(await result), /workspace_restarting|closed|interrupted/);
+    const recovered = (await (await success('GET', path + 'p/files/uploads/' + id)).json()) as { commit?: unknown };
+    assert.deepEqual(recovered.commit, { state: 'committed', path: target });
+    assert.equal(hash(readFileSync(target)), expected);
+    uploaded += source.length;
     assert.equal((await core.report()).machines, 1);
     process.kill(dial, 0);
   } else assert.equal(hash(new Uint8Array(await get.arrayBuffer())), expected);
@@ -78,7 +103,7 @@ export const check: DesktopProbe = async (home, request, signal, _channel, core)
   assert.equal(hash(readFileSync(file)), expected);
   const { traffic } = await core.report();
   console.log(JSON.stringify(traffic));
-  assert.equal(traffic.uploads, source.length + 37);
+  assert.equal(traffic.uploads, uploaded + 37);
   assert.equal(traffic.copies, source.length);
   assert.equal(traffic.downloads, source.length + 524296);
   assert.equal(traffic.workspaceChunks, 0);

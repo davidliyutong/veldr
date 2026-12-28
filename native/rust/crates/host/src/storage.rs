@@ -17,6 +17,38 @@ use tokio::task::JoinSet;
 type Result<T> = std::result::Result<T, Error>;
 type Key = (u32, u32);
 
+/// Tables whose writes belong to a dedicated transaction owner. The
+/// generic storage worker need not know the schema or owner protocol.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Reserved(pub &'static [&'static str]);
+impl Reserved {
+    fn contains(self, name: &str) -> bool {
+        self.0
+            .iter()
+            .any(|reserved| reserved.eq_ignore_ascii_case(name))
+    }
+    fn authorize(self, db: &Connection) -> Result<()> {
+        db.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
+            AuthAction::Function { function_name }
+                if function_name.eq_ignore_ascii_case("load_extension") =>
+            {
+                Authorization::Deny
+            }
+            AuthAction::Insert { table_name }
+            | AuthAction::Update { table_name, .. }
+            | AuthAction::Delete { table_name }
+            | AuthAction::DropTable { table_name }
+                if self.contains(table_name) =>
+            {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }))
+        .map_err(sql_error)
+    }
+}
+
 #[derive(PartialEq)]
 pub(super) struct Files {
     pub hub: PathBuf,
@@ -63,9 +95,6 @@ enum Command {
     },
     Close {
         connection: u32,
-    },
-    FreezeDevice {
-        device: String,
     },
     Leave,
 }
@@ -158,7 +187,7 @@ fn integer(n: i64) -> Value {
         json!({"integer":n.to_string()})
     }
 }
-fn query(db: &Connection, op: Op, data: Vec<u8>) -> Result<Reply> {
+fn query(db: &Connection, op: Op, data: Vec<u8>, reserved: Reserved) -> Result<Reply> {
     let run = matches!(op, Op::Run { .. });
     let first = matches!(op, Op::Get { .. });
     let (sql, params) = match op {
@@ -181,6 +210,9 @@ fn query(db: &Connection, op: Op, data: Vec<u8>) -> Result<Reply> {
             });
         }
         Op::WriteBlob { blob, offset } => {
+            if reserved.contains(&blob.table) {
+                return Err("reserved_table".into());
+            }
             if data.len() > 1 << 20 {
                 return Err("rpc_overflow".into());
             }
@@ -253,7 +285,7 @@ fn query(db: &Connection, op: Op, data: Vec<u8>) -> Result<Reply> {
     })
 }
 
-fn open(path: &std::path::Path, ms: u32) -> Result<Connection> {
+pub(super) fn open(path: &std::path::Path, ms: u32, reserved: Reserved) -> Result<Connection> {
     let meta = path
         .symlink_metadata()
         .map_err(|_| "database_unavailable")?;
@@ -283,17 +315,7 @@ fn open(path: &std::path::Path, ms: u32) -> Result<Connection> {
     db.busy_timeout(Duration::from_millis(ms.min(30_000).into()))
         .map_err(sql_error)?;
     db.set_prepared_statement_cache_capacity(256);
-    // A feature's statements cannot select another file or load code.
-    db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
-        AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
-        AuthAction::Function { function_name }
-            if function_name.eq_ignore_ascii_case("load_extension") =>
-        {
-            Authorization::Deny
-        }
-        _ => Authorization::Allow,
-    }))
-    .map_err(sql_error)?;
+    reserved.authorize(&db)?;
     Ok(db)
 }
 
@@ -313,18 +335,18 @@ fn enqueue(tx: &mpsc::SyncSender<Task>, task: Task) {
 
 #[derive(Default)]
 pub(super) struct Storage {
+    reserved: Reserved,
     connections: HashMap<Key, mpsc::SyncSender<Task>>,
     tasks: JoinSet<Key>,
 }
 impl Storage {
-    pub fn handle(
-        &mut self,
-        request: Request,
-        call: Call,
-        bytes: Vec<u8>,
-        files: &Files,
-        network: &crate::network::Network,
-    ) {
+    pub fn new(reserved: Reserved) -> Self {
+        Self {
+            reserved,
+            ..Self::default()
+        }
+    }
+    pub fn handle(&mut self, request: Request, call: Call, bytes: Vec<u8>, files: &Files) {
         let Call { client, command } = call;
         while let Some(finished) = self.tasks.try_join_next() {
             if let Ok(key) = finished {
@@ -342,6 +364,11 @@ impl Storage {
                     request.answer(Err("store_busy".into()));
                     return;
                 }
+                let reserved = if matches!(database, Database::Hub) {
+                    self.reserved
+                } else {
+                    Reserved::default()
+                };
                 let path = match database {
                     Database::Hub => files.hub.clone(),
                     Database::Installations => files.installations.clone(),
@@ -349,7 +376,7 @@ impl Storage {
                 let (tx, rx) = mpsc::sync_channel::<Task>(1);
                 self.connections.insert(key, tx);
                 self.tasks.spawn_blocking(move || {
-                    let db = match open(&path, timeout) {
+                    let db = match open(&path, timeout, reserved) {
                         Ok(db) => db,
                         Err(error) => {
                             request.answer(Err(error));
@@ -360,7 +387,8 @@ impl Storage {
                     while let Ok(task) = rx.recv() {
                         match task {
                             Task::Query(job) => {
-                                job.request.answer(query(&db, job.operation, job.data))
+                                job.request
+                                    .answer(query(&db, job.operation, job.data, reserved))
                             }
                             Task::Close(request) => {
                                 drop(db);
@@ -396,10 +424,6 @@ impl Storage {
                     request.answer(Err("store_closed".into()));
                 }
             }
-            Command::FreezeDevice { device } => {
-                network.freeze_device(&device, 1_000);
-                request.answer(Ok(Value::Null.into()));
-            }
             Command::Leave => {
                 self.connections.retain(|(id, _), _| *id != client);
                 request.answer(Ok(Value::Null.into()));
@@ -413,4 +437,42 @@ impl Storage {
         }
         Ok(())
     }
+}
+
+#[test]
+fn sql_and_blob_updates_respect_the_transaction_owner() {
+    let db = Connection::open_in_memory().unwrap();
+    let reserved = Reserved(&["owned"]);
+    reserved.authorize(&db).unwrap();
+    db.execute_batch(
+        "CREATE TABLE owned(v BLOB);CREATE TABLE plain(v BLOB);INSERT INTO plain VALUES (x'01');",
+    )
+    .unwrap();
+    for sql in [
+        "INSERT INTO OWNED VALUES(x'01')",
+        "UPDATE owned SET v=NULL",
+        "DELETE FROM owned",
+        "DROP TABLE owned",
+    ] {
+        assert!(db.execute_batch(sql).is_err());
+    }
+    db.execute_batch("BEGIN").unwrap();
+    let write = |table: &str| {
+        query(
+            &db,
+            Op::WriteBlob {
+                blob: Blob {
+                    table: table.into(),
+                    column: "v".into(),
+                    id: "1".into(),
+                },
+                offset: 0,
+            },
+            vec![2],
+            reserved,
+        )
+    };
+    assert_eq!(write("Owned").unwrap_err().code, "reserved_table");
+    write("plain").unwrap();
+    db.execute_batch("COMMIT").unwrap();
 }

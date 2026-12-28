@@ -18,7 +18,7 @@ import {
   rewriteFile,
   type UploadFill,
   type UploadSource,
-} from '../../../backend/machine/uploads.ts';
+} from './stage.ts';
 import { MAX_WRITE, type Entry } from '../protocol.ts';
 
 const { basename, dirname, join } = posix;

@@ -47,7 +47,7 @@ function pageHost(conn: ChatConn): ChatSourceHost {
     knownSeq: (m, chat) => useChats.getState().states[m]?.[chat]?.seq ?? 0,
     machine: (m) => {
       const ms = useStore.getState().machines[m];
-      return ms && { status: ms.status, hcState: ms.hc?.state };
+      return ms && { status: ms.status };
     },
     setLive,
     forget: (m, chat) => detachedCache.take(keyOf(m, chat)),
@@ -131,8 +131,7 @@ function syncMachineWatch() {
       for (const [m, info] of Object.entries(st.machines)) {
         const was = prev.machines[m];
         const machineUp = info.status === 'ready' && was?.status !== 'ready';
-        const hcUp = info.hc?.state === 'ready' && was?.hc?.state !== 'ready';
-        if (!machineUp && !hcUp) continue;
+        if (!machineUp) continue;
         for (const h of held.values()) if (h.source.m === m) h.source.wake();
       }
     });

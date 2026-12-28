@@ -1,5 +1,4 @@
-import type { ViewerEvent, ViewerAction, ViewerReply } from './viewer.ts';
-import type { AttachParams } from '../proto/hc/types.ts';
+import type { ViewerEvent, ViewerAction, ViewerGrant } from './viewer.ts';
 import { Duplex } from 'node:stream';
 import type { NativeSpliceHandoff, StreamMux, TransportKind } from '../proto/mux.ts';
 import { network } from './network.ts';
@@ -24,7 +23,7 @@ export type DialOptions = {
   onStderr?: (line: string) => void;
 };
 export type MachineCommand =
-  | { op: 'attachView'; machineKey: string; session: number; stream: number; viewer: number; channel: number; params: AttachParams }
+  | { op: 'attachView'; session: number; stream: number; viewer: number; channel: number; grant: ViewerGrant }
   | { op: 'controlView'; view: number; action: ViewerAction }
   | ({ machine: number } & (
       | { op: 'start'; identity: string; executable: string; args: readonly string[]; env: Record<string, string>; cwd?: string }
@@ -35,13 +34,14 @@ export type MachineCommand =
     ))
   | ({ channel: number } & (
       | { op: 'line'; max: number }
-      | { op: 'read' | 'write' | 'finish' | 'reset' }
-      | { op: 'upload'; session: number; stream: number; limit: number; declared?: number }
+      | { op: 'read'; exact?: number }
+      | { op: 'write' | 'finish' | 'reset' }
+      | { op: 'upload'; session: number; stream: number; limit: number; declared?: number; leased: boolean }
       | { op: 'download'; session: number; stream: number; length?: number }
       | { op: 'copy'; destination: number; length: number; limit: number }
       | { op: 'forward'; session: number; stream: number }
     ));
-export type MachineResponse = ViewerReply | number | string | { sent: number; received: number } | null;
+export type MachineResponse = number | string | { sent: number; received: number } | null;
 
 type Host = NonNullable<typeof network>;
 
@@ -51,13 +51,15 @@ export class MachineChannel extends Duplex {
   private readonly owner: Host;
   private readonly channel: number;
   private phase: 'pending' | 'reading' | 'taken' = 'pending';
-  constructor(owner: Host, channel: number) {
+  private readonly machine: number;
+  constructor(owner: Host, channel: number, machine: number) {
     super({ allowHalfOpen: true });
     this.owner = owner;
     this.channel = channel;
+    this.machine = machine;
   }
   get serviceChannel() {
-    return this.phase !== 'taken' && !this.destroyed ? this.channel : undefined;
+    return this.phase !== 'taken' && !this.destroyed ? { id: this.channel, machine: this.machine } : undefined;
   }
   async readControlLine(max: number) {
     const answer = await this.owner.machine({ op: 'line', channel: this.channel, max });
@@ -184,7 +186,7 @@ export class ServiceMachine implements StreamMux {
       this.owner.releaseChannel(id);
       throw Error('machine closed');
     }
-    return new MachineChannel(this.owner, id);
+    return new MachineChannel(this.owner, id, this.machine);
   }
   open() {
     return this.channel('open');

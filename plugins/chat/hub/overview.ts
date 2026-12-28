@@ -79,7 +79,6 @@ async function hostOverview(board: ChatSwitchboard, m: string, base: Base, signa
     pid: num(hs.pid),
     version: str(hs.version),
     proto: num(hs.proto),
-    terminalId: str(hs.terminalId),
     startedAt: str(hs.startedAt),
     socket: str(hs.socket),
     base: str(hs.base),

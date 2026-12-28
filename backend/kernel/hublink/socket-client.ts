@@ -12,31 +12,27 @@ type Payload<R extends SocketOwnerRequest> = R extends { op: 'cloud' }
 export type SocketOwnerResponse<R extends SocketOwnerRequest = SocketOwnerRequest> =
   ({ ok: true; hubId: string; pubkey: string } & Payload<R>) | { ok: false; error: string; message: string };
 
-/** One command per connection, sent without the relay prefix. */
+/** Only a direct client.sock connection accepts this marker on its first L0 frame. */
+export const ownerFrame = (payload: Uint8Array) => Buffer.concat([Buffer.from('HLCTRL\x01\x00'), payload]);
 export async function callSocketOwner<R extends SocketOwnerRequest>(
   socketPath: string,
   req: R,
   { timeoutMs = 5000 }: { timeoutMs?: number } = {},
 ): Promise<SocketOwnerResponse<R>> {
   const expected = req.op === 'cloud' ? 'cloud' : req.op === 'pair' ? 'device' : req.action === 'list' ? 'devices' : 'revoked';
-  return ownerRequest<SocketOwnerResponse<R>>(socketPath, req, timeoutMs, expected);
+  return ownerRequest<SocketOwnerResponse<R>>(socketPath, Buffer.from(JSON.stringify(req)), timeoutMs, expected);
 }
 
 export function workspaceReport(socketPath: string, details = false) {
   return ownerRequest<import('../../shared/host/report.ts').WorkspaceReport>(
     socketPath,
-    { op: 'workspace', ...(details && { details }) },
+    Uint8Array.of(0, Number(details)),
     5000,
     'traffic',
   );
 }
 
-async function ownerRequest<Response>(
-  socketPath: string,
-  req: SocketOwnerRequest | { op: 'workspace'; details?: boolean },
-  timeoutMs: number,
-  expected: string,
-) {
+async function ownerRequest<Response>(socketPath: string, payload: Uint8Array, timeoutMs: number, expected: string) {
   const transport = await connectSocket(socketPath, { relayed: false, timeoutMs });
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -53,7 +49,7 @@ async function ownerRequest<Response>(
           reject(error);
         }
       });
-      transport.lanes.control.send(Buffer.from(JSON.stringify(req)));
+      transport.lanes.control.send(ownerFrame(payload));
     });
   } finally {
     clearTimeout(timer);

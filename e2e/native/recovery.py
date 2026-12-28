@@ -18,6 +18,7 @@ from dial import ping, close, HEADER, frame
 class Client:
     def __init__(self, exe, home, env, name):
         self.number = 1
+        self.pending = bytearray()
         self.proc = subprocess.Popen([exe, "node", "dial", "--instance", "dev", "--client", name],
                                      cwd=home, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         try:
@@ -31,7 +32,7 @@ class Client:
         self.proc.stdin.flush()
 
     def receive(self):
-        body = bytearray()
+        body = self.pending
         end = time.monotonic() + 15
         while b"\n" not in body:
             _, flags, stream, _, data = frame(self.proc, end)
@@ -40,19 +41,39 @@ class Client:
             if flags & 8 or (flags & 4 and not data):
                 raise ConnectionError("stream ended before receipt")
             body.extend(data)
-        return json.loads(body)
+        line, _, self.pending = body.partition(b"\n")
+        return json.loads(line)
 
-    def expect_refresh(self):
-        deadline = time.monotonic() + 15
-        body = bytearray()
-        while b"\n" not in body:
-            _, _, stream, _, data = frame(self.proc, deadline)
-            if stream and stream % 2 == 0:
-                body.extend(data)
-        assert json.loads(body) == {"op": "plugin.refresh"}
-        ack = b'{"ok":true}\n'
-        self.proc.stdin.write(HEADER.pack(0, 0, 2 | 4, stream, len(ack)) + ack)
-        self.proc.stdin.flush()
+    def finish(self, abort=False):
+        self.send(8 if abort else 4, b"")
+        self.pending.clear()
+        self.number += 2
+
+    def payload(self, count):
+        end = time.monotonic() + 15
+        while len(self.pending) < count:
+            _, flags, stream, _, data = frame(self.proc, end)
+            if stream != self.number:
+                continue
+            if flags & 8 or (flags & 4 and not data):
+                raise ConnectionError("short body")
+            self.pending.extend(data)
+        body, self.pending = self.pending[:count], self.pending[count:]
+        return body
+
+    def open_chat(self, start):
+        header = dict(op="plugin", plugin="chat", action="open", transfer="service", service_start=start)
+        self.send(1, json.dumps(header).encode() + b"\n")
+        reply = self.receive()
+        assert reply["ok"], reply
+        return self.receive()["host"]["pid"]
+
+    def finish_chat(self, op):
+        self.send(0, json.dumps(dict(op=op)).encode() + b"\n")
+        result = self.receive()
+        self.finish()
+        assert result["ok"], result
+        return result
 
     def call(self, header, body=b"", module=None):
         self.send(1, json.dumps(header).encode() + b"\n" + body)
@@ -63,8 +84,7 @@ class Client:
                 return self.receive()
             return reply
         finally:
-            self.send(4, b"")
-            self.number += 2
+            self.finish()
 
     def install(self, release, value):
         module = ('export const actions={read:()=> ' + json.dumps(value) + '};').encode()
@@ -78,10 +98,10 @@ class Client:
         return self.call(dict(op="plugin", plugin="sample", action="read", digest=release))
 
 
-def wait_for_host(home, parent, previous=None):
+def wait_for_host(runtime, parent, previous=None):
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
-        for endpoint in home.glob(".*/run-*/m[0-9]*"):
+        for endpoint in runtime.glob("m[0-9]*"):
             if not endpoint.is_socket() or not endpoint.name[1:].isdigit():
                 continue
             pid = int(endpoint.name[1:])
@@ -120,7 +140,9 @@ def reject_incompatible_host(runtime, exe, build, home):
 
 def run(source, home):
     env = dict(HOME=str(home), PATH="/usr/bin:/bin", SHELL="/bin/sh", LANG="C")
-    exe = home / "core"
+    build = home / "agent" / "test"
+    build.mkdir(mode=0o700, parents=True)
+    exe = build / "core"
     shutil.copyfile(source, exe)
     exe.chmod(0o700)
     script = home / "preload.js"
@@ -142,20 +164,46 @@ def run(source, home):
     reject_incompatible_host(runtime, exe, digest(source), home)
     assert not (home / "injected").exists()
 
+    os.utime(build, (1, 1))
     clients = []
     try:
         for name in ("one", "two"):
             clients.append(Client(exe, home, env, name))
         a, b = clients
-        parent = a.call(dict(op="hello"))["info"]["pid"]
+        assert a.call(dict(op="node.probe"))["ok"]
+        info = a.call(dict(op="hello"))["info"]
+        run_dir = Path(info["run_dir"])
+        parent = info["pid"]
         assert b.call(dict(op="hello"))["info"]["pid"] == parent
-        pid = wait_for_host(home, parent)
+        assert not list(run_dir.glob("m[0-9]*")), "probe started a machine host"
+        deadline = time.monotonic() + 3
+        while build.stat().st_mtime < time.time() - 86400:
+            if time.monotonic() >= deadline:
+                raise AssertionError("cold node left its own build eligible for deletion")
+            time.sleep(0.05)
+        passive = a.call(dict(op="plugin", plugin="chat", action="open", transfer="service", service_start=False))
+        assert passive["code"] == "not_running" and not (run_dir / "chat.sock").exists()
+        chat_pid = a.open_chat(True)
+        assert b.open_chat(False) == chat_pid
+        b.finish_chat("host_status")
+        assert not (run_dir / "hc.sock").exists()
+        assert not list(run_dir.glob("m[0-9]*")), "a service started the machine host"
+        # A service channel remains usable across replacement of the plugin host.
+        assert b.call(dict(op="plugin", plugin="git", action="repos", params=dict(dir=str(home))))["ok"]
+        pid = wait_for_host(run_dir, parent)
+        subprocess.run([exe, "node", "restart-host", "--instance", "dev"], env=env, cwd=home, check=True, timeout=20)
+        pid = wait_for_host(run_dir, parent, pid)
+        status = a.finish_chat("host_status")["hostStatus"]
+        assert status["pid"] == chat_pid and "terminalId" not in status
+        assert b.open_chat(False) == chat_pid
+        b.finish_chat("shutdown")
+        assert not (run_dir / "hc.sock").exists()
         x, y = "a" * 64, "b" * 64
         a.install(x, "one")
         b.install(y, "two")
         assert a.read(x)["plugin"] == "one" and b.read(y)["plugin"] == "two"
         assert not a.read(y)["ok"] and not b.read(x)["ok"]
-        assert wait_for_host(home, parent) == pid
+        assert wait_for_host(run_dir, parent) == pid
 
         # The previous host can die with an open native writer, without
         # knowing the total size or receiving an end marker.
@@ -176,31 +224,29 @@ def run(source, home):
             temp.write_bytes(b"#!/bin/sh\ntouch \"$HOME/wrong-generation\"\nexit 1\n")
             temp.chmod(0o500)
             os.replace(temp, path)
-        assert wait_for_host(home, parent) == pid
+        assert wait_for_host(run_dir, parent) == pid
         os.kill(pid, signal.SIGKILL)
-        new_pid = wait_for_host(home, parent, pid)
+        new_pid = wait_for_host(run_dir, parent, pid)
+        assert b.read(y)["plugin"] == "two"
         assert digest(runtime) == expected
         assert not (home / "wrong-generation").exists()
-        b.send(1, json.dumps(dict(header, offset=len(prefix), verify_prefix=True)).encode() + b"\n")
-        resumed = b.receive()
-        assert resumed.get("prefix_sha256") == hashlib.sha256(prefix).hexdigest(), resumed
-        b.send(0, struct.pack("!I", 3) + b"new" + bytes(4))
-        assert b.receive()["ok"]
-        b.send(4, b"")
-        b.number += 2
-        # Even late data from the first stream cannot alter the published inode.
-        a.send(0, struct.pack("!I", 3) + b"old" + bytes(4))
-        a.send(4, b"")
-        a.number += 2
+        # Replacing the extension cannot revoke or duplicate a native writer.
+        assert b.call(dict(header, offset=len(prefix)))["code"] == "busy"
+        a.send(0, struct.pack("!I", 3) + b"new" + bytes(4))
+        assert a.receive()["ok"]
+        a.finish()
+        receipt = b.call(dict(header, action="query"))["upload"]
+        assert receipt["commit"] == dict(state="committed", path=str(staged))
         assert a.read(x)["plugin"] == "one" and b.read(y)["plugin"] == "two"
         assert b.call(dict(op="hello"))["info"]["pid"] == parent
         assert staged.read_bytes() == prefix + b"new"
-        # Only the damaged binding asks for its bytes again.
+        # Only the damaged binding needs an explicit repair. The other
+        # transport keeps its admission across worker generations.
         cached, = home.glob(f".*/**/node-plugins/{x}/sample/1.0.0/{x}/machine.mjs")
         cached.unlink()
         subprocess.run([source, "node", "restart-host", "--instance", "dev"], env=env, cwd=home, check=True, timeout=20)
-        wait_for_host(home, parent, new_pid)
-        a.expect_refresh()
+        wait_for_host(run_dir, parent, new_pid)
+        assert b.read(y)["plugin"] == "two"
         assert not a.read(x)["ok"]
         a.install(x, "one")
         assert a.read(x)["plugin"] == "one" and b.read(y)["plugin"] == "two"

@@ -8,7 +8,11 @@
 //!
 //! Zero plugin business logic belongs here.
 
+#[cfg(unix)]
+pub mod assets;
 pub mod du;
+#[cfg(unix)]
+pub mod files;
 pub mod prefix;
 pub mod sqlite;
 pub mod tree;

@@ -85,6 +85,8 @@ export function parseDisplay(v: unknown): Display | null | undefined {
 export const FrameKind = {
   /** Output to the client, input from it. */
   Data: 0,
+  /** From the client: bytes drawn, u32 LE. */
+  Credit: 1,
   /** To the client: cols u16 LE, rows u16 LE of an observed terminal. */
   Resize: 3,
   /** From the client: its terminal's own answers to the program. */
@@ -114,6 +116,17 @@ export function encodeFrame(stream: number, kind: number, payload: Uint8Array) {
   const out = header(stream, kind, payload.length);
   out.set(payload, 5);
   return out;
+}
+
+export function creditFrame(stream: number, bytes: number) {
+  const out = header(stream, FrameKind.Credit, 4);
+  new DataView(out.buffer).setUint32(5, bytes, true);
+  return out;
+}
+
+export function frameCredit(frame: Frame): number {
+  if (frame.kind !== FrameKind.Credit || frame.payload.length !== 4) return 0;
+  return new DataView(frame.payload.buffer, frame.payload.byteOffset, 4).getUint32(0, true);
 }
 
 export function resizeFrame(stream: number, cols: number, rows: number) {

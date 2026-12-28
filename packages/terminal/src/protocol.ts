@@ -22,6 +22,7 @@ export {
   snapshotPayload,
   deltaPayload,
   encodeFrame,
+  creditFrame,
   decodeFrame,
   frameGrid,
   type Frame,
@@ -30,11 +31,11 @@ export {
 /** A failed call: the hub's error kind (not_found, refused,
  * unavailable, ...), which is its code as errorText reads it. */
 export class TermError extends ApiError {
-  constructor(
-    readonly kind: string,
-    message = '',
-  ) {
+  readonly kind: string;
+
+  constructor(kind: string, message = '') {
     super(kind, message || kind);
+    this.kind = kind;
     this.name = 'TermError';
   }
 }

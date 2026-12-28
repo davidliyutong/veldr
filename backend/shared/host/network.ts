@@ -1,7 +1,6 @@
 import type { NativeSpliceHandoff } from '../proto/mux.ts';
 import type { ActivationId } from '../../../packages/hub-contract/src/plugins.ts';
-import type { LiveViewer, ViewerEvent, ViewerReply } from './viewer.ts';
-import type { AttachParams } from '../proto/hc/types.ts';
+import type { ViewerEvent, ViewerGrant } from './viewer.ts';
 import type { BodyTransfer } from '../proto/hublink/bridge/transfer.ts';
 import type { MachineCommand, MachineEvent, MachineResponse, TransferProgress } from './machine-network.ts';
 // A workspace receives application messages only. Session ids are issued
@@ -19,7 +18,7 @@ import { CancelCode, type CancelCodeValue, type StreamKind } from '../proto/hubl
 import type { Hello } from '../proto/hublink/hello.ts';
 import type { MuxLike, MuxStats, MuxStream, StreamSendOptions } from '../proto/hublink/mux.ts';
 import { acceptNativeStream, NativeStreamEvents, type NativeMuxCallbacks } from '../proto/hublink/nativeSession.ts';
-import type { DeviceLookupResult, HublinkSession, LookupDevice, ServerSessionOptions } from '../proto/hublink/session.ts';
+import type { HublinkSession } from '../proto/hublink/session.ts';
 import type { ServiceRtc } from '../proto/hublink/rtcSession.ts';
 import type { LaneClass } from '../proto/hublink/transport.ts';
 
@@ -32,40 +31,40 @@ type Listen =
   | { op: 'socket'; path: string; limit: number }
   | { op: 'wss'; host: string; port: number; path: string; key: string; cert: string; maxConnections: number; limits: NativeWireLimits };
 type Admission = {
+  listeners: number[];
+  relay: boolean;
+  localPairing: boolean;
+  networkPairing: boolean;
+  maxSessions: number;
+  maxPairingSessions: number;
+  maxHandshakesPerRemote: number;
+  replaceConfirmMs: number;
+  graceMs: number;
+  probeIntervalMs: number;
+  probeTimeoutMs: number;
+  probeMisses: number;
   hello: Hello;
   handshakeTimeoutMs?: number;
-  maxStreamRecvBytes?: number;
-  maxSessionRecvBytes?: number;
-  maxSessionReassemblyBytes?: number;
-  maxConcurrentStreams?: number;
+  maxStreamRecvBytes: number;
+  maxSessionRecvBytes: number;
+  maxSessionReassemblyBytes: number;
+  maxConcurrentStreams: number;
 };
 type RtcCommand =
   | { op: 'publish'; url?: string }
-  | { op: 'start'; options: NativeRtcSessionConfig; config: Admission; remote?: string }
+  | { op: 'start'; options: NativeRtcSessionConfig; remote?: string }
   | ({ session: number } & (
       | { op: 'wait' | 'answer' | 'event' }
       | { op: 'close'; reason: string }
       | { op: 'remote'; description: NativeRtcSessionDescription }
       | { op: 'ice'; candidate: Omit<NativeRtcIceCandidate, 'sdpMLineIndex'> & { sdpMlineIndex?: number } }
     ));
-type RtcReply = { sessions?: SavedSession[] } | Admitted | NativeRtcEvent | NativeRtcSessionDescription | number | null;
-function admission(options: ServerSessionOptions): Admission {
-  const hooks = options.mux ?? {};
-  return {
-    hello: options.hello,
-    handshakeTimeoutMs: options.handshakeTimeoutMs,
-    maxStreamRecvBytes: hooks.maxStreamRecvBytes,
-    maxSessionRecvBytes: hooks.maxSessionRecvBytes,
-    maxSessionReassemblyBytes: hooks.maxSessionReassemblyBytes,
-    maxConcurrentStreams: hooks.maxConcurrentStreams,
-  };
-}
+type RtcReply = Admitted | NativeRtcEvent | NativeRtcSessionDescription | number | null;
 type Command =
   | ({ listener: number } & Listen)
   | { op: 'stop'; listener: number }
   | { op: 'desktop'; maxMessage: number }
-  | { op: 'accept'; session: number; config: Admission }
-  | { op: 'revoke'; device: string; graceMs: number }
+  | { op: 'configure'; config: Admission }
   | { op: 'message'; session: number }
   | { op: 'ping'; session: number; timeoutMs: number }
   | { op: 'goaway'; session: number; code: number; reason: string; graceMs: number }
@@ -79,18 +78,11 @@ type Command =
         | { op: 'send'; fin: boolean; aux: number; part?: Part }
       ));
 
-type Open = Target & { op: 'open'; viewers?: LiveViewer[]; stats: MuxStats; kind: StreamKind; sendLane: LaneClass; recvLane: LaneClass };
+type Open = Target & { op: 'open'; stats: MuxStats; kind: StreamKind; sendLane: LaneClass; recvLane: LaneClass };
 type Frame = Target & ({ op: 'data'; aux: number; part?: Part } | { op: 'end' } | { op: 'cancel'; code: CancelCodeValue; reason: string });
 type Event =
-  | { op: 'owner'; listener: number }
-  | { op: 'offer'; listener: number; session: number; remote: string | null; relayed: boolean }
-  | { op: 'lookup'; session: number; hello: Hello }
-  | { op: 'message'; session: number }
-  | { op: 'close'; session: number; reason: string }
-  | Open
-  | Frame;
+  { op: 'owner'; listener: number } | { op: 'message'; session: number } | { op: 'close'; session: number; reason: string } | Open | Frame;
 type Admitted = Pick<HublinkSession, 'peerBuild' | 'mode' | 'transportKind' | 'proto' | 'api' | 'caps'> & {
-  serverKey: number[];
   deviceId: string | null;
   handshakeHash: number[] | null;
   peerStaticPubKey: number[] | null;
@@ -102,7 +94,8 @@ interface Callbacks {
 }
 
 type SavedMachine = { identity: string; machine: number; kind: 'yamux' | 'quic' };
-type SavedSession = { id: number; identity: Admitted; remote: string | null; relayed: boolean };
+export type ServiceEvent =
+  MachineEvent | { op: 'connected'; listener: number; session: number; identity: Admitted; remote: string | null; relayed: boolean };
 export type RouteEndpoint = { kind: 'route'; method: string; path: string } | { kind: 'forward' };
 type ActionEndpoint = { kind: 'agent' | 'event'; name: string };
 type Catalog = { binding: ActivationId } & (
@@ -133,35 +126,16 @@ export type HostControl = {
   stdout: Method<null, null>;
   rtc: Method<RtcCommand, RtcReply>;
   machine: Method<MachineCommand, MachineResponse>;
-  net: Method<Command, Admitted | { port: number; sessions?: SavedSession[] } | number | null>;
+  net: Method<Command, { port: number } | number | null>;
 };
-export type WorkspaceControl = { network: Method<Event, DeviceLookupResult | null> };
-export type Supervisor = RpcPeer<HostControl, WorkspaceControl, never, MachineEvent>;
+export type WorkspaceControl = { network: Method<Event, null> };
+export type Supervisor = RpcPeer<HostControl, WorkspaceControl, never, ServiceEvent>;
 export let network: ServiceNetwork | undefined;
 export function bindNetwork(peer: Supervisor) {
   network = new ServiceNetwork(peer);
 }
 
-export class ServiceConnection {
-  private state: 'pending' | 'accepting' | 'closed' = 'pending';
-  private readonly owner: ServiceNetwork;
-  private readonly id: number;
-  private readonly saved?: Admitted;
-  constructor(owner: ServiceNetwork, id: number, saved?: Admitted) {
-    this.owner = owner;
-    this.id = id;
-    this.saved = saved;
-  }
-  async accept(options: ServerSessionOptions): Promise<HublinkSession> {
-    if (this.state !== 'pending') throw Error('connection unavailable');
-    this.state = 'accepting';
-    return this.owner.accept(this.id, options, this.saved);
-  }
-  // The enclosing offer returns to Rust and retires an unused wire.
-  close(_reason: string) {
-    this.state = 'closed';
-  }
-}
+export type ServiceConnection = (hooks: NativeMuxCallbacks) => HublinkSession;
 
 class ServiceNetwork {
   private next = 0;
@@ -206,10 +180,7 @@ class ServiceNetwork {
     this.viewers.delete(view);
   }
   private readonly loopbacks = new Map<number, LocalCallbacks>();
-  private readonly closingPorts = new Map<number, Promise<void>>();
   async bindLoopback(binding: ActivationId, port: number, limit: number): Promise<BoundLoopback> {
-    const prior = this.closingPorts.get(port);
-    if (prior) await prior;
     const { value } = await this.peer.call('loopback', { op: 'bind', binding, port, limit }).catch((error) => {
       if (error instanceof RpcError && error.message === 'EADDRINUSE') throw Object.assign(error, { code: 'EADDRINUSE' });
       throw error;
@@ -221,14 +192,7 @@ class ServiceNetwork {
       attach: (handlers) => this.loopbacks.set(listener, handlers),
       close: () => {
         this.loopbacks.delete(listener);
-        const closing = this.peer.call('loopback', { op: 'close', listener }).then(
-          () => {},
-          (error) => this.checkRelease(error),
-        );
-        this.closingPorts.set(value.port, closing);
-        void closing.finally(() => {
-          if (this.closingPorts.get(value.port) === closing) this.closingPorts.delete(value.port);
-        });
+        void this.peer.call('loopback', { op: 'close', listener }).catch((error) => this.checkRelease(error));
       },
     };
   }
@@ -245,7 +209,19 @@ class ServiceNetwork {
       this.checkRelease(error);
     }
   }
-  event(event: MachineEvent) {
+  event(event: ServiceEvent) {
+    if (event.op === 'connected') {
+      const { session, listener, identity } = event;
+      const handler = this.listeners.get(listener);
+      const attach: ServiceConnection = (hooks) => this.connected(this.channel(session, hooks, identity.transportKind !== 'rtc'), identity);
+      const accepted = handler?.accept(attach, event.relayed, event.remote ?? undefined);
+      void Promise.resolve(accepted)
+        .catch(() => {})
+        .finally(() => {
+          if (!this.sessions.has(session)) void this.send({ op: 'close', session, reason: 'not_admitted' }).catch(() => {});
+        });
+      return;
+    }
     if (event.op === 'listenerFailed') {
       this.loopbacks.get(event.listener)?.failed(Error('accept failed'));
       return;
@@ -299,7 +275,6 @@ class ServiceNetwork {
   }
   private readonly listeners = new Map<number, Callbacks>();
   private readonly sessions = new Map<number, ServiceMux>();
-  private readonly lookup = new Map<number, LookupDevice>();
 
   private readonly peer: Supervisor;
   constructor(peer: Supervisor) {
@@ -313,31 +288,36 @@ class ServiceNetwork {
       throw error;
     }
   }
-  private restore(callbacks: Callbacks, reply: RtcReply | { port: number; sessions?: SavedSession[] }) {
-    if (reply && typeof reply === 'object' && 'sessions' in reply) {
-      for (const saved of reply.sessions ?? []) {
-        // Admission can wait for hub.ready, which itself follows listener setup.
-        void callbacks
-          .accept(new ServiceConnection(this, saved.id, saved.identity), saved.relayed, saved.remote ?? undefined)
-          .catch(() => {})
-          .finally(() => {
-            if (!this.sessions.has(saved.id)) void this.send({ op: 'close', session: saved.id, reason: 'not_admitted' }).catch(() => {});
-          });
-      }
-    }
+  async configure(policy: Omit<Admission, 'listeners'>, key: Uint8Array) {
+    await this.send({ op: 'configure', config: { ...policy, listeners: [...this.listeners.keys()] } }, key);
   }
-  private async signal(command: RtcCommand, bytes?: Uint8Array) {
-    return (await this.peer.call('rtc', command, { bytes })).value;
+
+  private async signal(command: RtcCommand) {
+    return (await this.peer.call('rtc', command)).value;
   }
+
   async publishRtc(url: string | undefined, accept: Callbacks['accept']) {
-    this.restore({ accept }, await this.signal({ op: 'publish', url }));
+    if (url) this.listeners.set(3, { accept });
+    else this.listeners.delete(3);
+    await this.signal({ op: 'publish', url });
   }
-  async rtc(options: NativeRtcSessionConfig, server: ServerSessionOptions, remote?: string): Promise<ServiceRtc> {
-    const session = await this.signal({ op: 'start', options, config: admission(server), remote }, server.staticKeyPair.privateKey);
+
+  async rtc(options: NativeRtcSessionConfig, remote?: string): Promise<ServiceRtc> {
+    const session = await this.signal({ op: 'start', options, remote });
     if (typeof session !== 'number') throw Error('rtc unavailable');
     const signal = this.signal.bind(this);
     return {
-      connect: (hooks) => this.accept(session, { ...server, mux: { ...server.mux, ...hooks } }, undefined, true),
+      connect: async (hooks) => {
+        const mux = this.channel(session, hooks ?? {}, false);
+        try {
+          const result = await signal({ op: 'wait', session });
+          if (!result || typeof result !== 'object' || !('mode' in result)) throw Error('invalid admission');
+          return this.connected(mux, result);
+        } catch (e) {
+          this.sessions.delete(session);
+          throw e;
+        }
+      },
       createAnswer: async () => (await this.signal({ op: 'answer', session })) as NativeRtcSessionDescription,
       async setRemoteDescription(description) {
         await signal({ op: 'remote', description, session });
@@ -357,7 +337,6 @@ class ServiceNetwork {
     try {
       const reply = await this.send({ ...settings, listener });
       const port = reply && typeof reply === 'object' && 'port' in reply ? reply.port : 0;
-      this.restore(callbacks, reply);
       return {
         port,
         close: async () => {
@@ -369,77 +348,48 @@ class ServiceNetwork {
       throw error;
     }
   }
-  revoke(device: string, graceMs: number) {
-    void this.send({ op: 'revoke', device, graceMs }).catch(() => this.peer.close());
-  }
   desktop(maxMessage: number, callbacks: NativeMuxCallbacks) {
     const mux = new ServiceMux(this, 0, callbacks);
     this.sessions.set(0, mux);
     void this.send({ op: 'desktop', maxMessage }).catch((error) => mux.finish(String(error)));
     return mux;
   }
-  async accept(session: number, options: ServerSessionOptions, saved?: Admitted, rtc = false): Promise<HublinkSession> {
-    const hooks = options.mux ?? {};
-    this.lookup.set(session, options.lookupDevice);
-    const mux = new ServiceMux(this, session, hooks, !rtc && saved?.transportKind !== 'rtc');
-    this.sessions.set(session, mux);
-    try {
-      if (saved) {
-        if (!saved.peerStaticPubKey || !Buffer.from(saved.serverKey).equals(options.staticKeyPair.publicKey))
-          throw Error('identity changed');
-        const verified = await options.lookupDevice(Uint8Array.from(saved.peerStaticPubKey), options.hello);
-        if (verified.status !== 'ok' || saved.deviceId !== verified.deviceId) throw Error('device revoked');
-      }
-      const result =
-        saved ??
-        (rtc
-          ? await this.signal({ op: 'wait', session })
-          : await this.send({ op: 'accept', session, config: admission(options) }, options.staticKeyPair.privateKey));
-      if (!result || typeof result !== 'object' || !('mode' in result)) throw Error('invalid admission');
-      const { serverKey: _, peerStaticPubKey, handshakeHash, deviceId, verifyKey, ...meta } = result;
-      return {
-        ...meta,
-        role: 'responder',
-        encrypted: true,
-        ...(deviceId ? { deviceId } : {}),
-        ...(verifyKey ? { verifyKey } : {}),
-        ...(peerStaticPubKey ? { peerStaticPubKey: Uint8Array.from(peerStaticPubKey) } : {}),
-        ...(handshakeHash ? { handshakeHash: Uint8Array.from(handshakeHash) } : {}),
-        mux,
-        openStream: () => mux.openStream(),
-        ping: (data, timeout) => mux.ping(data, timeout),
-        close: (reason) => mux.close(reason),
-      };
-    } catch (e) {
-      this.sessions.delete(session);
-      throw e;
-    } finally {
-      this.lookup.delete(session);
-    }
+  private channel(id: number, hooks: NativeMuxCallbacks, singlePipe: boolean) {
+    if (this.sessions.has(id)) throw Error('session already attached');
+    const mux = new ServiceMux(this, id, hooks, singlePipe);
+    this.sessions.set(id, mux);
+    return mux;
+  }
+  private connected(mux: ServiceMux, result: Admitted): HublinkSession {
+    const { peerStaticPubKey, handshakeHash, deviceId, verifyKey, ...meta } = result;
+    return {
+      ...meta,
+      role: 'responder',
+      encrypted: true,
+      ...(deviceId ? { deviceId } : {}),
+      ...(verifyKey ? { verifyKey } : {}),
+      ...(peerStaticPubKey ? { peerStaticPubKey: Uint8Array.from(peerStaticPubKey) } : {}),
+      ...(handshakeHash ? { handshakeHash: Uint8Array.from(handshakeHash) } : {}),
+      mux,
+      openStream: () => mux.openStream(),
+      ping: (data, timeout) => mux.ping(data, timeout),
+      close: (reason) => mux.close(reason),
+    };
   }
 
-  async receive(message: Event, bytes: Uint8Array): Promise<Reply<DeviceLookupResult | null>> {
+  async receive(message: Event, bytes: Uint8Array): Promise<Reply<null>> {
     if (message.op === 'owner') {
       const owner = this.listeners.get(message.listener)?.owner;
       if (!owner) throw Error('no owner');
       return { value: null, bytes: await owner(Buffer.from(bytes)) };
     }
-    if (message.op === 'offer') {
-      const callback = this.listeners.get(message.listener);
-      if (callback) await callback.accept(new ServiceConnection(this, message.session), message.relayed, message.remote ?? undefined);
-    } else if (message.op === 'lookup') {
-      const find = this.lookup.get(message.session);
-      if (!find) throw Error('stale lookup');
-      return { value: await find(bytes, message.hello) };
+    const mux = this.sessions.get(message.session);
+    if (message.op === 'close') {
+      this.sessions.delete(message.session);
+      mux?.finish(message.reason);
     } else {
-      const mux = this.sessions.get(message.session);
-      if (message.op === 'close') {
-        this.sessions.delete(message.session);
-        mux?.finish(message.reason);
-      } else {
-        if (!mux) throw Error('unknown session');
-        mux.receive(message, bytes);
-      }
+      if (!mux) throw Error('unknown session');
+      mux.receive(message, bytes);
     }
     return { value: null };
   }
@@ -525,13 +475,10 @@ export class ServiceStream implements MuxStream {
   private partial?: { buffer: Buffer; offset: number; aux: number };
   private writes = Promise.resolve();
   private readonly mux: ServiceMux;
-  readonly viewers?: LiveViewer[];
   readonly openPayload: Uint8Array;
   constructor(mux: ServiceMux, open: Open, openPayload: Uint8Array) {
     this.mux = mux;
     this.openPayload = openPayload;
-    this.viewers = open.viewers;
-    if (open.viewers) this.reader = 'workspace';
     this.id = open.stream;
     this.kind = open.kind;
     this.sendLane = open.sendLane;
@@ -544,14 +491,10 @@ export class ServiceStream implements MuxStream {
   flushed() {
     return this.writes;
   }
-  async attachViewer(channel: number, viewer: number, machineKey: string, params: AttachParams, signal: AbortSignal) {
+  async attachViewer(channel: number, viewer: number, grant: ViewerGrant) {
     if (this.closed || this.kind !== 'channel') throw Error('channel closed');
-    const { value } = await this.mux.owner.machine(
-      { op: 'attachView', ...this.target, channel, viewer, machineKey, params },
-      undefined,
-      signal,
-    );
-    return value as ViewerReply;
+    const { value } = await this.mux.owner.machine({ op: 'attachView', ...this.target, channel, viewer, grant });
+    return value as number;
   }
   async spliceMachine(channel: number, signal: AbortSignal) {
     if (this.reader !== 'idle' || this.closed) throw Error('stream is busy');
@@ -646,9 +589,9 @@ export class ServiceStream implements MuxStream {
       workspace: (discard) => {
         if (this.reader === 'reserved') this.attach(discard);
       },
-      upload: async (channel, limit, declared, signal) => {
+      upload: async (channel, limit, declared, leased, signal) => {
         await select();
-        const reply = await this.mux.owner.machine({ op: 'upload', ...this.target, channel, limit, declared }, undefined, signal);
+        const reply = await this.mux.owner.machine({ op: 'upload', ...this.target, channel, limit, declared, leased }, undefined, signal);
         if (!reply.bytes) throw Error('missing upload receipt');
         return reply.bytes;
       },

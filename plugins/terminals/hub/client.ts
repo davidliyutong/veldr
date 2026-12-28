@@ -23,7 +23,6 @@ import {
   validPathDir,
   withPath,
   attachViewer,
-  recoveredViewers,
   type AttachParams,
   type Conn,
   type Output,
@@ -38,7 +37,7 @@ import type { Vars } from '../../../backend/plugin-api/http.ts';
 import type { PresenceArbitrator } from '../../../backend/plugin-api/channels.ts';
 import { addEnv, AUDITED_METHODS, envOf, isStringMap, ROUTING_PARAM, TARGET_PARAMS, type Params } from './allowlist.ts';
 import { NotClients, type Backend, type ClientStream, type Subscriber } from './backend.ts';
-import { decodeFrame, encodeFrame, FrameKind, resizeFrame } from '../../../backend/plugin-api/terminal.ts';
+import { frameCredit, decodeFrame, encodeFrame, FrameKind, resizeFrame } from '../../../backend/plugin-api/terminal.ts';
 import { Code, METHODS, parseInbound, type Inbound } from '../shared/messages.ts';
 import { cleanRecord, hiddenRecord, isObject, otherMachine } from './records.ts';
 import type { Timing } from './timing.ts';
@@ -129,33 +128,6 @@ export class TermClient implements Subscriber {
     this.caller = caller;
     this.d = d;
     d.audit.log(caller.who, 'term.connect');
-    const live = recoveredViewers(ch);
-    if (live) {
-      for (const { viewer, machine, terminal, focused, observe, stream } of live) {
-        this.next = Math.max(this.next, viewer);
-        if (!d.machines.get(machine)) {
-          stream.close();
-          continue;
-        }
-        const backend = d.backend(machine);
-        const ts: TermStream = {
-          stream,
-          machine,
-          terminal,
-          observe,
-          focused,
-          backend,
-          sizing: null,
-          pumping: new AbortController(),
-          typed: 0,
-          unacked: 0,
-        };
-        this.attached.set(viewer, ts);
-        void d.work.track(this.pump(viewer, ts));
-        if (backend.track(ts)) stream.close();
-      }
-      this.sendJSON({ t: 'recovered', viewers: [...this.attached.keys()] });
-    }
   }
 
   /** The channel's handlers. */
@@ -287,7 +259,16 @@ export class TermClient implements Subscriber {
     const f = decodeFrame(data);
     if (!f) return;
     const ts = this.attached.get(f.stream);
-    if (!ts || ts.observe || 'play' in ts.stream) return;
+    if (!ts || 'play' in ts.stream) return;
+    if (f.kind === FrameKind.Credit) {
+      // Observers return credit too, bounded by the output delivered to this viewer.
+      const n = Math.min(frameCredit(f), ts.unacked);
+      ts.unacked -= n;
+      const stream = ts.stream;
+      if (n) this.quietly(() => stream.ack(n));
+      return;
+    }
+    if (ts.observe) return;
     if (f.kind === FrameKind.Data) {
       this.typed(ts);
     }
@@ -325,20 +306,6 @@ export class TermClient implements Subscriber {
       case 'call':
       case 'attach':
         return void this.d.work.track(this.request(m));
-      case 'ack': {
-        // Credit for output the client was sent and has not returned yet,
-        // no more: a client cannot make the terminal core send ahead of
-        // what it draws.
-        const ts = this.attached.get(m.s);
-        if (!ts || m.n <= 0 || 'play' in ts.stream) return;
-        const n = Math.min(m.n, ts.unacked);
-        ts.unacked -= n;
-        if (n > 0) {
-          const stream = ts.stream;
-          this.quietly(() => stream.ack(n));
-        }
-        return;
-      }
       case 'resize': {
         const ts = this.attached.get(m.s);
         if (ts && !ts.observe) this.quietly(() => ts.stream.resize(m.cols, m.rows));
@@ -442,7 +409,7 @@ export class TermClient implements Subscriber {
    * names each terminal the call names by its address (Backend.resolve).
    * Labels that are not an object of strings are refused as the terminal
    * core would (usage): what the core reads is what was checked. A run or a
-   * label that sets the hidden label, or a run that takes the chat host's
+   * label that sets the hidden label, or a run that takes the legacy chat host's
    * name, is refused; so is a call that names a hidden terminal or another
    * machine's, as its terminal, as who calls or as a new terminal's parent
    * (answered as for a terminal that does not exist). None of these
@@ -746,7 +713,7 @@ export class TermClient implements Subscriber {
     let automatic: boolean;
     let epoch: string | undefined;
     try {
-      const a = await attachViewer(conn, this.ch, id, m.m, p, signal);
+      const a = await attachViewer(conn, this.ch, id, p, signal);
       stream = a.stream;
       rec = isObject(a.attached.terminal) ? a.attached.terminal : {};
       epoch = a.attached.epoch;
@@ -805,7 +772,7 @@ export class TermClient implements Subscriber {
   }
 
   /** Forwards a stream's output to the client until it ends. The client
-   * returns credit with "ack" as it draws, which reaches the terminal
+   * returns credit as it draws, which reaches the terminal
    * core. */
   private async pump(id: number, ts: TermStream): Promise<void> {
     const complete = (x: { reason: string; exit_code?: number | null; signal?: number | null } | null) => {

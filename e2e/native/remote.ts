@@ -25,6 +25,7 @@ import { openClientSession } from '../../backend/shared/proto/hublink/session.ts
 import { connectWssTransport } from '../../backend/shared/proto/hublink-transports/wss.ts';
 import { openHublinkChannel, sendHublinkRequest, type StreamOpener } from '../../backend/shared/proto/hublink/bridge.ts';
 import { smokeEnvironment, type DesktopProbe } from '../../backend/scripts/desktop-smoke.ts';
+import { children } from './workspace.ts';
 import { check as files } from './bridge.ts';
 import { impaired, interrupt } from './reconnect.ts';
 import { check as terminal } from './terminal.ts';
@@ -85,9 +86,9 @@ export async function runRemote(executable: string, home: string, visit?: Visito
       deviceClass: 'desktop',
     });
     assert.ok(pair.ok);
-    const openWss = async () =>
+    const openWss = async (identity = keys) =>
       openClientSession(await connectWssTransport({ url: ready.wss.url, tls: { mode: 'pinned', pinnedSpkiSha256: ready.wss.spkiPin } }), {
-        staticKeyPair: keys,
+        staticKeyPair: identity,
         serverStaticPubKey: Buffer.from(ready.pubkey, 'hex'),
         hello: {
           proto: { min: HUBLINK_PROTO_VERSION, max: HUBLINK_PROTO_VERSION },
@@ -270,7 +271,55 @@ export async function runRemote(executable: string, home: string, visit?: Visito
           await cloud.close();
         }
       }
-      if (!visit) await selfRevoke(request, wss.mux, pair.device.id);
+      if (!visit && process.argv.includes('--admission')) {
+        const other = generateX25519KeyPair();
+        const temporary = await callSocketOwner(ready.socket, {
+          op: 'pair',
+          pubkey: Buffer.from(other.publicKey).toString('hex'),
+          name: 'Revoked',
+          deviceClass: 'desktop',
+        });
+        assert.ok(temporary.ok);
+        const revoke = await callSocketOwner(ready.socket, { op: 'devices', action: 'revoke', id: temporary.device.id });
+        assert.ok(revoke.ok);
+        let last = 0;
+        for (let i = 0; i < 4; i++) {
+          const state = await report();
+          if (state.state === 'paused') break;
+          assert.equal(state.state, 'ready');
+          const pid = state.workspace;
+          assert.ok(pid && children(core.pid).some((c) => c.pid === pid && /(^|\/)runtime$/.test(c.exe)));
+          last = pid;
+          process.kill(pid, 'SIGKILL');
+          await until(async () => {
+            const current = await report();
+            return current.state === 'paused' || (current.state === 'ready' && current.workspace !== pid);
+          }, 'retire workspace');
+        }
+        assert.equal((await report()).state, 'paused');
+        const before = wss;
+        try {
+          wss = await openWss();
+          assert.equal(wss.mode, 'normal');
+          await wss.ping(new Uint8Array(), 3000);
+          await assert.rejects(openWss(other), { code: 'device_revoked' });
+          await assert.rejects(openWss(generateX25519KeyPair()), { code: 'device_unknown' });
+          const blocked = await request('GET', '/api/devices').catch(() => undefined);
+          assert.ok(!blocked?.ok);
+          assert.equal((await report()).state, 'paused');
+          assert.equal(wss.mux.closed, false);
+          service.kill('SIGUSR1');
+          await core.nextReady(last);
+          const listed = await json('/api/devices');
+          assert.equal(authenticatedDevice(listed, ready.hubId, keys.publicKey), pair.device.id);
+          console.log(JSON.stringify({ freshDuringPause: true, revocationHeld: true, reattached: true }));
+          await selfRevoke(request, wss.mux, pair.device.id);
+          await until(async () => before.mux.closed, 'revocation of all connections');
+          assert.equal(before.mux.peerGoaway, 'device_revoked');
+        } finally {
+          before.close('done');
+        }
+      } else if (!visit) await selfRevoke(request, wss.mux, pair.device.id);
       else {
         const revoke = await callSocketOwner(ready.socket, { op: 'devices', action: 'revoke', id: pair.device.id });
         assert.ok(revoke.ok);

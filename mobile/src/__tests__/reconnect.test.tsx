@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { generateX25519KeyPair } from '../../../backend/shared/proto/hublink/crypto.ts';
 import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION } from '../../../backend/shared/proto/hublink/hello.ts';
 import { openClientSession } from '../../../backend/shared/proto/hublink/session.ts';
+import { requestStreams } from '../../../backend/shared/proto/hublink/bridge/transfer.ts';
 import type { Transport as BackendTransport } from '../../../backend/shared/proto/hublink/transport.ts';
 import type { MobileAppProps } from '../App.tsx';
 import type { ConnectRtc } from '../app/useMobileHub.ts';
@@ -739,6 +740,36 @@ describe('a terminal agent the Hub says is gone', () => {
 });
 
 describe('attaching again to what the Hub ended', () => {
+  it('retries a channel refused during a workspace restart on the same authenticated connection', async () => {
+    const lab = hubRig(cleanups);
+    const phone = await pairedPhone([['lab', lab]]);
+    const fetch = lab.hub.fetch.bind(lab.hub);
+    let subscriptions = 0;
+    let restart!: () => void;
+    vi.spyOn(lab.hub, 'fetch').mockImplementation((request, peer) => {
+      if (new URL(request.url).pathname === '/ws') {
+        const stream = requestStreams.get(request)!;
+        restart = () => stream.cancel(undefined, 'workspace_restarting');
+        if (++subscriptions === 2) {
+          restart();
+          return Promise.resolve(new Response(null, { status: 503 }));
+        }
+      }
+      return fetch(request, peer);
+    });
+    await mount(phone.store, phone.connectWss);
+    await until(() => subscriptions === 1 && state().machines.length > 0 && !state().syncing);
+    act(() => restart());
+    await elapse(1_000);
+    await until(() => subscriptions === 2 && !state().syncing);
+    await elapse(1_999);
+    expect(subscriptions).toBe(2);
+    await elapse(1);
+    await until(() => subscriptions === 3 && !state().syncing && !state().syncError);
+    expect(state().connectionStatus).toBe('connected');
+    expect(lab.urls).toHaveLength(1);
+  });
+
   it('a chat the Hub detached is attached again with backoff while it is shown', async () => {
     vi.spyOn(Math, 'random').mockReturnValue(0.5);
     const lab = hubRig(cleanups);

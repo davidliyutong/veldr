@@ -1,6 +1,7 @@
 // The store has synchronous transaction callbacks. Its I/O worker services
 // these ports independently of the calling event loop and reverse RPCs.
 // No filename, namespace, or plugin database crosses this boundary.
+import type { DeviceCommand, DeviceResult } from '../host/devices.ts';
 import { DATA_DIR_NAME } from '#shared/lib/brand.ts';
 import { realpathSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -37,12 +38,12 @@ type Command =
   | { op: 'open'; database: 'hub' | 'installations'; connection: number; timeout: number }
   | { op: 'use'; connection: number; operation: Operation }
   | { op: 'close'; connection: number }
-  | { op: 'freezeDevice'; device: string }
   | { op: 'leave' };
 type Result = Row | Row[] | null;
 export type Storage = { storage: Method<{ client: number; command: Command }, Result> };
-export type StoreJob = { join: MessagePort } | { command: Command; bytes?: Uint8Array; signal: Int32Array };
-export type StoreReply = { reply: Reply<Result> } | { error: string; errcode?: number };
+type Job = { command: Command; bytes?: Uint8Array } | { devices: DeviceCommand };
+export type StoreJob = { join: MessagePort } | (Job & { signal: Int32Array });
+export type StoreReply = { reply: Reply<Result | DeviceResult[keyof DeviceResult]> } | { error: string; errcode?: number };
 export interface StoreLink {
   port: MessagePort;
   database?: string;
@@ -69,7 +70,7 @@ let sequence = 0;
 export function bindStore(value: StoreLink) {
   service = value;
 }
-function canonical(file: string) {
+export function canonical(file: string) {
   return join(realpathSync(dirname(file)), basename(file));
 }
 export function selectHubDatabase(file: string, host: string) {
@@ -86,9 +87,13 @@ export function workerStore(): StoreLink | undefined {
 
 const unavailable = new WeakSet<MessagePort>();
 function call(port: MessagePort, command: Command, bytes?: Uint8Array) {
+  return submit(port, { command, bytes }) as Reply<Result>;
+}
+
+function submit(port: MessagePort, job: Job) {
   if (unavailable.has(port)) throw Error('store: writer unavailable');
   const signal = new Int32Array(new SharedArrayBuffer(4));
-  port.postMessage({ command, bytes, signal } satisfies StoreJob);
+  port.postMessage({ ...job, signal } satisfies StoreJob);
   if (Atomics.wait(signal, 0, 0, 35_000) === 'timed-out') {
     // A call with no receipt must never consume the next call's result.
     unavailable.add(port);
@@ -132,12 +137,11 @@ function row(record: Row, bytes?: Uint8Array): Output {
   }
   return out;
 }
-/** Complete the device barrier before deleting a pairing in this
- * transaction. A lost receipt prevents the caller from issuing DELETE. */
-export function freezeDevice(file: string, device: string) {
+export function deviceService(file: string) {
   if (!service?.database) return;
   if (canonical(file) !== service.database) throw Error('unexpected pairing database');
-  call(service.port, { op: 'freezeDevice', device });
+  const { port } = service;
+  return <C extends DeviceCommand>(devices: C): DeviceResult[C['op']] => submit(port, { devices }).value as DeviceResult[C['op']];
 }
 
 export function hubConnection(file: string, timeout: number): Connection | undefined {

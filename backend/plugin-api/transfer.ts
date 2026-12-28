@@ -6,7 +6,10 @@ export {
   UPLOAD_ID_RE,
   contentLength,
   parseResumableMeta,
-  remapUploadFail,
+  openUpload,
+  uploadBody,
+  queryUpload,
+  abortUpload,
   uploadFailure,
   wholeNumber,
 } from '../kernel/http/upload.ts';

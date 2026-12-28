@@ -111,7 +111,6 @@ export interface ChatHostOverview<Session = HostSessionInfo, Settings = HostSett
   pid?: number;
   version?: string;
   proto?: number;
-  terminalId?: string;
   /** RFC 3339. */
   startedAt?: string;
   socket?: string;

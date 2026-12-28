@@ -12,11 +12,17 @@ slug=$(bun -p 'require("./backend/shared/lib/brand.ts").SLUG')
 core="$PWD/dist/$slug-$key"
 python3 -B e2e/native/cli.py "$BASE/dist/$slug-$key" "$core"
 bash e2e/native/smoke.sh "$core"
-bun e2e/native/remote.ts "$core" --replace
+python3 -B e2e/native/lifecycle.py "$BASE/dist/$slug-$key" --baseline
+python3 -B e2e/native/takeover.py "dist/e2e/machines/$slug-$key" "dist/e2e/machines-newer/$slug-$key"
+python3 -B e2e/native/idle.py "$core"
+python3 -B e2e/native/services.py "$core"
+bun e2e/native/remote.ts "$core" --candidate --replace --admission
 bash e2e/native/electron.sh "$core"
 BASELINE_DESKTOP="$BASE" bash e2e/native/electron.sh "$BASE/dist/$slug-$key"
 BASELINE_DESKTOP="$BASE" bash e2e/native/desktop-linux.sh
 ```
+
+The takeover probe uses the two builds staged by `make e2e`. Use a resident-host build from the same platform for the lifecycle baseline. Record process roles alongside RSS and private memory. File-backed pages in the executable can dominate RSS even after the runtime is gone. The isolated probe measures a node without a workspace’s background plugin requests.
 
 The [command contract](../../docs/reference.md#commands) covers the user entry points. Compare usage exits and output channels separately from successful operations. Version and hot `node dial` need no host runtime. A launcher waits for the matching readiness event or Yamux pong. SSH carries binary data on stdout. A successful write can precede a lost acknowledgement, so check durable state before taking another action. Test update, links, workers and managed child launches with the installed executable in place.
 

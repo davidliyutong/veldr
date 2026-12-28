@@ -269,6 +269,7 @@ describe('native addon resolution and loading', () => {
       ioMeasureDiskUsage: async () => ({}),
       NativeDirWatch: class {},
       NativeSqliteReader: class {},
+      deviceRegistry: () => '[]',
     });
     let calls = 0;
     const dlopen = (mod: { exports: unknown }) => {

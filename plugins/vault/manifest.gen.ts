@@ -6,6 +6,8 @@ export const manifest = {
   hub: { machineState: true, reload: false, stateWorker: true, uses: ['terminals', 'chat'], provides: ['sshSecrets'] },
   operation: 'vault',
   machine: true,
+  machineLinks: ['mcp'],
+  machineSockets: ['vault.sock'],
   machineOrder: 175,
   shortcuts: [{ id: 'view.panel.vault', section: 'view', order: 10 }],
   exports: { hub: ['hub/contract.ts'] },

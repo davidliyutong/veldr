@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "api": 6,
+  "api": 7,
   "proto": 1,
   "capabilities": [
     "pairing.request",

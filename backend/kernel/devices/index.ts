@@ -1,4 +1,4 @@
-// @state device-registry | Running hub and paired identities | committed changes and reload | publish complete device and push records together | revoke the key and close its sessions | Hub authentication
+// @state device-registry | Workspace device list and push targets | registration or revocation | refresh from committed rows | discard the snapshot with its workspace | Paired-device display and notifications
 // @state-input paired-devices | Replace in-memory identities only after a successful read or write
 // Paired devices persist independently of a hub restart.
 //   - Revoking a device deletes its row immediately and notifies listeners so
@@ -24,7 +24,7 @@ export * from './identity.ts';
 export * from './presence.ts';
 export * from './store.ts';
 
-/** Bounded in-memory ring of recently revoked pubkeys (for `device_revoked` replies). */
+/** Source-run transports alone need to distinguish a recent revocation from an unknown key. */
 const MAX_REVOKED_CACHE = 256;
 /** Minimum interval between persisting last_seen touches for one device (ms). */
 const LAST_SEEN_PERSIST_MS = 60_000;
@@ -64,16 +64,15 @@ export class PairedDevices {
   private readonly now: () => number;
   private _rev = 1;
   private readonly byId = new Map<string, PairedDevice>();
-  private readonly byPubkey = new Map<string, PairedDevice>();
   private readonly lastPersisted = new Map<string, number>();
-  /** Insertion-ordered set of recently revoked pubkeys (bounded to MAX_REVOKED_CACHE). */
-  private readonly revokedPubkeys = new Set<string>();
+  private readonly revokedPubkeys?: Set<string>;
   private readonly revokeListeners = new Set<RevokeListener>();
   private readonly pushById = new Map<string, DevicePush>();
   private readonly pushListeners = new Set<() => void>();
 
   constructor(opts: PairedDevicesOptions = {}) {
     this.store = opts.store;
+    if (!this.store?.supervised) this.revokedPubkeys = new Set();
     this.now = opts.now ?? (() => Date.now());
     const saved = this.store?.load();
     this.restore(opts.devices ?? saved?.devices ?? [], saved?.push);
@@ -97,14 +96,11 @@ export class PairedDevices {
   }
 
   private putLocal(d: PairedDevice): void {
-    const prev = this.byId.get(d.id);
-    if (prev && prev.pubkey !== d.pubkey) this.byPubkey.delete(prev.pubkey);
-    const copy: PairedDevice = { ...d };
-    this.byId.set(copy.id, copy);
-    this.byPubkey.set(copy.pubkey, copy);
+    this.byId.set(d.id, { ...d });
   }
 
   private rememberRevoked(pubkey: string): void {
+    if (!this.revokedPubkeys) return;
     this.revokedPubkeys.delete(pubkey);
     this.revokedPubkeys.add(pubkey);
     while (this.revokedPubkeys.size > MAX_REVOKED_CACHE) {
@@ -153,13 +149,13 @@ export class PairedDevices {
   findByPubkey(pubkey: string | Uint8Array): PairedDevice | undefined {
     const norm = normalizeX25519Pubkey(pubkey);
     if (!norm) return undefined;
-    const d = this.byPubkey.get(norm);
-    return d ? { ...d } : undefined;
+    for (const device of this.byId.values()) if (device.pubkey === norm) return { ...device };
+    return undefined;
   }
 
   isRevoked(pubkey: string | Uint8Array): boolean {
     const norm = normalizeX25519Pubkey(pubkey);
-    return norm !== null && this.revokedPubkeys.has(norm);
+    return norm !== null && this.revokedPubkeys?.has(norm) === true;
   }
 
   /** Registers (or updates an existing pubkey's metadata) in paired_devices. */
@@ -170,9 +166,9 @@ export class PairedDevices {
       saved = this.store.upsert(input, now, pendingId);
     } else {
       const registration = validateRegisterInput(input);
-      saved = registeredDevice(registration, this.byPubkey.get(registration.pubkey), now, () => this.byId.size);
+      saved = registeredDevice(registration, this.findByPubkey(registration.pubkey), now, () => this.byId.size);
     }
-    this.revokedPubkeys.delete(saved.pubkey);
+    this.revokedPubkeys?.delete(saved.pubkey);
     this.putLocal(saved);
     this.lastPersisted.set(saved.id, now);
     this._rev++;
@@ -188,7 +184,6 @@ export class PairedDevices {
       if (!this.store.deleteById(id)) throw new Fail('not_found', 404, `unknown paired device ${id}`);
     }
     this.byId.delete(id);
-    this.byPubkey.delete(existing.pubkey);
     this.lastPersisted.delete(id);
     this.pushById.delete(id);
     this.rememberRevoked(existing.pubkey);
@@ -223,7 +218,6 @@ export class PairedDevices {
 
   private restore(devices: readonly PairedDevice[], push?: ReadonlyMap<string, DevicePush>): void {
     this.byId.clear();
-    this.byPubkey.clear();
     this.pushById.clear();
     this.lastPersisted.clear();
     for (const d of devices) this.putLocal(d);

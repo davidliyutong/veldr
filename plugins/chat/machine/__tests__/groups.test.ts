@@ -105,14 +105,11 @@ async function housekeep(run: string) {
     base,
     host: join(base, 'host'),
     run,
-    hcSocket: join(run, 'hc.sock'),
     logger: discard,
-    expand: (p) => p,
     environ: () => ({}),
-    coreKind: async () => null,
-    runHidden: async () => {},
-    killHidden: async () => false,
-    sessions: () => [],
+    launchService: async () => {
+      throw Error('unexpected service launch');
+    },
     signal: new AbortController().signal,
   });
   await feature.housekeep!(new Date());

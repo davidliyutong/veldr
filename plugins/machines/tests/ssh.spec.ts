@@ -55,10 +55,8 @@ async function pidOf(sshd: SSHMachine, re: RegExp): Promise<string[]> {
   return (await sshd.processes()).filter((p) => re.test(p));
 }
 
-/** A terminal of the node's own terminal core, the default: its veldr-holder;
- * not the chat host's, the product's own hidden terminal, which the page
- * starts whenever the machine is ready. */
-const HOLDER = new RegExp(String.raw`/${HOLDER_BIN} (?!.*(?:\schat-host\s|/chat-host\.mjs\s)).*--sock `);
+/** Only PTY holders listen on a terminal socket. */
+const HOLDER = new RegExp(String.raw`/${HOLDER_BIN} .*--sock `);
 
 test('an SSH machine added from the sidebar runs terminals and shows its files', async ({ app, instance, sshd }) => {
   // The sidebar head's Add Machine opens its dialog, which offers the alias
@@ -331,19 +329,19 @@ test('a chat on an SSH machine shows it offline and goes on, and nothing stays w
   await send(pane, 'again');
   await expect(log(pane)).toContainText('Echo #3: again');
 
-  // Rule 6: the terminal core stopped from the machine's menu ends its
-  // terminals, the chat host and the agents it ran; the hub stopped, its
-  // `node dial` on the machine ends with the ssh session, and the node
-  // without a client after NodeIdle (15 s).
-  const terminals = new RegExp(`${HOLDER_BIN}|termcore|herdr-core|chat-host|kimi`);
-  const mine = new RegExp(`${terminals.source}|node --instance|node dial`);
+  // A terminal service stop cannot retire the service hosting this turn.
+  const terminals = new RegExp('termcore|herdr-core|' + HOLDER.source);
+  const mine = /node --instance|node dial/;
   expect(await pidOf(sshd, /node dial/)).toHaveLength(1);
   expect(await pidOf(sshd, /node --instance/)).toHaveLength(1);
   await instance.api('POST', `/api/m/${id}/hc/stop`);
   await waitFor(async () => (await pidOf(sshd, terminals)).length === 0, {
-    what: 'the terminal core, the chat host and the agent to end on the machine',
+    what: 'terminal daemon and PTY holders to exit',
     timeout: 45_000,
   });
+  await send(pane, 'after terminal stop');
+  await expect(log(pane)).toContainText('Echo #4: after terminal stop');
+  expect(await pidOf(sshd, terminals)).toHaveLength(0);
   await instance.stopHub();
   await waitFor(async () => (await pidOf(sshd, /node dial/)).length === 0, { what: 'node dial to end on the machine', timeout: 30_000 });
   await waitFor(async () => (await pidOf(sshd, mine)).length === 0, { what: 'the node to end on the machine', timeout: 45_000 });

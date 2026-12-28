@@ -158,7 +158,6 @@ export function readHostOverview(v: unknown): ChatHostOverview | undefined {
     if (n !== undefined) out[k] = n;
   }
   if (typeof v.version === 'string' && v.version) out.version = v.version.slice(0, 100);
-  if (typeof v.terminalId === 'string' && v.terminalId) out.terminalId = v.terminalId.slice(0, 200);
   if (typeof v.startedAt === 'string' && v.startedAt) out.startedAt = v.startedAt.slice(0, 64);
   if (typeof v.socket === 'string' && v.socket) out.socket = v.socket.slice(0, MAX_PATH);
   if (typeof v.base === 'string' && v.base) out.base = v.base.slice(0, MAX_PATH);

@@ -219,6 +219,7 @@ enum Call {
     Stdout,
     Ready,
     Store(crate::storage::Call),
+    Registry(device_registry::Command),
     Network(crate::network::Operation),
 }
 
@@ -230,6 +231,9 @@ impl Call {
             "ready" if value.is_null() => Self::Ready,
             "stdout" if value.is_null() => Self::Stdout,
             "ready" | "stdout" => return Err("bad_params".into()),
+            device_registry::rpc::METHOD => {
+                Self::Registry(serde_json::from_value(value).map_err(bad)?)
+            }
             "storage" => Self::Store(serde_json::from_value(value).map_err(bad)?),
             _ => Self::Network(crate::network::Operation::decode(name, value)?),
         })
@@ -289,7 +293,7 @@ async fn supervise(first: Workspace, launch: Arc<Launcher>) -> Result<i32> {
         slug: launch.image.slug,
         lease: None,
     };
-    let network = Network::new(&launch.role);
+    let network = Network::new(&launch.role, restart_workspace);
     let mut starts = RestartBudget(VecDeque::new());
     let mut next = Some(first);
     let mut generation = 0;
@@ -323,7 +327,12 @@ async fn supervise(first: Workspace, launch: Arc<Launcher>) -> Result<i32> {
                 }
             }
         }
-        let mut storage = crate::storage::Storage::default();
+        let net = network.clone();
+        let mut registry = device_registry::rpc::Service::new(network.devices.clone(), move |id| {
+            net.disconnect_device(id)
+        });
+        let mut storage =
+            crate::storage::Storage::new(crate::storage::Reserved(&[device_registry::TABLE]));
         let (child, pipe) = next.take().unwrap();
         let mut child = Running(child);
         #[cfg(unix)]
@@ -370,7 +379,12 @@ async fn supervise(first: Workspace, launch: Arc<Launcher>) -> Result<i32> {
                                 });
                             }
                             Ok(Call::Stdout) => request.answer(Err("invalid_role".into())),
-                            Ok(Call::Claim(claim)) => request.answer(namespace.claim(claim,generation).map(|_| network.saved_machines().into())),
+                            Ok(Call::Claim(claim)) => request.answer(namespace.claim(claim,generation).map(|_| {
+                                let path = namespace.database(generation).unwrap().hub.clone();
+                                network.devices.bind(move || crate::storage::open(&path, 5000, Default::default())
+                                    .map_err(|_| "database_unavailable"));
+                                network.saved_machines().into()
+                            })),
                             // The shell supplies the namespace over the private desktop
                             // session. That transport must exist before the claim.
                             Ok(Call::Network(op)) if database.is_some() || (launch.role == "desktop" && op.desktop_bootstrap()) => network.handle(request, op, message.bytes),
@@ -381,7 +395,8 @@ async fn supervise(first: Workspace, launch: Arc<Launcher>) -> Result<i32> {
                                 request.answer(Ok(Value::Null.into()));
                             }
                             Ok(Call::Ready) => request.answer(Err("invalid_role".into())),
-                            Ok(Call::Store(call)) => storage.handle(request, call, message.bytes, database.unwrap(), &network),
+                            Ok(Call::Store(call)) => storage.handle(request, call, message.bytes, database.unwrap()),
+                            Ok(Call::Registry(call)) => registry.handle(request, call)?,
                             Ok(Call::Network(_)) => request.answer(Err("invalid_role".into())),
                         }
                     }
@@ -422,6 +437,7 @@ async fn supervise(first: Workspace, launch: Arc<Launcher>) -> Result<i32> {
         network.retire();
         drop(child);
         storage.drain().await?;
+        registry.drain().await?;
         if !booted || stopping || network.desktop_closed() {
             network.shutdown();
             #[cfg(unix)]

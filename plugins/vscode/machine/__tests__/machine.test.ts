@@ -625,7 +625,7 @@ extendedDescribe('the process', () => {
     await installRelease(rr, tempDir());
     await cs(rr.session, { action: 'start' });
     const first = readPid(rr)!;
-    rr.agent.drain({ build: 'next', version: 'v9', exe_time: 0, pid: 424242 });
+    rr.agent.retire({ build: 'next', version: 'v9', exe_time: 0, pid: 424242 });
     await until(() => readPid(rr)?.owner === 424242, 'the hand over');
     await rr.close();
     r = undefined;
@@ -965,8 +965,8 @@ extendedDescribe('one thread for every hub', () => {
     const other = rr.connect('hub-2');
     const t0 = performance.now();
     const installing = upload(rr.session, { action: 'install', digest: sha(tb) }, tb);
-    const hello = await other.request({ op: Op.Hello });
-    expect(hello.ok).toBe(true);
+    const logs = await other.request({ op: Op.Logs });
+    expect(logs.ok).toBe(true);
     const rep = await installing;
     const took = performance.now() - t0;
     clearInterval(t);

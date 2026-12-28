@@ -1,5 +1,10 @@
 // Keep the record inside the linked image. Trailers can be stripped by
 // platform signing tools. A release verifier must work without executing it.
+import { join } from 'node:path';
+import { HOST_API } from '../shared/plugins/package.ts';
+import { MACHINE_NATIVE_PLATFORMS } from '../shared/plugins/native.ts';
+import { manifests } from './contributions.ts';
+import { OPEN_SOCK } from '../shared/proto/agentproto/open.ts';
 import { gunzipSync } from 'node:zlib';
 import { distributedIds } from '../hosts/common/distributions.ts';
 import { iconFile } from '../hosts/bun/workbench-icons.ts';
@@ -8,10 +13,26 @@ import { nativePlatformsFor } from '../shared/plugins/native.ts';
 import { EMBEDDED_DIGESTS_NAME } from '../shared/native/index.ts';
 import { verifyBinary } from './binary.ts';
 import { MAX_EXECUTABLE } from './hcdist.ts';
-import { HOLDER_BIN } from '../shared/lib/brand.ts';
+import { ENV_PREFIX, HOLDER_BIN } from '../shared/lib/brand.ts';
 import { SDK_MARKER, CHAT_HOST_EMBED_NAME } from './chat-host-bundle.ts';
 
 const magic = '\0HOST-PACK-1\n';
+
+export function machineServiceManifest() {
+  const machines = manifests(join(import.meta.dir, '../..')).filter((p) => p.machine && !p.api);
+  return Buffer.from(
+    JSON.stringify({
+      prefix: ENV_PREFIX,
+      api: HOST_API,
+      platforms: MACHINE_NATIVE_PLATFORMS,
+      holder: HOLDER_BIN,
+      links: machines.flatMap((p) => p.machineLinks ?? []),
+      sockets: [OPEN_SOCK, ...machines.flatMap((p) => p.machineSockets ?? [])],
+      linked: machines.map((p) => p.id),
+      services: Object.fromEntries(machines.filter((p) => p.machineService).map((p) => [p.id, p.machineService])),
+    }),
+  );
+}
 
 export function packHost(host: Buffer, slug: string, target: string, version: string, assets: Record<string, Uint8Array>) {
   const files = Object.entries(assets).map(([name, bytes]) => {
@@ -70,6 +91,7 @@ export async function verifyHost(image: Buffer, slug: string, target: string, re
   };
   let holder: Buffer | undefined;
   if (target !== 'windows-amd64') {
+    if (!take('machine-services.bin').equals(machineServiceManifest())) throw Error('wrong machine service manifest');
     const checksums = JSON.parse(take(EMBEDDED_DIGESTS_NAME).toString());
     const unpack = (name: string) => {
       const result = unzip(take(name));

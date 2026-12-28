@@ -17,7 +17,7 @@ export interface BrowserRequest {
 }
 export interface ClientEndpoint {
   rendererEvent(event: { data: unknown }): void;
-  rendererChannel(post: (message: unknown) => void): Promise<void>;
+  rendererChannel(post: (message: unknown) => void): Promise<string | null>;
   browserRequest(write: (bytes: Uint8Array) => Promise<void>): Promise<BrowserRequest>;
   cancel(code?: number, reason?: string): void;
 }

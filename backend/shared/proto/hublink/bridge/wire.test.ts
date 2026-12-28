@@ -290,6 +290,16 @@ describe('batchedElectronPort and pipePort', () => {
     expect(JSON.parse(dec.decode(records[1]!.data))).toEqual({ t: 'close', code: 1000, reason: 'bye' });
   });
 
+  it('carries a workspace restart across MessagePort before closing it', () => {
+    const fake = fakeElectronPort();
+    const { serverPort, clientPort, flush } = streamPair();
+    pipePort(batchedElectronPort(fake.port), clientPort);
+    serverPort.cancel('workspace_restarting');
+    flush();
+    expect(fake.posted).toEqual([{ t: 'close', code: 1012, reason: 'workspace_restarting' }]);
+    expect(fake.closeCalls).toBe(1);
+  });
+
   it('forwards reverse renderer->hub messages directly and keeps plain electronPort decoded', async () => {
     const fakeBatched = fakeElectronPort();
     const p1 = streamPair();

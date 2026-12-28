@@ -122,8 +122,8 @@ const before: DesktopProbe = async (home, request, signal, open) => {
     assert.equal(host.version, old.version);
     const after: DesktopProbe = async (_, req, stop, channel) => {
       const newer = await connect(req, next.version);
-      // No visible terminal or subscriber to start the core on behalf of the chat.
-      assert.ok((await newer.stateCore()).running, 'the hidden terminal lost its core');
+      // The source build can still run its busy chat in a hidden terminal.
+      assert.ok((await newer.stateCore()).running, 'the previously running core was lost');
       await newer.upgrade();
       const current = await newer.host();
       assert.equal(current?.pid, host.pid);

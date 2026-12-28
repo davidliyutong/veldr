@@ -1,9 +1,11 @@
 // One control socket per Rust transport. Each request gets a separate duplex
 // byte stream. The session key is scoped to this child process.
+import { PackageWorkers } from '#machine/package-action.ts';
 import type { Socket } from 'node:net';
 import type { MuxStream, StreamMux } from '#shared/proto/mux.ts';
 
 export class MachineSession implements StreamMux {
+  readonly programs = new PackageWorkers();
   readonly kind: StreamMux['kind'];
   readonly #control: Socket;
   readonly #streams = new Set<MuxStream>();

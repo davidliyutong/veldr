@@ -14,7 +14,7 @@ import {
   type SubscribeParams,
   type Subscribed,
 } from './types.ts';
-import { GENERATION, HcFramer, Kind, MAX_HELLO, MAX_PAYLOAD, MAX_QUEUED, encodeFrame, u32le, type Frame } from './wire.ts';
+import { GENERATION, HcFramer, Kind, MAX_HELLO, MAX_PAYLOAD, MAX_QUEUED, encodeFrame, readFrame, u32le, type Frame } from './wire.ts';
 
 const MAX_PENDING_CALLS = 1024;
 
@@ -45,9 +45,13 @@ function aborted(signal?: AbortSignal): Error {
   return (signal?.reason as Error) ?? new DOMException('This operation was aborted', 'AbortError');
 }
 
+function helloRequest(framed: boolean) {
+  return JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'hello', params: { framed, generation: GENERATION } }) + '\n';
+}
+
 /** Says hello on rw. framed: the core switches to framed mode. */
 async function handshake(rw: Duplex, framed: boolean): Promise<{ hello: Hello; reader: Reader }> {
-  rw.write(JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'hello', params: { framed, generation: GENERATION } }) + '\n');
+  rw.write(helloRequest(framed));
   const reader = new Reader(rw);
   let line: string;
   try {
@@ -57,6 +61,10 @@ async function handshake(rw: Duplex, framed: boolean): Promise<{ hello: Hello; r
     if (e instanceof EOFError) throw new Error('hc: hello: unexpected EOF');
     throw new Error(`hc: hello: ${(e as Error).message}`);
   }
+  return { hello: decodeHello(line, framed), reader };
+}
+
+function decodeHello(line: string, framed: boolean): Hello {
   let m: RPCMessage;
   try {
     m = JSON.parse(line);
@@ -68,7 +76,38 @@ async function handshake(rw: Duplex, framed: boolean): Promise<{ hello: Hello; r
   if (!h || typeof h !== 'object') throw new Error('hc: hello: no result');
   if (h.generation !== GENERATION) throw new Error(`hc: core speaks protocol generation ${h.generation}, not ${GENERATION}`);
   if (framed && !h.framed) throw new Error('hc: core did not switch to framed mode');
-  return { hello: h, reader };
+  return h;
+}
+
+/** Negotiate a single viewer, reading exactly the reply. Its first paint
+ * stays with the same buffered receiver throughout the handoff. */
+export async function openViewer(
+  wire: Pick<Reader, 'readHeader' | 'exactly' | 'line'> & { send(data: Buffer): Promise<void> },
+  params: AttachParams,
+): Promise<Attached> {
+  await wire.send(Buffer.from(helloRequest(true)));
+  decodeHello(await wire.line(MAX_HELLO), true);
+  await wire.send(encodeFrame(0, Kind.Data, Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'terminal.attach', params }))));
+  const frame = await readFrame(wire);
+  if (frame?.channel !== 0 || frame.kind !== Kind.Data) throw Error('hc: unexpected frame');
+  const m: RPCMessage = JSON.parse(frame.payload.toString('utf8'));
+  if (m.method || m.id !== 1) throw Error('hc: unexpected reply');
+  if (m.error) throw rpcError(m.error);
+  return attachedResult(m.result);
+}
+
+function attachedResult(value: unknown): Attached {
+  const result = value as Attached;
+  if (!result?.channel) throw Error('hc: terminal.attach: reply without a channel');
+  return result;
+}
+
+export function decodeExit(payload: string | null): Exit | null {
+  try {
+    return payload ? JSON.parse(payload) : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Runs f, destroying rw when signal aborts first. */
@@ -169,8 +208,8 @@ export class Conn {
 
   /** A sibling viewer can join only the machine connection that provided
    * this terminal directory. Its handle expires with the connection. */
-  get serviceChannel(): number | undefined {
-    return (this.rw as Duplex & { serviceChannel?: number }).serviceChannel;
+  get serviceChannel() {
+    return (this.rw as Duplex & { serviceChannel?: { id: number; machine: number } }).serviceChannel;
   }
 
   /** Why the connection ended; null while it is open. */
@@ -227,12 +266,7 @@ export class Conn {
         return false;
       }
     } else if (f.kind === Kind.Close) {
-      let exit: Exit | null = null;
-      try {
-        if (f.payload.length) exit = JSON.parse(f.payload.toString('utf8'));
-      } catch {
-        // empty when it answers our close
-      }
+      const exit = decodeExit(f.payload.toString('utf8'));
       q.end(exit, null);
     }
     return !this.failure;
@@ -345,8 +379,7 @@ export class Conn {
   /** Opens a stream to a live terminal. */
   async attach(p: AttachParams, opts: { signal?: AbortSignal } = {}): Promise<{ stream: Stream; attached: Attached }> {
     const q = new Queue();
-    const res = (await this.callWith('terminal.attach', p, opts.signal, this.channelOf(q))) as Attached;
-    if (!res?.channel) throw new Error('hc: terminal.attach: reply without a channel');
+    const res = attachedResult(await this.callWith('terminal.attach', p, opts.signal, this.channelOf(q)));
     return { stream: new Stream(this, res.channel, q, !!res.automatic_input), attached: res };
   }
 

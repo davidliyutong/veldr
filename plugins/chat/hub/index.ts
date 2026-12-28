@@ -2,8 +2,7 @@
 // that a machine's chat host runs headless (#shared/proto/chatproto),
 // relayed to the pages over one WebSocket per page (wire.ts, page.ts) and
 // through the machine side's open action (protocol.ts), which gives a
-// stream to the host's socket and starts the host, a hidden terminal of
-// the machine's terminal core, when asked to. Its settings are in the
+// stream to the host's socket and starts the service when asked to. Its settings are in the
 // section "chat", per machine, and reach each machine's host (settings.ts);
 // its switch is plugins.chat.enabled.
 //

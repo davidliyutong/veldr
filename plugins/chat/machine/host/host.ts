@@ -99,7 +99,7 @@ export class Host {
   /** Ends when the host stops: the starts and calls that wait end with it. */
   readonly signal = this.abort.signal;
   stopping = false;
-  /** The host stops on a signal of the terminal core. */
+  /** The host stops on a termination signal. */
   private fast = false;
   private quit!: () => void;
   private readonly quitting = new Promise<string>((r) => (this.quit = () => r('')));
@@ -408,8 +408,6 @@ export class Host {
     served.server.close();
     removeSocket();
     await stopAllAgents(this.boundsHost, this.fast);
-    // On the terminal core's signal no wait: it kills the host soon, and a
-    // record left goes with the next sweep.
     await this.procs.close(this.fast ? 0 : 1000);
     this.abort.abort();
     if (this.quietTimer) clearTimeout(this.quietTimer);

@@ -142,6 +142,44 @@ export function checkLayers(backend: string): LayerReport {
   return { files: files.length, violations };
 }
 
+/** Native dependencies are directional even behind platform-specific Cargo
+ * sections. The host composes service owners, without depending on the
+ * implementation of a particular machine service or a plugin. */
+export function nativeLayerViolations(root: string): string[] {
+  const allowed: Record<string, string[]> = {
+    'hub-network': ['host-rpc', 'device-registry'],
+    'device-registry': ['host-rpc'],
+    host: ['hub-network', 'host-rpc', 'device-registry', 'machine-services', 'machine-sys'],
+    'machine-services': ['machine-io', 'machine-sys', 'terminal-service', 'package-store'],
+    'terminal-service': ['machine-io', 'machine-sys'],
+    'package-store': ['machine-io', 'machine-sys'],
+    'machine-io': ['machine-sys'],
+    'native-addon': ['machine-io', 'machine-sys', 'device-registry'],
+  };
+  const errors: string[] = [];
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const owner = entry.name;
+    const dir = join(root, owner);
+    type Dependencies = { dependencies?: Record<string, string | { path?: string }> };
+    const manifest = Bun.TOML.parse(readFileSync(join(dir, 'Cargo.toml'), 'utf8')) as Dependencies & {
+      target?: Record<string, Dependencies>;
+    };
+    for (const table of [manifest, ...Object.values(manifest.target ?? {})]) {
+      for (const dep of Object.values(table.dependencies ?? {})) {
+        if (typeof dep === 'string' || !dep.path) continue;
+        const path = resolve(dir, dep.path);
+        const name = posix.basename(path.replaceAll('\\', '/'));
+        const net =
+          name.startsWith('net-') &&
+          (owner.startsWith('net-') || ['hub-network', 'host', 'native-addon', 'machine-services'].includes(owner));
+        if (dirname(path) !== resolve(root) || (!net && !allowed[owner]?.includes(name))) errors.push(owner + ' -> ' + dep.path);
+      }
+    }
+  }
+  return errors;
+}
+
 if (import.meta.main) {
   const { values } = parseArgs({
     args: Bun.argv.slice(2),
@@ -156,5 +194,7 @@ if (import.meta.main) {
   const report = checkLayers(join(root, 'backend'));
   for (const v of report.violations) console.error(`${posix.join('backend', v.file)}:${v.line} -> ${v.specifier} (${v.reason})`);
   console.log('layers: checked ' + report.files + ' files (' + report.violations.length + ' violations)');
-  if (report.violations.length) process.exitCode = 1;
+  const native = nativeLayerViolations(join(root, 'native/rust/crates'));
+  for (const edge of native) console.error('forbidden native dependency ' + edge);
+  if (report.violations.length || native.length) process.exitCode = 1;
 }

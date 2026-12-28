@@ -14,7 +14,6 @@ import { Session } from '#kernel/machines/transport/session.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
 import { Agent } from './agent.ts';
 import type { MachineSide } from './feature.ts';
-import type { FsCalls } from './fsops.ts';
 import type { WatchDir } from './dirwatch.ts';
 
 /** A temporary home directory, removed by its remove(), or else when the
@@ -77,7 +76,6 @@ export async function rig(
     logger?: Logger;
     client?: string;
     sshConn?: string;
-    fs?: Partial<FsCalls>;
     peerCred?: (c: import('node:net').Socket) => { pid: number; uid: number };
     carryHC?: () => { gz: Buffer; digest: string } | null;
   } = {},
@@ -91,7 +89,6 @@ export async function rig(
     logger: o.logger ?? discard,
     features: o.features ?? [],
     socketWatchMs: 50,
-    fs: o.fs,
     peerCred: o.peerCred,
     carryHC: o.carryHC,
   });

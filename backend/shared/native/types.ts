@@ -3,7 +3,7 @@
 // Pure TypeScript types and runtime type guards: safe for Bun, Node, and Electron Main.
 
 /** Current native addon ABI version verified at load time. */
-export const NATIVE_ABI_VERSION = 5;
+export const NATIVE_ABI_VERSION = 6;
 
 // ---------------------------------------------------------------------------
 // QUIC (`net-quic`)
@@ -885,6 +885,7 @@ export interface NativeSqliteReaderConstructor {
 
 /** Exports of the core native N-API addon. */
 export interface NativeAddon {
+  deviceRegistry(path: string, command: string): string;
   desktopStdio(options: NativeMuxOptions): NativeHublinkSession;
   readonly NativeDial: new () => NativeDial;
   readonly NativeTransportProcess: new (options: {
@@ -1063,6 +1064,7 @@ export function isNativeAddon(value: unknown): value is NativeAddon {
     typeof candidate.ioWalkDir === 'function' &&
     typeof candidate.ioMeasureDiskUsage === 'function' &&
     typeof candidate.NativeDirWatch === 'function' &&
+    typeof candidate.deviceRegistry === 'function' &&
     typeof candidate.NativeSqliteReader === 'function'
   );
 }

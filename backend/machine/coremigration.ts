@@ -8,7 +8,7 @@ import { waitMs } from '#shared/lib/wait.ts';
 import { Conn, coreKindOf, type Terminal } from '#shared/proto/hc/index.ts';
 import { TerminalCore, type TerminalCoreOptions } from './core.ts';
 import { withDrainedNodes } from './corelease.ts';
-import { socketIdentity } from './coretakeover.ts';
+import { socketIdentity } from './legacy-probe.ts';
 import { dialUnix } from './sockets.ts';
 import { daemonRunning, peerCred, socketFd, startToken } from './sys/proc.ts';
 import { TermcoreStore, termcoreDbPath } from './termcore/store.ts';

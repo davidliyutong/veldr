@@ -140,6 +140,8 @@ export function agentBody(conn: AgentStream, src: { length: number } | 'chunked'
 }
 
 export interface SendChunksOptions {
+  /** A persisted receipt lets the client recover if the HTTP handler is lost. */
+  readonly leased?: boolean;
   readonly signal?: AbortSignal;
   /** When true, concurrently listens for an early JSON reply line from the
    * agent while streaming chunks so ENOSPC or validation errors abort the
@@ -197,7 +199,7 @@ export async function sendChunks(
         if (declared !== undefined && declared > limit) throw new Fail('too_large', 413, `more than ${limit} bytes`);
         if (conn.reader.releaseRaw().length) throw Error('file stream already consumed');
         grant = await conn.stream.takeNativeSpliceHandle();
-        const data = await transfer.upload(grant.handle, limit, declared, opts.signal ?? req.signal);
+        const data = await transfer.upload(grant.handle, limit, declared, !!opts.leased, opts.signal ?? req.signal);
         return await readLine<Reply>({ line: async () => Buffer.from(data).toString('utf8') });
       } catch (error) {
         grant?.abort?.();
@@ -326,7 +328,7 @@ export interface PipeOptions {
 }
 
 /** Pipes length bytes directly from a source agent's stream (`fs.read`) into a
- * destination agent's ChunkWriter stream (`fs.write` or `files.upload`) on the
+ * destination agent's ChunkWriter stream (`fs.write`) on the
  * hub, without buffering the file in memory or routing bytes through the
  * client. Aborting, truncating, or exceeding limit destroys both streams
  * without writing the chunk end marker. With earlyReply, an early error from

@@ -653,8 +653,16 @@ test('an invalidation travels across processes only along declared state relatio
 ${input ? '// @state-input ' + input + ' | changed event\n' : ''}`,
       );
     };
+    write('native/termcore/src/keys.zig', 'store');
+    write('native/rust/crates/registry/src/lib.rs', 'native-key', 'store');
     write('backend/shared/key.ts', 'key');
     write('backend/shared/list.ts', 'list', 'key');
+    write('backend/shared/devices.ts', 'devices', 'native-key');
+    expect(
+      stateImpact(['native/termcore/src/keys.zig'], stateInventory(root))
+        .owners.map((s) => s.id)
+        .sort(),
+    ).toEqual(['devices', 'native-key', 'store']);
     write('renderer/src/read.ts', 'read', 'list');
     write('renderer/src/price.ts', 'price');
     writeFileSync(join(root, 'renderer/src/loader.ts'), "import './read'; import(secretPath);");

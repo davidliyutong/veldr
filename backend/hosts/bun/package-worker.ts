@@ -61,7 +61,14 @@ export function packageActions({ module: m, target, directory }: PackageWorkerDa
     const served = plugin.start(env);
     if (!served) throw new Fail('bad_params');
     await served.housekeep?.(new Date());
-    return { actions: served.actions, env, protocol, housekeep: (now: Date) => served.housekeep?.(now), close: () => served.close?.() };
+    return {
+      actions: served.actions,
+      env,
+      protocol,
+      housekeep: (now: Date) => served.housekeep?.(now),
+      canSuspend: () => served.canSuspend?.() ?? true,
+      close: () => served.close?.(),
+    };
   }
   let loaded: ReturnType<typeof load> | undefined;
   return {
@@ -95,6 +102,9 @@ export function packageActions({ module: m, target, directory }: PackageWorkerDa
       const program = await loaded;
       signal.throwIfAborted();
       await program.housekeep?.(new Date(now));
+    },
+    async canSuspend() {
+      return (await loaded)?.canSuspend?.() ?? true;
     },
     async dispose() {
       stop.abort();

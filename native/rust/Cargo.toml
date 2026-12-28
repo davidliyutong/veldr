@@ -2,6 +2,10 @@
 resolver = "2"
 members = [
     "crates/host",
+    "crates/hub-network",
+    "crates/net-machine",
+    "crates/terminal-service",
+    "crates/device-registry",
     "crates/host-rpc",
     "crates/native-addon",
     "crates/net-hublink",
@@ -13,6 +17,8 @@ members = [
     "crates/net-splice",
     "crates/machine-sys",
     "crates/machine-io",
+    "crates/machine-services",
+    "crates/package-store",
 ]
 
 [workspace.package]

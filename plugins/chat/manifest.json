@@ -17,6 +17,10 @@
   },
   "operation": "chat",
   "machine": true,
+  "machineService": {
+    "socket": "chat.sock",
+    "connect": "open"
+  },
   "machineOrder": 160,
   "shortcuts": [
     {

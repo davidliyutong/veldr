@@ -181,7 +181,7 @@ describe('dial', () => {
       expect(accepted).toBe(1);
       conn.reader.release();
       closeStream(conn.stream);
-      expect((await r.session.request({ op: Op.Hello })).ok).toBe(true);
+      expect((await r.session.request({ op: Op.Logs })).ok).toBe(true);
     });
 
   test('the stream ends when the service does, and when the agent stops', async () => {

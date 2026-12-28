@@ -25,8 +25,13 @@ function isMcpLink(argv0: string): boolean {
 async function main(argv: string[]): Promise<void> {
   dropForeignRuntimeVars();
   if (machineOwner !== undefined) {
-    const { serveMachineHost } = await import('../machine/extension-host.ts');
-    await serveMachineHost(argv[1] ?? '', machineOwner);
+    if (argv[0] === 'machine-service') {
+      const { activateService } = await import('../machine/service.ts');
+      await activateService(argv[1] ?? '', argv[2] ?? '', machineOwner);
+    } else {
+      const { serveMachineHost } = await import('../machine/extension-host.ts');
+      await serveMachineHost(argv[1] ?? '', machineOwner);
+    }
     process.exit(0);
   }
   // Started by the stable link <data dir>/bin/<slug>-mcp (or a platform's
@@ -92,10 +97,6 @@ async function main(argv: string[]): Promise<void> {
     case 'chat-host': {
       const { chatHostCommand } = await import('#hosts/machine/chathost.ts');
       process.exit(await chatHostCommand(argv));
-    }
-    case 'term-env': {
-      const { termEnvCommand } = await import('#hosts/machine/termenv.ts');
-      process.exit(await termEnvCommand(argv));
     }
     case 'ssh-askpass': {
       // What ssh runs to ask the hub for an answer during a sign-in the

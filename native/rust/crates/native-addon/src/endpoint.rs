@@ -9,8 +9,9 @@ use napi::{
 };
 use napi_derive::napi;
 use net_hublink::{
-    CancelCode, MuxStream, MuxStreamHandle, StreamEvent, StreamKind, StreamSendOptions, AUX_CHUNK,
-    AUX_JSON, BRIDGE_BULK_WINDOW, BRIDGE_WINDOW, MAX_FRAME_PAYLOAD, MAX_MESSAGE_BYTES,
+    BridgeControl, CancelCode, MuxStream, MuxStreamHandle, StreamEvent, StreamKind,
+    StreamSendOptions, AUX_CHUNK, AUX_JSON, BRIDGE_BULK_WINDOW, BRIDGE_WINDOW, MAX_FRAME_PAYLOAD,
+    MAX_MESSAGE_BYTES,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -74,12 +75,17 @@ impl NativeHublinkStream {
     }
 
     #[napi]
-    pub async fn renderer_channel(&self, post: Post) -> Result<()> {
+    pub async fn renderer_channel(&self, post: Post) -> Result<Option<String>> {
         let mut stream = self.client_endpoint().await?;
         if stream.kind() != StreamKind::Channel {
             return Err(failure("not a channel"));
         }
-        while let Some(StreamEvent::Message(m)) = stream.recv().await {
+        while let Some(event) = stream.recv().await {
+            let m = match event {
+                StreamEvent::Message(m) => m,
+                StreamEvent::Cancelled { reason, .. } => return Ok(Some(reason)),
+                StreamEvent::End => break,
+            };
             if !matches!(m.aux, AUX_JSON | AUX_TEXT | AUX_BYTES) {
                 return Err(failure("invalid channel frame"));
             }
@@ -96,7 +102,7 @@ impl NativeHublinkStream {
             .await?;
         }
         stream.end();
-        Ok(())
+        Ok(None)
     }
 
     #[napi]
@@ -144,12 +150,7 @@ async fn send(control: &MuxStreamHandle, aux: u32, data: Bytes) -> Result<()> {
         .map_err(hublink_error)
 }
 async fn replenish(control: &MuxStreamHandle, n: usize) -> Result<()> {
-    send(
-        control,
-        AUX_JSON,
-        json!({"t":"credit","n":n}).to_string().into(),
-    )
-    .await
+    send(control, AUX_JSON, BridgeControl::Credit { n }.encode()).await
 }
 
 async fn receive(
@@ -260,12 +261,7 @@ impl NativeBrowserRequest {
     }
     #[napi]
     pub async fn finish(&self) -> Result<()> {
-        send(
-            &self.control,
-            AUX_JSON,
-            Bytes::from_static(br#"{"t":"end"}"#),
-        )
-        .await
+        send(&self.control, AUX_JSON, BridgeControl::End.encode()).await
     }
     #[napi]
     pub fn cancel(&self) {

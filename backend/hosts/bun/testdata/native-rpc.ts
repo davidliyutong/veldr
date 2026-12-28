@@ -3,13 +3,26 @@
 // RpcPeer. Rust parses them with the same decoder used by the service.
 import assert from 'node:assert/strict';
 import type { HostControl, WorkspaceControl } from '#shared/host/network.ts';
+import type { DeviceService } from '#shared/host/devices.ts';
 import type { Storage } from '#shared/store/service.ts';
 import { RpcPeer, type Method } from '../../../../packages/services/src/rpc.ts';
 import { pipePort } from '../../common/extension-pipe.ts';
 
-type API = HostControl & Storage;
+type API = HostControl & Storage & DeviceService;
 type Examples<T> = [T] extends [{ op: infer K extends string }] ? { [P in K]: T & { op: P } } : { default: T };
 const config = {
+  listeners: [1],
+  relay: true,
+  localPairing: false,
+  networkPairing: false,
+  maxSessions: 8,
+  maxPairingSessions: 1,
+  maxHandshakesPerRemote: 2,
+  replaceConfirmMs: 5000,
+  graceMs: 1000,
+  probeIntervalMs: 30000,
+  probeTimeoutMs: 10000,
+  probeMisses: 2,
   hello: { proto: { min: 1, max: 1 }, api: { min: 1, max: 1 }, build: 'probe', caps: [] },
   maxStreamRecvBytes: 1 << 20,
   maxSessionRecvBytes: 4 << 20,
@@ -58,8 +71,7 @@ const examples = {
       limits: { maxMessage: 65535, high: 32768, low: 4096, timeoutMs: 1500 },
     },
     stop: { op: 'stop', listener: 1 },
-    accept: { op: 'accept', session: 1, config },
-    revoke: { op: 'revoke', device: 'test', graceMs: 1000 },
+    configure: { op: 'configure', config },
     message: { op: 'message', session: 1 },
     ping: { op: 'ping', session: 1, timeoutMs: 500 },
     goaway: { op: 'goaway', session: 1, code: 0, reason: 'done', graceMs: 10 },
@@ -73,7 +85,7 @@ const examples = {
   },
   rtc: {
     publish: { op: 'publish' },
-    start: { op: 'start', options: { role: 'answerer' }, config },
+    start: { op: 'start', options: { role: 'answerer' } },
     wait: { op: 'wait', session: 1 },
     event: { op: 'event', session: 1 },
     answer: { op: 'answer', session: 1 },
@@ -95,12 +107,19 @@ const examples = {
     write: { op: 'write', channel: 1 },
     finish: { op: 'finish', channel: 1 },
     reset: { op: 'reset', channel: 1 },
-    upload: { op: 'upload', ...target, channel: 1, limit: 4096, declared: 0 },
+    upload: { op: 'upload', ...target, channel: 1, limit: 4096, declared: 0, leased: true },
     download: { op: 'download', ...target, channel: 1, length: 0 },
     forward: { op: 'forward', ...target, channel: 1 },
     copy: { op: 'copy', channel: 1, destination: 2, length: 3, limit: 1024 },
-    attachView: { op: 'attachView', machineKey: 'local', ...target, viewer: 3, channel: 4, params: { cols: 80, rows: 24, terminal: 't1' } },
+    attachView: { op: 'attachView', ...target, viewer: 3, channel: 4, grant: { parent: 1, source: 1, observe: false, automatic: true } },
     controlView: { op: 'controlView', view: 1, action: { kind: 'resize', cols: 80, rows: 24 } },
+  },
+  devices: {
+    list: { op: 'list' },
+    register: { op: 'register', pubkey: 'f'.repeat(64), user: 'owner', name: 'test', deviceClass: 'desktop', now: 1 },
+    revoke: { op: 'revoke', id: 'test' },
+    setPush: { op: 'setPush', id: 'test', enabled: false },
+    touch: { op: 'touch', id: 'test', now: 2 },
   },
   storage: { default: { client: 1, command: { op: 'open', database: 'hub', connection, timeout: 100 } } },
 } satisfies { [K in keyof API]: Examples<API[K]['input']> };
@@ -120,7 +139,6 @@ const statements = {
 const storage = {
   open: { op: 'open', database: 'installations', connection, timeout: 5000 },
   close: { op: 'close', connection },
-  freezeDevice: { op: 'freezeDevice', device: 'test' },
   leave: { op: 'leave' },
 } satisfies Examples<Exclude<StoreCommand, { op: 'use' }>>;
 type Extra = { unknown: Method<null>; wait: Method<null>; finish: Method<null> };

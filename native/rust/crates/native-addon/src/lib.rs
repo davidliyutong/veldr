@@ -60,7 +60,18 @@ pub use wire::*;
 pub use yamux::{NativeYamuxConfig, NativeYamuxSession, NativeYamuxStream};
 
 /// Current native addon ABI version verified by the JS loader.
-pub const ABI_VERSION: u32 = 5;
+pub const ABI_VERSION: u32 = 6;
+
+/// A source-run hub has no supervisor pipe. Use the same SQLite transaction
+/// implementation after the host has prepared its database layout.
+#[napi]
+pub fn device_registry(path: String, command: String) -> napi::Result<String> {
+    let command =
+        serde_json::from_str(&command).map_err(|_| napi::Error::from_reason("invalid"))?;
+    let result = device_registry::local(std::path::Path::new(&path), command)
+        .map_err(napi::Error::from_reason)?;
+    Ok(result.to_string())
+}
 
 /// Minimal liveness probe for cross-runtime addon verification.
 #[napi]

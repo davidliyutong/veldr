@@ -1,14 +1,5 @@
-// Bounds the disk the agent uses on a machine (AGENTS.md rule 6,
-// docs/deployment.md#remote-resources): old uploads go, other hosts'
-// directories unused for long go, installs that did not finish go, what a
-// node that ended midway left (uploads' temporary files beside their
-// targets, pending.ts; sockets bound but not yet renamed into place,
-// sockets.ts) goes, and this agent's build and this host's directories are
-// touched,
-// so that other hubs' and hosts' cleanups keep them (an upload removes
-// builds unused for 14 days, transport/ssh.ts). Every call is
-// asynchronous: the node's thread never waits for the file system. A link
-// is never followed: what it names is not this data directory's.
+// The native node keeps its installation, host and terminal records current.
+// Cleanup never follows a symlink out of the managed directory.
 import type { Stats } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import { posix } from 'node:path';
@@ -16,15 +7,12 @@ import { AGENT_DIR, DATA_DIR_NAME, HOLDER_BIN } from '#shared/lib/brand.ts';
 import * as hostid from '#shared/host/hostid.ts';
 import { HOLDER_PINS } from '#shared/host/holder.ts';
 import { pruneHolderPins } from './holder.ts';
-import { sweepPending } from './pending.ts';
 import { pruneTempSockets } from './sockets.ts';
-import { installation } from '#shared/host/executable.ts';
 import { HOSTS_DIR } from '#shared/host/hostdirs.ts';
 import type { Logger } from '#shared/lib/log.ts';
 
 const DAY = 24 * 60 * 60_000;
-/** Uploads are kept this long. */
-export const UPLOAD_RETENTION_MS = 7 * DAY;
+const LOG_RETENTION_MS = 7 * DAY;
 /** Other hosts' directories lose their files after this long unused,
  * except the terminal core's executable, which a core that ran all along
  * may still run from (removing it on NFS would end that core); the whole
@@ -60,14 +48,6 @@ const touch = async (p: string, now: Date) => {
   }
 };
 
-/** The directory this build runs from, which housekeeping touches: the
- * build's directory under the agents' directory (<home>/<AGENT_DIR>/<v>),
- * when it runs from one. */
-export function ownDirs(file = installation()): string[] {
-  const build = posix.dirname(file);
-  return posix.basename(posix.dirname(build)) === 'agent' ? [build] : [];
-}
-
 /** The entries of dir, none when it cannot be read. */
 async function entries(dir: string): Promise<string[]> {
   try {
@@ -91,22 +71,16 @@ async function hasForeignPins(host: string) {
 /** Entries of another host's directory kept as long as the directory. */
 const HOST_EXECUTABLES: ReadonlySet<string> = new Set(['hc', HOLDER_BIN, 'termcore', 'chat-host.mjs']);
 
-/** The node's own terminal core's state (termcore/store.ts): one database
- * per host id beside the hosts' directories; another host's goes once it
- * has not been used for HOST_EXE_RETENTION_MS, as that host's directory:
- * its veldr-holders may run on without a node, and a database gone would
- * leave them nameless (a hidden terminal among them). */
 const TERMCORE_DB = /^termcore-(.+)\.db(-wal|-shm)?$/;
 
+/** A foreign terminal database keeps the same lifetime as that host's
+ * executables. Surviving holders need its terminal addresses. */
 export async function pruneTermcoreDBs(base: string, mine: string, now: Date, logger: Logger): Promise<void> {
   for (const name of await entries(base)) {
     const m = TERMCORE_DB.exec(name);
     if (!m) continue;
     const p = posix.join(base, name);
-    if (m[1] === mine) {
-      await touch(p, now);
-      continue;
-    }
+    if (m[1] === mine) continue;
     try {
       const st = await fsp.lstat(p);
       if (!st.isFile() || now.getTime() - st.mtimeMs < HOST_EXE_RETENTION_MS) continue;
@@ -119,27 +93,15 @@ export async function pruneTermcoreDBs(base: string, mine: string, now: Date, lo
 }
 
 /** Applies the retention rules once. */
-export async function housekeepOnce(
-  base: string,
-  host: string,
-  logger: Logger,
-  now = new Date(),
-  own = ownDirs(),
-  isUploadActive?: (uploadId: string) => boolean,
-): Promise<void> {
-  for (const d of own) await touch(d, now);
-  await touch(host, now);
+export async function housekeepOnce(base: string, host: string, logger: Logger, now = new Date()): Promise<void> {
   // The Xvfb packages' host directory (the default instance's).
   const home = posix.dirname(base);
   const xvfb = posix.join(home, DATA_DIR_NAME, HOSTS_DIR, posix.basename(host));
   if (xvfb !== host) await touch(xvfb, now);
-  await pruneOlder(posix.join(base, 'uploads'), now.getTime() - UPLOAD_RETENTION_MS, logger);
-  await pruneOlder(posix.join(host, 'cs-data', 'logs'), now.getTime() - UPLOAD_RETENTION_MS, logger);
+  await pruneOlder(posix.join(host, 'cs-data', 'logs'), now.getTime() - LOG_RETENTION_MS, logger);
   await pruneHosts(posix.join(base, HOSTS_DIR), posix.basename(host), now, logger);
   await pruneHolderPins(host, now, logger);
   await pruneTermcoreDBs(base, hostid.id(), now, logger);
-  // Uploads' temporary files a node that ended left beside their targets (respecting active leases).
-  await sweepPending(host, logger, now.getTime(), { isUploadActive });
   await pruneStaged([posix.join(home, AGENT_DIR)], now.getTime() - STAGING_RETENTION_MS, logger, {
     nowMs: now.getTime(),
     partialCutoff: now.getTime() - PARTIAL_RETENTION_MS,
@@ -326,12 +288,11 @@ export async function housekeep(o: {
   logger: Logger;
   signal: AbortSignal;
   everyMs?: number;
-  isUploadActive?: (uploadId: string) => boolean;
   extra?: Array<(now: Date) => void | Promise<void>>;
 }): Promise<void> {
   while (!o.signal.aborted) {
     const now = new Date();
-    await housekeepOnce(o.base, o.host, o.logger, now, ownDirs(), o.isUploadActive);
+    await housekeepOnce(o.base, o.host, o.logger, now);
     if (o.run) await pruneTempSockets(o.run, now.getTime(), o.logger);
     for (const f of o.extra ?? [])
       try {

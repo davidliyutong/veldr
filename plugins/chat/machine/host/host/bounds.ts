@@ -30,8 +30,7 @@ export interface BoundsHost {
 }
 
 /** Ends a session whose start its chat no longer waited for. While the host
- * stops, it settles once the agent is gone (killed at once on a signal of the
- * terminal core): no agent outlives the host. */
+ * stops, it settles once the agent is gone. No agent outlives the host. */
 export async function endLateSession(h: BoundsHost, sess: Session): Promise<void> {
   if (h.stopping && h.fast && sess.pid > 0) h.procs.signal('SIGKILL', sess.pid);
   await endAgentSession(h, sess, h.stopping);
@@ -88,8 +87,7 @@ export function makeLiveRoom(h: BoundsHost, except: Chat | null): boolean {
   }
 }
 
-/** Ends every agent as the host stops; the chats sleep. Fast, on a signal of
- * the terminal core, which kills the host a second later: every agent's
+/** Ends every agent as the host stops. On an explicit termination signal each
  * process group gets SIGTERM at once while the adapters end their agents, and
  * SIGKILL at the next signal or after killAfter. Otherwise the adapters have
  * closeGrace to end their agents, and what is left of them is killed. */

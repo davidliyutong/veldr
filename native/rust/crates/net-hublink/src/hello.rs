@@ -10,7 +10,7 @@ use crate::error::HandshakeError;
 /// Noise IK prologue for hublink v1.
 pub const HUBLINK_PROLOGUE: &[u8] = b"hublink/1";
 pub const HUBLINK_PROTO_VERSION: u32 = 1;
-pub const HUBLINK_API_VERSION: u32 = 6;
+pub const HUBLINK_API_VERSION: u32 = 7;
 
 pub const FORWARD_CAPABILITY: &str = "forward.stream";
 pub const PAIRING_REQUEST_CAPABILITY: &str = "pairing.request";

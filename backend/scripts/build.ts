@@ -24,7 +24,7 @@
 // Every executable is compiled without autoloading a .env or bunfig.toml
 // of the directory it runs in, and reproducibly for one output path (what
 // it embeds is staged beside it).
-import { packHost, verifyHost } from './host-package.ts';
+import { machineServiceManifest, packHost, verifyHost } from './host-package.ts';
 import { HOLDER_BIN, SLUG } from '../shared/lib/brand.ts';
 import { openSigningKey } from '../hosts/bun/plugin-build.ts';
 import { iconFile, iconSource } from '../hosts/bun/workbench-icons.ts';
@@ -100,6 +100,7 @@ if (o.hc)
   }
 entries['machine/hc.json'] = Buffer.from(JSON.stringify(hcs));
 if (key && o.hc && !extra['herdr-core.gz']) throw new Error(`Missing herdr-core for ${ownPlatform} in ${o.hc}`);
+if (key) extra['machine-services.bin'] = machineServiceManifest();
 if (key && o.native) {
   const sums = readNativeSums(o.native);
   // musl builds get the musl veldr-holder, termcore, and native.node addon.

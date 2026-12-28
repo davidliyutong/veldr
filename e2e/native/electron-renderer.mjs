@@ -1,6 +1,6 @@
 import { ipcRenderer } from 'electron';
 import { installPortSocket } from '../../packages/desktop-contract/src/portSocket.ts';
-import { decodeFrame, encodeFrame, FrameKind } from '../../packages/hub-contract/src/terminal.ts';
+import { creditFrame, decodeFrame, encodeFrame, FrameKind } from '../../packages/hub-contract/src/terminal.ts';
 
 async function transfer(path) {
   const config = await fetch('/api/backend/config');
@@ -52,7 +52,7 @@ ipcRenderer.once('attach', ({ ports }, { path }) => {
         if (!frame || frame.stream !== stream) throw Error('invalid viewer stream');
         if (frame.kind === FrameKind.Resize) return;
         text += new TextDecoder().decode(frame.payload);
-        send({ t: 'ack', s: stream, n: frame.payload.byteLength });
+        socket.send(creditFrame(stream, frame.payload.byteLength));
         if (text.includes('READY') && !answered) {
           answered = true;
           socket.send(encodeFrame(stream, FrameKind.Data, new TextEncoder().encode('accepted\n')));

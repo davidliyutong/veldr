@@ -10,12 +10,11 @@ import { machineOf } from '../../../../backend/machine/testing.ts';
 import {
   currentNativePlatform,
   loadPluginNativeAddon,
-  pluginNativeExtractedFilename,
+  extractPluginNativeAddon,
   type MachineNativePlatform,
 } from '../../../../backend/shared/plugins/native.ts';
-import { encodeCatalog } from '../../../../backend/shared/plugins/machine.ts';
+import { machineModule } from '../../../../backend/shared/plugins/machine.ts';
 import { readPackage } from '../../../../backend/shared/plugins/archive.ts';
-import { SessionPackages } from '../../../../backend/kernel/machines/package-sync.ts';
 import { packPlugin, checkModule } from '../../../../backend/hosts/bun/plugin-build.ts';
 import { REPO_ROOT } from '../../../../backend/shared/lib/repo.ts';
 import { runSearch, searchMachine, type SearchMachineOptions } from '../index.ts';
@@ -520,80 +519,66 @@ describe('search', () => {
     expect(summary(await search(q))).toEqual(['b.txt:1:1']);
   });
 
-  extended(
-    'packaged search.zip carries verified native addons, syncs to node, runs via package-worker, and rejects tampering',
-    async () => {
-      const plat = currentNativePlatform();
-      if (!plat || plat === 'windows-amd64') return;
-      const nativeDir = join(REPO_ROOT, 'dist', 'native');
-      const packed = await packPlugin(join(REPO_ROOT, 'plugins', 'search'), undefined, {
-        nativeDir,
-        requireAllNative: true,
-        requireNativeSums: true,
-      });
-      const dist = await readPackage(packed.bytes, checkModule);
-      expect(dist.manifest.native).toEqual({ rust: 'native', targets: ['machine'] });
-      expect(dist.manifest.nativeArtifacts?.[plat]).toBeDefined();
-      expect(dist.native?.[plat]?.byteLength).toBeGreaterThan(0);
+  extended('packaged search.zip runs via the granted native addon and rejects tampering at worker start', async () => {
+    const plat = currentNativePlatform();
+    if (!plat || plat === 'windows-amd64') return;
+    const nativeDir = join(REPO_ROOT, 'dist', 'native');
+    const packed = await packPlugin(join(REPO_ROOT, 'plugins', 'search'), undefined, {
+      nativeDir,
+      requireAllNative: true,
+      requireNativeSums: true,
+    });
+    const dist = await readPackage(packed.bytes, checkModule);
+    expect(dist.manifest.native).toEqual({ rust: 'native', targets: ['machine'] });
+    expect(dist.manifest.nativeArtifacts?.[plat]).toBeDefined();
+    expect(dist.native?.[plat]?.byteLength).toBeGreaterThan(0);
 
-      // Sync the packaged search.zip into an agent with NO built-in search feature.
-      r = await rig({ features: [] });
-      const dir = join(r.home, 'zip-proj');
-      tree(dir, { 'hello.txt': 'needle from packaged zip 😀\n' });
-      const owner = '1'.repeat(64);
-      const target = { body: encodeCatalog(owner, [dist]), code: new Map([[dist.manifest.id, dist]]) };
-      const syncer = new SessionPackages(r.session);
-      syncer.select(target, () => {});
-      await syncer.ready('search', dist.digest);
+    const spec = dist.manifest.nativeArtifacts![plat as MachineNativePlatform]!;
+    const grant = (target: Rig) => {
+      const path = join(target.home, 'granted');
+      mkdirSync(join(path, 'cache'), { recursive: true, mode: 0o700 });
+      writeFileSync(join(path, 'machine.mjs'), dist.modules.machine!, { mode: 0o600 });
+      const addon = extractPluginNativeAddon(dist.native![plat]!, join(path, 'native'), dist.manifest.id, spec.integrity);
+      target.agent.liveSessions()[0]!.packages.load(machineModule(dist), path);
+      return addon.path;
+    };
+    r = await rig({ features: [] });
+    const dir = join(r.home, 'zip-proj');
+    tree(dir, { 'hello.txt': 'needle from packaged zip 😀\n' });
+    grant(r);
+    const reply = await r.session.request({
+      op: Op.Plugin,
+      plugin: 'search',
+      action: 'search',
+      digest: dist.digest,
+      params: { dir, query: 'needle' },
+    });
+    const result = reply.plugin as Result;
+    expect(result.engine).toBe('native');
+    expect(summary(result)).toEqual(['hello.txt:1:1']);
+    expect(result.files![0].matches![0]).toMatchObject({
+      line: 1,
+      col: 1,
+      preview: 'needle from packaged zip 😀',
+      ranges: [[0, 6]],
+    });
 
-      // Run search action through Op.Plugin + package-worker.ts using the synced native addon.
-      const reply = await r.session.request({
-        op: Op.Plugin,
-        plugin: 'search',
-        action: 'search',
-        digest: dist.digest,
-        params: { dir, query: 'needle' },
-      });
-      const result = reply.plugin as Result;
-      expect(result.engine).toBe('native');
-      expect(summary(result)).toEqual(['hello.txt:1:1']);
-      expect(result.files![0].matches![0]).toMatchObject({
-        line: 1,
-        col: 1,
-        preview: 'needle from packaged zip 😀',
-        ranges: [[0, 6]],
-      });
-
-      // Tamper with the extracted native binary on disk; a fresh worker must refuse to load it.
-      const spec = dist.manifest.nativeArtifacts![plat as MachineNativePlatform]!;
-      const fresh = await rig({ features: [] });
-      try {
-        const freshSyncer = new SessionPackages(fresh.session);
-        freshSyncer.select(target, () => {});
-        await freshSyncer.ready('search', dist.digest);
-        const freshExtracted = join(
-          fresh.dirs.host,
-          'node-plugins',
-          owner,
-          dist.manifest.id,
-          dist.manifest.version,
-          dist.digest,
-          'native',
-          pluginNativeExtractedFilename(dist.manifest.id, spec.integrity),
-        );
-        writeFileSync(freshExtracted, Buffer.alloc(spec.size, 0xbb));
-        await expect(
-          fresh.session.request({
-            op: Op.Plugin,
-            plugin: 'search',
-            action: 'search',
-            digest: dist.digest,
-            params: { dir, query: 'needle' },
-          }),
-        ).rejects.toThrow(/SHA-256 verification/);
-      } finally {
-        await fresh.close();
-      }
-    },
-  );
+    // Tamper with the extracted native binary on disk; a fresh worker must refuse to load it.
+    const fresh = await rig({ features: [] });
+    try {
+      const freshExtracted = grant(fresh);
+      writeFileSync(freshExtracted, Buffer.alloc(spec.size, 0xbb));
+      await expect(
+        fresh.session.request({
+          op: Op.Plugin,
+          plugin: 'search',
+          action: 'search',
+          digest: dist.digest,
+          params: { dir, query: 'needle' },
+        }),
+      ).rejects.toThrow(/SHA-256 verification/);
+    } finally {
+      await fresh.close();
+    }
+  });
 });

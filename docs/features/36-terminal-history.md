@@ -37,5 +37,5 @@ A record of every byte, snapshots while no hub is connected, a separate viewer, 
 ## Invariants
 
 - Nothing types into, resizes or redraws a terminal to capture it.
-- The chat host's hidden terminal is never captured (`hidden`, AGENTS.md).
+- A legacy chat host's hidden terminal is never captured (`hidden`, AGENTS.md).
 - Snapshot removal follows [deployment](../deployment.md#remote-resources).

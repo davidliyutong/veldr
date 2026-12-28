@@ -11,6 +11,7 @@ tokio = { version = "1", features = ["macros", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+getrandom = "0.4"
 rustix = { version = "1", default-features = false, features = ["fs", "net", "process", "std"] }
 
 [dev-dependencies]

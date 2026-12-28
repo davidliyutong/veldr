@@ -98,7 +98,6 @@ export const Op = {
   Plugin: 'plugin',
   /** Hub-owned inventory and verified machine-only modules, scoped to this connection. */
   PluginSync: 'plugin.sync',
-  PluginRefresh: 'plugin.refresh',
   /** Opened by the agent towards the hub for each vault MCP connection. */
   Vault: 'vault',
   /** Stages or drops a one-time environment for a new terminal. */
@@ -173,6 +172,8 @@ export function newer(n: NodeInfo, o: NodeInfo): boolean {
 export interface Header {
   op: Op;
   transfer?: import('../protocol.ts').Action['transfer'];
+  /** Service activation is an explicit transport operation with no plugin body. */
+  service_start?: boolean;
   // fs
   path?: string;
   offset?: number;
@@ -183,6 +184,8 @@ export interface Header {
   max_size?: number;
   mkdirs?: boolean;
   unique?: boolean;
+  /** Protect machine state and preserve existing permissions on replacement. */
+  guarded?: boolean;
   paths?: string[];
   chunked?: boolean;
   /** fs.write: hub listens concurrently for an early error reply while sending chunks. */
@@ -206,8 +209,8 @@ export interface Header {
    * none runs (terminals.core); a core that already answers is adopted
    * whatever it is. Absent (older hubs): auto. */
   core?: CoreChoice;
-  /** Opt-in read-only inventory for hc status. */
-  hc_inventory?: boolean;
+  /** Include occupancy and this document's revision in a status reply. */
+  hc_inventory?: string;
   // plugin
   plugin?: string;
   params?: unknown;
@@ -262,6 +265,7 @@ export interface Reply {
   logs?: LogsReply;
   /** fs.write / upload lease handshake or query reply. */
   upload?: UploadLeaseReply;
+  removed?: boolean;
 }
 
 export interface UploadLeaseReply {
@@ -390,46 +394,9 @@ export type CoreKind = 'internal' | 'herdr-core';
 /** What the hub asks for when no core runs (terminals.core). */
 export type CoreChoice = 'auto' | CoreKind;
 
-/** Chat host activity as observed during a read-only core inventory check. */
-export type CoreChatActivity = 'busy' | 'idle' | 'unknown';
+import type { CoreInventory } from '../../../../packages/hub-contract/src/machine.ts';
+export type { CoreInventory, CoreInventoryUnknownReason } from '../../../../packages/hub-contract/src/machine.ts';
 
-/** Why a read-only core inventory observation could not establish occupancy. */
-export type CoreInventoryUnknownReason = 'offline' | 'stopped' | 'unreachable' | 'incomplete' | 'changed';
-
-/** A point-in-time observation. Even an empty list cannot authorize a switch. */
-export type CoreInventory =
-  | {
-      instance: string;
-      host: string;
-      state: 'unknown';
-      reason?: CoreInventoryUnknownReason;
-    }
-  | {
-      instance: string;
-      host: string;
-      state: 'internal';
-      live: number;
-      chatHosts: number;
-      chatActivity?: CoreChatActivity;
-      layoutVersion: number;
-    }
-  | {
-      instance: string;
-      host: string;
-      state: 'legacy-empty';
-      live: 0;
-      chatHosts: 0;
-      layoutVersion: number;
-    }
-  | {
-      instance: string;
-      host: string;
-      state: 'legacy-occupied';
-      live: number;
-      chatHosts: number;
-      chatActivity?: CoreChatActivity;
-      layoutVersion: number;
-    };
 export interface HCStatus {
   inventory?: CoreInventory;
   /** The node can install and start or restart under one lock. */

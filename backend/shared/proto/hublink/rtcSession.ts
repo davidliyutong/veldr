@@ -266,11 +266,11 @@ export class FusedRtcClient extends FusedRtcEventsBase {
 export class FusedRtcServer extends FusedRtcEventsBase {
   private readonly native: NativeFusedRtcServer | ServiceRtc;
 
-  constructor(native: NativeFusedRtcServer | ServiceRtc, lookupDevice: LookupDevice) {
+  constructor(owner: { service: ServiceRtc } | { native: NativeFusedRtcServer; lookupDevice: LookupDevice }) {
     super();
-    this.native = native;
+    this.native = 'service' in owner ? owner.service : owner.native;
     void this.pumpEvents();
-    if ('nextDeviceLookup' in native) void this.pumpDeviceLookup(native, lookupDevice);
+    if ('native' in owner) void this.pumpDeviceLookup(owner.native, owner.lookupDevice);
   }
 
   async createAnswer(): Promise<RtcSessionDescription> {
@@ -395,13 +395,12 @@ export async function startFusedRtcClient(
 /** Starts a fused Rust WebRTC (`str0m`) + Noise IK + 3-lane L1 answerer session. */
 export async function startFusedRtcServer(
   rtcOpts: Omit<RtcSessionOptions, 'role'>,
-  serverOpts: FusedRtcServerOptions,
+  serverOpts: FusedRtcServerOptions | ((config: ReturnType<typeof toNativeRtcConfig>) => Promise<ServiceRtc>),
   addonOpts?: { addon?: NativeAddon } & LoadNativeAddonOptions,
-  start?: (options: ReturnType<typeof toNativeRtcConfig>, server: FusedRtcServerOptions) => Promise<ServiceRtc>,
 ): Promise<FusedRtcServer> {
-  if (start) {
-    const native = await start(toNativeRtcConfig({ ...rtcOpts, role: 'answerer' }), serverOpts);
-    return new FusedRtcServer(native, serverOpts.lookupDevice);
+  if (typeof serverOpts === 'function') {
+    const service = await serverOpts(toNativeRtcConfig({ ...rtcOpts, role: 'answerer' }));
+    return new FusedRtcServer({ service });
   }
   const addon = await resolveRtcAddon(addonOpts);
   try {
@@ -418,7 +417,7 @@ export async function startFusedRtcServer(
       ...(serverOpts.rejectCloseDelayMs !== undefined ? { rejectCloseDelayMs: serverOpts.rejectCloseDelayMs } : {}),
       mux: toNativeMuxOptions(serverOpts.mux),
     });
-    return new FusedRtcServer(native, serverOpts.lookupDevice);
+    return new FusedRtcServer({ native, lookupDevice: serverOpts.lookupDevice });
   } catch (err) {
     throw toRtcError(err, 'init_failed');
   }

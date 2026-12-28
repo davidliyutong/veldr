@@ -43,7 +43,6 @@
     "term": {
       "path": "/api/v1/term",
       "inboundTypes": [
-        "ack",
         "attach",
         "call",
         "detach",
@@ -62,7 +61,6 @@
         "event",
         "open",
         "pong",
-        "recovered",
         "res",
         "snapshot"
       ],
@@ -73,7 +71,6 @@
         "history",
         "m",
         "method",
-        "n",
         "observe",
         "params",
         "passive",
@@ -100,6 +97,7 @@
       ],
       "binaryFrameKinds": {
         "Automatic": 6,
+        "Credit": 1,
         "Data": 0,
         "Grid": 9,
         "Output": 8,

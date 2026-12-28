@@ -261,7 +261,6 @@ export function hostStatusOp(h: OpsHost, busy: boolean): chat.Response {
     if (x !== y) return y - x;
     return a.chat < b.chat ? -1 : a.chat > b.chat ? 1 : 0;
   });
-  const terminalId = (h.opts.hostEnv ?? (process.env as Env)).HC_TERMINAL_ID;
   return {
     ok: true,
     hostStatus: {
@@ -269,7 +268,6 @@ export function hostStatusOp(h: OpsHost, busy: boolean): chat.Response {
       version: VERSION,
       pid: process.pid,
       modes: [...chat.MODES],
-      ...(terminalId ? { terminalId } : {}),
       startedAt: timeOf(h.startedAt),
       socket: posix.join(h.opts.run, chat.SOCKET_NAME),
       base: h.opts.base,

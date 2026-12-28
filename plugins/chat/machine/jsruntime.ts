@@ -39,6 +39,7 @@ import {
 import { isSafeFilename, isValidSemver, isValidSha256 } from '../../../backend/shared/artifacts/manifest.ts';
 import { ensurePrivateDir } from '../../../backend/shared/host/hostdirs.ts';
 import { isExecutable } from '../../../backend/shared/host/path.ts';
+import { read, write } from '../../../backend/shared/host/userfile.ts';
 import { env as brandEnv } from '../../../backend/shared/lib/brand.ts';
 import type { Logger } from '../../../backend/shared/lib/log.ts';
 import {
@@ -53,6 +54,38 @@ import {
 } from '../../../backend/machine/artifacts.ts';
 import { carriedFile, type Carried } from '../../../backend/machine/exefile.ts';
 import { cleanStart, runtimeArgv, type ExternalRuntimeKind } from '../shared/runtimecommand.ts';
+
+/** Starts run under the transition lock, in a new launcher process each
+ * time. Remember failed binaries across attempts without retaining paths. */
+export function runtimeFailures(run: string) {
+  const path = posix.join(run, 'chat.runtime-failures');
+  const lifetime = 3_600_000;
+  const key = (bin: string) => createHash('sha256').update(bin).digest('hex');
+  const failures = new Map<string, number>();
+  try {
+    const { data } = read(path, { private: true, uid: process.getuid!(), maxBytes: 4096 });
+    const now = Date.now();
+    if (data) {
+      for (const [hash, expiry] of Object.entries(JSON.parse(data.toString('utf8')))) {
+        if (isValidSha256(hash) && typeof expiry === 'number' && expiry > now && expiry <= now + lifetime) failures.set(hash, expiry);
+      }
+    }
+  } catch {
+    // Failure history is optional. A broken record must never prevent startup.
+  }
+  return {
+    avoid: (bin: string) => (failures.get(key(bin)) ?? 0) > Date.now(),
+    record(bin: string) {
+      failures.set(key(bin), Date.now() + lifetime);
+      try {
+        const recent = Object.fromEntries([...failures].slice(-16));
+        write(path, JSON.stringify(recent), { private: true, lock: false });
+      } catch {
+        // The built-in runtime must still be available on a full disk.
+      }
+    },
+  };
+}
 
 /** Environment variable naming an explicit external Node/Bun executable override. */
 export const JS_RUNTIME_ENV = brandEnv('JS_RUNTIME');

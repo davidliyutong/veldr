@@ -239,7 +239,7 @@ describe('terminal connection', () => {
     expect(s.sent.slice(5)).toEqual([
       encodeFrame(5, FrameKind.Data, new TextEncoder().encode('ls\r')),
       encodeFrame(5, FrameKind.Automatic, new Uint8Array([27])),
-      { t: 'ack', s: 5, n: 5 },
+      new Uint8Array([5, 0, 0, 0, 1, 5, 0, 0, 0]),
       { t: 'resize', s: 5, cols: 120, rows: 40 },
       { t: 'focus', s: 5, focused: true },
     ]);
