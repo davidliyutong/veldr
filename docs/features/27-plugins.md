@@ -118,6 +118,10 @@ An editable view declares its canonical document URI from its fields, including 
 
 A preview becomes pinned on the first edit and stays pinned after a save. A view opened on an existing draft starts pinned. Check the local document again before reuse because another device can change the shared preview flag. [The layout projection](04-layout-and-keyboard.md#a-local-view-of-shared-work) keeps displaced drafts accessible without publishing their text or local position.
 
+### Requested work outlives its view
+
+Work the user asked for (a generated text, a review, a write) is owned by state outside the component that started it. Unmounting cancels only what the view reads for itself. A hidden sidebar unmounts its panels, and `keepMounted` retains only a few, so neither can own such work. It ends when the user cancels it, or with its plugin, machine or access.
+
 ### Swiping through tools and tabs
 
 The [layout](04-layout-and-keyboard.md#the-rail-and-the-dock) owns modified swipes until release. Ordinary [wheel stepping](52-ui-components.md#wheel-stepping) acts on the hovered control. One gesture must never drive both.

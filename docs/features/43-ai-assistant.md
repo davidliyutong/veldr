@@ -26,6 +26,8 @@ Batch and interactive review must agree on hunk boundaries. Computing both from 
 
 A file review can outlive its pane because switching tabs unmounts the view. Its lifetime belongs to the Git service registration. The assistant observes that service without activating Git. Losing either plugin retires pending reviews. Replacing a machine invalidates its own diffs.
 
+A commit message or a batch the user asked for belongs to its repository and comparison, not to the button that started it. Hiding the Git panel must not waste a model call already paid for. A message finished while no commit box is shown waits for one, which takes it only if the staged changes, the draft and Amend are still those it was asked for.
+
 A batch and its confirmation belong to one comparison, including the repository and selected merge parent. Recheck the original Git registration before jumping to a hunk. A stale jump could otherwise land in an unrelated diff. Cancelling a batch releases its own waiters. A submitted cache deletion can still commit. Panes sharing a diff must also share invalidation so late reads and model replies cannot restore cleared explanations.
 
 Usage events belong to the plugin activation that observed them. A failed delivery must wait before retrying, even with a full queue. Disabling the plugin discards pending events.
