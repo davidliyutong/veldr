@@ -47,7 +47,7 @@ The [screenshot gallery](../../README.md#screenshots) shows every user-facing fe
 | 46 | [Remote mode and hublink](46-remote-mode.md) | hublink: paired devices reaching a hub over SSH, WSS or WebRTC. |
 | 47 | [Agent collaboration](47-agent-collab.md) | Coding agents of a workspace working together through MCP, with approvals. |
 | 48 | [Agent browser extraction and CDP automation](48-agent-browser-cdp.md) | Coding agents reading and driving browser panes, each action approved. |
-| 49 | [The command in terminals](49-terminal-command.md) | `veldr open PATH` in a terminal shows files in the window that typed there last. |
+| 49 | [The command in terminals](49-terminal-command.md) | `veldr open PATH` in a terminal shows files and opens folders as workspaces in the window that typed there last. |
 | 50 | [Database viewer](50-database-viewer.md) | Database connections and SQLite files in tabs, read-only until asked. |
 | 51 | [Whiteboard](51-whiteboard.md) | Excalidraw boards the hub keeps, in tabs. |
 | 52 | [UI components and interaction rules](52-ui-components.md) | The UI kit and what each state means. |

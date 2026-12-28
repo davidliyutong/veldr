@@ -24,6 +24,7 @@ export interface ViewActionDeps {
     o?: { line?: number; col?: number; endLine?: number; endCol?: number; from?: string; side?: boolean },
   ): Promise<unknown>;
   openPreview(m: string, path: string, from?: string): Promise<void>;
+  openWorkspace(m: string, dir: string): Promise<void>;
   openView(
     m: string,
     view: { plugin: string; kind: string } & Record<string, unknown>,
@@ -80,9 +81,9 @@ export function createViewActions(self: ViewActionDeps) {
 
     /** Shows what `<slug> open` in machine m's terminal asked for (the hub's
      * `open`, sent to the window that typed into the terminal last): each
-     * folder revealed in the File Explorer, each file in an editor to keep in
-     * the terminal's workspace (at its line and column), as the explorer
-     * opens one; without FileOpenerService as a path in a terminal opens
+     * file in an editor to keep in the terminal's workspace (at its line and
+     * column), as the explorer opens one, then each folder as a workspace
+     * (openWorkspace), the last one shown; without FileOpenerService as a path in a terminal opens
      * (openPath). The editor reads the file with this window's access. */
     async openFromTerminal(m: string, terminal: string, files: readonly OpenFile[]) {
       if (!useStore.getState().machines[m]) return;
@@ -95,11 +96,11 @@ export function createViewActions(self: ViewActionDeps) {
         const active = read();
         return !!active && (!from || !!L.locate(active, from));
       });
-      for (const f of files) {
+      for (const f of [...files.filter((x) => !x.dir), ...files.filter((x) => x.dir)]) {
         if (!current()) return;
         try {
-          if (!opener) await self.openPath(m, f.path, { line: f.line, col: f.col, from });
-          else if (f.dir) await opener.openFolder(m, f.path);
+          if (f.dir) await self.openWorkspace(m, f.path);
+          else if (!opener) await self.openPath(m, f.path, { line: f.line, col: f.col, from });
           else await opener.openEditor(m, f.path, { line: f.line, col: f.col, from });
         } catch {
           // the pane, or its absence, says what went wrong

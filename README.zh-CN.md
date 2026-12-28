@@ -63,7 +63,7 @@
 - **与机器互传文件**：把文件粘贴或拖到窗格里即可上传；把一台机器的文件拖到另一台机器的终端或文件资源管理器（或剪切后到那里粘贴），就会复制过去；任何路径都可以下载，文件夹打包成 zip；所有传输都可以在状态栏里查看（[06](docs/features/06-quick-look-and-files.md)、[52](docs/features/52-ui-components.md#drops-and-cut-and-paste)）。
   上传前若选中的项目同名，可以选择其中一个或保留两份。
   剪切粘贴后，跳过或未完成的项目仍留在文件资源管理器的剪贴板中，可以再次粘贴。
-- **每个终端里都有 `veldr`**：在应用启动的终端里运行 `veldr FILE`，就会在你的窗口的编辑器里打开该文件，就像 VS Code 的 `code FILE`（[49](docs/features/49-terminal-command.md)）。
+- **每个终端里都有 `veldr`**：在应用启动的终端里运行 `veldr FILE`，就会在你的窗口的编辑器里打开该文件，就像 VS Code 的 `code FILE`；运行 `veldr FOLDER` 会把该文件夹打开为工作区（[49](docs/features/49-terminal-command.md)）。
 - **公式**：鼠标停在智能体输出的 LaTeX 公式上，即可看到排版后的公式并复制源码（[19](docs/features/19-formulas-in-panes.md)）。
 - **文件资源管理器**：跟随当前终端的机器文件树，以及保存前检查文件变化的编辑器（[28](docs/features/28-file-explorer.md)）。
   在本应用内改名或移动文件，未保存的修改会跟着文件走。
