@@ -114,6 +114,7 @@ import {
   treeRows,
   useUsedExplorer,
   within,
+  type Edit,
   type Row,
   type TreeState,
 } from './tree';
@@ -189,6 +190,9 @@ export function rootFor(
   const here = st.follow ? (followed ?? (samePlace ? st.root : undefined)) : sameMachine ? st.root : lastRoot(m);
   return here ?? recent ?? recentDirectory(m, ws) ?? home ?? '/';
 }
+
+/** Whether the name of edit is typed in row. */
+const isEditRow = (row: Row, edit: Edit): boolean => row.path === edit.path && (row.creating ?? 'rename') === edit.kind;
 
 function decorationsForDir(m: string, dir: string, _version: number) {
   return decorationsOf(m, dir);
@@ -372,7 +376,10 @@ export function FilesPanel() {
    * to a shorter root's rows, a restore), not the user's, and records
    * nothing. */
   const lastScroll = useRef(0);
-  const pendingReveal = useRef<string | undefined>(undefined);
+  /** The row to scroll to once the tree has it: a path's, or that of the
+   * name being typed (a new entry's row has its folder's path). */
+  const pendingReveal = useRef<string | Edit | undefined>(undefined);
+  const prevEdit = useRef<Edit | undefined>(undefined);
   const prevCursor = useRef<string | undefined>(s.cursor);
   const prevRevealSeq = useRef(revealTick);
 
@@ -424,7 +431,9 @@ export function FilesPanel() {
     [view.ref],
   );
 
-  // Keep the cursor's row (or an explicitly/auto-revealed row) in view.
+  // Keep the cursor's row (or an explicitly/auto-revealed row, or the one a
+  // name is typed in) in view.
+  const editRow = s.edit ? rows.findIndex((r) => isEditRow(r, s.edit!)) : -1;
   useEffect(() => {
     if (revealTick !== prevRevealSeq.current) {
       prevRevealSeq.current = revealTick;
@@ -434,15 +443,19 @@ export function FilesPanel() {
       prevCursor.current = s.cursor;
       pendingReveal.current = s.cursor;
     }
+    if (s.edit !== prevEdit.current) {
+      if (s.edit || pendingReveal.current === prevEdit.current) pendingReveal.current = s.edit;
+      prevEdit.current = s.edit;
+    }
     const el = treeRef.current;
     const target = pendingReveal.current;
     if (!el || !target || !el.clientHeight) return;
-    const i = rows.findIndex((r) => r.path === target);
+    const i = typeof target === 'string' ? rows.findIndex((r) => r.path === target && !r.creating) : editRow;
     if (i >= 0) {
       el.scrollTop = revealTop(el.scrollTop, el.clientHeight, i * ROW_HEIGHT, (i + 1) * ROW_HEIGHT);
       pendingReveal.current = undefined;
     }
-  }, [s.cursor, revealTick, revealTarget, rows, ROW_HEIGHT]);
+  }, [s.cursor, s.edit, editRow, revealTick, revealTarget, rows, ROW_HEIGHT]);
 
   // ---- a band dragged from the tree's empty space selects the rows it
   // covers; the rows themselves are dragged (moved, copied, dropped into a
@@ -797,6 +810,9 @@ export function FilesPanel() {
   // ---- rows, windowed: only those in view are drawn (all of them
   // until the tree is measured) ----
   const [first, last] = visibleRange(rows.length, ROW_HEIGHT, view.top, view.height || rows.length * ROW_HEIGHT);
+  const drawn = Array.from({ length: last - first }, (_, i) => first + i);
+  // The row a name is typed in stays drawn out of view: it holds the text.
+  if (editRow >= 0 && (editRow < first || editRow >= last)) drawn.push(editRow);
   const decorations = new Map<string, ReturnType<typeof decorationsOf>>();
   const decorationOf = (row: Row) => {
     const dir = parentOf(row.path);
@@ -1072,7 +1088,7 @@ export function FilesPanel() {
         <TreeRowHints container={treeRef} />
         {firstLoad && <PlaceholderRows rowHeight={ROW_HEIGHT} />}
         <div className="files-rows" style={{ height: rows.length * ROW_HEIGHT }}>
-          {rows.slice(first, last).map((r, i) => drawRow(r, first + i))}
+          {drawn.map((i) => drawRow(rows[i], i))}
           <Marquee rect={marquee.rect} />
         </div>
         {rootError && <ErrorState onRetry={() => T(refresh)}>{rootError}</ErrorState>}

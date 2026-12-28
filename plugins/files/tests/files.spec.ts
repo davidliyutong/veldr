@@ -180,6 +180,24 @@ test('New File creates the file on the machine and the tree selects it', async (
   await expect(tree.getByRole('treeitem', { name: 'fresh.ts' })).toBeVisible();
 });
 
+test('New File in a long folder shows the field for the name', async ({ app, instance, term }) => {
+  for (let i = 0; i < 150; i++) writeFileSync(join(instance.work, `row-${String(i).padStart(3, '0')}.txt`), '');
+  await newTerminalTab(app);
+  await cdInTerminal(app, term, await terminalOfPane(term, 1), instance.work);
+  const tree = await explorer(app);
+  await expect(tree.getByRole('treeitem', { name: 'row-000.txt' })).toBeVisible();
+  await tree.focus();
+  await app.keyboard.press('End');
+  await expect(tree.getByRole('treeitem', { name: 'row-149.txt' })).toBeInViewport();
+  await app.getByRole('button', { name: 'New File…' }).click();
+  const field = tree.locator('input.files-edit');
+  await expect(field).toBeInViewport();
+  await app.keyboard.type('zz-new.ts');
+  await expect(field).toHaveValue('zz-new.ts');
+  await app.keyboard.press('Enter');
+  await expect(tree.getByRole('treeitem', { name: 'zz-new.ts' })).toBeInViewport();
+});
+
 test('the editor keeps its undo history while its tab is not shown', async ({ app, instance, term }) => {
   await newTerminalTab(app);
   await cdInTerminal(app, term, await terminalOfPane(term, 1), instance.work);
