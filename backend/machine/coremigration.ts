@@ -2,6 +2,7 @@
 // No terminal input, kill, takeover, or automatic retry on a failed stop.
 import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { makeRun, type Dirs } from '#shared/host/hostdirs.ts';
 import { LAYOUT_DOCUMENT } from '#shared/lib/layout.ts';
 import { waitMs } from '#shared/lib/wait.ts';
@@ -91,11 +92,24 @@ async function snapshot(core: TerminalCore, signal: AbortSignal) {
   }
 }
 
-function requireNoHolders(dir: string) {
-  try {
-    if (readdirSync(dir).some((name) => name.endsWith('.sock'))) throw new Error('existing terminal holders');
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+function requireNoHolders(dirs: readonly string[]) {
+  for (const dir of dirs) {
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw e;
+    }
+    for (const name of names) {
+      if (!name.endsWith('.sock')) continue;
+      try {
+        if (lstatSync(join(dir, name)).isSocket()) throw new Error('existing terminal holders');
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw e;
+      }
+    }
   }
 }
 
@@ -144,7 +158,7 @@ export async function migrateTerminalCore(instance: string, dirs: Dirs, options:
     const signal = AbortSignal.timeout(30_000);
     await hooks?.onStage?.('locked');
     const old = await snapshot(core, signal);
-    requireNoHolders(core.internal.ptyDir);
+    requireNoHolders([core.internal.ptyDir, core.internal.execDir]);
     const carried = await core.herdr.embedded();
     if (!carried || (await core.herdr.digest(true)) !== carried.digest) throw new Error('legacy executable does not match this build');
     const holder = await core.internal.embedded();
@@ -189,7 +203,7 @@ export async function migrateTerminalCore(instance: string, dirs: Dirs, options:
       throw new Error('terminal executable changed');
     await hooks?.onStage?.('before-stop');
     if ((await snapshot(core, signal)).hash !== old.hash) throw new Error('legacy state changed before stop');
-    requireNoHolders(core.internal.ptyDir);
+    requireNoHolders([core.internal.ptyDir, core.internal.execDir]);
     if (identity(core.socket) !== old.socket) throw new Error('terminal core socket changed');
     signal.throwIfAborted();
     const stopLegacy = hooks?.stopLegacy ?? ((c, sig) => c.herdr.stop(sig));

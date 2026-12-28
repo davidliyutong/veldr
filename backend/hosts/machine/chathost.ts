@@ -13,6 +13,7 @@ import { prepareHolder } from '#machine/holder.ts';
 // command line, 1 a host that did not serve (another serves the socket, the
 // directories are not the user's alone, a newer host's journal). The chat plugin
 // starts it as a detached service.
+import { isAbsolute } from 'node:path';
 import { parseArgs } from 'node:util';
 import { hostDir } from '#shared/host/hostdirs.ts';
 import { HUB_BIN, SLUG } from '#shared/lib/brand.ts';
@@ -24,7 +25,7 @@ import { LogFile, hostLogger } from '../../../plugins/chat/machine/host/log.ts';
 import { collabMcpServer } from './collabmcp.ts';
 import { chatAdapters } from './chat-adapters.ts';
 
-const USAGE = `usage: ${HUB_BIN} chat-host --base DIR --run DIR\n`;
+const USAGE = `usage: ${HUB_BIN} chat-host --base DIR --run DIR [--host DIR]\n`;
 
 const SIGNALS = ['SIGHUP', 'SIGTERM', 'SIGINT'] as const;
 
@@ -32,31 +33,38 @@ const SIGNALS = ['SIGHUP', 'SIGTERM', 'SIGINT'] as const;
 export async function chatHostCommand(argv: string[]): Promise<number> {
   let base = '';
   let run = '';
+  let host: string | undefined;
   try {
     const { values, positionals } = parseArgs({
       args: argv,
-      options: { base: { type: 'string', default: '' }, run: { type: 'string', default: '' } },
+      options: {
+        base: { type: 'string', default: '' },
+        run: { type: 'string', default: '' },
+        host: { type: 'string' },
+      },
       strict: true,
       allowPositionals: true,
     });
     base = values.base ?? '';
     run = values.run ?? '';
+    host = values.host;
     if (positionals.length > 0) throw new Error('arguments after the flags');
   } catch {
     base = '';
   }
-  if (base === '' || run === '') {
+  if (base === '' || run === '' || (host !== undefined && !isAbsolute(host))) {
     process.stderr.write(USAGE);
     return 2;
   }
   const log = await LogFile.open(base).catch(() => null);
   const logger = hostLogger(`${HUB_BIN} chat-host: `, log);
 
-  await preloadNativeAddon({ hostDir: hostDir(base) }).catch((e) => logger(`native addon: ${(e as Error).message}`));
+  const resolvedHost = host ?? hostDir(base);
+  await preloadNativeAddon({ hostDir: resolvedHost }).catch((e) => logger(`native addon: ${(e as Error).message}`));
   let code = 0;
   try {
     await serveHost({
-      holder: async () => (await prepareHolder(hostDir(base))).path,
+      holder: async () => (await prepareHolder(resolvedHost)).path,
       base,
       run,
       logger,

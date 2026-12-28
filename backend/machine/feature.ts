@@ -98,6 +98,7 @@ export interface ServiceGrant<T = unknown> {
   socket: string;
   pid: number;
   token: string;
+  cacheable?: boolean;
   result: T;
 }
 

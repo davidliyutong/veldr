@@ -97,14 +97,26 @@ pub async fn probe(run: &Path) -> io::Result<Probe> {
 }
 
 async fn observe(run: &Path) -> io::Result<Probe> {
+    observe_with(run, || connect(run)).await
+}
+
+async fn observe_with<F, Fut>(run: &Path, dial: F) -> io::Result<Probe>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = io::Result<UnixStream>>,
+{
     let path = run.join("hc.sock");
     let socket = match SocketId::read(&path) {
         Ok(id) => id,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Probe::Absent(None)),
         Err(e) => return Err(e),
     };
-    let stream = match connect(run).await {
+    let stream = match dial().await {
         Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match SocketId::read(&path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Probe::Absent(None)),
+            _ => return Err(e),
+        },
         Err(e) if e.kind() == io::ErrorKind::ConnectionRefused && socket.matches(&path) => {
             return Ok(Probe::Absent(Some(socket)))
         }
@@ -225,5 +237,97 @@ impl Peer {
             return Err(invalid());
         }
         Ok(reply["result"].take())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use tokio::net::UnixListener;
+
+    fn temp_run() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ts-peer-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn not_found_during_connect_returns_absent_when_socket_vanished() {
+        let run = temp_run();
+        let _cleanup = Cleanup(run.clone());
+
+        // Missing socket is absent.
+        assert!(matches!(probe(&run).await.unwrap(), Probe::Absent(None)));
+
+        // Socket exists for SocketId::read, then disappears before connect completes.
+        let sock_path = run.join("hc.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        drop(listener);
+        let res = observe_with(&run, || {
+            let path = sock_path.clone();
+            async move {
+                std::fs::remove_file(&path)?;
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(res, Probe::Absent(None)));
+    }
+
+    #[tokio::test]
+    async fn not_found_during_connect_still_errors_if_replaced_by_new_socket() {
+        let run = temp_run();
+        let _cleanup = Cleanup(run.clone());
+
+        let sock_path = run.join("hc.sock");
+        let first = UnixListener::bind(&sock_path).unwrap();
+        drop(first);
+        let mut replacement = None;
+        let err = match observe_with(&run, || {
+            let path = sock_path.clone();
+            let slot = &mut replacement;
+            async move {
+                std::fs::remove_file(&path)?;
+                *slot = Some(UnixListener::bind(&path)?);
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            }
+        })
+        .await
+        {
+            Ok(_) => panic!("expected error when hc.sock is replaced"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn connection_refused_on_unchanged_socket_returns_absent_with_id() {
+        let run = temp_run();
+        let _cleanup = Cleanup(run.clone());
+
+        let sock_path = run.join("hc.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        drop(listener);
+        let id = SocketId::read(&sock_path).unwrap();
+        match probe(&run).await.unwrap() {
+            Probe::Absent(Some(observed)) => assert_eq!(observed, id),
+            _ => panic!("expected Probe::Absent(Some(id))"),
+        }
     }
 }

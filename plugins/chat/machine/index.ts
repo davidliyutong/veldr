@@ -3,7 +3,7 @@
 // connection to the verified service. Only an authorized upgrade may keep
 // the activator alive while the old host finishes a turn.
 import { prepareHolder } from '../../../backend/machine/holder.ts';
-import { closeSync, constants, openSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
 import { posix } from 'node:path';
 import { detectHostJsRuntimePlatform } from '../../../backend/shared/artifacts/pins/js-runtime.ts';
@@ -126,6 +126,7 @@ interface HostConn {
   reader: Reader;
   info: chat.HostInfo;
   token: string | null;
+  cacheable?: boolean;
 }
 
 /** Connects to the chat host on sock and reads its first line. */
@@ -169,7 +170,8 @@ function dial(path: string, t: ChatMachineTiming): Promise<HostConn> {
           const pid = typeof h.pid === 'number' && Number.isSafeInteger(h.pid) && h.pid > 1 && h.pid <= 0x7fffffff ? h.pid : 0;
           try {
             const peer = peerCred(socketFd(sock));
-            if (peer.uid !== process.getuid!() || peer.pid !== pid) return fail(new Error('service identity changed'));
+            if (peer.uid !== (process.geteuid?.() ?? process.getuid!()) || peer.pid !== pid)
+              return fail(new Error('service identity changed'));
           } catch (e) {
             return fail(e as Error);
           }
@@ -224,6 +226,36 @@ interface DeferredHost {
   token: string;
   stop: AbortController;
   watching: boolean;
+  lockFd: number;
+}
+
+function tryAcquireDeferLock(run: string): number | null {
+  let fd: number;
+  try {
+    fd = openSync(
+      posix.join(run, 'chat.defer.lock'),
+      constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      0o600,
+    );
+  } catch {
+    return null;
+  }
+  try {
+    const st = fstatSync(fd);
+    const uid = process.geteuid?.() ?? process.getuid!();
+    if (!st.isFile() || st.uid !== uid || st.nlink !== 1 || (st.mode & 0o077) !== 0) {
+      closeSync(fd);
+      return null;
+    }
+    if (!tryLock(fd, 'exclusive')) {
+      closeSync(fd);
+      return null;
+    }
+    return fd;
+  } catch {
+    closeSync(fd);
+    return null;
+  }
 }
 
 function sameHost(h: HostConn, pending: DeferredHost) {
@@ -405,18 +437,29 @@ export function chatMachine(o: ChatMachineOptions = {}) {
     let deferred: DeferredHost | undefined;
 
     function cancelDeferred() {
-      deferred?.stop.abort();
+      if (!deferred) return;
+      const old = deferred;
       deferred = undefined;
+      old.stop.abort();
+      try {
+        closeSync(old.lockFd);
+      } catch {
+        // already closed
+      }
     }
-    function defer(info: chat.HostInfo, token: string) {
+    function defer(info: chat.HostInfo, token: string): boolean {
+      cancelDeferred();
+      const lockFd = tryAcquireDeferLock(env.run);
+      if (lockFd === null) return false;
       const pending: DeferredHost = {
         info,
         token,
         stop: new AbortController(),
         watching: info.proto === chat.PROTO,
+        lockFd,
       };
       deferred = pending;
-      if (info.proto !== chat.PROTO) return;
+      if (info.proto !== chat.PROTO) return true;
       const signal = AbortSignal.any([env.signal, pending.stop.signal]);
       void watchIdle(path, pending, t, signal, () => retryDeferred(pending), o.idleScheduler)
         .catch(() => {
@@ -426,6 +469,7 @@ export function chatMachine(o: ChatMachineOptions = {}) {
         .finally(() => {
           pending.watching = false;
         });
+      return true;
     }
 
     let restarting: Promise<{ version: string; modes?: chat.Mode[] }> | undefined;
@@ -553,7 +597,7 @@ export function chatMachine(o: ChatMachineOptions = {}) {
         env.logger(`chat: the host of version ${h.info.version} (pid ${h.info.pid}) ends for one of version ${v}`);
         return replace(h);
       }
-      if (result === 'busy') defer(h.info, h.token);
+      const deferredOk = result === 'busy' && defer(h.info, h.token);
       if (h.info.proto !== chat.PROTO) throw upgrading(h.info);
       let again: HostConn;
       try {
@@ -565,6 +609,11 @@ export function chatMachine(o: ChatMachineOptions = {}) {
       if (again.info.proto !== chat.PROTO) {
         again.sock.destroy();
         throw upgrading(again.info);
+      }
+      if (!olderVersion(again.info.version, v)) {
+        cancelDeferred();
+      } else if (!deferredOk || !deferred || !sameHost(again, deferred)) {
+        again.cacheable = false;
       }
       return again;
     }
@@ -601,7 +650,7 @@ export function chatMachine(o: ChatMachineOptions = {}) {
         failed.record(bin);
         env.logger(`chat: no host served with ${kind} ${version} (${bin}): ${e.message}; starting the built-in one`);
       }
-      return serveWith([...builtinCommand(), 'chat-host', '--base', env.base, '--run', env.run], signal, old);
+      return serveWith([...builtinCommand(), 'chat-host', '--base', env.base, '--run', env.run, '--host', env.host], signal, old);
     }
 
     async function serveWith(argv: string[], signal: AbortSignal, old?: HostConn, trial = false): Promise<HostConn> {
@@ -689,7 +738,13 @@ export function chatMachine(o: ChatMachineOptions = {}) {
             if (!h.token) throw upgrading(h.info);
             const tell = p.start !== false && needsRuntime;
             if (tell) needsRuntime = false;
-            return { socket: chat.SOCKET_NAME, pid: h.info.pid, token: h.token, result: { needsRuntime: tell } };
+            return {
+              socket: chat.SOCKET_NAME,
+              pid: h.info.pid,
+              token: h.token,
+              ...(h.cacheable === false ? { cacheable: false } : {}),
+              result: { needsRuntime: tell },
+            };
           } finally {
             h.sock.destroy();
           }
@@ -852,6 +907,9 @@ export function chatMachine(o: ChatMachineOptions = {}) {
           logger: env.logger,
           timing: o.groupsTiming,
         });
+      },
+      close: () => {
+        cancelDeferred();
       },
     };
   });

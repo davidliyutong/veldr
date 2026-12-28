@@ -4,7 +4,8 @@ import { servePlugin } from '#machine/dispatch.ts';
 import { cleanEnv } from '#machine/env.ts';
 import type { ServiceEnv } from '#machine/feature.ts';
 import { launchService } from '#machine/service.ts';
-import { dirsFor, makeDirs } from '#shared/host/hostdirs.ts';
+import { dirsFor, makeDirs, type Dirs } from '#shared/host/hostdirs.ts';
+import { bootstrapDirs } from '../bun/bootstrap.ts';
 import { stderrLogger } from '#shared/lib/log.ts';
 import { Reader, write } from '#shared/lib/streamio.ts';
 import { sleep } from '#shared/lib/wait.ts';
@@ -14,10 +15,10 @@ import type { MuxStream } from '#shared/proto/mux.ts';
 import { pairDuplex } from '#shared/proto/yamux.ts';
 import { service } from './services.ts';
 
-export async function activateService(instance: string, id: string, parent: number) {
+export async function activateService(instance: string, id: string, parent: number, suppliedDirs?: Dirs) {
   console.log = console.info = console.warn = console.error;
   const logger = stderrLogger('service: ');
-  const dirs = dirsFor(instance);
+  const dirs = suppliedDirs ?? bootstrapDirs ?? dirsFor(instance);
   makeDirs(dirs);
   await preloadNativeAddon({ hostDir: dirs.host, instance });
   const side = await service(id);

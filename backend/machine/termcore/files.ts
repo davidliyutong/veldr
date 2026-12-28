@@ -1,7 +1,8 @@
 // Temporary herdr-core compatibility. An offline migration verifies the
 // destination binaries before it stops the legacy daemon. Online ownership
 // belongs to the native terminal service.
-import { lstat, readdir, stat } from 'node:fs/promises';
+import { lstatSync, type Stats } from 'node:fs';
+import { lstat, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { env as brandEnv, HOLDER_BIN } from '#shared/lib/brand.ts';
 import { Fail } from '#shared/lib/fail.ts';
@@ -16,6 +17,18 @@ interface Options {
   holderBin?: string;
   coreBin?: string;
   env?: NodeJS.ProcessEnv;
+}
+
+const MAX_EXPLICIT_BINARY = 256 << 20;
+
+function validExplicitBinary(path: string): boolean {
+  let st: Stats;
+  try {
+    st = lstatSync(path);
+  } catch {
+    return false;
+  }
+  return st.isFile() && (st.mode & 0o100) !== 0 && st.size > 0 && st.size <= MAX_EXPLICIT_BINARY;
 }
 
 export class TermcoreFiles {
@@ -68,8 +81,7 @@ export class TermcoreFiles {
    * installed one as it is; null without any. */
   async binary(): Promise<string | null> {
     if (this.explicitBin) {
-      const st = await stat(this.explicitBin).catch(() => null);
-      return st?.isFile() && (st.mode & 0o100) !== 0 ? this.explicitBin : null;
+      return validExplicitBinary(this.explicitBin) ? this.explicitBin : null;
     }
     const carried = await this.embedded();
     if (!carried) return (await this.holder.digest()) ? this.holder.path : null;
@@ -82,8 +94,7 @@ export class TermcoreFiles {
   /** The termcore executable to run, verified identically to `binary()`. */
   async coreBinary(): Promise<string | null> {
     if (this.explicitCoreBin) {
-      const st = await stat(this.explicitCoreBin).catch(() => null);
-      return st?.isFile() && (st.mode & 0o100) !== 0 ? this.explicitCoreBin : null;
+      return validExplicitBinary(this.explicitCoreBin) ? this.explicitCoreBin : null;
     }
     const carried = await this.embeddedCore();
     if (!carried) return (await this.core.digest()) ? this.core.path : null;

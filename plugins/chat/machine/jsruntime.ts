@@ -868,7 +868,7 @@ export async function resolveChatHostLaunch(o: ResolveLaunchOptions): Promise<Re
     tier: 3,
     runtime: { kind: 'builtin' },
     why,
-    argv: [...o.builtinCommand(), 'chat-host', '--base', o.base, '--run', o.run],
+    argv: [...o.builtinCommand(), 'chat-host', '--base', o.base, '--run', o.run, '--host', o.host],
   });
 
   let bundle: string | null = null;

@@ -120,8 +120,11 @@ export async function servePlugin<C extends ServiceEnv>(
     if (!parsed.success) throw new Fail('bad_params', 400, `${id}.${h.action}: ${parsed.error.message}`);
     if (def.transfer === 'service') {
       if (!host || !('grant' in host)) throw new Fail('bad_params', 400);
-      const { socket, pid, token, result } = await (handler as (p: unknown, c: C) => Promise<ServiceGrant>)(parsed.data, ctx(signal));
-      await host.grant({ socket, pid, token });
+      const { socket, pid, token, cacheable, result } = await (handler as (p: unknown, c: C) => Promise<ServiceGrant>)(
+        parsed.data,
+        ctx(signal),
+      );
+      await host.grant({ socket, pid, token, ...(cacheable !== undefined ? { cacheable } : {}) });
       answered = true;
       await writeResult(conn, result);
       return;

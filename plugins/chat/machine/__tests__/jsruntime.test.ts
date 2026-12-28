@@ -330,7 +330,7 @@ describe('chat-host.mjs staging, 3-tier resolution, and verification', () => {
       probeRuntime: async () => null,
     });
     expect(t3).toMatchObject({ tier: 3, why: 'no_runtime' });
-    expect(t3.argv).toEqual(['/opt/veldr', 'chat-host', '--base', base, '--run', run]);
+    expect(t3.argv).toEqual(['/opt/veldr', 'chat-host', '--base', base, '--run', run, '--host', host]);
 
     // Tier 2: Managed js-runtime installed -> launches <managed-bin> <bundle>
     const store = new JsRuntimeStore({ base, logger: () => {}, pin, verifyExecutable });

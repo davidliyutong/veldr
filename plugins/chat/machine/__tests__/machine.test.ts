@@ -5,8 +5,15 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { launchService } from '../../../../backend/machine/service.ts';
+import { servePlugin } from '../../../../backend/machine/dispatch.ts';
+import { listenUnix } from '../../../../backend/machine/sockets.ts';
+import { Reader } from '../../../../backend/shared/lib/streamio.ts';
+import { Op, readLine, writeLine } from '../../../../backend/shared/proto/agentproto/index.ts';
+import { Session as Yamux, closeStream } from '../../../../backend/shared/proto/yamux.ts';
+import { duplexPair } from 'node:stream';
 import * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
-import type { ActionContext, MachineEnv } from '../../../../backend/machine/feature.ts';
+import type { ActionContext, MachineEnv, ServiceGrant } from '../../../../backend/machine/feature.ts';
+import { chatProtocol } from '../../protocol.ts';
 import { buildChatHostBundle } from '../../../../backend/scripts/chat-host-bundle.ts';
 import { ZipFile } from '../../../../backend/shared/testdata/vendor/yazl.ts';
 import { cleanStart, runtimeArgv } from '../../shared/runtimecommand.ts';
@@ -189,6 +196,113 @@ describe('the chat feature on a machine', () => {
     expect(await served.actions.sdk({ pin: altFilesPin }, ctx)).toEqual({ installed: true, version: f.pin.version });
     expect((await readActiveSdkPin(m.base))?.files).toEqual(['package.json', 'sdk.mjs']);
   });
+
+  test('deferred upgrade deduplicates activators via chat.defer.lock and marks unconfirmed/non-deferred older grants uncacheable', async () => {
+    const m = new FakeMachine();
+    machines.push(m);
+    const openSockets = new Set<import('node:net').Socket>();
+    let proto = 99;
+    let shutdownReply: chat.Response = { error: { code: chat.Code.Busy, message: 'busy' } };
+    const { server } = await listenUnix(m.sock, async (s) => {
+      openSockets.add(s);
+      s.on('close', () => openSockets.delete(s));
+      s.on('error', () => {});
+      s.write(chat.line({ host: { proto, version: 'v1.0.0', pid: process.pid } }));
+      const line = await chat.readLine(new Reader(s)).catch(() => undefined);
+      if (!line) return;
+      const req = JSON.parse(line.toString('utf8')) as { op?: string };
+      if (req.op === chat.Op.Shutdown) {
+        s.end(chat.line(shutdownReply));
+      } else if (req.op === chat.Op.Watch) {
+        s.write(chat.line({ ok: true, states: [{ id: 'c1', state: chat.State.Working }] }));
+      }
+    });
+    const mkServed = () => chatMachine({ timing, version: 'v1.1.0', command: () => [process.execPath, HOST] }).start(m.machineEnv());
+    try {
+      // 1. Incompatible busy older host: only the first activator holds chat.defer.lock
+      //    and stays resident (canSuspend() === false); concurrent retries exit immediately.
+      const s1 = mkServed();
+      const s2 = mkServed();
+      const s3 = mkServed();
+      try {
+        await expect(s1.actions.open({ start: true }, m.machineEnv())).rejects.toMatchObject({ code: 'upgrading' });
+        expect(await s1.canSuspend?.()).toBe(false);
+        await expect(s2.actions.open({ start: true }, m.machineEnv())).rejects.toMatchObject({ code: 'upgrading' });
+        expect(await s2.canSuspend?.()).toBe(true);
+        await expect(s3.actions.open({ start: true }, m.machineEnv())).rejects.toMatchObject({ code: 'upgrading' });
+        expect(await s3.canSuspend?.()).toBe(true);
+      } finally {
+        await s2.close?.();
+        await s3.close?.();
+        await s1.close?.();
+      }
+
+      // 2. Compatible busy older host: first activator wins chat.defer.lock (cacheable default);
+      //    second activator loses the lock and marks its grant cacheable: false.
+      proto = chat.PROTO;
+      const c1 = mkServed();
+      const c2 = mkServed();
+      try {
+        const g1 = await c1.actions.open({ start: true }, m.machineEnv());
+        expect(g1.cacheable).toBeUndefined();
+        expect(await c1.canSuspend?.()).toBe(false);
+
+        const g2 = await c2.actions.open({ start: true }, m.machineEnv());
+        expect(g2.cacheable).toBe(false);
+        expect(await c2.canSuspend?.()).toBe(true);
+      } finally {
+        await c2.close?.();
+        await c1.close?.();
+      }
+
+      // 3. Compatible older host whose shutdown returns 'unconfirmed': never deferred,
+      //    grant has cacheable: false, and servePlugin forwards cacheable: false to host.grant.
+      shutdownReply = { error: { code: 'bad_request', message: 'unconfirmed' } };
+      const u = mkServed();
+      const grants: Array<Omit<ServiceGrant, 'result'>> = [];
+      const [a, b] = duplexPair();
+      const cli = new Yamux(a, true);
+      const srv = new Yamux(b, false);
+      try {
+        const task = (async () => {
+          const st = await srv.accept();
+          const reader = new Reader(st);
+          const header = await readLine<import('../../../../backend/shared/proto/agentproto/index.ts').Header>(reader);
+          await servePlugin(
+            { stream: st, reader },
+            header,
+            new Map([[chatProtocol.id, { protocol: chatProtocol, served: u }]]),
+            (signal) => ({ ...m.machineEnv(), signal }),
+            AbortSignal.timeout(5000),
+            () => {},
+            {
+              grant: async (peer) => {
+                grants.push(peer);
+              },
+            },
+          );
+        })();
+        const st = await cli.open();
+        const reader = new Reader(st);
+        await writeLine(st, { op: Op.Plugin, plugin: chatProtocol.id, action: 'open', transfer: 'service', service_start: true });
+        const rep = await readLine<{ ok: boolean }>(reader);
+        reader.release();
+        closeStream(st);
+        await task;
+        expect(rep.ok).toBe(true);
+        expect(grants).toHaveLength(1);
+        expect(grants[0]!.cacheable).toBe(false);
+        expect(await u.canSuspend?.()).toBe(true);
+      } finally {
+        cli.close();
+        srv.close();
+        await u.close?.();
+      }
+    } finally {
+      for (const s of openSockets) s.destroy();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
 });
 
 extendedDescribe('the chat feature on a machine (host subprocess lifecycle)', () => {
@@ -199,7 +313,7 @@ extendedDescribe('the chat feature on a machine (host subprocess lifecycle)', ()
     expect(c.hello?.host.proto).toBe(chat.PROTO);
     const asked = m.runs.length;
     expect(m.all).toHaveLength(1);
-    expect(m.runs[0]!.slice(2)).toEqual(['chat-host', '--base', m.base, '--run', m.run]);
+    expect(m.runs[0]!.slice(2)).toEqual(['chat-host', '--base', m.base, '--run', m.run, '--host', m.base]);
     expect(existsSync(m.machineEnv().hcSocket)).toBe(false);
     await c.send({ op: chat.Op.Chats });
     expect(await c.next()).toEqual({ ok: true, chats: [] });

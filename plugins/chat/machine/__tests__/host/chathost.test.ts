@@ -61,6 +61,8 @@ test('chat-host: a wrong command line is status 2', async () => {
     expect(await chatHostCommand([])).toBe(2);
     expect(await chatHostCommand(['--base', '/b'])).toBe(2);
     expect(await chatHostCommand(['--base', '/b', '--run', '/r', 'extra'])).toBe(2);
+    expect(await chatHostCommand(['--base', '/b', '--run', '/r', '--host', ''])).toBe(2);
+    expect(await chatHostCommand(['--base', '/b', '--run', '/r', '--host', 'relative/host'])).toBe(2);
     expect(await chatHostCommand(['--nope'])).toBe(2);
   } finally {
     process.stderr.write = write;
