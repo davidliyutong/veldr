@@ -1,32 +1,14 @@
 import type { PairedDevice } from '../../../packages/hub-contract/src/remote.ts';
 export type { PairedDevice } from '../../../packages/hub-contract/src/remote.ts';
 import { randomBytes } from 'node:crypto';
-import { loadNativeAddonSync } from '#shared/native/index.ts';
-import type { DeviceCommand, DeviceResult, DeviceRow } from '#shared/host/devices.ts';
-import { canonical, deviceService } from '#shared/store/service.ts';
-import { PairingTables } from './database.ts';
+import type { ApprovePendingResult, DeviceRow, RegisterResult } from '#shared/host/devices.ts';
+import { MAX_PAIRED_DEVICES, PairingTables } from './database.ts';
 import { isDeviceClass, OWNER_USER, type DeviceClass } from '../access/types.ts';
 import { sanitizeDeviceName } from '../access/pairingInput.ts';
 import { Fail } from '../fail.ts';
 import { normalizeX25519Pubkey } from './identity.ts';
 
-export const MAX_PAIRED_DEVICES = 32;
-
-export const MIGRATIONS: readonly string[] = [
-  `CREATE TABLE paired_devices (
-		id TEXT PRIMARY KEY,
-		pubkey TEXT NOT NULL UNIQUE,
-		name TEXT NOT NULL,
-		user TEXT NOT NULL,
-		device_class TEXT NOT NULL DEFAULT 'desktop',
-		created_at INTEGER NOT NULL,
-		last_seen INTEGER NOT NULL
-	);
-	CREATE INDEX paired_devices_user ON paired_devices (user);`,
-  `ALTER TABLE paired_devices ADD COLUMN push_pubkey TEXT;
-	ALTER TABLE paired_devices ADD COLUMN routing_id TEXT;
-	ALTER TABLE paired_devices ADD COLUMN push_enabled INTEGER NOT NULL DEFAULT 0;`,
-];
+export { MAX_PAIRED_DEVICES } from './database.ts';
 
 /** A paired phone's lock-screen notification target. */
 export interface DevicePush {
@@ -96,42 +78,8 @@ export function registeredDevice(
 }
 
 export class PairedDevicesStore extends PairingTables {
-  readonly supervised: boolean;
-  private readonly run: <C extends DeviceCommand>(command: C) => DeviceResult[C['op']];
-
   constructor(path: string) {
-    super(path, 'devices', MIGRATIONS);
-    const service = deviceService(path);
-    this.supervised = !!service;
-    if (service) this.run = service;
-    else {
-      // A source-run process has no supervisor. Share the registry's
-      // transactions, with the same layout and file checks as other stores.
-      if ((globalThis as { Bun?: { isStandaloneExecutable?: boolean } }).Bun?.isStandaloneExecutable)
-        throw Error('missing device registry');
-      const addon = loadNativeAddonSync();
-      this.run = (command) => this.withDB(() => JSON.parse(addon.deviceRegistry(canonical(path), JSON.stringify(command))));
-    }
-  }
-
-  private command<C extends DeviceCommand>(command: C): DeviceResult[C['op']] {
-    try {
-      return this.run(command);
-    } catch (e) {
-      const code = (e as Error).message;
-      switch (code) {
-        case 'limit_exceeded':
-          throw new Fail(code, 400, `at most ${MAX_PAIRED_DEVICES} paired devices allowed`);
-        case 'invalid':
-          throw new Fail(code, 400);
-        case 'not_found':
-          throw new Fail(code, 404);
-        case 'database_read_only':
-          throw new Fail(code, 409, 'pairing database is read-only');
-        default:
-          throw e;
-      }
-    }
+    super(path, 'devices');
   }
 
   /** Device records and their optional push targets come from one SQLite statement. */
@@ -153,8 +101,17 @@ export class PairedDevicesStore extends PairingTables {
     return { devices, push };
   }
 
-  upsert(input: RegisterDeviceInput, now: number, pendingId?: string): PairedDevice {
-    return this.command({ op: 'register', ...validateRegisterInput(input), now, pendingId });
+  upsert(input: RegisterDeviceInput, now: number, consumePendingForPubkey = false): RegisterResult {
+    return this.command({
+      op: 'register',
+      ...validateRegisterInput(input),
+      now,
+      ...(consumePendingForPubkey ? { consumePendingForPubkey: true } : {}),
+    });
+  }
+
+  approvePending(id: string, user: string, now: number): ApprovePendingResult {
+    return this.command({ op: 'approvePending', id, user, now });
   }
 
   deleteById(id: string) {

@@ -9,6 +9,7 @@
 //     pairing, the routing id the phone reports over its own session), which
 //     goes with the device when it is revoked
 //     (docs/features/53-mobile-pwa.md#notifications).
+import { OWNER_USER } from '../access/types.ts';
 import { Fail } from '../fail.ts';
 import { normalizeX25519Pubkey } from './identity.ts';
 import {
@@ -159,11 +160,26 @@ export class PairedDevices {
   }
 
   /** Registers (or updates an existing pubkey's metadata) in paired_devices. */
-  register(input: RegisterDeviceInput, pendingId?: string): PairedDevice {
+  register(input: RegisterDeviceInput): PairedDevice {
+    return this.registerWithOptions(input, false).device;
+  }
+
+  /** Registers a device and atomically consumes any matching pending pair request in the same transaction. */
+  registerConsumingPending(input: RegisterDeviceInput): { device: PairedDevice; consumedPending: boolean } {
+    return this.registerWithOptions(input, true);
+  }
+
+  private registerWithOptions(
+    input: RegisterDeviceInput,
+    consumePendingForPubkey: boolean,
+  ): { device: PairedDevice; consumedPending: boolean } {
     const now = this.now();
     let saved: PairedDevice;
+    let consumedPending = false;
     if (this.store) {
-      saved = this.store.upsert(input, now, pendingId);
+      const result = this.store.upsert(input, now, consumePendingForPubkey);
+      saved = result.device;
+      consumedPending = result.consumedPending;
     } else {
       const registration = validateRegisterInput(input);
       saved = registeredDevice(registration, this.findByPubkey(registration.pubkey), now, () => this.byId.size);
@@ -172,7 +188,19 @@ export class PairedDevices {
     this.putLocal(saved);
     this.lastPersisted.set(saved.id, now);
     this._rev++;
-    return { ...saved };
+    return { device: { ...saved }, consumedPending };
+  }
+
+  /** Atomically consumes an unexpired pending pair request and registers the device. */
+  approvePending(id: string, user = OWNER_USER): { device: PairedDevice; requestId: string; approvedAt: number } {
+    if (!this.store) throw new Error('approvePending requires a persistent PairedDevicesStore');
+    const result = this.store.approvePending(id, user, this.now());
+    const saved = result.device;
+    this.revokedPubkeys?.delete(saved.pubkey);
+    this.putLocal(saved);
+    this.lastPersisted.set(saved.id, result.approvedAt);
+    this._rev++;
+    return { device: { ...saved }, requestId: result.requestId, approvedAt: result.approvedAt };
   }
 
   /** Deletes device id from paired_devices and notifies revoke listeners so all

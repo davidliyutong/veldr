@@ -231,9 +231,9 @@ impl Call {
             "ready" if value.is_null() => Self::Ready,
             "stdout" if value.is_null() => Self::Stdout,
             "ready" | "stdout" => return Err("bad_params".into()),
-            device_registry::rpc::METHOD => {
-                Self::Registry(serde_json::from_value(value).map_err(bad)?)
-            }
+            device_registry::rpc::METHOD => Self::Registry(
+                serde_json::from_value(value).map_err(|_| host_rpc::Error::from("invalid"))?,
+            ),
             "storage" => Self::Store(serde_json::from_value(value).map_err(bad)?),
             _ => Self::Network(crate::network::Operation::decode(name, value)?),
         })
@@ -331,8 +331,10 @@ async fn supervise(first: Workspace, launch: Arc<Launcher>) -> Result<i32> {
         let mut registry = device_registry::rpc::Service::new(network.devices.clone(), move |id| {
             net.disconnect_device(id)
         });
-        let mut storage =
-            crate::storage::Storage::new(crate::storage::Reserved(&[device_registry::TABLE]));
+        let mut storage = crate::storage::Storage::new(crate::storage::Reserved(&[
+            device_registry::TABLE,
+            device_registry::PENDING_TABLE,
+        ]));
         let (child, pipe) = next.take().unwrap();
         let mut child = Running(child);
         #[cfg(unix)]

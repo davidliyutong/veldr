@@ -4,13 +4,17 @@ export type DeviceClass = (typeof DEVICE_CLASSES)[number];
 export const isDeviceClass = (v: unknown): v is DeviceClass => typeof v === 'string' && (DEVICE_CLASSES as readonly string[]).includes(v);
 
 // The Cloud uses base64url, while the Hub stores lowercase hexadecimal.
+// 32 bytes in base64(url) is 42 full 6-bit chars + 1 char carrying the final
+// 4 bits with 2 zero trailing bits (values 0, 4, 8, ..., 60 -> AEIMQUYcgkosw048).
+const BASE64_32B_RE = /^(?:[A-Za-z0-9+/]{42}|[A-Za-z0-9_-]{42})[AEIMQUYcgkosw048]=?$/;
+
 export function normalizeX25519Pubkey(raw: unknown): string | null {
   const hex = (b: number) => b.toString(16).padStart(2, '0');
   if (raw instanceof Uint8Array) return raw.length === 32 ? Array.from(raw, hex).join('') : null;
   if (typeof raw !== 'string') return null;
   const key = raw.trim();
   if (/^[a-f0-9]{64}$/i.test(key)) return key.toLowerCase();
-  if (!/^(?:[a-z0-9+/]{43}|[a-z0-9_-]{43})=?$/i.test(key)) return null;
+  if (!BASE64_32B_RE.test(key)) return null;
   const bytes = atob(key.replace(/-/g, '+').replace(/_/g, '/'));
   return Array.from(bytes, (c) => hex(c.charCodeAt(0))).join('');
 }

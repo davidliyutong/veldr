@@ -17,6 +17,13 @@ use tokio::task::JoinSet;
 type Result<T> = std::result::Result<T, Error>;
 type Key = (u32, u32);
 
+fn has_prefix_and_underscore(name: &str, prefix: &str) -> bool {
+    name.len() > prefix.len()
+        && name.is_char_boundary(prefix.len())
+        && name[..prefix.len()].eq_ignore_ascii_case(prefix)
+        && name.as_bytes()[prefix.len()] == b'_'
+}
+
 /// Tables whose writes belong to a dedicated transaction owner. The
 /// generic storage worker need not know the schema or owner protocol.
 #[derive(Clone, Copy, Default)]
@@ -27,6 +34,17 @@ impl Reserved {
             .iter()
             .any(|reserved| reserved.eq_ignore_ascii_case(name))
     }
+    fn owns_index(self, index_name: &str) -> bool {
+        const AUTOINDEX: &str = "sqlite_autoindex_";
+        self.0.iter().any(|reserved| {
+            index_name.eq_ignore_ascii_case(reserved)
+                || has_prefix_and_underscore(index_name, reserved)
+                || (index_name.len() > AUTOINDEX.len()
+                    && index_name.is_char_boundary(AUTOINDEX.len())
+                    && index_name[..AUTOINDEX.len()].eq_ignore_ascii_case(AUTOINDEX)
+                    && has_prefix_and_underscore(&index_name[AUTOINDEX.len()..], reserved))
+        })
+    }
     fn authorize(self, db: &Connection) -> Result<()> {
         db.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
             AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
@@ -35,10 +53,23 @@ impl Reserved {
             {
                 Authorization::Deny
             }
+            AuthAction::Reindex { index_name } if self.owns_index(index_name) => {
+                Authorization::Deny
+            }
             AuthAction::Insert { table_name }
             | AuthAction::Update { table_name, .. }
             | AuthAction::Delete { table_name }
+            | AuthAction::CreateTable { table_name }
+            | AuthAction::AlterTable { table_name, .. }
             | AuthAction::DropTable { table_name }
+            | AuthAction::CreateIndex { table_name, .. }
+            | AuthAction::DropIndex { table_name, .. }
+            | AuthAction::CreateTrigger { table_name, .. }
+            | AuthAction::DropTrigger { table_name, .. }
+            | AuthAction::CreateTempTrigger { table_name, .. }
+            | AuthAction::DropTempTrigger { table_name, .. }
+            | AuthAction::CreateVtable { table_name, .. }
+            | AuthAction::DropVtable { table_name, .. }
                 if self.contains(table_name) =>
             {
                 Authorization::Deny
@@ -442,20 +473,44 @@ impl Storage {
 #[test]
 fn sql_and_blob_updates_respect_the_transaction_owner() {
     let db = Connection::open_in_memory().unwrap();
-    let reserved = Reserved(&["owned"]);
-    reserved.authorize(&db).unwrap();
     db.execute_batch(
-        "CREATE TABLE owned(v BLOB);CREATE TABLE plain(v BLOB);INSERT INTO plain VALUES (x'01');",
+        "CREATE TABLE owned(id TEXT PRIMARY KEY, v BLOB);
+         CREATE INDEX owned_idx ON owned(v);
+         CREATE TRIGGER owned_trg AFTER INSERT ON owned BEGIN SELECT 1; END;
+         CREATE TABLE plain(v BLOB);
+         INSERT INTO plain VALUES (x'01');",
     )
     .unwrap();
+    let reserved = Reserved(&["owned", "owned_second"]);
+    reserved.authorize(&db).unwrap();
     for sql in [
-        "INSERT INTO OWNED VALUES(x'01')",
+        "INSERT INTO OWNED VALUES('1', x'01')",
         "UPDATE owned SET v=NULL",
         "DELETE FROM owned",
         "DROP TABLE owned",
+        "CREATE TABLE owned_second(v BLOB)",
+        "ALTER TABLE owned ADD COLUMN extra INT",
+        "ALTER TABLE owned RENAME TO renamed_owned",
+        "CREATE INDEX owned_idx2 ON owned(v)",
+        "DROP INDEX owned_idx",
+        "CREATE TRIGGER owned_trg2 BEFORE DELETE ON owned BEGIN SELECT 1; END",
+        "CREATE TEMP TRIGGER owned_ttrg BEFORE DELETE ON owned BEGIN SELECT 1; END",
+        "DROP TRIGGER owned_trg",
+        "REINDEX owned",
+        "REINDEX owned_idx",
+        "REINDEX sqlite_autoindex_owned_1",
+        "REINDEX",
     ] {
-        assert!(db.execute_batch(sql).is_err());
+        assert!(db.execute_batch(sql).is_err(), "expected deny for: {sql}");
     }
+    // Reads on reserved tables and writes/DDL on unreserved tables remain allowed.
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM owned", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    db.execute_batch("CREATE INDEX plain_idx ON plain(v); REINDEX plain; DROP INDEX plain_idx;")
+        .unwrap();
     db.execute_batch("BEGIN").unwrap();
     let write = |table: &str| {
         query(
@@ -473,6 +528,7 @@ fn sql_and_blob_updates_respect_the_transaction_owner() {
         )
     };
     assert_eq!(write("Owned").unwrap_err().code, "reserved_table");
+    assert_eq!(write("OWNED_SECOND").unwrap_err().code, "reserved_table");
     write("plain").unwrap();
     db.execute_batch("COMMIT").unwrap();
 }
