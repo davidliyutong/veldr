@@ -4,7 +4,7 @@
 //   2. Effective user visibility (mounted && shown && isPageVisible())
 //   3. User receipt (owner.dismiss(key) once shown or acknowledged)
 import { useLayoutEffect, useSyncExternalStore } from 'react';
-import { usePanelShown, useWhenShown } from '@workspace/ui';
+import { usePanelShown, useWhenShown } from '@workspace/ui/PanelHeader';
 import { isPageVisible, onVisibilityChange } from '@workspace/ui/scheduler';
 import type { WorkOwner, WorkState } from './workOwner';
 

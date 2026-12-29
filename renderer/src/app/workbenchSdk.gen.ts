@@ -9,7 +9,6 @@ const shared = () => import('./workbenchSdk.shared.gen');
 export type LoadGroup = () => Promise<Readonly<Record<string, unknown>>>;
 export const workbenchGroups: ReadonlyMap<string, LoadGroup> = new Map<string, LoadGroup>([
   ['@host/aiCost', host],
-  ['@host/aiLabels', host],
   ['@host/buffer', host],
   ['@host/channel', host],
   ['@host/contributions', host],
@@ -41,7 +40,6 @@ export const workbenchGroups: ReadonlyMap<string, LoadGroup> = new Map<string, L
   ['@host/settingRow', host],
   ['@host/shortcuts', host],
   ['@host/sizes', host],
-  ['@host/workOwner', host],
   ['@workspace/client-core/cloudRequest', shared],
   ['@workspace/client-core/domFind', shared],
   ['@workspace/client-core/textFind', shared],
