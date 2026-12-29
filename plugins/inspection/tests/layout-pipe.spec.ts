@@ -317,8 +317,8 @@ for (const scenario of ['stdio', 'mcp', 'sdk', 'denied', 'capture', 'machine'] a
           const create = d.win.getByRole('dialog', { name: /^New workspace/ });
           await create.getByRole('button', { name: 'Create', exact: true }).click();
           await expect(create).toHaveCount(0);
-          await expect(bar).toHaveCount(0);
-          expect(await sdk.list()).toEqual({ ok: false, error: 'unavailable' });
+          await expect(bar.getByRole('button', { name: 'Review request' })).toBeVisible();
+          expect(await sdk.list()).toEqual({ ok: false, error: 'forbidden' });
         } catch (error) {
           const audit = await d.win
             .evaluate(async () => {
@@ -416,9 +416,13 @@ for (const scenario of ['stdio', 'mcp', 'sdk', 'denied', 'capture', 'machine'] a
           await cdp.send('Emulation.clearDeviceMetricsOverride');
           await cdp.detach();
         }
-      } else await d.win.reload();
-      await expect(bar).toHaveCount(0);
-      expect(await request('window.list')).toEqual({ ok: false, error: 'unavailable' });
+        await expect(bar).toHaveCount(0);
+        expect(await request('window.list')).toEqual({ ok: false, error: 'unavailable' });
+      } else {
+        await d.win.reload();
+        await expect(bar.getByRole('button', { name: 'Review request' })).toBeVisible();
+        expect(await request('window.list')).toEqual({ ok: false, error: 'forbidden' });
+      }
     } finally {
       if (input !== undefined) closeSync(input);
       try {
@@ -522,7 +526,7 @@ for (const scenario of ['switch', 'second', 'revoked'] as const) {
         expect(await sdk.sample(target)).toMatchObject({ ok: true, target, timing: { intervals: 12 } });
         if (scenario === 'switch' || another) {
           await d.switchHub(another?.hubId ?? 'local');
-          await expect(d.win.getByTestId('layout-notice')).toHaveCount(0);
+          await expect(d.win.getByTestId('layout-notice').getByRole('button', { name: 'Review request' })).toBeVisible();
         } else {
           const key = await d.devicePubkey();
           const devices = await instance.api<{ devices: { id: string; pubkey: string }[] }>('GET', '/api/devices');
@@ -530,11 +534,11 @@ for (const scenario of ['switch', 'second', 'revoked'] as const) {
           await instance.revokeDevice(id);
           await expect(bar).toHaveCount(0);
         }
-        expect(await sdk.readPaneActivity(target)).toEqual({ ok: false, error: 'unavailable' });
-        expect(await sdk.capabilities(target)).toEqual({ ok: false, error: 'unavailable' });
-        expect(await sdk.sample(target)).toEqual({ ok: false, error: 'unavailable' });
-        expect(await sdk.read(target)).toEqual({ ok: false, error: 'unavailable' });
-        expect(await sdk.list()).toEqual({ ok: false, error: 'unavailable' });
+        expect(await sdk.readPaneActivity(target)).toEqual({ ok: false, error: 'forbidden' });
+        expect(await sdk.capabilities(target)).toEqual({ ok: false, error: 'forbidden' });
+        expect(await sdk.sample(target)).toEqual({ ok: false, error: 'forbidden' });
+        expect(await sdk.read(target)).toEqual({ ok: false, error: 'forbidden' });
+        expect(await sdk.list()).toEqual({ ok: false, error: 'forbidden' });
       } finally {
         client?.close();
         writer?.destroy();

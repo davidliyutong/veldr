@@ -754,21 +754,26 @@ test('desktopShell exposes generic plugin(id) bridge without hardcoded inspectio
 
   // Invalid params drop before IPC and return endpoint fallback.
   invoked.length = 0;
-  assert.equal(await insp.call('allow', { machine: 'bad/id', workspace: 'ws1' }), false);
+  assert.deepEqual(await insp.call('allow', { machine: 'bad/id', workspace: 'ws1' }), { ok: false });
   assert.equal(await insp.call('undeclared'), undefined);
   assert.equal(await insp.call('stop'), undefined, 'send endpoint cannot be invoked via call');
   assert.deepEqual(invoked, []);
 
-  answers.set('desktop:plugin:inspection:allow', true);
-  assert.equal(await insp.call('allow', { machine: 'local', workspace: 'ws1' }), true);
+  answers.set('desktop:plugin:inspection:allow', { ok: true, grant: 1 });
+  assert.deepEqual(await insp.call('allow', { machine: 'local', workspace: 'ws1' }), { ok: true, grant: 1 });
   assert.deepEqual(invoked, [{ channel: 'desktop:plugin:inspection:allow', args: [{ machine: 'local', workspace: 'ws1' }] }]);
 
   insp.send('stop', 'unexpected');
+  insp.send('revoke', 0);
   insp.send('offer');
   insp.send('undeclared');
   assert.deepEqual(sent, []);
+  insp.send('revoke', 1);
   insp.send('stop');
-  assert.deepEqual(sent, [{ channel: 'desktop:plugin:inspection:stop', value: undefined }]);
+  assert.deepEqual(sent, [
+    { channel: 'desktop:plugin:inspection:revoke', value: 1 },
+    { channel: 'desktop:plugin:inspection:stop', value: undefined },
+  ]);
 
   // Empty plugin registry exposes no plugin bridges; mode/platform restrictions filter per window.
   assert.equal(desktopShellFor('darwin', false, '15.5.0', 'local', {}).plugin!('inspection'), undefined);

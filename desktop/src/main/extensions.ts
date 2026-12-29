@@ -1,50 +1,129 @@
-import { MessageChannelMain, utilityProcess, type UtilityProcess, type WebContents } from 'electron';
+import * as electron from 'electron';
+import type { MessagePortMain, WebContents } from 'electron';
 import { join } from 'node:path';
 import { HOST_ENDPOINTS } from '@workspace/desktop-contract';
 import { localExtensionIds } from '../plugins';
 
 const channel = HOST_ENDPOINTS['extensions.port'].channel;
+export const KEEP_ALIVE_INTERVAL_MS = 10_000;
+export const KEEP_ALIVE_MISSES = 2;
+
+export interface ExtensionProcessLike {
+  readonly pid?: number;
+  postMessage(message: unknown, transfer?: MessagePortMain[]): void;
+  kill(): boolean;
+  on(event: 'message', listener: (message: unknown) => void): unknown;
+  once(event: 'exit', listener: () => void): unknown;
+}
+
+export interface LocalExtensionsOptions {
+  readonly fork?: () => ExtensionProcessLike;
+  readonly createChannel?: () => { readonly port1: MessagePortMain; readonly port2: MessagePortMain };
+  readonly heartbeatIntervalMs?: number;
+  readonly keepAliveMisses?: number;
+}
+
+interface ExtensionHostRuntime {
+  readonly child: ExtensionProcessLike;
+  heartbeat?: ReturnType<typeof setInterval>;
+  waiting: boolean;
+  misses: number;
+}
 
 /** Main vouches for the requesting workbench and hands off both ends.
  * No arguments, return values or selections are routed through Main. */
 export class LocalExtensions {
-  #process?: UtilityProcess;
+  #host?: ExtensionHostRuntime;
+  #paused = false;
+  readonly #fork: () => ExtensionProcessLike;
+  readonly #createChannel: () => { readonly port1: MessagePortMain; readonly port2: MessagePortMain };
+  readonly #heartbeatIntervalMs: number;
+  readonly #keepAliveMisses: number;
   readonly #opening = new Map<string, AbortController>();
   readonly #links = new Map<
     string,
     { id: string; digest?: string; contents: WebContents; ticket: string; drop: (notify: boolean) => void }
   >();
 
+  constructor(opts: LocalExtensionsOptions = {}) {
+    this.#fork =
+      opts.fork ?? (() => electron.utilityProcess.fork(join(__dirname, 'extension-host.cjs'), [], { serviceName: 'Extension Host' }));
+    this.#createChannel = opts.createChannel ?? (() => new electron.MessageChannelMain());
+    this.#heartbeatIntervalMs = opts.heartbeatIntervalMs ?? KEEP_ALIVE_INTERVAL_MS;
+    this.#keepAliveMisses = Math.max(1, opts.keepAliveMisses ?? KEEP_ALIVE_MISSES);
+  }
+
   processes(contents: WebContents) {
-    const pid = this.#process?.pid;
+    const pid = this.#host?.child.pid;
     return pid ? [...this.#links.values()].filter((link) => link.contents === contents).map(({ id, digest }) => ({ id, digest, pid })) : [];
   }
 
-  #launch() {
-    const child = utilityProcess.fork(join(__dirname, 'extension-host.cjs'), [], { serviceName: 'Extension Host' });
-    let waiting = false;
+  #startHeartbeat(host: ExtensionHostRuntime) {
+    if (this.#host !== host || this.#paused || host.heartbeat) return;
     const heartbeat = setInterval(() => {
-      if (this.#process !== child) return;
-      if (waiting) return void child.kill();
-      waiting = true;
-      child.postMessage('ping');
-    }, 10000);
-    heartbeat.unref();
+      if (this.#host !== host || host.heartbeat !== heartbeat || this.#paused) return;
+      if (host.waiting) {
+        host.misses += 1;
+        if (host.misses >= this.#keepAliveMisses) {
+          this.#stopHeartbeat(host);
+          host.child.kill();
+          return;
+        }
+      }
+      host.waiting = true;
+      host.child.postMessage('ping');
+    }, this.#heartbeatIntervalMs);
+    heartbeat.unref?.();
+    host.heartbeat = heartbeat;
+  }
+
+  #stopHeartbeat(host: ExtensionHostRuntime | undefined) {
+    if (!host) return;
+    if (host.heartbeat) {
+      clearInterval(host.heartbeat);
+      host.heartbeat = undefined;
+    }
+    host.waiting = false;
+    host.misses = 0;
+  }
+
+  /** Pauses keep-alive probing while the OS is suspended so wake-up timer
+   * catch-up cannot falsely kill the Extension Host utility process. */
+  pauseHeartbeat() {
+    this.#paused = true;
+    this.#stopHeartbeat(this.#host);
+  }
+
+  /** Resumes keep-alive probing with a clean miss counter after OS wake. */
+  resumeHeartbeat() {
+    this.#paused = false;
+    if (!this.#host) return;
+    this.#host.waiting = false;
+    this.#host.misses = 0;
+    this.#startHeartbeat(this.#host);
+  }
+
+  #launch(): ExtensionHostRuntime {
+    const child = this.#fork();
+    const host: ExtensionHostRuntime = { child, waiting: false, misses: 0 };
+    this.#host = host;
+    this.#startHeartbeat(host);
     child.on('message', (message: unknown) => {
-      if (this.#process !== child || typeof message !== 'string') return;
+      if (this.#host !== host || typeof message !== 'string') return;
       if (message === 'pong') {
-        waiting = false;
+        host.waiting = false;
+        host.misses = 0;
         return;
       }
       for (const connection of this.#links.values()) if (connection.ticket === message) connection.drop(true);
     });
     child.once('exit', () => {
-      clearInterval(heartbeat);
-      if (this.#process !== child) return;
-      this.#process = undefined;
+      this.#stopHeartbeat(host);
+      if (this.#host !== host) return;
+      this.#host = undefined;
       for (const connection of this.#links.values()) connection.drop(true);
     });
-    return child;
+    return host;
   }
 
   async connect(contents: WebContents, id: string, ticket: string, load?: (signal: AbortSignal) => Promise<Uint8Array>, digest?: string) {
@@ -67,9 +146,10 @@ export class LocalExtensions {
       if (pending.signal.aborted || !code?.length) return frame.postMessage(channel, ticket);
     }
     this.#links.get(key)?.drop(true);
-    const { port1, port2 } = new MessageChannelMain();
+    const { port1, port2 } = this.#createChannel();
     try {
-      const child = (this.#process ??= this.#launch());
+      const host = this.#host ?? this.#launch();
+      const { child } = host;
       const leave = () => drop(false);
       const drop = (notify: boolean) => {
         if (this.#links.get(key)?.drop !== drop) return;
@@ -77,10 +157,11 @@ export class LocalExtensions {
         contents.removeListener('destroyed', leave);
         contents.removeListener('render-process-gone', leave);
         contents.removeListener('did-navigate', leave);
-        if (this.#process === child) {
+        if (this.#host === host) {
           if (this.#links.size) child.postMessage({ close: ticket });
           else {
-            this.#process = undefined;
+            this.#stopHeartbeat(host);
+            this.#host = undefined;
             child.kill();
           }
         }
@@ -104,7 +185,9 @@ export class LocalExtensions {
     for (const controller of this.#opening.values()) controller.abort();
     this.#opening.clear();
     for (const connection of this.#links.values()) connection.drop(false);
-    this.#process?.kill();
-    this.#process = undefined;
+    const host = this.#host;
+    this.#host = undefined;
+    this.#stopHeartbeat(host);
+    host?.child.kill();
   }
 }

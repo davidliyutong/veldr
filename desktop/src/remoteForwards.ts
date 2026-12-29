@@ -81,6 +81,8 @@ export interface RemoteForwardsOptions {
   readonly store?: RemoteForwardStore;
   /** `REMOTE_RETRY_DELAYS_MS`. */
   readonly retryDelaysMs?: readonly number[];
+  /** Optional activity lease hook acquired once per hub while it has active forward entries. */
+  readonly acquireActivity?: (hubId: string) => () => void;
   readonly logger?: (line: string) => void;
 }
 
@@ -98,6 +100,8 @@ export class RemoteForwardsManager {
   private readonly saved = new Map<string, SavedRemoteForward>();
   /** Those of them that are neither made nor disabled. */
   private readonly waiting = new Map<string, Waiting>();
+  /** One session activity lease per hubId while active entries exist for that hub. */
+  private readonly activityLeases = new Map<string, () => void>();
 
   constructor(private readonly opts: RemoteForwardsOptions) {
     this.now = opts.now ?? Date.now;
@@ -295,6 +299,32 @@ export class RemoteForwardsManager {
     this.transition({ phase: 'armed', timer, dueAt });
   }
 
+  private hasEntriesForHub(hubId: string): boolean {
+    for (const entry of this.entries.values()) {
+      if (entry.hubId === hubId) return true;
+    }
+    return false;
+  }
+
+  private syncActivity(hubId: string): void {
+    if (this.lifecycle.phase === 'closed') return;
+    const active = this.hasEntriesForHub(hubId);
+    const held = this.activityLeases.get(hubId);
+    if (active && !held) {
+      const release = this.opts.acquireActivity?.(hubId);
+      if (release) this.activityLeases.set(hubId, release);
+    } else if (!active && held) {
+      this.activityLeases.delete(hubId);
+      held();
+    }
+  }
+
+  private releaseAllActivities(): void {
+    const releases = [...this.activityLeases.values()];
+    this.activityLeases.clear();
+    for (const release of releases) release();
+  }
+
   private emitChanged(hubId: string, stopped?: Array<{ m: string; port: number }>): void {
     if (this.lifecycle.phase === 'closed') return;
     const rev = (this.revByHub.get(hubId) ?? 0) + 1;
@@ -441,6 +471,7 @@ export class RemoteForwardsManager {
     have?.end('rebound');
     this.keep(k, entry);
     this.scheduleReap();
+    this.syncActivity(entry.hubId);
     this.emitChanged(entry.hubId);
     return { ok: true, forward: entry.public() };
   }
@@ -484,6 +515,7 @@ export class RemoteForwardsManager {
         this.scheduleReap();
         if (this.saved.has(k)) this.retry(k, 'listen', 1);
         this.emitChanged(entry.hubId);
+        this.syncActivity(entry.hubId);
       });
     }
   }
@@ -534,6 +566,7 @@ export class RemoteForwardsManager {
       this.scheduleReap();
     }
     this.emitChanged(hubId, [{ m, port }]);
+    if (entry) this.syncActivity(hubId);
     return true;
   }
 
@@ -559,6 +592,7 @@ export class RemoteForwardsManager {
     this.saved.set(k, { ...rec, disabled: true });
     this.persist();
     this.emitChanged(hubId, [{ m, port }]);
+    if (entry) this.syncActivity(hubId);
     return true;
   }
 
@@ -614,6 +648,7 @@ export class RemoteForwardsManager {
       this.scheduleReap();
       this.emitChanged(hubId);
     }
+    if (closedWrongDevice > 0) this.syncActivity(hubId);
     for (const k of this.waiting.keys()) {
       if (this.saved.get(k)?.hubId === hubId) void this.attempt(k, true);
     }
@@ -647,6 +682,7 @@ export class RemoteForwardsManager {
       this.scheduleReap();
       this.emitChanged(hubId, stopped);
     }
+    this.syncActivity(hubId);
     return stopped.length;
   }
 
@@ -671,6 +707,7 @@ export class RemoteForwardsManager {
     }
     if (reaped > 0) this.scheduleReap();
     for (const hubId of touchedHubs) this.emitChanged(hubId);
+    for (const hubId of touchedHubs) this.syncActivity(hubId);
     return reaped;
   }
 
@@ -688,5 +725,6 @@ export class RemoteForwardsManager {
     const listeners = [...this.entries.values()];
     this.entries.clear();
     for (const entry of listeners) entry.end('app_quit');
+    this.releaseAllActivities();
   }
 }

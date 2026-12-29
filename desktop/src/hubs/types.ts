@@ -207,10 +207,14 @@ export interface HubLink {
 
 export type HubConnection = HubOffline | HubAttempt | HubLink | { readonly state: 'removing'; readonly session?: HublinkSession };
 
+export type RemoteHubActivityKind = 'forward' | 'download';
+
 export interface HubRuntime {
   readonly id: string;
   connection: HubConnection;
   backoffMs: number;
   /** Windows currently attached to this hub (keeps session connected even if notifications=false). */
   readonly attachedWindows: Set<string>;
+  /** Active background activity leases (forwards, downloads) keeping the session connected. */
+  readonly activities: Set<symbol>;
 }

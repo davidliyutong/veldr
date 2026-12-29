@@ -49,6 +49,7 @@ import {
   type HubLink,
   type HubOffline,
   type HubRuntime,
+  type RemoteHubActivityKind,
   type RemoteHubManagerOptions,
   type StoredHubRecord,
 } from './types';
@@ -193,7 +194,13 @@ export class RemoteHubManager implements RemoteSessionProvider {
 
   private register(id: string, connection: HubOffline = { state: 'disconnected' }): HubRuntime {
     const prior = this.runtimes.get(id);
-    const rt = { id, connection, backoffMs: this.reconnectMinMs, attachedWindows: prior?.attachedWindows ?? new Set<string>() };
+    const rt: HubRuntime = {
+      id,
+      connection,
+      backoffMs: this.reconnectMinMs,
+      attachedWindows: prior?.attachedWindows ?? new Set<string>(),
+      activities: prior?.activities ?? new Set<symbol>(),
+    };
     this.runtimes.set(id, rt);
     if (prior) this.transition(prior, { state: 'disconnected' }, 'replaced');
     return rt;
@@ -323,7 +330,7 @@ export class RemoteHubManager implements RemoteSessionProvider {
   detachWindow(windowId: string): void {
     for (const rt of this.runtimes.values()) {
       if (!rt.attachedWindows.delete(windowId) || rt.attachedWindows.size) continue;
-      if (!this.store.get(rt.id)?.notifications) {
+      if (!this.shouldMaintainSession(rt)) {
         if (this.disconnectIdle(rt)) this.emitStatus(rt.id);
       } else if (rt.connection.state === 'connected' && this.lastPresence) {
         rt.connection.channel?.send(this.presenceMessage(this.lastPresence));
@@ -331,16 +338,54 @@ export class RemoteHubManager implements RemoteSessionProvider {
     }
   }
 
+  /** Acquires a background activity lease keeping `hubId`'s session maintained
+   * across window detach and notification toggles until the returned releaser runs. */
+  acquireActivity(hubId: string, kind: RemoteHubActivityKind): () => void {
+    if (this.disposed) return () => {};
+    if (this.store.status !== 'initial' && !this.store.connectionRecord(hubId)) return () => {};
+    const token = Symbol(kind);
+    let released = false;
+    const attach = () => {
+      if (released || this.disposed || !this.store.connectionRecord(hubId)) return;
+      this.ensureRuntime(hubId).activities.add(token);
+    };
+    if (this.store.status === 'initial') {
+      void this.ensureLoaded().then(attach);
+    } else {
+      attach();
+    }
+    return () => {
+      if (released) return;
+      released = true;
+      const rt = this.runtimes.get(hubId);
+      if (!rt || !rt.activities.delete(token)) return;
+      if (!this.shouldMaintainSession(rt) && this.disconnectIdle(rt)) {
+        this.emitStatus(rt.id);
+      }
+    };
+  }
+
   private shouldMaintainSession(rt: HubRuntime): boolean {
     const rec = this.store.connectionRecord(rt.id);
-    return !this.disposed && this.runtimes.get(rt.id) === rt && !!rec && !!(rec.notifications || rt.attachedWindows.size);
+    return (
+      !this.disposed &&
+      this.runtimes.get(rt.id) === rt &&
+      !!rec &&
+      !!(rec.notifications || rt.attachedWindows.size > 0 || rt.activities.size > 0)
+    );
   }
 
   private disconnectIdle(rt: HubRuntime): boolean {
+    if (this.shouldMaintainSession(rt)) return false;
     const connection = rt.connection;
     if (connection.state === 'connected' || connection.state === 'connecting') {
-      this.transition(rt, { state: 'disconnected' }, 'idle');
-      return true;
+      const wasConnected = connection.state === 'connected';
+      const next: HubOffline = { state: 'disconnected' };
+      this.transition(rt, next, 'idle');
+      if (wasConnected && rt.connection === next) {
+        this.opts.onDisconnected?.(rt.id, 'idle');
+      }
+      return rt.connection === next;
     }
     if ('retry' in connection) {
       const { retry, ...stopped } = connection;
@@ -685,7 +730,7 @@ export class RemoteHubManager implements RemoteSessionProvider {
     if (prior.state === 'removing') return false;
     const rec = await this.store.patchMetadata(hubId, { notifications: enabled });
     if (!rec || this.runtimes.get(hubId) !== rt || rt.connection.state === 'removing') return false;
-    if (!rec.notifications && !rt.attachedWindows.size) this.disconnectIdle(rt);
+    if (!this.shouldMaintainSession(rt)) this.disconnectIdle(rt);
     else if (rt.connection.state === 'connected') this.updateNotifications(rt, rt.connection);
     else if (rec.notifications) {
       void this.connect(hubId);

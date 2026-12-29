@@ -298,6 +298,7 @@ export async function bootApp(
   });
   powerMonitor.on('suspend', () => {
     state.plugins?.emitPowerEvent('suspend');
+    state.extensions?.pauseHeartbeat();
     if (!state.quitting) state.presence?.onSuspend();
   });
   powerMonitor.on('unlock-screen', () => {
@@ -308,6 +309,7 @@ export async function bootApp(
   // VPN tunnels such as NetBird that need handshake time after wake).
   powerMonitor.on('resume', () => {
     if (state.quitting) return;
+    state.extensions?.resumeHeartbeat();
     state.presence?.onResume();
     state.remoteHubs?.onSystemResume();
     if (state.serving && state.hub) {
@@ -477,7 +479,9 @@ export async function bootApp(
   // Where the windows' downloads were saved, for the downloads panel's Show
   // in Finder and Open (downloads.ts); a paired hub's sessions are followed
   // as they are set up (protocol.ts ensureRemoteHubRouter).
-  state.downloads = new DownloadRecords(fileDownloadsHost(join(userDataDir, 'downloads.json'), shell));
+  state.downloads = new DownloadRecords(fileDownloadsHost(join(userDataDir, 'downloads.json'), shell), undefined, (hubId) =>
+    hubId === DEFAULT_LOCAL_HUB_ID ? () => {} : (state.remoteHubs?.acquireActivity(hubId, 'download') ?? (() => {})),
+  );
   ses.on('will-download', (_ev, item) => state.downloads?.track(DEFAULT_LOCAL_HUB_ID, origin, item));
   // A web page's right-click in the browser pane: the shell's menu.
   state.adapters.onBrowserContextMenu = (wc, params) => browserContextMenu(state, wc, params);
@@ -586,6 +590,7 @@ export async function bootApp(
   const forwardsManager = new RemoteForwardsManager({
     sessions: hubsManager,
     getDeviceId: (hubId) => hubsManager.store.get(hubId)?.deviceId || hubsManager.deviceKeys.cachedPublicKeyHex(),
+    acquireActivity: (hubId) => hubsManager.acquireActivity(hubId, 'forward'),
     onChanged: (ev) => broadcastForwardsChanged(state, ev),
     // The manual forwards come back once their Hub is connected.
     store: fileRemoteForwardStore(join(userDataDir, REMOTE_FORWARDS_FILE)),
