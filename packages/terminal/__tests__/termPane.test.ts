@@ -64,7 +64,7 @@ import type { Vt } from '@workspace/terminal/vt/module';
 import { TermPane, type PaneOptions } from '@workspace/terminal/vt/pane';
 import { FrameKind, deltaPayload, snapshotPayload } from '@workspace/hub-contract/terminal';
 import { Terminal, newFrame } from '@workspace/terminal/vt/terminal';
-import { noteScroll } from '@workspace/terminal/vt/scrollMemory';
+import { noteScroll, resetScrollMemory } from '@workspace/terminal/vt/scrollMemory';
 import { cssColor, hexColor } from '@workspace/terminal/vt/renderer';
 import { setPrelude } from '@workspace/terminal/preludes';
 import { setClientScope } from '@workspace/client-core/clientScope';
@@ -157,6 +157,7 @@ describe('a terminal’s pane', () => {
   });
   afterEach(() => {
     for (const p of made) p.dispose();
+    resetScrollMemory();
     setPrelude('a', 't1', undefined);
     document.body.replaceChildren();
     vi.useRealTimers();
@@ -252,6 +253,118 @@ describe('a terminal’s pane', () => {
     await settle(10);
     expect(p.canSend()).toBe(true);
     expect(lines(p.term!)).toContain('hello');
+  });
+
+  const transcript = Array.from({ length: 300 }, (_, i) => 'line-' + i + '\r\n');
+  const erase = '\x1b[2J\x1b[3J\x1b[H';
+
+  async function transcriptPane(reading = false) {
+    link.held = true;
+    const { p, size } = pane();
+    await loadEmulator();
+    const image = capture(transcript.join('') + 'prompt');
+    const handler = link.handler!;
+    handler.synchronized!('epoch');
+    handler.output(snapshotPayload(1n, image, 0, image.bytes.length), FrameKind.Snapshot);
+    link.release!();
+    await settle(20);
+    if (reading) p.scrollTo(175);
+    await settle(20);
+
+    let seq = 2n;
+    const resize = () => {
+      size.w = 640;
+      observers.forEach((f) => f());
+      handler.output(deltaPayload(seq, { cols: 80, rows: 25 }), FrameKind.Grid);
+    };
+    const send = (s: string) => {
+      const bytes = enc(s);
+      seq += BigInt(bytes.length);
+      handler.output(deltaPayload(seq, bytes), FrameKind.Output);
+    };
+    return { p, handler, resize, send };
+  }
+
+  it.each([true, false])('keeps a slow history redraw after a resize off screen (reading history: %s)', async (reading) => {
+    const { p, resize, send } = await transcriptPane(reading);
+    resize();
+    await settle(20);
+    const before = p.screenText();
+    expect(before).toContain(reading ? 'line-175' : 'prompt');
+    const acked = link.acked;
+    // The program erases its history on SIGWINCH and emits its transcript in several network reads.
+    send('\x1b[2J\x1b[3');
+    send('J\x1b[H');
+    await settle(50);
+    expect(p.screenText()).toBe(before);
+    for (let i = 0; i < transcript.length; i += 30) {
+      send(transcript.slice(i, i + 30).join(''));
+      await settle(95);
+      expect(p.screenText()).toBe(before);
+    }
+    expect(link.acked).toBeGreaterThan(acked + transcript.join('').length);
+    send('new prompt');
+    await settle(350);
+    expect(p.term!.atBottom).toBe(!reading);
+    expect(p.screenText().split('\n')[0]).toBe(reading ? 'line-175' : 'line-276');
+    if (!reading) expect(p.screenText()).toContain('new prompt');
+    expect(link.attaches).toHaveLength(1);
+  });
+
+  it('keeps the reading position while a resize checkpoint arrives screen first, then respects a new scroll during redraw', async () => {
+    const { p, handler, send } = await transcriptPane(true);
+    const larger = capture(transcript.join('') + 'live', 120, 30);
+    handler.output(snapshotPayload(2n, larger, 0, larger.ready), FrameKind.Snapshot);
+    await settle(50);
+    expect(p.screenText().split('\n')[0]).toBe('line-175');
+    handler.output(snapshotPayload(2n, larger, larger.ready, larger.bytes.length - larger.ready), FrameKind.Snapshot);
+    await settle(20);
+    expect(p.screenText().split('\n')[0]).toBe('line-175');
+    send(erase + transcript.slice(0, 110).join(''));
+    await settle(40);
+    expect(p.screenText().split('\n')[0]).toBe('line-175');
+    p.scrollTo(10);
+    await settle(10);
+    expect(p.screenText().split('\n')[0]).toBe('line-10');
+    await settle(800);
+    expect(p.screenText().split('\n')[0]).toBe('line-10');
+  });
+
+  it('restores a reader even when one write replaces the whole history', async () => {
+    const { p, resize, send } = await transcriptPane(true);
+    resize();
+    send(erase + transcript.join('') + 'more\r\nnew prompt');
+    await settle(400);
+    expect(p.screenText().split('\n')[0]).toBe('line-175');
+    expect(p.term!.atBottom).toBe(false);
+  });
+
+  it('paints ordinary output immediately after a resize and lets input interrupt a redraw', async () => {
+    const { p, resize, send } = await transcriptPane();
+    resize();
+    send(' echo');
+    await settle(20);
+    expect(p.screenText()).toContain('prompt echo');
+    send(erase + 'new');
+    await settle(20);
+    expect(p.screenText()).toContain('prompt echo');
+    p.type('x');
+    await settle(10);
+    expect(p.screenText().trim()).toBe('new');
+    expect(link.written).toEqual(['x']);
+  });
+
+  it('resumes live drawing even if a program keeps printing after clearing its history', async () => {
+    const { p, resize, send } = await transcriptPane();
+    resize();
+    send(erase);
+    for (let i = 0; i < 24; i++) {
+      send('page ' + i + '\r\n'.repeat(30));
+      await settle(100);
+    }
+    send('still running');
+    await settle(20);
+    expect(p.screenText()).toContain('still running');
   });
 
   it('rejects a corrupt history tail and never resumes, acknowledges or types into the damaged image', async () => {
