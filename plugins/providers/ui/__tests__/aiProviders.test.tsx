@@ -18,6 +18,7 @@ import { setLocale, t } from '../../../../renderer/src/i18n';
 import { AiPage } from '../AiPage';
 import { ModelChecklist } from '../ModelChecklist';
 import { ModelPicker } from '../ModelPicker';
+import { providersWork } from '../work';
 import { providerCommands } from '../commands';
 import { installDiscovery } from '../discovery';
 import { purposeTitle } from '@host/aiLabels';
@@ -146,7 +147,10 @@ beforeEach(() => {
 
 afterEach(async () => {
   await ui.unmount();
+  providersWork.retire();
   document.querySelectorAll('.picker').forEach((e) => e.remove());
+  useStore.setState({ toasts: [] });
+  useDialog.setState({ current: undefined });
   useStore.getState().openSettings(false);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -358,6 +362,54 @@ describe('ModelPicker', () => {
   it('keeps a value no longer offered listed and marked', async () => {
     await renderPicker('gone/old-model');
     expect(ui.host.querySelector('.picker-button')?.textContent).toContain('old-model');
+  });
+
+  it('completes onCreate and invokes onChange even after ModelPicker unmounts, and toasts failures when unmounted', async () => {
+    let resolvePatch!: (v: ProviderView) => void;
+    let rejectPatch!: (e: Error) => void;
+    const firstPatch = new Promise<ProviderView>((res) => {
+      resolvePatch = res;
+    });
+    const secondPatch = new Promise<ProviderView>((_res, rej) => {
+      rejectPatch = rej;
+    });
+    const updateSpy = vi.spyOn(providerCommands, 'update').mockReturnValueOnce(firstPatch).mockReturnValueOnce(secondPatch);
+
+    // 1. Unmount while update is in flight -> onChange still fires when update resolves.
+    const onChange = await renderPicker('work/gpt-5-mini', true);
+    await act(async () => (ui.host.querySelector('.picker-button') as HTMLButtonElement).click());
+    const input = document.querySelector<HTMLInputElement>('.picker input')!;
+    await act(async () => type(input, 'late-model'));
+    const add = Array.from(document.querySelectorAll<HTMLElement>('.picker [role=option]')).find((r) =>
+      r.textContent?.includes(t('providers.picker.addUse', { model: 'late-model', provider: 'Work' })),
+    )!;
+    await act(async () => add.click());
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+
+    await ui.unmount();
+    const saved = { ...list.providers[0]!, manualModels: ['late-model'], editRevision: 'after' };
+    useProviders.setState({ providers: [saved, list.providers[1]!] });
+    await act(async () => {
+      resolvePatch(saved);
+      await settle();
+    });
+    expect(onChange).toHaveBeenCalledWith('work/late-model');
+
+    // 2. Unmount while update is in flight and it rejects -> error toast emitted.
+    await renderPicker('work/gpt-5-mini', true);
+    await act(async () => (ui.host.querySelector('.picker-button') as HTMLButtonElement).click());
+    const input2 = document.querySelector<HTMLInputElement>('.picker input')!;
+    await act(async () => type(input2, 'failing-model'));
+    const add2 = Array.from(document.querySelectorAll<HTMLElement>('.picker [role=option]')).find((r) =>
+      r.textContent?.includes(t('providers.picker.addUse', { model: 'failing-model', provider: 'Work' })),
+    )!;
+    await act(async () => add2.click());
+    await ui.unmount();
+    await act(async () => {
+      rejectPatch(new Error('network boom'));
+      await settle();
+    });
+    expect(useStore.getState().toasts.some((x) => x.kind === 'error' && x.msg.includes('network boom'))).toBe(true);
   });
 });
 
@@ -681,6 +733,111 @@ describe('AiPage', () => {
     expect(discoveredModels(useProviders.getState().models.same)).toEqual([{ id: 'kept' }]);
     await select('second');
     expect(useProviders.getState().models.same).toBeUndefined();
+  });
+
+  it('retains Endpoint test notice across Back/return and completes confirmed URL/key writes after unmount', async () => {
+    let resolveTest!: (v: { ok: true; latencyMs: number; models: number }) => void;
+    const testPromise = new Promise<{ ok: true; latencyMs: number; models: number }>((res) => {
+      resolveTest = res;
+    });
+    vi.spyOn(providerCommands, 'test').mockReturnValueOnce(testPromise);
+
+    await renderPage('provider:work');
+    const testBtn = Array.from(ui.host.querySelectorAll<HTMLButtonElement>('[data-provider-endpoint] button')).find((b) =>
+      b.textContent?.includes(t('providers.test')),
+    )!;
+    await act(async () => testBtn.click());
+
+    // Navigate Back while the connection test is still in flight.
+    await act(async () => ui.host.querySelector<HTMLButtonElement>('[data-action="back"]')!.click());
+    expect(ui.host.querySelector('[data-provider-page="work"]')).toBeNull();
+
+    // Test settles while unmounted, then user returns to the provider page -> notice is retained!
+    await act(async () => {
+      resolveTest({ ok: true, latencyMs: 42, models: 3 });
+      await settle();
+    });
+    await act(async () => ui.host.querySelector<HTMLElement>('.provider-row[data-provider=work]')!.click());
+    await flush();
+    expect(ui.host.querySelector('.providers-provider-notice')?.textContent).toBe(t('providers.test.ok', { ms: 42, n: 3 }));
+
+    // Confirmed baseUrl change (provider has a saved key) still runs after unmounting while confirmDialog is open.
+    const urlInput = ui.host.querySelector<HTMLInputElement>(`input[aria-label="${t('providers.field.baseUrl')}"]`)!;
+    await act(async () => type(urlInput, 'https://custom.example/v1'));
+    const saveUrlBtn = Array.from(ui.host.querySelectorAll<HTMLButtonElement>('[data-provider-endpoint] button')).find(
+      (b) => b.textContent === t('providers.baseUrl.save'),
+    )!;
+    await act(async () => saveUrlBtn.click());
+    const urlConfirm = useDialog.getState().current;
+    expect(urlConfirm?.kind).toBe('confirm');
+    await ui.unmount();
+    await act(async () => {
+      useDialog.setState({ current: undefined });
+      if (urlConfirm?.kind === 'confirm') urlConfirm.resolve(true);
+      await settle();
+    });
+    expect(calls.some((c) => c.method === 'PATCH' && (c.body as { baseUrl?: string })?.baseUrl === 'https://custom.example/v1')).toBe(true);
+
+    // Confirmed removeKey failure after unmount surfaces an error toast.
+    vi.spyOn(providerCommands, 'deleteKey').mockRejectedValueOnce(new Error('delete key failed'));
+    await renderPage('provider:work');
+    const removeKeyBtn = Array.from(ui.host.querySelectorAll<HTMLButtonElement>('[data-provider-endpoint] button')).find(
+      (b) => b.textContent === t('providers.key.remove'),
+    )!;
+    await act(async () => removeKeyBtn.click());
+    const keyConfirm = useDialog.getState().current;
+    expect(keyConfirm?.kind).toBe('confirm');
+    await ui.unmount();
+    await act(async () => {
+      useDialog.setState({ current: undefined });
+      if (keyConfirm?.kind === 'confirm') keyConfirm.resolve(true);
+      await settle();
+    });
+    expect(useStore.getState().toasts.some((x) => x.kind === 'error' && x.msg.includes('delete key failed'))).toBe(true);
+  });
+
+  it('AddApiProvider still triggers refreshModels and toasts failures when unmounted mid-create', async () => {
+    let resolveCreate!: (v: ProviderView) => void;
+    const createPromise = new Promise<ProviderView>((res) => {
+      resolveCreate = res;
+    });
+    const refreshSpy = vi.spyOn(providerCommands, 'refreshModels').mockResolvedValue(undefined);
+    vi.spyOn(providerCommands, 'create').mockReturnValueOnce(createPromise);
+
+    await renderPage();
+    const form = await newEndpoint();
+    const urlField = form.querySelector<HTMLInputElement>(`input[aria-label="${t('providers.field.baseUrl')}"]`)!;
+    await act(async () => type(urlField, 'http://localhost:11434/v1'));
+    await act(async () => form.requestSubmit());
+
+    // Unmount AddApiProvider while create is still pending.
+    await ui.unmount();
+    const created = api({ id: 'unmounted-llm', name: 'Local', type: 'openai-compatible', key: { set: false } });
+    useProviders.setState((s) => ({ providers: [...s.providers, created] }));
+    await act(async () => {
+      resolveCreate(created);
+      await settle();
+    });
+    expect(refreshSpy).toHaveBeenCalledWith(created);
+
+    // Failure after unmount emits an error toast.
+    let rejectCreate!: (e: Error) => void;
+    vi.spyOn(providerCommands, 'create').mockReturnValueOnce(
+      new Promise<ProviderView>((_res, rej) => {
+        rejectCreate = rej;
+      }),
+    );
+    await renderPage();
+    const form2 = await newEndpoint();
+    const urlField2 = form2.querySelector<HTMLInputElement>(`input[aria-label="${t('providers.field.baseUrl')}"]`)!;
+    await act(async () => type(urlField2, 'http://localhost:11435/v1'));
+    await act(async () => form2.requestSubmit());
+    await ui.unmount();
+    await act(async () => {
+      rejectCreate(new Error('provider create boom'));
+      await settle();
+    });
+    expect(useStore.getState().toasts.some((x) => x.kind === 'error' && x.msg.includes('provider create boom'))).toBe(true);
   });
 });
 

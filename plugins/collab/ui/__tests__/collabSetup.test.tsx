@@ -52,6 +52,7 @@ import { PANEL_VIEWS_KEY, TAB_AREA } from '@workspace/ui';
 import { storage } from '@workspace/client-core/brand';
 import { CollabOverlays } from '../Approvals';
 import { CollabPanel } from '../CollabPanel';
+import { collabWork, followConfigPublication } from '../work';
 import { ChatMcpIndicator } from '../McpIndicator';
 import { MCP_STATUS, reachableAgents, shownLink, workspaceOfPane, workspaceTerminals } from '../reach';
 
@@ -137,6 +138,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  collabWork.retire();
   document.querySelectorAll('[data-collab-reach]').forEach((el) => el.remove());
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -1028,13 +1030,29 @@ describe('the managed config as files', () => {
       return jsonResponse({ available: false });
     });
   };
+  let stopPublication: (() => void) | undefined;
+  const startPublication = () => {
+    stopPublication?.();
+    const ac = new AbortController();
+    const stop = followConfigPublication(ac.signal);
+    stopPublication = () => {
+      ac.abort();
+      stop();
+    };
+  };
   const openTab = async () => {
+    startPublication();
     await renderPanel();
     await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="config"]')!.click());
     await act(flush);
   };
   const opener = () => serviceRegistry.peek(FileOpenerService)!;
   const saves = () => calls.filter((c) => c.url === '/api/p/collab/config/save').length;
+
+  afterEach(() => {
+    stopPublication?.();
+    stopPublication = undefined;
+  });
 
   beforeEach(() => {
     working = {
@@ -1322,6 +1340,7 @@ describe('the managed config as files', () => {
     stub();
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
+      startPublication();
       await act(async () => root.render(inPanel(CollabPanel)));
       await act(async () => vi.advanceTimersByTimeAsync(10));
       await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="config"]')!.click());
@@ -1351,5 +1370,166 @@ describe('the managed config as files', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('keeps queued automatic config publication running after CollabPanel unmounts and toasts errors when hidden', async () => {
+    autoVersion = true;
+    working = { files: [{ path: 'rules/safety.md', state: 'same' }], removed: [], problems: [], dirty: false };
+    let finishFirst!: () => void;
+    const firstWait = new Promise<void>((resolve) => {
+      finishFirst = resolve;
+    });
+    let failSecond = false;
+    calls = stubCollab({}, ({ url }) => {
+      if (url === '/api/p/collab/config')
+        return jsonResponse({ releases, activations, working, repository: { node: 'local', path: REPO }, autoVersion });
+      if (url === '/api/p/collab/config/save') {
+        if (saves() === 1) return firstWait.then(() => jsonResponse({ status: 'unchanged', working }));
+        if (failSecond) return jsonResponse({ error: 'git_failed', detail: 'disk full' }, 500);
+        return jsonResponse({ status: 'unchanged', working });
+      }
+      return jsonResponse({ available: false });
+    });
+
+    await openTab();
+    expect(saves()).toBe(1);
+
+    // Queue a trailing resave, then unmount CollabPanel before the first save completes.
+    act(() => collabMessage('', { kind: 'config_working', working: { ...working, dirty: true }, confirm: true }));
+    act(() => root.unmount());
+    root = createRoot(host);
+
+    // Completing the first save while CollabPanel is unmounted must still launch the queued second save
+    // and surface its failure via an error toast.
+    failSecond = true;
+    await act(async () => finishFirst());
+    await act(flush);
+    expect(saves()).toBe(2);
+    expect(useStore.getState().toasts.some((x) => x.kind === 'error' && x.msg.includes('disk full'))).toBe(true);
+  });
+
+  it('opens created config files and folders even if CollabPanel unmounts mid-request', async () => {
+    const { openEditor, openFolderInExplorer } = opener();
+    let releaseCreate!: () => void;
+    const createWait = new Promise<void>((resolve) => {
+      releaseCreate = resolve;
+    });
+    let releaseFolders!: () => void;
+    const foldersWait = new Promise<void>((resolve) => {
+      releaseFolders = resolve;
+    });
+    calls = stubCollab({}, ({ url, body }) => {
+      if (url === '/api/p/collab/config')
+        return jsonResponse({ releases, activations, working, repository: { node: 'local', path: REPO }, autoVersion });
+      if (url === '/api/p/collab/config/file') {
+        const path = String(body?.path);
+        return createWait.then(() => jsonResponse({ path, file: `${REPO}/${path}`, working }));
+      }
+      if (url === '/api/p/collab/config/folders') {
+        return foldersWait.then(() => jsonResponse({ ok: true }));
+      }
+      return jsonResponse({ available: false });
+    });
+
+    await openTab();
+    const plus = host.querySelector<HTMLButtonElement>('[data-panel-header] [data-action="panel.new"]')!;
+    await act(async () => plus.click());
+    const input = host.querySelector<HTMLInputElement>('[data-config-new] input.inline-edit')!;
+    input.value = 'rules/unmounted.md';
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    // Unmount CollabPanel while POST /config/file is still in flight.
+    act(() => root.unmount());
+    root = createRoot(host);
+    await act(async () => releaseCreate());
+    await act(flush);
+    expect(openEditor).toHaveBeenCalledWith('local', `${REPO}/rules/unmounted.md`);
+
+    // Re-open and test Edit folders surviving unmount as well.
+    await openTab();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-edit-config]')!.click());
+    act(() => root.unmount());
+    root = createRoot(host);
+    await act(async () => releaseFolders());
+    await act(flush);
+    expect(openFolderInExplorer).toHaveBeenCalledWith('local', REPO);
+    expect(openEditor).toHaveBeenCalledWith('local', `${REPO}/mcp/tools.json`);
+  });
+
+  it('completes confirmed workspace, config release, and message actions after CollabPanel unmounts and toasts errors', async () => {
+    const queuedMsg: CollabMessage = {
+      id: 'msg_unmount',
+      chainId: 'chain_1',
+      fromSessionId: 'sess_a',
+      toSessionId: 'sess_b',
+      subject: 'Pending',
+      body: 'Wait for me',
+      bodyBytes: 11,
+      priority: 'normal',
+      awaitsReply: false,
+      status: 'queued',
+      createdAt: 1,
+    };
+    const oldRelease = { ...RELEASE, version: 'v1-old', commitSha: 'v1-old', createdAt: 1 };
+    releases = [RELEASE, oldRelease];
+    let failWithdraw = false;
+    calls = stubCollab(
+      {
+        workspaces: [workspace({ mcpEnabled: true })],
+        sessions: [session('sess_a', { nickname: 'Alice', state: 'working', running: true }), session('sess_b', { nickname: 'Bob' })],
+      },
+      ({ url, method }) => {
+        if (url === '/api/p/collab/config')
+          return jsonResponse({ releases, activations, working, repository: { node: 'local', path: REPO }, autoVersion });
+        if (url === '/api/p/collab/workspaces/local/ws1/stop' && method === 'POST')
+          return jsonResponse({ workspace: workspace({ mcpEnabled: false, updatedAt: 2 }), stoppedAgents: [], closedTerminals: [] });
+        if (url === '/api/p/collab/config/releases/v1-old' && method === 'DELETE') return jsonResponse({ removed: true });
+        if (url === '/api/p/collab/messages/sess_a') return jsonResponse({ sessionId: 'sess_a', received: [queuedMsg], sent: [] });
+        if (url === '/api/p/collab/messages/msg_unmount/withdraw') {
+          if (failWithdraw) return jsonResponse({ error: 'message_not_queued' }, 409);
+          return jsonResponse({ message: { ...queuedMsg, status: 'withdrawn' } });
+        }
+        return jsonResponse({ available: false });
+      },
+    );
+
+    // 1. Confirmed workspace stop succeeds even if CollabPanel unmounts while confirmDialog is open.
+    await renderPanel();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-workspace="hub_1/local/ws1"] [data-action="stop"]')!.click());
+    expect(useDialog.getState().current?.kind).toBe('confirm');
+    act(() => root.unmount());
+    root = createRoot(host);
+    await answerConfirm(true);
+    await act(flush);
+    expect(calls.some((c) => c.url === '/api/p/collab/workspaces/local/ws1/stop' && c.method === 'POST')).toBe(true);
+
+    // 2. Confirmed release removal succeeds after CollabPanel unmounts.
+    await openTab();
+    const row = host.querySelector('[data-release="v1-old"]')!;
+    await act(async () => row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })));
+    const remove = (useMenu.getState().menu?.entries ?? []).filter(isItem).find((e) => e.label === t('collab.config.remove'))!;
+    useMenu.setState({ menu: undefined });
+    await act(async () => remove.run!());
+    expect(useDialog.getState().current?.kind).toBe('confirm');
+    act(() => root.unmount());
+    root = createRoot(host);
+    await answerConfirm(true);
+    await act(flush);
+    expect(calls.some((c) => c.url === '/api/p/collab/config/releases/v1-old' && c.method === 'DELETE')).toBe(true);
+
+    // 3. Confirmed message withdraw failure after unmount surfaces an error toast via toastUnhandledErrors.
+    failWithdraw = true;
+    await renderPanel();
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="messages"]')!.click());
+    await act(flush);
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-message="msg_unmount"] [data-action="withdraw"]')!.click());
+    expect(useDialog.getState().current?.kind).toBe('confirm');
+    act(() => root.unmount());
+    root = createRoot(host);
+    await answerConfirm(true);
+    await act(flush);
+    expect(calls.some((c) => c.url === '/api/p/collab/messages/msg_unmount/withdraw')).toBe(true);
+    expect(useStore.getState().toasts.some((x) => x.kind === 'error')).toBe(true);
   });
 });

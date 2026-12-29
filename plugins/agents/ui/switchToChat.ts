@@ -222,7 +222,6 @@ async function transfer(m: string, terminal: string, target: Target, live: boole
   const sameProgram = model.guardProgram(m, terminal);
   const pane = capturePane(m, terminal);
   const pid = foregroundPid(recordOf(m, terminal));
-  const hadPane = !!pane();
   const store = useStore.getState();
   const matches = () => {
     if (!live) {
@@ -263,7 +262,7 @@ async function transfer(m: string, terminal: string, target: Target, live: boole
     if (!matches() || !sameProgram()) return;
     const chatImport = receiver.peek() ?? (await receiver.resolve(retire.signal));
     if (!chatImport) return;
-    const current = () => !retired && claim.current() && terms === model && (!live || !hadPane || !!pane()) && sameProgram();
+    const current = () => !retired && claim.current() && terms === model && sameProgram();
     const rec = recordOf(m, terminal);
     if (!current() || !matches()) return;
     const cwd = terms.directory(m, terminal) ?? store.machines[m]?.info?.home ?? '';

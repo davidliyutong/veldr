@@ -35,7 +35,9 @@ import {
 } from '@workspace/ui';
 import { startVisiblePolling, useMinuteClock } from '@workspace/ui/scheduler';
 import { useAccess } from '@host/access';
+import { useWork } from '@host/workOwner';
 import { usageActive, costStale, fetchCost, fetchSnapshot, refreshNow, setView, useUsage, type UsageTab } from './state';
+import { USAGE_REFRESH_KEY, usageVisibility, usageWork } from './work';
 import {
   accountUsedPct,
   duration,
@@ -65,28 +67,37 @@ const usageStore = useUsage;
 const settingsStore = useSettings;
 
 /** A refresh asked for here: whether it runs, says when it is done (the time
- * read changed) and what failed. */
+ * read changed) and what failed. Errors settled while the keepMounted panel is
+ * hidden or unmounted surface as a toast via usageWork. */
 function useRefresh(panelShown: boolean) {
   const snapshot = useWhenShown(usageStore, (s) => s.snapshot, panelShown);
-  const [error, setError] = useState<string>();
-  const [asked, setAsked] = useState<number>();
-  const refreshed = asked !== undefined && !!snapshot?.updatedAt && snapshot.updatedAt * 1000 >= asked && !snapshot.polling;
+  const work = useWork(usageWork, USAGE_REFRESH_KEY, { visibility: usageVisibility, shown: panelShown });
+  const [clearedId, setClearedId] = useState<number>();
+  const busy = work?.kind === 'running';
+  const error = work?.kind === 'failed' ? work.error : undefined;
+  const doneAt = work?.kind === 'done' && work.value?.kind === 'refresh' ? work.value.at : undefined;
+  const doneId = work?.kind === 'done' ? work.id : undefined;
+  const refreshed =
+    doneAt !== undefined &&
+    doneId !== clearedId &&
+    !!snapshot?.updatedAt &&
+    snapshot.updatedAt * 1000 >= doneAt &&
+    !snapshot.polling &&
+    !busy;
   useEffect(() => {
-    if (!refreshed) return;
-    const id = setTimeout(() => setAsked(undefined), 4000);
+    if (!refreshed || doneId === undefined) return;
+    const id = setTimeout(() => setClearedId(doneId), 4000);
     return () => clearTimeout(id);
-  }, [refreshed]);
-  const refresh = async () => {
-    setError(undefined);
-    setAsked(Date.now() - 1000);
-    const err = await refreshNow();
-    if (err) {
-      setAsked(undefined);
-      setError(t('usage.refreshFailed', { error: codeText(err) }));
-    }
-    void fetchCost();
-  };
-  return { refresh, refreshed, error, polling: !!snapshot?.polling };
+  }, [refreshed, doneId]);
+  const refresh = () =>
+    usageWork.run(USAGE_REFRESH_KEY, async () => {
+      const startedAt = Date.now() - 1000;
+      const err = await refreshNow();
+      void fetchCost();
+      if (err) throw new Error(t('usage.refreshFailed', { error: codeText(err) }));
+      return { kind: 'refresh' as const, at: startedAt };
+    });
+  return { refresh, refreshed, error, polling: !!snapshot?.polling || busy };
 }
 
 /** What is left of a service's tightest window (or of its accounts
