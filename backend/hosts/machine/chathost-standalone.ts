@@ -21,7 +21,7 @@ import { HUB_BIN, SLUG } from '#shared/lib/brand.ts';
 import { dropForeignRuntimeVars } from '#shared/lib/bunenv.ts';
 import { JS_RUNTIME_DIR } from '#shared/artifacts/pins/js-runtime.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
-import { RunningError, serveHost } from '../../../plugins/chat/machine/host/host.ts';
+import { RunningError, detectHostRuntime, serveHost } from '../../../plugins/chat/machine/host/host.ts';
 import { serveJournal } from '../../../plugins/chat/machine/host/journal-worker.ts';
 import { LogFile, hostLogger } from '../../../plugins/chat/machine/host/log.ts';
 import { restoreNodeOptions, runtimeArgv } from '../../../plugins/chat/shared/runtimecommand.ts';
@@ -88,6 +88,7 @@ async function runChatHost(argv: string[]): Promise<number> {
           throw Error('process holder digest mismatch');
         return path;
       },
+      runtime: detectHostRuntime(process.versions, false),
       base,
       run,
       logger,

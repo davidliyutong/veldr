@@ -220,10 +220,10 @@ export interface FileExplorerApi {
   stat(m: string, paths: string[]): Promise<FileStatEntry[]>;
   /** Publish a verified file baseline for the submitted revision. Later edits stay dirty. */
   saveAs(copy: WorkingCopy): Promise<boolean>;
-  saveCopy(copy: WorkingCopy, path: string, force: boolean | 'recreate'): Promise<boolean>;
+  saveCopy(copy: WorkingCopy, path: string, force: boolean): Promise<boolean>;
   /** Optional error classification helpers for callers writing files. */
   errorText?(err: unknown): string;
-  isConflictError?(err: unknown): err is Error & { current: FileStatEntry };
+  saveIssue?(err: unknown): { kind: 'changed'; current: FileStatEntry } | { kind: 'saveAs' } | undefined;
   isPartialWriteError?(err: unknown): boolean;
 }
 

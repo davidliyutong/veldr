@@ -61,7 +61,9 @@ The UI (`renderer/`, React) is the renderer of the Electron desktop app (`deskto
 | Run `.github/workflows/ci.yml` jobs locally via `nektos/act` (`JOB=native\|check\|integration\|desktop\|e2e\|cross-compile\|all`) | `make ci-local` |
 | Diagnose the local test, container, VM and CI environment and leftovers | `make test-doctor` |
 | Clean test containers, disposable VMs, stale `/tmp/hie-*` homes and test build dirs (`CLEAN_ARGS='--dry-run\|--keep-cache\|--images'`) | `make test-clean` |
-| End-to-end tests: the real hub on isolated instances with a fake coding agent, driven through the desktop app's Electron with Playwright, SSH machines in Docker (skipped without Docker; `E2E_REQUIRE_DOCKER=1` fails instead); builds into `dist/e2e` (`SKIP_BUILD=1` reuses it); on macOS the windows run hidden (`E2E_FOREGROUND=1` shows them) | `make e2e` (`E2E_ARGS='plugins/chat/tests/chat.spec.ts'` for one file) |
+| End-to-end tests: the real hub on isolated instances with a fake coding agent, driven through the desktop app's Electron with Playwright, SSH machines in Docker (skipped without Docker; `E2E_REQUIRE_DOCKER=1` fails instead); incrementally builds into `dist/e2e` (`SKIP_BUILD=1` reuses it); on macOS the windows run hidden (`E2E_FOREGROUND=1` shows them) | `make e2e` (`E2E_ARGS='plugins/chat/tests/chat.spec.ts'` for one file) |
+| Headless Docker-SSH and multi-version node-upgrade E2E tests in Bun (zero Electron, Playwright, renderer or Xvfb; reuses `dist/e2e` headless artifacts) | `make e2e-headless` |
+| Only the E2E specs and headless SSH tests impacted by git-changed files (`CHANGED_ARGS='--list'` / `'--base origin/main'`) | `make e2e-changed` |
 | The Cloud, a phone and a hub together, offline in one process; in no other target | `native/build.sh release native && bun test e2e/cloud-mobile.test.ts` |
 | Documentation screenshots, English and Chinese pairs ([its README](e2e/screenshots/README.md); `SCREENSHOT_ONLY=overview,git`, `SKIP_BUILD=1`) | `make screenshots` |
 | Stage 1 full build into `dist/` (`SKIP_AI_RUNTIME=1` skips the host AI runtime, `SKIP_NATIVE=1` reuses `dist/native`) | `make build` |

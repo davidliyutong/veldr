@@ -12,7 +12,7 @@
 # into the corresponding core (including both Linux video encoders in every hub binary), and
 # packages dist/release/<slug>-<platform>.tar.gz + dist/release/SHA256SUMS.
 #
-#   scripts/build.sh                       # all 6 POSIX platforms (+ windows/amd64 on Windows or WITH_WINDOWS=1)
+#   scripts/build.sh                       # all 6 POSIX platforms (+ host Windows arch on Windows, or windows/amd64 + windows/arm64 with WITH_WINDOWS=1)
 #   TARGETS="darwin/arm64" scripts/build.sh
 #   SKIP_WEB=1 scripts/build.sh            # reuse renderer/dist
 set -euo pipefail
@@ -23,10 +23,20 @@ SLUG=$(sed -n "s/^export const SLUG = '\(.*\)';$/\1/p" backend/shared/lib/brand.
 HC_PLATFORMS=${HC_PLATFORMS:-$(bun backend/scripts/targets.ts --hc)}
 DEFAULT_TARGETS=$(bun backend/scripts/targets.ts --machines)
 case "$(uname -s)" in
-  MINGW*|MSYS*|CYGWIN*) DEFAULT_TARGETS="$DEFAULT_TARGETS windows/amd64" ;;
+  MINGW*|MSYS*|CYGWIN*)
+    if [[ "${PROCESSOR_ARCHITECTURE:-}" == ARM64 || "${PROCESSOR_ARCHITEW6432:-}" == ARM64 || "$(uname -m)" =~ ^(arm64|aarch64)$ ]]; then
+      DEFAULT_TARGETS="$DEFAULT_TARGETS windows/arm64"
+    else
+      DEFAULT_TARGETS="$DEFAULT_TARGETS windows/amd64"
+    fi
+    ;;
 esac
-if [[ "${WITH_WINDOWS:-}" == 1 && " $DEFAULT_TARGETS " != *" windows/amd64 "* ]]; then
-  DEFAULT_TARGETS="$DEFAULT_TARGETS windows/amd64"
+if [[ "${WITH_WINDOWS:-}" == 1 ]]; then
+  for w in windows/amd64 windows/arm64; do
+    if [[ " $DEFAULT_TARGETS " != *" $w "* ]]; then
+      DEFAULT_TARGETS="$DEFAULT_TARGETS $w"
+    fi
+  done
 fi
 TARGETS=${TARGETS:-"$DEFAULT_TARGETS"}
 PAYLOAD=dist/payload

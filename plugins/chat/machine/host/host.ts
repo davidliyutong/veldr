@@ -58,10 +58,13 @@ import {
   MAX_CONNS,
   QUEUED_WINDOW_MAX,
   RunningError,
+  detectHostRuntime,
   listenHostSocket,
   refusal,
   startOptions,
   type HostOptionsBase,
+  type HostRuntimeInfo,
+  type HostRuntimeKind,
   type HostTiming,
 } from './host/runtime.ts';
 import { chatEventsOp, exportChatOp, forkChatOp, switchChatOp, type TransferHost } from './host/transfer.ts';
@@ -70,7 +73,16 @@ import type { Subscriber } from './subscriber.ts';
 import { cleanAbs } from './trust.ts';
 
 export type HostOptions = HostOptionsBase<Host>;
-export { HOST_TIMING, QUEUED_WINDOW_MAX, RunningError, startOptions, type HostTiming };
+export {
+  HOST_TIMING,
+  QUEUED_WINDOW_MAX,
+  RunningError,
+  detectHostRuntime,
+  startOptions,
+  type HostRuntimeInfo,
+  type HostRuntimeKind,
+  type HostTiming,
+};
 
 /** Serves a chat host on the socket of o.run until o.signal ends, a client
  * asks it to stop, a signal comes, or it had neither an agent process nor a
@@ -269,6 +281,7 @@ export class Host {
     };
     this.rpcHost = {
       o: this.o,
+      ...(o.runtime ? { runtime: o.runtime } : {}),
       get journal() {
         return self.journal;
       },
@@ -373,7 +386,8 @@ export class Host {
       if (this.journal) await this.journal.close();
       throw e;
     }
-    this.logf(`serving ${path} for ${o.base} (version ${VERSION}, pid ${process.pid}, ${this.chats.size} chats)`);
+    const rt = o.runtime ? `, runtime ${o.runtime.kind} ${o.runtime.version}` : '';
+    this.logf(`serving ${path} for ${o.base} (version ${VERSION}, pid ${process.pid}, ${this.chats.size} chats${rt})`);
     o.onHost?.(this);
     loaded = true;
     for (const conn of starting) if (!conn.destroyed) acceptConnection(this.rpcHost, conn);

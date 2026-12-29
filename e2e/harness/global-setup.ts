@@ -1,11 +1,14 @@
 import { desktopUnavailable } from './desktop';
 import { checkBuilt } from './paths';
-import { sweepLeftovers } from './home';
+import { sweepLeftovers, warmRuntimeSeed } from './home';
 import { sshUnavailable, sweepContainers } from './sshd';
+
+export { warmRuntimeSeed };
 
 export default function globalSetup() {
   checkBuilt();
   sweepLeftovers();
+  warmRuntimeSeed();
   // Throws with E2E_REQUIRE_DESKTOP set (CI) when Electron or a display is unavailable.
   const desktopWhy = desktopUnavailable();
   if (desktopWhy) console.warn(`Desktop Electron tests skip: ${desktopWhy}`);

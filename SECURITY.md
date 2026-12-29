@@ -77,7 +77,11 @@ The [packaged core](docs/features/42-typescript-backend.md) checks its embedded 
 
 Private directories and sockets use modes `0700` and `0600` where supported. A process that can open a terminal core socket can execute commands as its owner. SSH uses the hub's own known-host file. Verify new fingerprints independently: a trusted key affects all later connections to that machine.
 
+Interactive SSH prompts during explicit user-initiated Git remote operations (`POST /api/m/:id/p/git/remote`) run through a per-run `0600` Unix socket (`ga-<8hex>`) inside the machine's `0700` runtime directory, checking OS peer UID and a 24-byte random token (`timingSafeEqual`) on every connection and removing the socket unconditionally when the run ends. `GIT_ASKPASS` is set empty unconditionally so Git never routes HTTPS credential prompts into `SSH_ASKPASS`. Changed or ambiguous SSH host keys and `SSH_ASKPASS_PROMPT=none` notices are refused without prompting; unseen host keys require exact fingerprint confirmation and answer SSH only with literal `yes`. Answers are never stored or logged, and background automatic Git fetch runs strictly non-interactively.
+
 File routes keep hub credentials out of reads, downloads and archives; the same filter covers staged copies of those files. This limits accidental disclosure only, since a paired device can run programs as the account. Uploaded files, archives and build inputs are untrusted.
+
+Editor saves preserve existing file permissions in place. When a file disappears, the editor cannot recover its old permissions. The node recreates it exclusively with mode `0600` subject to the account’s umask and checks the resolved parent directory’s identity before committing.
 
 A native file grant belongs to one authenticated connection and an opened descriptor. The node verifies file identity and the accepted prefix before extending a staged upload. On a lost acknowledgement, clients consult the upload receipt. A running download may finish across a workspace restart. New grants and conditional commits require live business checks. Port relays require the page, target, plugin binding and audited connection. Loss of that authorization closes both ends.
 
@@ -91,7 +95,7 @@ Each [remote resource](docs/deployment.md#remote-resources) has an owner and an 
 
 ### Terminals and program windows
 
-Before detaching a standalone terminal core, the node checks the private daemon record against the socket device and inode, core ID, version and peer PID. It rechecks the process start identity immediately before signalling. Missing or inconsistent evidence prevents replacement. The successor must still acquire the core lock and check the socket before starting a replacement.
+Before detaching a standalone terminal core, the node checks the private daemon record against the socket device and inode, core ID, version and peer PID. It rechecks the process start identity and signals the peer in the same blocking task, without yielding between them. Missing or inconsistent evidence prevents replacement. The successor must still acquire the core lock and check the socket before starting a replacement.
 
 The hub exposes a subset of terminal methods and checks the addressed terminal. Restoring a layout never executes text stored in it: a restored agent command needs a matching machine-side record. Text matches and timestamps can only suggest a session. Choosing one requires a current candidate list for that process.
 

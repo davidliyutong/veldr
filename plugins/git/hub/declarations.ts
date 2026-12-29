@@ -47,5 +47,7 @@ export const declarations = declareHub(manifest, {
     { method: 'POST', path: '/api/m/:id/p/git/fetch', guard: true, events: ['git.fetch'] },
     { method: 'POST', path: '/api/m/:id/p/git/pull', guard: true, events: ['git.pull'] },
     { method: 'POST', path: '/api/m/:id/p/git/push', guard: true, events: ['git.push'] },
+    { method: 'POST', path: '/api/m/:id/p/git/remote', guard: true, events: ['git.remote'] },
+    { method: 'DELETE', path: '/api/m/:id/p/git/remote/:op', guard: true },
   ],
 });

@@ -178,7 +178,6 @@ export function resolveMarkdownFileHref(href: string, opts: ResolveMarkdownFileO
   if (decoded.startsWith('/')) {
     if (!allowAbsolute || decoded.startsWith('//')) return undefined;
     resolvedPath = normalizeAbsSegments(decoded.split('/'));
-    if (resolvedPath === '/') return undefined;
   } else if (decoded.startsWith('~/')) {
     if (!allowAbsolute) return undefined;
     const rel = decoded.slice(2);
@@ -203,6 +202,7 @@ export function resolveMarkdownFileHref(href: string, opts: ResolveMarkdownFileO
     if (!opts.dir) return undefined;
     resolvedPath = normalizeAbsSegments([...opts.dir.split('/'), ...decoded.split('/')]);
   }
+  if (resolvedPath === '/') return undefined;
 
   return {
     path: resolvedPath,

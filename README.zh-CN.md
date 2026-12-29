@@ -67,7 +67,9 @@
 - **公式**：鼠标停在智能体输出的 LaTeX 公式上，即可看到排版后的公式并复制源码（[19](docs/features/19-formulas-in-panes.md)）。
 - **文件资源管理器**：跟随当前终端的机器文件树，以及保存前检查文件变化的编辑器（[28](docs/features/28-file-explorer.md)）。
   在本应用内改名或移动文件，未保存的修改会跟着文件走。
-  如果其他设备移走或删除了文件，可以在原路径重新创建，也可以另存为新文件。
+  如果其他设备移走或删除了文件，保存会将草稿写回原路径。
+  如果在重建期间出现了同名文件，编辑器会提示冲突。
+  如果原文件夹也已消失，可用「另存为」将草稿保存到其他位置。
   双击文件夹进入目录，点击地址栏的当前文件夹可输入路径，用后退和前进重访目录。
   右键点击终端可以打开当前目录，或在这里新建工作区。
 文件树和文件名搜索共用 `files.exclude` 排除规则。
@@ -326,6 +328,7 @@ dist/packages/veldr-$(scripts/platform.sh)/veldr --agent-dir dist/release
 | Linux ARM64 | `veldr-linux-arm64.tar.gz` | `veldr-<version>-linux-arm64.deb`、`veldr-<version>-linux-arm64.AppImage` |
 | 使用 musl 的 Linux（Alpine） | `veldr-linux-amd64-musl.tar.gz`、`veldr-linux-arm64-musl.tar.gz` | – |
 | Windows x64 | –（Hub 在桌面应用内运行） | `veldr-<version>-win-x64.exe` |
+| Windows ARM64 | –（Hub 在桌面应用内运行） | `veldr-<version>-win-arm64.exe` |
 
 手动安装命令行程序：用 `SHA256SUMS` 校验压缩包，再运行其中的可执行文件：
 
@@ -360,8 +363,9 @@ tar -xzf "$name.tar.gz"
 - **macOS**：把 DMG 里的应用拖入 Applications。
   如果 macOS 提示无法检查该应用是否包含恶意软件，按住 Control 点按应用并选择「打开」（macOS 15 及以后：在“系统设置 → 隐私与安全性”中选择「仍要打开」）。
   要让终端打开桌面、文稿、下载或外置磁盘，请在「设置 › 终端」中授予完全磁盘访问权限；采用临时签名（ad hoc）的版本每次更新后都需要重新授予。
-- **Windows**：运行安装程序；SmartScreen 提示时点「更多信息」→「仍要运行」。
+- **Windows**：运行 x64 或 ARM64 安装程序；SmartScreen 提示时点「更多信息」→「仍要运行」。
   应用只能使用 SSH 机器（没有本机终端），经由 Windows 的 OpenSSH 客户端连接，且无法用密码登录：先用 `Push-Location "$env:USERPROFILE\.veldr"; ssh -F ssh_config <目标>; Pop-Location` 接受每台机器的主机密钥（应用的已知主机与你自己的分开），再把密钥加入 ssh agent（`ssh-add`）。
+  Windows ARM64 版本暂不包含内置本地 AI 运行时，需等待上游 `veldr-ai-runtime` 发布对应架构包。
 - **Linux**：`sudo apt install ./veldr-<version>-linux-amd64.deb`；Ubuntu 24.04 及以后请使用 deb 包，因为在那里 Chromium 的沙箱无法在 AppImage 中启动。
   AppImage 需要先 `chmod +x`，并需要 FUSE 2（`libfuse2`，Ubuntu 24.04 上为 `libfuse2t64`）。
 

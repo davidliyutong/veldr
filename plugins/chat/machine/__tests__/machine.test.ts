@@ -303,6 +303,166 @@ describe('the chat feature on a machine', () => {
       await new Promise<void>((r) => server.close(() => r()));
     }
   });
+
+  test.skipIf(process.platform === 'win32')(
+    'Tier 1 trial failure sets needsRuntime when Tier 2 is absent, skips when Tier 2 is installed, and Tier 2 failure/quarantine never sets needsRuntime',
+    async () => {
+      const makePin = async (ver: string) => {
+        const zip = await new Promise<Buffer>((resolve, reject) => {
+          const zf = new ZipFile();
+          const out: Buffer[] = [];
+          zf.outputStream.on('data', (b: Buffer) => out.push(b));
+          zf.outputStream.on('error', reject);
+          zf.outputStream.on('end', () => resolve(Buffer.concat(out)));
+          zf.addBuffer(Buffer.from(`#!/bin/sh\necho ${ver}\n`, 'utf8'), 'bun-x/bun', { mode: 0o100755 });
+          zf.end();
+        });
+        const pin: JsRuntimeWirePin = {
+          ...defaultJsRuntimePin()!,
+          version: ver,
+          file: `bun-${ver}.zip`,
+          sha256: createHash('sha256').update(zip).digest('hex'),
+          sizeBytes: zip.byteLength,
+        };
+        return { zip, pin };
+      };
+
+      // Starts an in-process mock chat host when builtinCommand runs, and fails
+      // immediately when an external/managed runtime trial runs.
+      const runScenario = async (opts: {
+        probeRuntime: ChatMachineOptions['probeRuntime'];
+        runtimePin: JsRuntimeWirePin | null;
+        installManaged?: Buffer;
+      }) => {
+        const m = new FakeMachine();
+        machines.push(m);
+        const bundlePath = join(m.base, 'chat-host.mjs');
+        writeFileSync(bundlePath, 'export {};\n', { mode: 0o600 });
+        if (opts.installManaged && opts.runtimePin) {
+          const store = new JsRuntimeStore({
+            base: m.base,
+            logger: () => {},
+            pin: opts.runtimePin,
+            verifyExecutable: async () => {},
+          });
+          await store.receive(
+            (async function* () {
+              yield opts.installManaged!;
+            })(),
+          );
+        }
+
+        const logs: string[] = [];
+        const launched: string[][] = [];
+        let server: import('node:net').Server | undefined;
+        const openSockets = new Set<import('node:net').Socket>();
+        const stopServer = async () => {
+          for (const s of openSockets) s.destroy();
+          openSockets.clear();
+          if (server) {
+            const cur = server;
+            server = undefined;
+            await new Promise<void>((r) => cur.close(() => r()));
+          }
+          rmSync(m.sock, { force: true });
+        };
+
+        const env: MachineEnv = {
+          ...m.machineEnv(),
+          logger: (line) => logs.push(line),
+          launchService: async (argv, signal) => {
+            signal.throwIfAborted();
+            launched.push(argv);
+            if (argv.includes('--holder-sha256')) {
+              throw new Error('simulated runtime trial failure');
+            }
+            const listened = await listenUnix(m.sock, (s) => {
+              openSockets.add(s);
+              s.on('close', () => openSockets.delete(s));
+              s.on('error', () => {});
+              s.write(
+                chat.line({
+                  host: { proto: chat.PROTO, version: 'v1.1.0', pid: process.pid, modes: [...chat.MODES] },
+                  runtime: { kind: 'builtin', version: process.versions.bun ?? '' },
+                }),
+              );
+            });
+            server = listened.server;
+            return { pid: process.pid, exitCode: null, signalCode: null, once: () => {}, kill: () => {} } as unknown as ChildProcess;
+          },
+        };
+
+        const served = chatMachine({
+          timing,
+          version: 'v1.1.0',
+          command: () => ['/mock/veldr'],
+          stageBundle: async () => bundlePath,
+          probeRuntime: opts.probeRuntime,
+          runtimePin: opts.runtimePin,
+          verifyRuntimeExecutable: async () => {},
+        }).start(env);
+
+        return { m, env, served, logs, launched, stopServer };
+      };
+
+      // 1. Tier 1 fails readiness trial with NO Tier 2 installed -> needsRuntime=true on first open!
+      const { pin: pin1 } = await makePin('1.9.1');
+      const s1 = await runScenario({
+        probeRuntime: async () => ({ kind: 'node', bin: '/broken/node', version: '22.14.0', source: 'path' }),
+        runtimePin: pin1,
+      });
+      try {
+        const g1 = await s1.served.actions.open({ start: true }, s1.env);
+        expect(g1.result).toEqual({ needsRuntime: true });
+        expect(s1.logs).toContain('chat: runtime tier=1 source=system kind=node version=22.14.0 bin=/broken/node');
+        expect(s1.logs).toContain('chat: runtime tier=3 source=builtin kind=builtin reason=trial_failed');
+      } finally {
+        await s1.served.close?.();
+        await s1.stopServer();
+      }
+
+      // 2. Tier 1 fails readiness trial when a healthy Tier 2 IS already installed -> needsRuntime=false!
+      const { zip: zip2, pin: pin2 } = await makePin('1.9.2');
+      const s2 = await runScenario({
+        probeRuntime: async () => ({ kind: 'node', bin: '/broken/node', version: '22.14.0', source: 'env' }),
+        runtimePin: pin2,
+        installManaged: zip2,
+      });
+      try {
+        const g2 = await s2.served.actions.open({ start: true }, s2.env);
+        expect(g2.result).toEqual({ needsRuntime: false });
+        expect(s2.logs).toContain('chat: runtime tier=1 source=env kind=node version=22.14.0 bin=/broken/node');
+        expect(s2.logs).toContain('chat: runtime tier=3 source=builtin kind=builtin reason=trial_failed');
+      } finally {
+        await s2.served.close?.();
+        await s2.stopServer();
+      }
+
+      // 3. Tier 2 managed runtime itself fails trial -> quarantined, needsRuntime=false on BOTH first and subsequent starts!
+      const { zip: zip3, pin: pin3 } = await makePin('1.9.3');
+      const s3 = await runScenario({
+        probeRuntime: async () => null,
+        runtimePin: pin3,
+        installManaged: zip3,
+      });
+      try {
+        const first = await s3.served.actions.open({ start: true }, s3.env);
+        expect(first.result).toEqual({ needsRuntime: false });
+        expect(s3.logs.some((l) => l.startsWith('chat: runtime tier=2 source=managed kind=bun version=1.9.3 bin='))).toBe(true);
+        expect(s3.logs).toContain('chat: runtime tier=3 source=builtin kind=builtin reason=trial_failed');
+
+        // Restart host while Tier 2 stays quarantined -> chooses Tier 3 reason=quarantined, still needsRuntime=false.
+        await s3.stopServer();
+        s3.logs.length = 0;
+        const second = await s3.served.actions.open({ start: true }, s3.env);
+        expect(second.result).toEqual({ needsRuntime: false });
+        expect(s3.logs).toContain('chat: runtime tier=3 source=builtin kind=builtin reason=quarantined');
+      } finally {
+        await s3.served.close?.();
+        await s3.stopServer();
+      }
+    },
+  );
 });
 
 extendedDescribe('the chat feature on a machine (host subprocess lifecycle)', () => {
@@ -914,8 +1074,9 @@ extendedDescribe('the runtime of the chat host', () => {
     };
     const served = await serve(m, options);
     const tried = () => m.all.filter((t) => t.argv.includes('/usr/bin/false')).length;
-    const { c } = await open(m, { served });
+    const { c, reply } = await open(m, { served });
     expect(c.hello?.host.version).toBe(BUILTIN);
+    expect(reply).toEqual({ needsRuntime: true });
     c.close();
     const before = tried();
     expect(before).toBeGreaterThan(0);

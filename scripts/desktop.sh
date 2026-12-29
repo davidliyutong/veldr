@@ -55,10 +55,6 @@ case "$DESKTOP_ARCH" in
   arm64|x64) ;;
   *) echo "ARCH must be arm64 or x64" >&2; exit 2 ;;
 esac
-if [[ "$os" == win && "$DESKTOP_ARCH" != x64 ]]; then
-  echo "The Windows app is built for x64." >&2
-  exit 2
-fi
 if [[ "$os" != "$host" && "$mode" != build && "$mode" != app ]]; then
   echo "Installers and development runs are built on their own system ($os)." >&2
   exit 2
@@ -153,7 +149,7 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
       chmod 755 "$stage/bin/$slug"
     fi
   elif [[ "$os" == win ]]; then
-    cp "dist/$slug-windows-amd64.exe" "$stage/bin/$slug.exe"
+    cp "dist/$slug-windows-$cpu.exe" "$stage/bin/$slug.exe"
   else
     hub_os=$([[ "$os" == mac ]] && echo darwin || echo linux)
     hub_key="$hub_os-$cpu"
@@ -229,11 +225,13 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
       echo "==> staging Hub AI runtime from $archives_dir/$slug-ai-runtime-$ai_plat.tar.gz"
       mkdir -p "$stage/ai-runtime"
       tar -xzf "$archives_dir/$slug-ai-runtime-$ai_plat.tar.gz" -C "$stage/ai-runtime"
-    else
+    elif bun -e "import { AI_RUNTIME_PLATFORMS } from './backend/shared/ai-runtime/manifest.ts'; process.exit((AI_RUNTIME_PLATFORMS as readonly string[]).includes(process.argv[1] ?? '') ? 0 : 1)" "$ai_plat"; then
       echo "==> fetching pinned Hub AI runtime ($ai_plat)"
       bun backend/scripts/fetch-deps.ts --only ai-runtime --platform "$ai_plat"
       echo "==> staging Hub AI runtime from dist/deps/ai-runtime/$ai_plat"
       cp -RP "dist/deps/ai-runtime/$ai_plat" "$stage/ai-runtime"
+    else
+      echo "==> skipping Hub AI runtime ($ai_plat not in AI_RUNTIME_PLATFORMS)"
     fi
   fi
 

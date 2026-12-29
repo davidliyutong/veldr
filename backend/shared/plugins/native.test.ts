@@ -25,7 +25,7 @@ afterEach(() => {
 });
 
 describe('plugin native helper naming & platforms', () => {
-  test('targets map to POSIX 6-tuple for machine-only and 7-tuple when hub is included', () => {
+  test('targets map to POSIX 6-tuple for machine-only and 8-tuple when hub is included', () => {
     expect(nativePlatformsFor(['machine'])).toEqual(MACHINE_NATIVE_PLATFORMS);
     expect(nativePlatformsFor(['hub'])).toEqual(HUB_NATIVE_PLATFORMS);
     expect(nativePlatformsFor(['hub', 'machine'])).toEqual(HUB_NATIVE_PLATFORMS);
@@ -36,7 +36,8 @@ describe('plugin native helper naming & platforms', () => {
     expect(currentNativePlatform({ platform: 'linux', arch: 'x64', isMusl: true })).toBe('linux-amd64-musl');
     expect(currentNativePlatform({ platform: 'linux', arch: 'arm64', isMusl: false })).toBe('linux-arm64');
     expect(currentNativePlatform({ platform: 'win32', arch: 'x64' })).toBe('windows-amd64');
-    expect(currentNativePlatform({ platform: 'win32', arch: 'arm64' })).toBeNull();
+    expect(currentNativePlatform({ platform: 'win32', arch: 'arm64' })).toBe('windows-arm64');
+    expect(currentNativePlatform({ platform: 'win32', arch: 'ia32' })).toBeNull();
   });
 });
 

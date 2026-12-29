@@ -32,7 +32,7 @@ Run `bun backend/scripts/release-verify.ts` (see `--help` for checks and flags) 
 
 Finalize the embedded host and helpers before signing the outer executable. Compute machine checksums over the final archive and its executable. The macOS desktop signature can change the app’s local core digest. Keep the original machine archives intact. Verify the signed helper’s embedded runtime against the staged runtime.
 
-Build installers on each target OS. The packaging step opens each final installer, checks the installed bytes against the packaged app, exercises the private desktop connection and tests both holder modes on the matching POSIX platform. Keep the generated `evidence/*.json` with the matching installers until `--expect-desktop` checks all nine against the six machine archives. A rebuilt installer needs fresh evidence. Never upload the evidence as a user download.
+Build installers on each target OS. The packaging step opens each final installer, checks the installed bytes against the packaged app, exercises the private desktop connection and tests both holder modes on the matching POSIX platform. Keep the generated `evidence/*.json` with the matching installers until `--expect-desktop` checks all ten against the six machine archives. A rebuilt installer needs fresh evidence. Never upload the evidence as a user download.
 
 Run the [isolated upgrade and performance checks](e2e/native/README.md) with both the previous release and the recorded baseline. On a signed, notarized Mac install, verify the stable holder path under **Settings › Terminal › Permissions**. Check denied access, grant it in System Settings, and check a fresh terminal after relaunch. Keep an existing terminal alive across the update.
 

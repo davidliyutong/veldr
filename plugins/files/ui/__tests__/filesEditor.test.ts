@@ -308,6 +308,8 @@ import { fakeSettingsApi, savedSettingResponse } from '@test/settings';
 import { useSettings } from '@host/settings';
 import { MIXED_LINE_ENDINGS } from '@host/eol';
 import { FakeHub, settle } from '@test/hub';
+import { noteFocus, resetHistory } from '@host/paneHistory';
+import { actions } from '@host/workspace';
 import { tooltipText } from '@workspace/ui/testing';
 import { createPaneHeaderStore, fitActions, PaneHeaderSlot, type ActionBarItem } from '@workspace/ui';
 
@@ -390,8 +392,8 @@ function stubFetch() {
       const cur = file ? { path: q.get('path'), exists: true, size: file.size, mtime: file.mtime } : { path: q.get('path'), exists: false };
       const matches =
         q.get('force') === '1' ||
-        (file && +q.get('mtime')! === file.mtime && +q.get('size')! === file.size) ||
-        (!file && q.get('new') === '1');
+        (!file && q.get('new') === '1') ||
+        (q.get('recreate') === '1' && (!file || (+q.get('mtime')! === file.mtime && +q.get('size')! === file.size)));
       if (!matches) return new Response(JSON.stringify({ error: 'conflict', current: cur }), { status: 409 });
       if (failWrite === 'outdated') return new Response(JSON.stringify({ error: 'outdated' }), { status: 400 });
       if (failWrite === true) {
@@ -934,9 +936,34 @@ describe('EditorPane', () => {
     expect(file.text).toBe('merged');
   });
 
+  it('initializes a missing file once for both splits and saves the shared draft from the other split', async () => {
+    const { hosts, roots, close } = splitEditors();
+    try {
+      file = undefined;
+      for (const i of [0, 1]) await render(notes, { id: `v${i}` }, roots[i]);
+      const create = (i: number) => hosts[i].querySelector<HTMLButtonElement>('[data-action="create"]');
+      expect(create(1)).not.toBeNull();
+      await act(async () => create(0)!.click());
+      await flush(2);
+      expect(create(1)).toBeNull();
+      expect(models.size).toBe(1);
+      await act(async () => [...models.values()][0]!.setValue('shared draft'));
+      for (const pane of hosts) expect(pane.querySelector('.files-dirty')).not.toBeNull();
+      await paneKey(hosts[1]);
+      await flush();
+      expect(writes.map((w) => w.body)).toEqual(['shared draft']);
+    } finally {
+      await close();
+    }
+  });
+
   it('creates a file that is not there yet, refusing one made meanwhile', async () => {
     file = undefined;
     await render('/home/u/new.txt');
+    expect(host.querySelector('.files-editor-note[data-note="missing"]')).not.toBeNull();
+    expect(createEditor).not.toHaveBeenCalled();
+    await act(async () => button(t('files.createFile'))!.click());
+    await flush(2);
     expect(editor.model?.getValue()).toBe('');
     await edit('first');
     file = { text: 'other', size: 5, mtime: 1000 };
@@ -1305,33 +1332,44 @@ describe('EditorPane', () => {
       expect(editor.model?.getValue()).toBe('hello');
     });
 
-    it('keeps unsaved changes of a file removed, and says when it is back as loaded', async () => {
-      await renderNow();
+    it('keeps unsaved changes of a removed file and saves them directly without overwriting a competing file', async () => {
+      const diskText = () => file?.text;
+      await mount(notes, { id: 'v1', focused: false, preview: true });
+      await advance(0, 0);
       await edit('typed');
+      // Immediate save after external deletion (before watch notices) writes directly.
+      file = undefined;
+      await act(async () => editor.save!());
+      await advance(0);
+      expect(host.querySelector('[data-notice="conflict"]')).toBeNull();
+      expect(host.querySelector('.files-dirty')).toBeNull();
+      expect(diskText()).toBe('typed');
+      expect(gone()).toBe(false);
+
+      // Deletion observed by watch marks the tab gone without blocking editing or Save.
+      await edit('typed again');
       file = undefined;
       await advance(CHECK_MS);
       expect(gone()).toBe(true);
-      expect(host.querySelector('[data-notice="conflict"]')?.textContent).toContain(t('files.conflict.removed', { name: 'notes.txt' }));
-      expect(editor.model?.getValue()).toBe('typed');
-      // Back with other text: the bar says so.
+      expect(host.querySelector('[data-notice="conflict"]')).toBeNull();
+      expect(button(t('files.save'))?.disabled).toBe(false);
+      expect(editor.model?.getValue()).toBe('typed again');
+      // Back with other text: conflict bar appears.
       file = { text: 'other', size: 5, mtime: 9000 };
       await advance(CHECK_MS);
       expect(gone()).toBe(false);
       expect(host.querySelector('[data-notice="conflict"]')?.textContent).toContain(t('files.conflict.changed', { name: 'notes.txt' }));
-      // Back as it was loaded (from the trash): nothing to resolve, the changes still unsaved.
-      file = { text: 'hello', size: 5, mtime: 7000 };
-      await advance(CHECK_MS);
-      expect(host.querySelector('[data-notice="conflict"]')).toBeNull();
-      expect(host.querySelector('.files-dirty')).not.toBeNull();
-      expect(editor.model?.getValue()).toBe('typed');
-      // Removed again and saved over: the file is made again, the mark goes.
+      // Competing file removed again: conflict clears and Save writes directly.
       file = undefined;
       await advance(CHECK_MS);
       expect(gone()).toBe(true);
-      await act(async () => button(t('files.conflict.recreate'))!.click());
+      expect(host.querySelector('[data-notice="conflict"]')).toBeNull();
+      expect(button(t('files.save'))?.disabled).toBe(false);
+      await act(async () => button(t('files.save'))!.click());
       await advance(0);
-      expect(writes.at(-1)?.q.get('new')).toBe('1');
       expect(writes.at(-1)?.q.has('force')).toBe(false);
+      expect(diskText()).toBe('typed again');
+      expect(host.querySelector('.files-dirty')).toBeNull();
       expect(gone()).toBe(false);
     });
 
@@ -2047,22 +2085,221 @@ describe('EditorPane', () => {
       expect(button(t('mdpreview.previewShort'))?.getAttribute('aria-checked')).toBe('true');
     });
 
-    it('mounts Monaco when reloading after an initial read error (both text and missing file)', async () => {
-      for (const [path, restored] of [
-        ['/home/u/flaky.ts', 'recovered text'],
-        ['/home/u/missing-after-err.ts', ''],
-      ] as const) {
-        vi.mocked(createEditor).mockClear();
-        fileStatus = 500;
-        await render(path);
-        expect(host.querySelector('.files-editor-note[data-note="error"]')).not.toBeNull();
+    it('mounts Monaco when reloading after an initial read error (text directly, missing via Create File)', async () => {
+      vi.mocked(createEditor).mockClear();
+      fileStatus = 500;
+      await render('/home/u/flaky.ts');
+      expect(host.querySelector('.files-editor-note[data-note="error"]')).not.toBeNull();
+      expect(createEditor).not.toHaveBeenCalled();
+      fileStatus = undefined;
+      file = { text: 'recovered text', size: 14, mtime: 9000 };
+      await act(async () => button(t('files.revert'))!.click());
+      await flush(2);
+      expect(createEditor).toHaveBeenCalledTimes(1);
+      expect(editor.model?.getValue()).toBe('recovered text');
+
+      // When a retry after an initial error returns 404, show explicit missing state until Create File is clicked.
+      vi.mocked(createEditor).mockClear();
+      fileStatus = 500;
+      await render('/home/u/missing-after-err.ts');
+      expect(host.querySelector('.files-editor-note[data-note="error"]')).not.toBeNull();
+      expect(createEditor).not.toHaveBeenCalled();
+      fileStatus = undefined;
+      file = undefined;
+      await act(async () => button(t('files.revert'))!.click());
+      await flush(2);
+      expect(host.querySelector('.files-editor-note[data-note="missing"]')).not.toBeNull();
+      expect(createEditor).not.toHaveBeenCalled();
+      await act(async () => button(t('files.createFile'))!.click());
+      await flush(2);
+      expect(createEditor).toHaveBeenCalledTimes(1);
+      expect(editor.model?.getValue()).toBe('');
+    });
+
+    it('shows explicit missing state with Go Back, Create File (switching Markdown to Source), Try Again, and header nav only on unpinned previews with history', async () => {
+      resetHistory();
+      const previewLayout = (path: string, preview = true): L.Layout => ({
+        version: 2,
+        workspaces: [
+          {
+            id: 'w1',
+            name: '',
+            cwd: '/home/u',
+            tabs: [{ id: 'tab1', root: { view: { id: 'v1', plugin: 'files', kind: 'editor', path, preview } }, focused: 'view:v1' }],
+            selected: 0,
+          },
+        ],
+        selected: 0,
+      });
+      const goSpy = vi.spyOn(actions, 'goPaneInPane').mockImplementation(() => {});
+      try {
+        // Seed history: /home/u/index.md -> /home/u/missing.md on unpinned preview pane view:v1.
+        useTerms.setState({
+          machines: { m: { status: 'ready', terminals: {}, layout: previewLayout('/home/u/missing.md', true) } as never },
+        });
+        noteFocus({ m: 'm', pane: 'view:v1', path: '/home/u/index.md' });
+        noteFocus({ m: 'm', pane: 'view:v1', path: '/home/u/missing.md' });
+
+        file = undefined;
+        await render('/home/u/missing.md', { preview: true });
+        const missingNote = host.querySelector('.files-editor-note[data-note="missing"]');
+        expect(missingNote).not.toBeNull();
+        expect(missingNote?.textContent).toContain(t('files.missing', { name: 'missing.md' }));
         expect(createEditor).not.toHaveBeenCalled();
-        fileStatus = undefined;
-        file = restored ? { text: restored, size: restored.length, mtime: 9000 } : undefined;
-        await act(async () => button(t('files.revert'))!.click());
+
+        // Header shows Back (enabled) and Forward (disabled) on unpinned preview with history.
+        const headerBack = button(t('files.nav.back'));
+        const headerForward = button(t('files.nav.forward'));
+        expect(headerBack).toBeDefined();
+        expect(headerForward).toBeDefined();
+        expect(headerBack?.getAttribute('aria-disabled')).toBeNull();
+        expect(headerForward?.getAttribute('aria-disabled')).toBe('true');
+
+        // Go Back in missing state invokes goPaneInPane(-1).
+        const noteBack = missingNote?.querySelector<HTMLButtonElement>('[data-action="back"]');
+        expect(noteBack).not.toBeNull();
+        await act(async () => noteBack!.click());
+        expect(goSpy).toHaveBeenCalledWith('m', 'view:v1', -1);
+
+        // Pinning hides header Back/Forward and Go Back action in the missing state.
+        await act(async () => {
+          useTerms.setState({
+            machines: { m: { status: 'ready', terminals: {}, layout: previewLayout('/home/u/missing.md', false) } as never },
+          });
+        });
+        await render('/home/u/missing.md', { preview: false });
+        expect(host.querySelector('[data-action="files.back"]')).toBeNull();
+        expect(host.querySelector('[data-action="files.forward"]')).toBeNull();
+        expect(host.querySelector('.files-editor-note[data-note="missing"] [data-action="back"]')).toBeNull();
+
+        // Clicking Create File on a missing Markdown file switches to Source mode and mounts Monaco.
+        vi.mocked(createEditor).mockClear();
+        await act(async () => host.querySelector<HTMLButtonElement>('[data-action="create"]')!.click());
         await flush(2);
         expect(createEditor).toHaveBeenCalledTimes(1);
-        expect(editor.model?.getValue()).toBe(restored);
+        expect(button(t('mdpreview.sourceShort'))?.getAttribute('aria-checked')).toBe('true');
+        expect(editor.model?.getValue()).toBe('');
+
+        // Try Again loads the file once it exists on disk.
+        file = undefined;
+        await render('/home/u/later.md', { preview: true });
+        expect(host.querySelector('.files-editor-note[data-note="missing"]')).not.toBeNull();
+        file = { text: '# Created Later\n', size: 16, mtime: 9000 };
+        await act(async () => host.querySelector<HTMLButtonElement>('[data-action="retry"]')!.click());
+        await flush(2);
+        await previewHeading('Created Later');
+
+        // Error and isDir notes also show Go Back when preview history exists.
+        await act(async () => {
+          useTerms.setState({
+            machines: { m: { status: 'ready', terminals: {}, layout: previewLayout('/home/u/broken.md', true) } as never },
+          });
+          noteFocus({ m: 'm', pane: 'view:v1', path: '/home/u/broken.md' });
+        });
+        fileStatus = 500;
+        await render('/home/u/broken.md', { preview: true });
+        expect(host.querySelector('.files-editor-note[data-note="error"] [data-action="back"]')).not.toBeNull();
+        await act(async () => {
+          useTerms.setState({
+            machines: { m: { status: 'ready', terminals: {}, layout: previewLayout('/home/u/dir-link', true) } as never },
+          });
+          noteFocus({ m: 'm', pane: 'view:v1', path: '/home/u/dir-link' });
+        });
+        fileStatus = 400;
+        fileErrorCode = 'is_dir';
+        await render('/home/u/dir-link', { preview: true });
+        expect(host.querySelector('.files-editor-note[data-note="isDir"] [data-action="back"]')).not.toBeNull();
+      } finally {
+        fileStatus = undefined;
+        fileErrorCode = undefined;
+        goSpy.mockRestore();
+        await act(async () => {
+          resetHistory();
+          useTerms.setState({ machines: {} });
+        });
+      }
+    });
+
+    it('renders Back/Forward header actions and error Go Back fallback on MediaFile previews with history', async () => {
+      resetHistory();
+      const previewLayout: L.Layout = {
+        version: 2,
+        workspaces: [
+          {
+            id: 'w1',
+            name: '',
+            cwd: '/home/u',
+            tabs: [
+              {
+                id: 'tab1',
+                root: { view: { id: 'v1', plugin: 'files', kind: 'editor', path: '/home/u/missing.png', preview: true } },
+                focused: 'view:v1',
+              },
+            ],
+            selected: 0,
+          },
+        ],
+        selected: 0,
+      };
+      const goSpy = vi.spyOn(actions, 'goPaneInPane').mockImplementation(() => {});
+      try {
+        useTerms.setState({ machines: { m: { status: 'ready', terminals: {}, layout: previewLayout } as never } });
+        noteFocus({ m: 'm', pane: 'view:v1', path: '/home/u/doc.md' });
+        noteFocus({ m: 'm', pane: 'view:v1', path: '/home/u/missing.png' });
+        file = undefined;
+        await render('/home/u/missing.png', { preview: true });
+        await flush(3);
+        expect(host.querySelector('[data-action="files.back"]')).not.toBeNull();
+        const fallbackBack = host.querySelector<HTMLButtonElement>('.ui-error [data-action="back"]');
+        expect(fallbackBack).not.toBeNull();
+        await act(async () => fallbackBack!.click());
+        expect(goSpy).toHaveBeenCalledWith('m', 'view:v1', -1);
+      } finally {
+        goSpy.mockRestore();
+        await act(async () => {
+          resetHistory();
+          useTerms.setState({ machines: {} });
+        });
+      }
+    });
+
+    it('forwards line/col and expands ~/ home links clicked in Markdown preview', async () => {
+      const hub = new FakeHub();
+      hub.machine('m', [], FakeHub.editorLayout('v1'));
+      const model = hub.install();
+      model.subscribe('m');
+      await flush();
+      const openSpy = vi.spyOn(actions, 'openView').mockResolvedValue('view:v1');
+      const prevMachines = useStore.getState().machines;
+      try {
+        useStore.setState({
+          machines: { ...prevMachines, m: { ...prevMachines.m, info: { ...prevMachines.m?.info, home: '/home/alice' } } as MachineState },
+        });
+        file = { text: '[code](./app.ts:42:7)\n\n[notes](~/notes.md#L9)\n', size: 46, mtime: 7000 };
+        await render('/home/u/docs/README.md', { preview: true });
+        await vi.waitFor(() => expect(host.querySelectorAll('.files-md-preview a').length).toBe(2), { timeout: 5000 });
+        const [codeLink, homeLink] = [...host.querySelectorAll<HTMLAnchorElement>('.files-md-preview a')];
+        await act(async () => void codeLink.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+        await flush();
+        expect(openSpy).toHaveBeenCalledWith(
+          'm',
+          expect.objectContaining({ path: '/home/u/docs/app.ts', line: 42, col: 7, preview: true }),
+          expect.anything(),
+        );
+        openSpy.mockClear();
+        await act(async () => void homeLink.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+        await flush();
+        expect(openSpy).toHaveBeenCalledWith(
+          'm',
+          expect.objectContaining({ path: '/home/alice/notes.md', line: 9, col: 1, preview: true }),
+          expect.anything(),
+        );
+      } finally {
+        openSpy.mockRestore();
+        await act(async () => {
+          model.forget('m');
+          useStore.setState({ machines: prevMachines });
+        });
       }
     });
 

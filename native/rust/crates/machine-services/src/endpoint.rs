@@ -125,7 +125,7 @@ impl Service {
             }
             *cached = None;
         }
-        if !start && !run.join(&self.descriptor.socket).try_exists()? {
+        if !start && !tokio::fs::try_exists(run.join(&self.descriptor.socket)).await? {
             client
                 .write_all(b"{\"ok\":false,\"code\":\"not_running\",\"error\":\"not_running\"}\n")
                 .await?;

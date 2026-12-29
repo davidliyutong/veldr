@@ -13,7 +13,10 @@ RUN apk add --no-cache bash openssh-server xvfb libstdc++ libgcc \
   && rm -f /etc/ssh/ssh_host_* \
   && printf "PS1='\$ '\n" >/home/e2e/.bashrc \
   && printf '. ~/.bashrc\n' >/home/e2e/.bash_profile \
-  && chown e2e:e2e /home/e2e/.bashrc /home/e2e/.bash_profile
+  && chown e2e:e2e /home/e2e/.bashrc /home/e2e/.bash_profile \
+  && ln -sf /opt/e2e-bin/e2e-fakes /usr/local/bin/kimi \
+  && ln -sf /opt/e2e-bin/e2e-fakes /usr/local/bin/e2e-xclient \
+  && ln -sf /opt/e2e-bin/e2e-fakes /usr/local/bin/e2e-http
 COPY sshd_config /etc/ssh/sshd_config
 COPY start.sh /usr/local/bin/e2e-start
 CMD ["/usr/local/bin/e2e-start"]

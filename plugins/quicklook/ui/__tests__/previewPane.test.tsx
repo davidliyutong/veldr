@@ -23,6 +23,8 @@ import { docViewState, resetDocViewState } from '@host/docViewState';
 import { useStore } from '../../../../renderer/src/state/store';
 import { t } from '@host/i18n';
 import { FakeHub, readyMachine, settle } from '@test/hub';
+import { noteFocus, resetHistory } from '@host/paneHistory';
+import { actions } from '@host/workspace';
 import { FileWatchService, serviceRegistry } from '../../../../renderer/src/plugin-host/platform';
 
 const machine = { ...readyMachine('m'), target: 'm.example', updated_at: 1 };
@@ -297,6 +299,81 @@ describe('PreviewPane in its pane', () => {
     await flush();
     expect(ui.host.textContent).toContain('fine');
     expect(ui.host.querySelector('.preview-note')).toBeNull();
+  });
+
+  it('shows Back/Forward header actions and Go Back in ErrorState when pane history exists, and expands ~/ links via machine home', async () => {
+    resetHistory();
+    const hub = new FakeHub();
+    hub.machine('m', [], {
+      version: 2,
+      workspaces: [
+        {
+          id: 'w',
+          name: '',
+          cwd: '/srv',
+          tabs: [{ root: { preview: { id: 'q4', path: '/srv/missing.md' } }, focused: 'preview:q4' }],
+          selected: 0,
+        },
+      ],
+      selected: 0,
+    });
+    await hub.mount();
+    useStore.setState({
+      machines: { m: { ...readyMachine('m', { info: { home: '/home/alice' } }), target: 'm.example', updated_at: 1 } },
+      order: ['m'],
+      machineId: 'm',
+    });
+    noteFocus({ m: 'm', pane: 'preview:q4', path: '/srv/index.md' });
+    noteFocus({ m: 'm', pane: 'preview:q4', path: '/srv/missing.md' });
+    vi.stubGlobal('fetch', async (url: string) => {
+      const p = new URL(url, 'http://x').searchParams.get('path');
+      if (p === '/srv/index.md') return new Response('[home](~/notes.md)\n', { status: 200 });
+      return new Response('not found', { status: 404 });
+    });
+
+    try {
+      const leaf = { preview: { id: 'q4', path: '/srv/missing.md' } };
+      await ui.render(
+        <div>
+          <PaneHeader m="m" pane="preview:q4" leaf={leaf} ws="w" focused zoomed={false} />
+          <PreviewPaneInHeader m="m" pane="preview:q4" path={leaf.preview.path} />
+        </div>,
+      );
+      await flush();
+
+      const header = ui.host.querySelector('.pane-header')!;
+      const backBtn = header.querySelector<HTMLButtonElement>(`button[aria-label="${t('quicklook.nav.back')}"]`);
+      const fwdBtn = header.querySelector<HTMLButtonElement>(`button[aria-label="${t('quicklook.nav.forward')}"]`);
+      expect(backBtn).not.toBeNull();
+      expect(fwdBtn).not.toBeNull();
+      expect(fwdBtn?.getAttribute('aria-disabled')).toBe('true');
+
+      // Clicking Go Back in ErrorState restores /srv/index.md in the layout.
+      const errorBack = ui.host.querySelector<HTMLButtonElement>('.preview-note [data-action="back"]');
+      expect(errorBack).not.toBeNull();
+      await act(async () => errorBack!.click());
+      await flush();
+      expect(L.findLeaf(hub.layout('m')!, 'preview:q4')).toMatchObject({ preview: { path: '/srv/index.md' } });
+
+      // Re-render at /srv/index.md and verify ~/notes.md expands against machine info.home.
+      await ui.render(
+        <div>
+          <PaneHeader m="m" pane="preview:q4" leaf={{ preview: { id: 'q4', path: '/srv/index.md' } }} ws="w" focused zoomed={false} />
+          <PreviewPaneInHeader m="m" pane="preview:q4" path="/srv/index.md" />
+        </div>,
+      );
+      await flush();
+      await vi.waitFor(() => expect(ui.host.querySelector('.markdown-preview a')).not.toBeNull(), { timeout: 5000 });
+      const link = ui.host.querySelector<HTMLAnchorElement>('.markdown-preview a')!;
+      expect(link.getAttribute('data-file-path')).toBe('/home/alice/notes.md');
+      await act(async () => void link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+      await flush();
+      expect(L.findLeaf(hub.layout('m')!, 'preview:q4')).toMatchObject({ preview: { path: '/home/alice/notes.md' } });
+      expect(actions.goPaneInPane).toBeDefined();
+    } finally {
+      await ui.unmount();
+      resetHistory();
+    }
   });
 });
 

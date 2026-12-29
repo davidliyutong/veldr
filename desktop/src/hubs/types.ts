@@ -8,6 +8,7 @@ import {
   PAIRING_REQUEST_CAPABILITY,
   VAULT_PROOF_CAPABILITY,
   SAVE_PRECONDITIONS_CAPABILITY,
+  SAVE_RECREATE_CAPABILITY,
   type HublinkSession,
   type Transport,
 } from '../../../backend/shared/proto/hublink/index';
@@ -33,6 +34,7 @@ export const CLIENT_HUBLINK_CAPS = [
   VAULT_PROOF_CAPABILITY,
   BROWSER_CONTROL_CAPABILITY,
   SAVE_PRECONDITIONS_CAPABILITY,
+  SAVE_RECREATE_CAPABILITY,
 ] as const;
 
 const HEX64_RE = /^[0-9a-fA-F]{64}$/;

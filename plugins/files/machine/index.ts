@@ -22,7 +22,7 @@ import { walkQueue } from '../../../backend/machine/sys/project.ts';
 import { receiveSave, type UploadFill } from './stage.ts';
 import { MAX_WRITE, filesProtocol, watchCommand, type FindResult, type Result, type Usage } from '../protocol.ts';
 import { Revealer, revealCommand } from './reveal.ts';
-import { precondition, saveErr, target, writeFile } from './save.ts';
+import { commitSave, prepareSave, saveErr } from './save.ts';
 import { Stater, entryOf } from './stat.ts';
 import { filterFiles, findFiles, type FindOptions } from './find.ts';
 import { trash, trashInfoOf, unlinkTrashInfo } from './trash.ts';
@@ -158,11 +158,9 @@ export const filesMachine = (o: FilesOptions = {}) =>
     const answer = (s: ActionStream, r: Result | Fail): Promise<void> =>
       writeLine(s.stream, r instanceof Fail ? refusal(r) : ({ ok: true, plugin: r } satisfies Reply));
 
-    const write: Handlers<typeof filesProtocol>['write'] = async (p, ctx, s) => {
+    const save: Handlers<typeof filesProtocol>['save'] = async (p, ctx, s) => {
       const g = guardOf(ctx);
-      const abs = g.resolveSave(await target(g.resolveSave(p.path)));
-      const w = { expect: p.expect, force: p.force };
-      await precondition(abs, w);
+      const plan = await prepareSave(g, p);
       let replied = false;
       try {
         const stat = await receiveSave(
@@ -173,9 +171,9 @@ export const filesMachine = (o: FilesOptions = {}) =>
             await s.reply();
             replied = true;
           },
-          (src) => writeFile(g.resolveSave(abs), src, w, o.fill),
+          (src) => commitSave(g, plan, src, o.fill),
         );
-        return answer(s, { paths: [abs], entry: entryOf(abs, stat) });
+        return answer(s, { paths: [plan.path], entry: entryOf(plan.path, stat) });
       } catch (err) {
         if (!replied) throw saveErr(err);
         return answer(s, saveErr(err));
@@ -345,8 +343,7 @@ export const filesMachine = (o: FilesOptions = {}) =>
           });
         },
 
-        write,
-        writeChecked: write,
+        save,
 
         watch: async (_p, ctx, s) => {
           // The reply, then command lines from the hub and event lines to

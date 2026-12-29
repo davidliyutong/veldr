@@ -29,6 +29,7 @@ import {
   type Change,
   type Entry,
   type Result,
+  type SaveParams,
 } from '../protocol.ts';
 import { excludeProblem } from '../shared/settings.ts';
 import { watchPaths } from '../../../backend/plugin-api/watches.ts';
@@ -75,20 +76,23 @@ export function auditTargets(
   if (p.dir) fields.dir = p.dir;
 }
 
-/** A save's query: path, and the state the editor loaded the file in
- * (mtime, in milliseconds since 1970, before it for an older file; size),
- * or new=1 for a file that must not exist, or force=1. */
-export function writeParams(q: URLSearchParams): { path: string; expect?: Entry; force?: true } {
-  const path = q.get('path') ?? '';
-  if (!path) throw new Fail('bad_request', 400, 'path required');
-  if (q.get('force') === '1') return { path, force: true };
-  if (q.get('new') === '1') return { path };
+// Require one explicit intent. A baseline alone used to require an
+// existing file and cannot authorize recreating a missing one.
+export function writeParams(q: URLSearchParams): SaveParams {
+  const path = q.get('path');
+  const modes = ['new', 'force', 'recreate'].filter((key) => q.has(key));
+  if (!path || modes.length !== 1 || q.getAll(modes[0]).length !== 1 || q.get(modes[0]) !== '1')
+    throw new Fail('bad_request', 400, 'path and one save mode required');
+  if (modes[0] !== 'recreate') {
+    if (q.has('mtime') || q.has('size') || q.has('sha256')) throw new Fail('bad_request', 400, 'unexpected save baseline');
+    return { path, mode: modes[0] === 'new' ? 'create' : 'overwrite' };
+  }
   const mtime = wholeNumber(q.get('mtime'), true);
   const size = wholeNumber(q.get('size'));
-  if (mtime === undefined || size === undefined) throw new Fail('bad_request', 400, 'mtime and size, new=1 or force=1 required');
+  if (mtime === undefined || size === undefined) throw new Fail('bad_request', 400, 'mtime and size required');
   const sha256 = q.get('sha256');
   if (sha256 !== null && !/^[0-9a-f]{64}$/.test(sha256)) throw new Fail('bad_request', 400, 'invalid sha256');
-  return { path, expect: { path, exists: true, size, mtime, ...(sha256 ? { sha256 } : {}) } };
+  return { path, mode: 'updateOrCreate', expect: { size, mtime, ...(sha256 ? { sha256 } : {}) } };
 }
 
 /** An upload's query (and optional X-Upload-* headers): path, replace=1 to
@@ -143,18 +147,17 @@ function uploaded(rep: Reply): Result {
 async function send(
   open: Context['open'],
   m: Machine,
-  action: 'write' | 'writeChecked',
-  params: Record<string, unknown> & { path: string },
+  params: SaveParams,
   body: Uint8Array | Request,
   limit: number,
   signal: AbortSignal,
 ): Promise<Result> {
   let conn: AgentStream;
   try {
-    ({ conn } = await open(m, filesProtocol, action, params as never, { signal }));
+    ({ conn } = await open(m, filesProtocol, 'save', params, { signal }));
   } catch (e) {
-    if (action === 'writeChecked' && e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message))
-      throw new Fail('outdated', 400, "the machine's node cannot verify file digests");
+    if (e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message))
+      throw new Fail('outdated', 400, "the machine's node cannot enforce save preconditions");
     throw e;
   }
   let rep: Reply;
@@ -166,7 +169,7 @@ async function send(
   }
   if (!rep.ok) throw uploadFailure(rep, true);
   const r = result.safeParse(rep.plugin ?? {});
-  if (!r.success) throw new Fail('invalid_result', 502, `files.${action}: ${r.error.message}`);
+  if (!r.success) throw new Fail('invalid_result', 502, `files.save: ${r.error.message}`);
   return r.data;
 }
 
@@ -383,7 +386,7 @@ export const filesPlugin = (o: FilesOptions = {}) =>
       const p = writeParams(queryOf(c));
       const size = contentLength(c.req.raw);
       auditTargets(c.var.audit, p);
-      if (p.force) c.var.audit.force = true;
+      if (p.mode === 'overwrite') c.var.audit.force = true;
       assertLocalHubPathAllowed({
         machine: c.var.machine,
 
@@ -394,15 +397,7 @@ export const filesPlugin = (o: FilesOptions = {}) =>
       if (size > maxWrite) throw new Fail('too_large', 413, `more than ${maxWrite} bytes`);
       let r: Result;
       try {
-        r = await send(
-          ctx.open,
-          c.var.machine,
-          p.expect?.sha256 ? 'writeChecked' : 'write',
-          p,
-          c.req.raw,
-          maxWrite,
-          AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(WRITE_MS)]),
-        );
+        r = await send(ctx.open, c.var.machine, p, c.req.raw, maxWrite, AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(WRITE_MS)]));
       } catch (e) {
         if (e instanceof Fail && e.code === 'conflict') throw new Conflict(conflictOf(e.message));
         throw e;

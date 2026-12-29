@@ -1,9 +1,9 @@
 import { manifest } from '../manifest.gen.ts';
-import { declareHub, SAVE_PRECONDITIONS_CAPABILITY } from '../../../backend/plugin-api/plugin.ts';
+import { declareHub, SAVE_PRECONDITIONS_CAPABILITY, SAVE_RECREATE_CAPABILITY } from '../../../backend/plugin-api/plugin.ts';
 import { ERROR_CODES, WS_EVENTS } from '../protocol.ts';
 import { settings } from '../shared/settings.ts';
 export const declarations = declareHub(manifest, {
-  capabilities: [SAVE_PRECONDITIONS_CAPABILITY],
+  capabilities: [SAVE_PRECONDITIONS_CAPABILITY, SAVE_RECREATE_CAPABILITY],
   settings,
   wsEvents: WS_EVENTS,
   errorCodes: ERROR_CODES,

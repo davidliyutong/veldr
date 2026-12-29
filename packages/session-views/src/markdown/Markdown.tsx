@@ -41,7 +41,7 @@ export interface MarkdownProps {
   /** The machine and directory relative links and images resolve against. */
   base?: MarkdownBase;
   /** Opens the file a relative link names; without it such links are plain text. */
-  onOpenPath?: (path: string) => void;
+  onOpenPath?: (path: string, line?: number, col?: number) => void;
   /** Custom image resolver hook; defaults to `imageSource(src, base)`. */
   resolveImage?: (src: string, base?: MarkdownBase) => string | undefined;
   /** Custom relative file link resolver hook; defaults to `relativePath(href, base.dir)`. */

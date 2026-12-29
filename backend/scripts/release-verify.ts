@@ -35,7 +35,7 @@ interface DesktopTargetSpec {
   readonly artifacts: readonly DesktopArtifactSpec[];
 }
 
-// Single source of truth for the 5 desktop CI targets and their 9 electron-builder
+// Single source of truth for the 6 desktop CI targets and their 10 electron-builder
 // installers (`${productName}-${version}-${platform}-${archToken}.${ext}`, matching
 // desktop/electron-builder.cjs artifactName and electron-builder's Linux arch tokens).
 export const REQUIRED_DESKTOP_MATRIX: readonly DesktopTargetSpec[] = [
@@ -59,6 +59,11 @@ export const REQUIRED_DESKTOP_MATRIX: readonly DesktopTargetSpec[] = [
     platform: 'win',
     arch: 'x64',
     artifacts: [{ archToken: 'x64', ext: 'exe' }],
+  },
+  {
+    platform: 'win',
+    arch: 'arm64',
+    artifacts: [{ archToken: 'arm64', ext: 'exe' }],
   },
   {
     platform: 'linux',
@@ -167,7 +172,7 @@ export function checkTransitionRepo(root = REPO): RepoCheckResult {
     errors.push(`checkNative failed: ${(e as Error).message}`);
   }
 
-  // 4. Release workflow desktop matrix covers all 5 targets.
+  // 4. Release workflow desktop matrix covers all 6 targets.
   const wfPath = join(root, '.github', 'workflows', 'release.yml');
   if (!existsSync(wfPath)) {
     errors.push('.github/workflows/release.yml is missing');
@@ -498,7 +503,7 @@ export function desktopReceipt(file: string, installer: string, entries: Readonl
 }
 
 /** Verifies a release directory's SHA256SUMS, all 6 POSIX machine archives and
- * their executables, and optionally all 9 desktop installers. */
+ * their executables, and optionally all 10 desktop installers. */
 export async function verifyReleaseDir(
   releaseDir: string,
   opts: { slug?: string; productName?: string; expectDesktop?: boolean } = {},
@@ -600,7 +605,7 @@ export async function verifyReleaseDir(
   }
 
   // 4. When publishing desktop installers, ensure every on-disk release file is checksummed,
-  // exactly one desktop version is present, and all 9 expected per-target installers pass verification.
+  // exactly one desktop version is present, and all 10 expected per-target installers pass verification.
   if (opts.expectDesktop) {
     const versions = new Set<string>();
     for (const file of readdirSync(releaseDir)) {
@@ -770,7 +775,7 @@ Options:
   --check-repo               Verify repository transition invariants (veldr-holder matrix, hcdist pins, native checks, desktop matrix)
   --root DIR                 Repository root for --check-repo (default: repository root)
   --release-dir DIR          Verify SHA256SUMS, all 6 POSIX machine archives and embedded executables
-  --expect-desktop           With --release-dir, require all 9 installers and their platform verification evidence
+  --expect-desktop           With --release-dir, require all 10 installers and their platform verification evidence
   --macos-target PATH        Verify macOS target has a valid ad-hoc or Developer ID signature (codesign, spctl, stapler)
   --require-developer-id     With --macos-target, fail unless signed with Developer ID
   --require-notarized        With --macos-target, fail unless Developer ID signed, Gatekeeper accepted and stapled

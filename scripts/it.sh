@@ -57,7 +57,8 @@ fi
 
 echo "==> terminal core integration tests: the node's own core"
 if [[ -z "${IT_SKIP_FETCH:-}" ]]; then
-  pnpm -C packages/terminal install --frozen-lockfile
+  bash scripts/install-client-packages.sh >/dev/null
+  pnpm -C mobile install --frozen-lockfile >/dev/null
 fi
 bun backend/scripts/fetch-deps.ts --only vt
 if [[ -z "${SKIP_NATIVE:-}" ]]; then
@@ -67,7 +68,18 @@ if [[ -z "${SKIP_NATIVE:-}" ]]; then
   done < <(bun -e 'import { readNativePlugins } from "./backend/scripts/native.ts"; for (const p of readNativePlugins()) console.log(p.id);')
   native/build.sh release "$holder" termcore native "${plugin_natives[@]+"${plugin_natives[@]}"}"
 fi
-(cd backend && IT_CORE=internal bun test hosts/bun/integration.test.ts)
+(
+  # Build one internal-core host binary and reuse it across both the terminal
+  # core integration suite and the headless Hub integration tests (pairing-code,
+  # mobile WSS, OpenCode usage).
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  hub_bin="$work/host-internal"
+  bun backend/scripts/build.ts --out "$hub_bin" --version it --native dist/native --no-require-all-native
+  (cd backend && AGENT_TEST_BIN="$hub_bin" IT_CORE=internal bun test hosts/bun/integration.test.ts)
+  echo "==> headless Hub integration tests (pairing-code, mobile WSS, usage)"
+  IT_HUB_BIN="$hub_bin" bun test e2e/it/hub-headless.test.ts
+)
 
 echo "==> packaged SSH deployment and herdr-core integration tests"
 (

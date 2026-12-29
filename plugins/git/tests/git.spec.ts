@@ -4,6 +4,39 @@ import { test, expect } from '../../../e2e/harness/fixtures';
 import { git, gitConfig, repo } from '../../../e2e/harness/git';
 import { cdInTerminal, newTerminalTab, showPanel, terminalOfPane } from '../../../e2e/harness/ui';
 
+test('a foreground fetch answers the SSH prompt while the original request is still running', async ({ app, instance, term }) => {
+  gitConfig(instance);
+  const local = join(instance.work, 'checkout');
+  const origin = join(instance.home, 'origin');
+  repo(instance, local, { 'local.txt': 'local\n' });
+  repo(instance, origin, { 'remote.txt': 'remote\n' });
+  // Exercise the packaged askpass helper without real credentials or a network connection.
+  const ssh = join(instance.home, 'test-ssh');
+  writeFileSync(
+    ssh,
+    `#!/bin/sh
+answer=$("$SSH_ASKPASS" "Password:") || exit 1
+[ "$answer" = fixture ] || exit 1
+exec git upload-pack "${origin}"
+`,
+    { mode: 0o700 },
+  );
+  git(instance, local, 'config', 'core.sshCommand', ssh);
+  git(instance, local, 'config', 'ssh.variant', 'simple');
+  git(instance, local, 'remote', 'add', 'origin', 'ssh://fixture.invalid/repo');
+  await newTerminalTab(app);
+  await cdInTerminal(app, term, await terminalOfPane(term, 1), local);
+  const panel = await showPanel(app, 'Source Control');
+  await expect(panel.getByRole('button', { name: 'Repository' })).toHaveText('checkout');
+  await panel.locator('[data-panel-header] [data-action-more]').click();
+  await app.getByRole('menuitem', { name: 'Fetch', exact: true }).click();
+  const input = app.locator('.git-auth input[type="password"]');
+  await input.fill('fixture');
+  await input.press('Enter');
+  await expect(input).toBeHidden();
+  await expect.poll(() => git(instance, local, 'branch', '-r')).toContain('origin/main');
+});
+
 test('the Git panel finds a submodule and a nested repository and switches to them', async ({ app, instance, term }) => {
   gitConfig(instance);
   const lib = join(instance.home, 'lib-origin');

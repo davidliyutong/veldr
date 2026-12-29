@@ -23,7 +23,6 @@ use std::{
         unix::fs::{DirBuilderExt, MetadataExt},
     },
     path::{Path, PathBuf},
-    pin::Pin,
     process::{self, Child},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -50,11 +49,14 @@ const MAX_RESTARTS: usize = 3;
 const RETRY_BACKOFF_BASE: Duration = Duration::from_millis(200);
 const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(1);
 const RESTART_HOST_TIMEOUT: Duration = Duration::from_secs(35);
+const REAP_WAIT_DIAGNOSTIC: Duration = Duration::from_secs(10);
+const REAP_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 const DRAIN: Duration = Duration::from_secs(600);
 const MAX_CONCURRENT_RESTARTS: usize = 4;
 
 static STOP: AtomicBool = AtomicBool::new(false);
-extern "C" fn stop(_: libc::c_int) {
+extern "C" fn on_stop_signal(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed)
 }
 
@@ -89,6 +91,12 @@ impl ChildProcess {
             }
             #[cfg(test)]
             Self::Mock(child) => {
+                if let Some(entered) = child.reap_entered.take() {
+                    let _ = entered.send(());
+                }
+                if let Some(gate) = child.reap_gate.take() {
+                    let _ = gate.recv();
+                }
                 if !child.exited.load(Ordering::Acquire) {
                     child.killed.store(true, Ordering::Release);
                     child.exited.store(true, Ordering::Release);
@@ -99,7 +107,7 @@ impl ChildProcess {
 }
 
 struct Host {
-    child: ChildProcess,
+    child: Option<ChildProcess>,
     control: Peer,
     events: Inbox,
     path: PathBuf,
@@ -109,8 +117,37 @@ struct Host {
 impl Drop for Host {
     fn drop(&mut self) {
         self.control.close();
-        self.child.kill_and_reap();
-        let _ = fs::remove_file(&self.path);
+        let Some(child) = self.child.take() else {
+            return;
+        };
+        let path = std::mem::take(&mut self.path);
+        match child {
+            ChildProcess::Os(mut os_child) => {
+                if !matches!(os_child.try_wait(), Ok(Some(_))) {
+                    let _ = os_child.kill();
+                }
+                if let Ok(h) = tokio::runtime::Handle::try_current() {
+                    h.spawn_blocking(move || {
+                        let _ = os_child.wait();
+                        if !path.as_os_str().is_empty() {
+                            let _ = fs::remove_file(&path);
+                        }
+                    });
+                } else {
+                    let _ = os_child.wait();
+                    if !path.as_os_str().is_empty() {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+            #[cfg(test)]
+            mut mock @ ChildProcess::Mock(_) => {
+                mock.kill_and_reap();
+                if !path.as_os_str().is_empty() {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
     }
 }
 
@@ -118,18 +155,36 @@ impl Host {
     fn endpoint(&self) -> Endpoint {
         Endpoint {
             path: self.path.clone(),
-            pid: self.child.id(),
+            pid: self.child.as_ref().map_or(0, ChildProcess::id),
             activity: self.activity.clone(),
         }
     }
-    async fn shutdown(mut self, grace: Duration) {
+    async fn wait_grace(&mut self, grace: Duration) {
         let _ = self.control.notify(json!("stop"));
         let _ = timeout(grace, async {
-            while !self.child.has_exited() {
+            while self.child.as_mut().is_some_and(|c| !c.has_exited()) {
                 time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await;
+    }
+    fn into_reap_task(mut self) -> JoinHandle<()> {
+        self.control.close();
+        let child = self.child.take();
+        let path = std::mem::take(&mut self.path);
+        tokio::task::spawn_blocking(move || {
+            if let Some(mut child) = child {
+                child.kill_and_reap();
+            }
+            if !path.as_os_str().is_empty() {
+                let _ = fs::remove_file(&path);
+            }
+        })
+    }
+    #[cfg(test)]
+    async fn shutdown(mut self, grace: Duration) {
+        self.wait_grace(grace).await;
+        let _ = self.into_reap_task().await;
     }
 }
 
@@ -140,6 +195,8 @@ struct SupervisorConfig {
     idle_rpc: Duration,
     idle_shutdown_grace: Duration,
     active_shutdown_grace: Duration,
+    reap_wait: Duration,
+    reap_shutdown_grace: Duration,
     restart_window: Duration,
     max_restarts: usize,
     retry_backoff_base: Duration,
@@ -155,6 +212,8 @@ impl Default for SupervisorConfig {
             idle_rpc: IDLE_RPC,
             idle_shutdown_grace: IDLE_SHUTDOWN_GRACE,
             active_shutdown_grace: ACTIVE_SHUTDOWN_GRACE,
+            reap_wait: REAP_WAIT_DIAGNOSTIC,
+            reap_shutdown_grace: REAP_SHUTDOWN_GRACE,
             restart_window: RESTART_WINDOW,
             max_restarts: MAX_RESTARTS,
             retry_backoff_base: RETRY_BACKOFF_BASE,
@@ -180,7 +239,7 @@ enum HostCommand {
 }
 
 trait HostSpawner: Send + Sync + 'static {
-    fn spawn(&self) -> Pin<Box<dyn Future<Output = Result<Host>> + Send + '_>>;
+    fn spawn(&self, cancel: Arc<AtomicBool>) -> JoinHandle<Result<Host>>;
     fn build(&self) -> &str;
 }
 
@@ -191,13 +250,18 @@ struct LauncherSpawner {
 }
 
 impl HostSpawner for LauncherSpawner {
-    fn spawn(&self) -> Pin<Box<dyn Future<Output = Result<Host>> + Send + '_>> {
-        Box::pin(async move {
-            let (child, parent) = self.services.launcher.extension().await?;
-            let path = self.run.join(format!("m{}", child.id()));
+    fn spawn(&self, cancel: Arc<AtomicBool>) -> JoinHandle<Result<Host>> {
+        let task = self.services.launcher.extension_task(cancel);
+        let run = self.run.clone();
+        tokio::spawn(async move {
+            let (child, parent) = task.await.map_err(|_| "extension spawn task aborted")??;
+            // Convert socket BEFORE disarming SpawnedChild so conversion failure also cleans up.
+            let parent = UnixStream::from_std(parent)?;
+            let child = child.into_inner();
+            let path = run.join(format!("m{}", child.id()));
             let (control, events) = Peer::connect(parent);
             Ok(Host {
-                child: ChildProcess::Os(child),
+                child: Some(ChildProcess::Os(child)),
                 control,
                 events,
                 path,
@@ -253,6 +317,7 @@ struct HostSupervisor<S: HostSpawner> {
     deferred: VecDeque<HostCommand>,
     busy: Arc<AtomicBool>,
     host: Option<Host>,
+    pending_reap: Option<JoinHandle<()>>,
     restarts: VecDeque<Instant>,
     paused: bool,
     retired: bool,
@@ -273,6 +338,7 @@ impl<S: HostSpawner> HostSupervisor<S> {
             deferred: VecDeque::new(),
             busy: busy.clone(),
             host: None,
+            pending_reap: None,
             restarts: VecDeque::new(),
             paused: false,
             retired: false,
@@ -308,10 +374,19 @@ impl<S: HostSpawner> HostSupervisor<S> {
                     None => {
                         self.retired = true;
                         self.fail_deferred_restarts("node stopping");
+                        let had_host = self.host.is_some();
                         self.shutdown_host(self.config.active_shutdown_grace).await;
+                        self.finish_reap_on_shutdown(had_host).await;
                         return;
                     }
                 },
+                _ = async {
+                    if let Some(reap) = self.pending_reap.as_mut() {
+                        let _ = reap.await;
+                    }
+                }, if self.pending_reap.is_some() => {
+                    self.pending_reap = None;
+                }
                 message = async { self.host.as_mut().unwrap().events.recv().await }, if self.host.is_some() => {
                     match message {
                         Some(event) => {
@@ -321,7 +396,9 @@ impl<S: HostSpawner> HostSupervisor<S> {
                         }
                         None => {
                             self.publish.send_replace(EndpointState::Absent);
-                            drop(self.host.take());
+                            if let Some(host) = self.host.take() {
+                                self.begin_reap(host);
+                            }
                             if !self.retired {
                                 self.ensure_host(true).await;
                             }
@@ -337,6 +414,43 @@ impl<S: HostSpawner> HostSupervisor<S> {
                     self.on_tick().await;
                 }
             }
+        }
+    }
+
+    fn begin_reap(&mut self, host: Host) {
+        let prev = self.pending_reap.take();
+        let next = host.into_reap_task();
+        self.pending_reap = Some(match prev {
+            Some(prev) => tokio::spawn(async move {
+                let _ = prev.await;
+                let _ = next.await;
+            }),
+            None => next,
+        });
+    }
+
+    fn defer_reap_spawn(&mut self, handle: JoinHandle<Result<Host>>) {
+        let prev = self.pending_reap.take();
+        self.pending_reap = Some(tokio::spawn(async move {
+            if let Some(prev) = prev {
+                let _ = prev.await;
+            }
+            if let Ok(Ok(host)) = handle.await {
+                let _ = host.into_reap_task().await;
+            }
+        }));
+    }
+
+    async fn finish_reap_on_shutdown(&mut self, had_host: bool) {
+        if let Some(reap) = self.pending_reap.take() {
+            let wait = if had_host {
+                self.config.reap_shutdown_grace
+            } else {
+                self.config
+                    .reap_shutdown_grace
+                    .min(Duration::from_millis(50))
+            };
+            let _ = timeout(wait, reap).await;
         }
     }
 
@@ -372,8 +486,9 @@ impl<S: HostSpawner> HostSupervisor<S> {
 
     async fn shutdown_host(&mut self, grace: Duration) {
         self.publish.send_replace(EndpointState::Absent);
-        if let Some(host) = self.host.take() {
-            host.shutdown(grace).await;
+        if let Some(mut host) = self.host.take() {
+            host.wait_grace(grace).await;
+            self.begin_reap(host);
         }
     }
 
@@ -382,7 +497,9 @@ impl<S: HostSpawner> HostSupervisor<S> {
             HostCommand::Shutdown => {
                 self.retired = true;
                 self.fail_deferred_restarts("node stopping");
+                let had_host = self.host.is_some();
                 self.shutdown_host(self.config.active_shutdown_grace).await;
+                self.finish_reap_on_shutdown(had_host).await;
                 true
             }
             HostCommand::Retire(node) => {
@@ -434,7 +551,10 @@ impl<S: HostSpawner> HostSupervisor<S> {
             let _ = reply.send(Err(reason.into()));
             return;
         }
-        match self.launch_interruptible(false).await {
+        match self
+            .launch_interruptible(false, Some(self.config.reap_wait))
+            .await
+        {
             LaunchOutcome::Ready(next) => {
                 self.publish
                     .send_replace(EndpointState::Ready(next.endpoint()));
@@ -495,7 +615,7 @@ impl<S: HostSpawner> HostSupervisor<S> {
             if need_restart_slot {
                 self.restarts.push_back(Instant::now());
             }
-            match self.launch_interruptible(true).await {
+            match self.launch_interruptible(true, None).await {
                 LaunchOutcome::Ready(next) => {
                     self.publish
                         .send_replace(EndpointState::Ready(next.endpoint()));
@@ -530,26 +650,85 @@ impl<S: HostSpawner> HostSupervisor<S> {
         }
     }
 
-    async fn launch_interruptible(&mut self, preempt_on_restart: bool) -> LaunchOutcome {
-        let spawn = self.spawner.spawn();
-        tokio::pin!(spawn);
-        let mut host = loop {
+    async fn await_pending_reap(
+        &mut self,
+        preempt_on_restart: bool,
+        deadline: Option<Duration>,
+    ) -> std::result::Result<(), LaunchOutcome> {
+        if self.pending_reap.is_none() {
+            return Ok(());
+        }
+        let timer = deadline.map(time::sleep);
+        tokio::pin!(timer);
+        loop {
             tokio::select! {
                 biased;
                 cmd = self.commands.recv() => match cmd {
                     Some(cmd) if preempt_on_restart || matches!(cmd, HostCommand::Retire(_) | HostCommand::Shutdown) => {
                         self.deferred.push_back(cmd);
+                        return Err(LaunchOutcome::Preempted);
+                    }
+                    Some(cmd) => self.deferred.push_back(cmd),
+                    None => {
+                        self.deferred.push_back(HostCommand::Shutdown);
+                        return Err(LaunchOutcome::Preempted);
+                    }
+                },
+                _ = async {
+                    if let Some(reap) = self.pending_reap.as_mut() {
+                        let _ = reap.await;
+                    }
+                } => {
+                    self.pending_reap = None;
+                    return Ok(());
+                },
+                _ = async {
+                    if let Some(sleep) = timer.as_mut().as_pin_mut() {
+                        sleep.await;
+                    }
+                }, if timer.is_some() => {
+                    // Never clear `self.pending_reap` or launch a concurrent successor.
+                    return Err(LaunchOutcome::Failed("previous host still reaping".into()));
+                },
+            }
+        }
+    }
+
+    async fn launch_interruptible(
+        &mut self,
+        preempt_on_restart: bool,
+        reap_deadline: Option<Duration>,
+    ) -> LaunchOutcome {
+        if let Err(outcome) = self
+            .await_pending_reap(preempt_on_restart, reap_deadline)
+            .await
+        {
+            return outcome;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut spawn = self.spawner.spawn(cancel.clone());
+        let mut host = loop {
+            tokio::select! {
+                biased;
+                cmd = self.commands.recv() => match cmd {
+                    Some(cmd) if preempt_on_restart || matches!(cmd, HostCommand::Retire(_) | HostCommand::Shutdown) => {
+                        cancel.store(true, Ordering::Release);
+                        self.defer_reap_spawn(spawn);
+                        self.deferred.push_back(cmd);
                         return LaunchOutcome::Preempted;
                     }
                     Some(cmd) => self.deferred.push_back(cmd),
                     None => {
+                        cancel.store(true, Ordering::Release);
+                        self.defer_reap_spawn(spawn);
                         self.deferred.push_back(HostCommand::Shutdown);
                         return LaunchOutcome::Preempted;
                     }
                 },
                 result = &mut spawn => match result {
-                    Ok(host) => break host,
-                    Err(e) => return LaunchOutcome::Failed(e),
+                    Ok(Ok(host)) => break host,
+                    Ok(Err(e)) => return LaunchOutcome::Failed(e),
+                    Err(_) => return LaunchOutcome::Failed("machine host spawn task aborted".into()),
                 },
             }
         };
@@ -560,16 +739,19 @@ impl<S: HostSpawner> HostSupervisor<S> {
                 biased;
                 cmd = self.commands.recv() => match cmd {
                     Some(cmd) if preempt_on_restart || matches!(cmd, HostCommand::Retire(_) | HostCommand::Shutdown) => {
+                        self.begin_reap(host);
                         self.deferred.push_back(cmd);
                         return LaunchOutcome::Preempted;
                     }
                     Some(cmd) => self.deferred.push_back(cmd),
                     None => {
+                        self.begin_reap(host);
                         self.deferred.push_back(HostCommand::Shutdown);
                         return LaunchOutcome::Preempted;
                     }
                 },
                 _ = &mut deadline => {
+                    self.begin_reap(host);
                     return LaunchOutcome::Failed("machine host handshake timed out".into());
                 }
                 event = host.events.recv() => match event {
@@ -577,9 +759,11 @@ impl<S: HostSpawner> HostSupervisor<S> {
                         return LaunchOutcome::Ready(host);
                     }
                     Some(_) => {
+                        self.begin_reap(host);
                         return LaunchOutcome::Failed("machine host identity mismatch".into());
                     }
                     None => {
+                        self.begin_reap(host);
                         return LaunchOutcome::Failed("machine host exited before handshake".into());
                     }
                 },
@@ -735,6 +919,19 @@ struct LoopConfig<P, U, S, R, H, O> {
     drain_timeout: Duration,
 }
 
+fn send_retire(tasks: &mut JoinSet<()>, commands: &mpsc::Sender<HostCommand>, node: Option<Node>) {
+    match commands.try_send(HostCommand::Retire(node)) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(cmd)) => {
+            let commands = commands.clone();
+            tasks.spawn(async move {
+                let _ = commands.send(cmd).await;
+            });
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+    }
+}
+
 async fn accept_loop<P, U, S, R, RF, H, HF, O, OF>(cfg: LoopConfig<P, U, S, R, H, O>) -> Result<i32>
 where
     U: Future<Output = ()>,
@@ -792,7 +989,7 @@ where
             Event::Uninstalled => {
                 retire.send_replace(true);
                 on_retire().await;
-                let _ = host_sup.commands.try_send(HostCommand::Retire(None));
+                send_retire(&mut tasks, &host_sup.commands, None);
                 published.take();
                 incoming.close();
                 drain = Some(Instant::now() + drain_timeout);
@@ -824,10 +1021,16 @@ where
                 idle = Instant::now() + idle_timeout;
                 match op {
                     Hello::Probe => {
-                        let _ = conn.get_mut().write_all(reply.as_bytes()).await;
+                        let reply = reply.clone();
+                        tasks.spawn(async move {
+                            let _ =
+                                timeout(REPLY_TIMEOUT, conn.get_mut().write_all(reply.as_bytes()))
+                                    .await;
+                        });
                     }
                     Hello::Stop => {
-                        let _ = conn.get_mut().write_all(reply.as_bytes()).await;
+                        let _ = timeout(REPLY_TIMEOUT, conn.get_mut().write_all(reply.as_bytes()))
+                            .await;
                         break;
                     }
                     Hello::RestartHost => {
@@ -848,24 +1051,32 @@ where
                             };
                             match result {
                                 Ok(()) => {
-                                    let _ = conn.get_mut().write_all(reply.as_bytes()).await;
+                                    let _ = timeout(
+                                        REPLY_TIMEOUT,
+                                        conn.get_mut().write_all(reply.as_bytes()),
+                                    )
+                                    .await;
                                 }
                                 Err(e) => {
                                     let error = json!({"ok":false,"error":e.to_string()});
-                                    let _ = conn
-                                        .get_mut()
-                                        .write_all(format!("{error}\n").as_bytes())
-                                        .await;
+                                    let _ = timeout(
+                                        REPLY_TIMEOUT,
+                                        conn.get_mut().write_all(format!("{error}\n").as_bytes()),
+                                    )
+                                    .await;
                                 }
                             }
                         });
                     }
                     Hello::Takeover { node } => {
                         if node.build != me.build && !node.newer(&me) {
-                            let _ = conn
-                                .get_mut()
-                                .write_all(b"{\"ok\":false,\"error\":\"newer node running\"}\n")
-                                .await;
+                            let _ = timeout(
+                                REPLY_TIMEOUT,
+                                conn.get_mut().write_all(
+                                    b"{\"ok\":false,\"error\":\"newer node running\"}\n",
+                                ),
+                            )
+                            .await;
                             continue;
                         }
                         // Service ownership passes between native nodes only.
@@ -873,11 +1084,12 @@ where
                         // node waits for that process to acknowledge the switch.
                         retire.send_replace(true);
                         on_retire().await;
-                        let _ = host_sup.commands.try_send(HostCommand::Retire(Some(node)));
+                        send_retire(&mut tasks, &host_sup.commands, Some(node));
                         published.take();
                         incoming.close();
                         drain = Some(Instant::now() + drain_timeout);
-                        let _ = conn.get_mut().write_all(reply.as_bytes()).await;
+                        let _ = timeout(REPLY_TIMEOUT, conn.get_mut().write_all(reply.as_bytes()))
+                            .await;
                     }
                     Hello::Serve {
                         client,
@@ -1024,18 +1236,11 @@ async fn service(s: Service<'_>, takeover: bool) -> Result<i32> {
     .await
 }
 
-pub fn run(
-    image: &Image<'static>,
-    cache: &Cache,
-    exe: &Path,
-    build: &str,
-    options: machine_services::admin::Options<'_>,
-) -> Result<Option<i32>> {
-    let instance = options.instance;
+fn ensure_run_dir(slug: &str, instance: &str) -> Result<PathBuf> {
     if !paths::valid(instance) {
         return Err("invalid instance name".into());
     }
-    let run = paths::run(image.slug, instance)?;
+    let run = paths::run(slug, instance)?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -1044,6 +1249,51 @@ pub fn run(
     if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
         return Err("unsafe node directory".into());
     }
+    Ok(run)
+}
+
+pub fn stop(
+    image: &Image<'static>,
+    exe: &Path,
+    instance: &str,
+    command: machine_services::admin::Stop,
+) -> Result<Option<i32>> {
+    let run = ensure_run_dir(image.slug, instance)?;
+    let namespace = machine_services::Namespace {
+        factory: Arc::new(|| Err("extension launcher unavailable during node stop".into())),
+        build: "",
+        slug: image.slug,
+        version: image.version,
+        target: image.target,
+        instance,
+        host_id: paths::host_id(),
+        home: paths::home()?,
+        base: paths::base(image.slug, instance)?,
+        host: paths::host_dir(image.slug, instance)?,
+        run,
+        executable: exe.to_owned(),
+        installation: exe.to_owned(),
+        record: image.record,
+        payload: image.bytes,
+    };
+    let runtime = crate::service_runtime()?;
+    let result = runtime.block_on(command.run(namespace, |socket| {
+        dial::connect(socket, b"{\"op\":\"stop\"}\n", HANDSHAKE)?;
+        Ok(())
+    }));
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
+}
+
+pub fn run(
+    image: &Image<'static>,
+    cache: &Cache,
+    exe: &Path,
+    build: &str,
+    options: machine_services::admin::Options<'_>,
+) -> Result<Option<i32>> {
+    let instance = options.instance;
+    let run = ensure_run_dir(image.slug, instance)?;
     // A retained transport may belong to a previous listener or to a
     // different machine behind the same SSH alias, even with a shared home.
     let mut generation = [0u8; 16];
@@ -1074,7 +1324,7 @@ pub fn run(
         machine_services::admin::Mode::Serve { takeover } => {
             for sig in [libc::SIGTERM, libc::SIGINT] {
                 unsafe {
-                    libc::signal(sig, stop as *const () as libc::sighandler_t);
+                    libc::signal(sig, on_stop_signal as *const () as libc::sighandler_t);
                 }
             }
             unsafe {
@@ -1112,6 +1362,7 @@ pub fn restart_host(slug: &str, args: &[String]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
     use std::sync::{
         atomic::{AtomicU32, AtomicUsize},
         Mutex,
@@ -1122,6 +1373,8 @@ mod tests {
         pub(super) pid: u32,
         pub(super) exited: Arc<AtomicBool>,
         pub(super) killed: Arc<AtomicBool>,
+        pub(super) reap_entered: Option<oneshot::Sender<()>>,
+        pub(super) reap_gate: Option<std::sync::mpsc::Receiver<()>>,
     }
 
     struct TempDir(PathBuf);
@@ -1158,14 +1411,21 @@ mod tests {
         }
     }
 
-    fn make_mock_host(
+    type ReapGate = (oneshot::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+    fn make_mock_host_gated(
         dir: &Path,
         pid: u32,
         build: &str,
         send_ready: bool,
         stop_delay: Option<Duration>,
         idle_behavior: Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>,
+        reap_gate: Option<ReapGate>,
     ) -> (Host, MockHostHandle) {
+        let (reap_entered, reap_gate) = match reap_gate {
+            Some((entered, gate)) => (Some(entered), Some(gate)),
+            None => (None, None),
+        };
         let (node_io, host_io) = tokio::io::duplex(4096);
         let (control, events) = Peer::connect(node_io);
         let (host_peer, mut host_inbox) = Peer::connect(host_io);
@@ -1207,11 +1467,13 @@ mod tests {
             }
         });
         let host = Host {
-            child: ChildProcess::Mock(MockChild {
+            child: Some(ChildProcess::Mock(MockChild {
                 pid,
                 exited: exited.clone(),
                 killed: killed.clone(),
-            }),
+                reap_entered,
+                reap_gate,
+            })),
             control,
             events,
             path: dir.join(format!("m{pid}")),
@@ -1227,6 +1489,17 @@ mod tests {
         (host, handle)
     }
 
+    fn make_mock_host(
+        dir: &Path,
+        pid: u32,
+        build: &str,
+        send_ready: bool,
+        stop_delay: Option<Duration>,
+        idle_behavior: Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>,
+    ) -> (Host, MockHostHandle) {
+        make_mock_host_gated(dir, pid, build, send_ready, stop_delay, idle_behavior, None)
+    }
+
     type SpawnFn =
         Arc<dyn Fn(usize) -> Pin<Box<dyn Future<Output = Result<Host>> + Send>> + Send + Sync>;
 
@@ -1237,9 +1510,10 @@ mod tests {
     }
 
     impl HostSpawner for FnSpawner {
-        fn spawn(&self) -> Pin<Box<dyn Future<Output = Result<Host>> + Send + '_>> {
+        fn spawn(&self, _cancel: Arc<AtomicBool>) -> JoinHandle<Result<Host>> {
             let n = self.calls.fetch_add(1, Ordering::SeqCst);
-            (self.func)(n)
+            let fut = (self.func)(n);
+            tokio::spawn(fut)
         }
         fn build(&self) -> &str {
             &self.build
@@ -1277,6 +1551,8 @@ mod tests {
             idle_rpc: Duration::from_millis(500),
             idle_shutdown_grace: Duration::from_millis(300),
             active_shutdown_grace: Duration::from_millis(500),
+            reap_wait: Duration::from_millis(500),
+            reap_shutdown_grace: Duration::from_millis(100),
             restart_window: Duration::from_secs(60),
             max_restarts: 3,
             retry_backoff_base: Duration::from_millis(30),
@@ -1916,5 +2192,670 @@ mod tests {
         assert!(hung_handle.exited.load(Ordering::Acquire));
         assert!(hung_handle.killed.load(Ordering::Acquire));
         let _ = hung_handle.stopped;
+    }
+
+    fn test_services(
+        dir: &Path,
+        factory: machine_services::CommandFactory,
+    ) -> Arc<machine_services::Services> {
+        use std::os::unix::fs::PermissionsExt;
+        let run = dir.join("run");
+        let base = dir.join("base");
+        let host = dir.join("host");
+        for p in [&run, &base, &host] {
+            fs::create_dir_all(p).unwrap();
+            fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let target = if cfg!(target_os = "macos") {
+            if cfg!(target_arch = "aarch64") {
+                "darwin-arm64"
+            } else {
+                "darwin-amd64"
+            }
+        } else if cfg!(target_arch = "aarch64") {
+            "linux-arm64"
+        } else {
+            "linux-amd64"
+        };
+        let manifest = serde_json::to_vec(&json!({
+            "prefix": "TEST_",
+            "holder": "test-holder",
+            "links": [],
+            "sockets": [],
+            "linked": [],
+            "api": "1.0.0",
+            "platforms": [target],
+            "services": {}
+        }))
+        .unwrap();
+        let manifest_sha = crate::hash(&manifest);
+        let record = serde_json::to_vec(&json!({
+            "files": [{
+                "name": "machine-services.bin",
+                "offset": 0,
+                "size": manifest.len(),
+                "sha256": manifest_sha
+            }]
+        }))
+        .unwrap();
+        let payload: &'static [u8] = Box::leak(manifest.into_boxed_slice());
+        let ns = machine_services::Namespace {
+            factory,
+            build: "b".repeat(64).leak(),
+            slug: "app",
+            version: "1.0.0",
+            target,
+            instance: "test",
+            host_id: "host1234".into(),
+            home: dir.to_path_buf(),
+            base,
+            host,
+            run,
+            executable: dir.join("core"),
+            installation: dir.join("install"),
+            record: &record,
+            payload,
+        };
+        machine_services::Services::open(ns).unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn probe_and_accept_stay_responsive_and_reap_gates_successor() {
+        let dir = TempDir::new("ns-reap-gate");
+        let sock = dir.0.join("n.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let (entered1_tx, entered1_rx) = oneshot::channel();
+        let (gate1_tx, gate1_rx) = std::sync::mpsc::channel();
+        let (entered2_tx, entered2_rx) = oneshot::channel();
+        let (gate2_tx, gate2_rx) = std::sync::mpsc::channel();
+
+        let gates = Arc::new(Mutex::new((
+            Some((entered1_tx, gate1_rx)),
+            Some((entered2_tx, gate2_rx)),
+        )));
+        let handles = Arc::new(Mutex::new(Vec::<MockHostHandle>::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let dir_path = dir.0.clone();
+        let handles_c = handles.clone();
+        let gates_c = gates.clone();
+
+        let spawner = FnSpawner {
+            build: "build-reap".into(),
+            calls: calls.clone(),
+            func: Arc::new(move |n| {
+                let dir_path = dir_path.clone();
+                let handles_c = handles_c.clone();
+                let gates_c = gates_c.clone();
+                Box::pin(async move {
+                    let (send_ready, gate) = match n {
+                        0 => (true, gates_c.lock().unwrap().0.take()),
+                        1 => {
+                            // Never sends ready -> triggers handshake timeout -> must still reap before #2.
+                            (false, gates_c.lock().unwrap().1.take())
+                        }
+                        _ => (true, None),
+                    };
+                    let (host, handle) = make_mock_host_gated(
+                        &dir_path,
+                        700 + n as u32,
+                        "build-reap",
+                        send_ready,
+                        None,
+                        Arc::new(|| Box::pin(async { false })),
+                        gate,
+                    );
+                    handles_c.lock().unwrap().push(handle);
+                    Ok(host)
+                })
+            }),
+        };
+
+        let mut cfg = fast_config();
+        cfg.handshake = Duration::from_millis(80);
+        cfg.reap_wait = Duration::from_millis(80);
+        cfg.retry_backoff_base = Duration::from_millis(10);
+        cfg.retry_backoff_max = Duration::from_millis(20);
+        let host_sup = HostSupervisor::spawn(spawner, cfg);
+        let wake = host_sup.wake.clone();
+        let mut endpoints = host_sup.endpoints.clone();
+        let (retire, _) = watch::channel(false);
+        let (_offers, incoming) = transport::Offers::channel();
+
+        let loop_task = tokio::spawn(accept_loop(LoopConfig {
+            listener,
+            published: (),
+            me: test_node("1.0.0", "build-reap00"),
+            host_sup,
+            retire,
+            incoming,
+            uninstalled: std::future::pending::<()>(),
+            should_stop: || false,
+            on_retire: || async {},
+            on_serve: |_, _, _| async {},
+            on_upgrade: |_| async {},
+            idle_timeout: Duration::from_secs(30),
+            drain_timeout: Duration::from_secs(60),
+        }));
+
+        // 1. Start host #0 (pid 700), wait for Ready.
+        wake.try_send(()).unwrap();
+        timeout(Duration::from_secs(1), async {
+            while !matches!(*endpoints.borrow_and_update(), EndpointState::Ready(_)) {
+                endpoints.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2. Crash host #0 via control EOF (while exited stays false -> kill_and_reap blocks on gate1).
+        let h0 = handles.lock().unwrap().pop().unwrap();
+        h0.peer.close();
+        timeout(Duration::from_secs(1), entered1_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // While kill_and_reap() is synchronously blocked on gate1:
+        // (a) Probe on the current_thread reactor MUST respond in <100ms.
+        let t0 = Instant::now();
+        let probe = timeout(
+            Duration::from_millis(200),
+            send_node_op(&sock, json!({"op":"probe"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(probe["ok"], true);
+        assert!(t0.elapsed() < Duration::from_millis(100));
+
+        // (b) Explicit RestartHost MUST NOT authorize a concurrent successor when reap_wait expires,
+        // and MUST NOT clear pending_reap!
+        let restart_err = timeout(
+            Duration::from_secs(1),
+            send_node_op(&sock, json!({"op":"restart-host"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(restart_err["ok"], false);
+        assert!(restart_err["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("previous host still reaping"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // (c) Demand wake while gate1 is STILL closed must STILL NOT spawn a successor!
+        let _ = wake.try_send(());
+        time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 3. Release gate1 -> host #1 now spawns, times out handshake, and blocks on gate2!
+        gate1_tx.send(()).unwrap();
+        timeout(Duration::from_secs(1), entered2_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // While timed-out host #1 is blocked in reap gate2:
+        // Probe stays <100ms AND host #2 does NOT spawn until gate2 is released!
+        let t1 = Instant::now();
+        let probe2 = timeout(
+            Duration::from_millis(200),
+            send_node_op(&sock, json!({"op":"probe"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(probe2["ok"], true);
+        assert!(t1.elapsed() < Duration::from_millis(100));
+        time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 4. Release gate2 -> host #2 spawns and reaches Ready!
+        gate2_tx.send(()).unwrap();
+        timeout(Duration::from_secs(1), async {
+            while !matches!(*endpoints.borrow_and_update(), EndpointState::Ready(_)) {
+                endpoints.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Clean stop.
+        let stop_reply = timeout(
+            Duration::from_secs(1),
+            send_node_op(&sock, json!({"op":"stop"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stop_reply["ok"], true);
+        assert_eq!(
+            timeout(Duration::from_secs(2), loop_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn os_spawn_pre_exec_block_does_not_stall_probe() {
+        use std::{
+            io::Write,
+            os::unix::{net::UnixStream as StdSocket, process::CommandExt},
+        };
+
+        let dir = TempDir::new("ns-os-preexec");
+        let sock = dir.0.join("n.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let (parent_sig, child_sig) = StdSocket::pair().unwrap();
+        parent_sig.set_nonblocking(true).unwrap();
+        let (parent_gate, child_gate) = StdSocket::pair().unwrap();
+        let parent_sig_fd = parent_sig.as_raw_fd();
+        let parent_gate_fd = parent_gate.as_raw_fd();
+        let ends = Arc::new(Mutex::new(Some((child_sig, child_gate))));
+
+        struct GateRelease(Option<StdSocket>);
+        impl GateRelease {
+            fn release(&mut self) {
+                if let Some(mut s) = self.0.take() {
+                    let _ = s.write_all(b"1");
+                }
+            }
+        }
+        impl Drop for GateRelease {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
+        let mut gate = GateRelease(Some(parent_gate));
+
+        let factory: machine_services::CommandFactory = Arc::new(move || {
+            let (child_sig, child_gate) = ends
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or("spawn gate already consumed")?;
+            let mut cmd = process::Command::new("/bin/sh");
+            cmd.args(["-c", "exec sleep 30", "--"]);
+            unsafe {
+                cmd.pre_exec(move || {
+                    let _ = libc::close(parent_sig_fd);
+                    let _ = libc::close(parent_gate_fd);
+                    let pid = libc::getpid().to_ne_bytes();
+                    let _ = libc::write(child_sig.as_raw_fd(), pid.as_ptr().cast(), pid.len());
+                    let mut b = 0u8;
+                    let _ = libc::read(child_gate.as_raw_fd(), (&mut b as *mut u8).cast(), 1);
+                    Ok(())
+                });
+            }
+            Ok(cmd)
+        });
+
+        let services = test_services(&dir.0, factory);
+        let spawner = LauncherSpawner {
+            run: services.run.clone(),
+            services,
+            build: "b".repeat(64),
+        };
+        let host_sup = HostSupervisor::spawn(spawner, fast_config());
+        let wake = host_sup.wake.clone();
+        let (retire, _) = watch::channel(false);
+        let (_offers, incoming) = transport::Offers::channel();
+
+        let loop_task = tokio::spawn(accept_loop(LoopConfig {
+            listener,
+            published: (),
+            me: test_node("1.0.0", "build-preexc"),
+            host_sup,
+            retire,
+            incoming,
+            uninstalled: std::future::pending::<()>(),
+            should_stop: || false,
+            on_retire: || async {},
+            on_serve: |_, _, _| async {},
+            on_upgrade: |_| async {},
+            idle_timeout: Duration::from_secs(30),
+            drain_timeout: Duration::from_secs(60),
+        }));
+
+        wake.try_send(()).unwrap();
+
+        // Confirm real OS fork/pre_exec is actively blocked inside cmd.spawn().
+        let mut sig = UnixStream::from_std(parent_sig).unwrap();
+        let mut pid_bytes = [0u8; std::mem::size_of::<libc::pid_t>()];
+        timeout(Duration::from_secs(2), sig.read_exact(&mut pid_bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        let child_pid = libc::pid_t::from_ne_bytes(pid_bytes);
+
+        // Probe MUST reply in <100ms while real OS cmd.spawn() is blocked in pre_exec.
+        let t0 = Instant::now();
+        let probe = timeout(
+            Duration::from_millis(200),
+            send_node_op(&sock, json!({"op":"probe"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(probe["ok"], true);
+        assert!(t0.elapsed() < Duration::from_millis(100));
+
+        // Stop the node while pre_exec is still running, then release gate:
+        // the canceled OS spawn must still be killed and reaped (ESRCH).
+        let stop_reply = timeout(
+            Duration::from_secs(1),
+            send_node_op(&sock, json!({"op":"stop"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stop_reply["ok"], true);
+        gate.release();
+
+        assert_eq!(
+            timeout(Duration::from_secs(2), loop_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let rc = unsafe { libc::kill(child_pid, 0) };
+                if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    return;
+                }
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("preempted OS child must be killed and reaped");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn takeover_does_not_stall_behind_inflight_terminal_service_op() {
+        let dir = TempDir::new("ns-takeover-ts");
+        let sock = dir.0.join("n.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let factory: machine_services::CommandFactory =
+            Arc::new(|| Err("unused in takeover test".into()));
+        let services = test_services(&dir.0, factory);
+
+        // Bind a fake hc.sock that accepts connections and stalls without replying to `hello`,
+        // holding terminal-service's state mutex in adopt() unless retire() cancels it promptly.
+        let hc_listener = UnixListener::bind(services.run.join("hc.sock")).unwrap();
+        let accepted = Arc::new(Notify::new());
+        let accepted_t = accepted.clone();
+        let fake_hc = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = hc_listener.accept().await {
+                held.push(stream);
+                accepted_t.notify_one();
+            }
+        });
+
+        let spawner = FnSpawner {
+            build: "build-old000".into(),
+            calls: Arc::new(AtomicUsize::new(0)),
+            func: Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        };
+        let host_sup = HostSupervisor::spawn(spawner, fast_config());
+        let (retire, _) = watch::channel(false);
+        let (_offers, incoming) = transport::Offers::channel();
+
+        let sup_for_activate = machine_services::session::Supervisor {
+            services: services.clone(),
+            run: services.run.clone(),
+            wake: host_sup.wake.clone(),
+            endpoints: host_sup.endpoints.clone(),
+            retiring: retire.subscribe(),
+        };
+        let services_act = services.clone();
+        let activate_task =
+            tokio::spawn(async move { services_act.activate(sup_for_activate, false).await });
+
+        // Wait until terminal-service's adopt() is stalled awaiting hello on hc.sock.
+        timeout(Duration::from_secs(1), accepted.notified())
+            .await
+            .unwrap();
+
+        let services_retire = services.clone();
+        let loop_task = tokio::spawn(accept_loop(LoopConfig {
+            listener,
+            published: (),
+            me: test_node("1.0.0", "build-old000"),
+            host_sup,
+            retire,
+            incoming,
+            uninstalled: std::future::pending::<()>(),
+            should_stop: || false,
+            on_retire: move || {
+                let services = services_retire.clone();
+                async move {
+                    services.retire().await;
+                }
+            },
+            on_serve: |_, _, _| async {},
+            on_upgrade: |_| async {},
+            idle_timeout: Duration::from_secs(30),
+            drain_timeout: Duration::from_secs(60),
+        }));
+
+        // Hello::Takeover calls services.retire().await inline and MUST complete promptly
+        // (<200ms) instead of stalling behind the 5s hc.sock probe timeout.
+        let successor = test_node("2.0.0", "build-new000");
+        let t0 = Instant::now();
+        let reply = timeout(
+            Duration::from_secs(1),
+            send_node_op(&sock, json!({"op":"takeover","node":successor})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["ok"], true);
+        assert!(t0.elapsed() < Duration::from_millis(200));
+
+        // activate_task must also unblock promptly now that terminal-service retired.
+        let running = timeout(Duration::from_secs(1), activate_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(running);
+
+        assert_eq!(
+            timeout(Duration::from_secs(2), loop_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        fake_hc.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pure_rust_stop_command_stops_listener_without_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("ns-stop-fast");
+        let run = dir.0.join("run");
+        fs::create_dir_all(&run).unwrap();
+        fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let lock = lock_file(&run.join("node.lock")).unwrap();
+        lock.try_lock().unwrap();
+        let sock = run.join("node.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let spawner = FnSpawner {
+            build: "build-stop".into(),
+            calls: Arc::new(AtomicUsize::new(0)),
+            func: Arc::new(|_| Box::pin(async { Err("unused".into()) })),
+        };
+        let host_sup = HostSupervisor::spawn(spawner, fast_config());
+        let (retire, _) = watch::channel(false);
+        let (_offers, incoming) = transport::Offers::channel();
+
+        let loop_task = tokio::spawn(accept_loop(LoopConfig {
+            listener,
+            published: lock,
+            me: test_node("1.0.0", "build-stop00"),
+            host_sup,
+            retire,
+            incoming,
+            uninstalled: std::future::pending::<()>(),
+            should_stop: || false,
+            on_retire: || async {},
+            on_serve: |_, _, _| async {},
+            on_upgrade: |_| async {},
+            idle_timeout: Duration::from_secs(30),
+            drain_timeout: Duration::from_secs(60),
+        }));
+
+        let stop_args = ["stop".to_owned()];
+        let opts = machine_services::admin::Options::parse(&stop_args)
+            .unwrap()
+            .unwrap();
+        let machine_services::admin::Mode::Stop(command) = opts.mode else {
+            panic!("expected Stop mode");
+        };
+        // Run Stop on a separate OS thread with its own service_runtime() (matching the real CLI
+        // process) without opening cache::open or hashing the embedded image.
+        let dir_home = dir.0.clone();
+        let stop_thread = std::thread::spawn(move || -> Result<Option<i32>> {
+            let ns = machine_services::Namespace {
+                factory: Arc::new(|| Err("extension launcher unavailable during node stop".into())),
+                build: "",
+                slug: "app",
+                version: "1.0.0",
+                target: "darwin-arm64",
+                instance: "test",
+                host_id: "host1234".into(),
+                home: dir_home.clone(),
+                base: dir_home.clone(),
+                host: dir_home.clone(),
+                run,
+                executable: dir_home.join("core"),
+                installation: dir_home.join("install"),
+                record: b"",
+                payload: b"",
+            };
+            let rt = crate::service_runtime()?;
+            let res = rt.block_on(command.run(ns, |socket| {
+                dial::connect(socket, b"{\"op\":\"stop\"}\n", HANDSHAKE)?;
+                Ok(())
+            }));
+            rt.shutdown_timeout(Duration::from_secs(1));
+            res
+        });
+
+        assert_eq!(
+            timeout(Duration::from_secs(2), loop_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert_eq!(stop_thread.join().unwrap().unwrap(), Some(0));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn preemption_during_spawn_reaps_late_host_before_successor() {
+        let dir = TempDir::new("ns-preempt-spawn");
+        let spawn0_started = Arc::new(Notify::new());
+        let spawn0_release = Arc::new(Notify::new());
+        let (reap0_entered_tx, reap0_entered_rx) = oneshot::channel();
+        let (reap0_gate_tx, reap0_gate_rx) = std::sync::mpsc::channel();
+        let gate0 = Arc::new(Mutex::new(Some((reap0_entered_tx, reap0_gate_rx))));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let dir_path = dir.0.clone();
+        let s0_started = spawn0_started.clone();
+        let s0_release = spawn0_release.clone();
+        let gate0_c = gate0.clone();
+
+        let spawner = FnSpawner {
+            build: "build-preempt".into(),
+            calls: calls.clone(),
+            func: Arc::new(move |n| {
+                let dir_path = dir_path.clone();
+                let s0_started = s0_started.clone();
+                let s0_release = s0_release.clone();
+                let gate0_c = gate0_c.clone();
+                Box::pin(async move {
+                    if n == 0 {
+                        s0_started.notify_one();
+                        s0_release.notified().await;
+                        let gate = gate0_c.lock().unwrap().take();
+                        let (host, _handle) = make_mock_host_gated(
+                            &dir_path,
+                            800,
+                            "build-preempt",
+                            true,
+                            None,
+                            Arc::new(|| Box::pin(async { false })),
+                            gate,
+                        );
+                        return Ok(host);
+                    }
+                    let (host, _handle) = make_mock_host(
+                        &dir_path,
+                        800 + n as u32,
+                        "build-preempt",
+                        true,
+                        Some(Duration::ZERO),
+                        Arc::new(|| Box::pin(async { false })),
+                    );
+                    Ok(host)
+                })
+            }),
+        };
+
+        let mut cfg = fast_config();
+        cfg.reap_wait = Duration::from_secs(2);
+        let sup = HostSupervisor::spawn(spawner, cfg);
+        let mut endpoints = sup.endpoints.clone();
+
+        // Start initial demand spawn #0 and wait until it is in flight.
+        sup.wake.try_send(()).unwrap();
+        timeout(Duration::from_secs(1), spawn0_started.notified())
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Preempt spawn #0 with an explicit Restart.
+        let (tx, rx) = oneshot::channel();
+        sup.commands.send(HostCommand::Restart(tx)).await.unwrap();
+        // Give supervisor a turn to preempt spawn #0 into pending_reap.
+        time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Now let late spawn #0 finish: it must enter reap_gate BEFORE spawn #1 starts!
+        spawn0_release.notify_one();
+        timeout(Duration::from_secs(1), reap0_entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Releasing reap_gate0 lets Restart spawn #1 and succeed.
+        reap0_gate_tx.send(()).unwrap();
+        timeout(Duration::from_secs(1), rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(
+            matches!(*endpoints.borrow_and_update(), EndpointState::Ready(ref ep) if ep.pid == 801)
+        );
+
+        let _ = sup.commands.send(HostCommand::Shutdown).await;
+        sup.task.await.unwrap();
     }
 }

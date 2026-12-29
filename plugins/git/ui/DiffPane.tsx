@@ -368,8 +368,8 @@ async function saveStaged(copy: WorkingCopy, { repo, path }: DiffView, force: bo
 async function saveWorktree(
   copy: WorkingCopy,
   { repo, path }: DiffView,
-  force: boolean | 'recreate',
-  view?: { mounted: () => boolean; conflict: (missing: boolean) => void; retry: () => void },
+  force: boolean,
+  view?: { mounted: () => boolean; conflict: (kind: 'changed' | 'saveAs') => void; retry: () => void },
 ) {
   const { m, model, uri } = copy;
   if (!model || copy.disposed) return false;
@@ -394,13 +394,18 @@ async function saveWorktree(
     return authorized() && !copy.dirty;
   } catch (e) {
     if (!current()) return false;
-    if (explorer.isConflictError?.(e)) {
-      const missing = !e.current.exists;
-      if (view?.mounted()) view.conflict(missing);
+    const issue = explorer.saveIssue?.(e);
+    if (issue) {
+      if (view?.mounted()) view.conflict(issue.kind);
       else {
         useStore
           .getState()
-          .toast(t(missing ? 'git.diff.removed' : 'git.diff.conflict', { name: baseName(path) }), undefined, undefined, 'error');
+          .toast(
+            t(issue.kind === 'saveAs' ? 'git.diff.unavailable' : 'git.diff.conflict', { name: baseName(path) }),
+            undefined,
+            undefined,
+            'error',
+          );
       }
       return false;
     }
@@ -435,7 +440,7 @@ export function DiffPane({ m, pane, view, focused, shown: paneShown = true }: Pa
   const originalShown = useRef(false);
   const modifiedShown = useRef(false);
   const [status, setStatus] = useState<Status>({ kind: 'loading' });
-  const [conflict, setConflict] = useState<{ kind: 'index' | 'worktree'; detail?: string; missing?: boolean } | undefined>(undefined);
+  const [conflict, setConflict] = useState<{ kind: 'index'; detail?: string } | { kind: 'changed' | 'saveAs' } | undefined>(undefined);
   const [syncNotice, setSyncNotice] = useState<'index_only_overlap' | 'index_only_changed' | undefined>(undefined);
   const [rightMode, setRightMode] = useState<Blob['mode']>(undefined);
   // How the diff is shown, as chosen for every diff (diffPrefs.ts); the
@@ -597,7 +602,7 @@ export function DiffPane({ m, pane, view, focused, shown: paneShown = true }: Pa
       loaded.current = { head: statusHeadRef.current };
       const kind = binaryKind(s);
       if (keepDirty && source?.dirty && (kind || s.left.tooLarge || s.right.tooLarge)) {
-        setConflict({ kind: d.mode === 'staged' ? 'index' : 'worktree' });
+        setConflict({ kind: d.mode === 'staged' ? 'index' : 'changed' });
         setStatus({ kind: 'ready' });
         return;
       }
@@ -711,12 +716,13 @@ export function DiffPane({ m, pane, view, focused, shown: paneShown = true }: Pa
           return false;
         }
       }
-      return saveWorktree(copy, d, force && conflict?.missing ? 'recreate' : force, {
+      return saveWorktree(copy, d, force, {
         mounted: target.viewMounted,
-        conflict: (missing) => {
-          setConflict({ kind: 'worktree', missing });
+        conflict: (kind) => {
+          setConflict({ kind });
+          if (kind === 'saveAs') return;
           useStore.getState().toast(
-            t(missing ? 'git.diff.removed' : 'git.diff.conflict', { name: baseName(d.path) }),
+            t('git.diff.conflict', { name: baseName(d.path) }),
             {
               label: t('git.diff.reload'),
               run: () => {
@@ -731,7 +737,7 @@ export function DiffPane({ m, pane, view, focused, shown: paneShown = true }: Pa
       });
       // eslint-disable-next-line react-hooks/exhaustive-deps
     },
-    [m, key, workKey, editable, show, eolMode, conflict],
+    [m, key, workKey, editable, show, eolMode],
   );
   const saveRef = useRef(save);
   saveRef.current = save;
@@ -797,7 +803,8 @@ export function DiffPane({ m, pane, view, focused, shown: paneShown = true }: Pa
         if (disposed) return;
         if (ev.type === 'save-failed') {
           const explorer = serviceRegistry.binding(FileExplorerService)?.impl;
-          if (explorer?.isConflictError?.(ev.error)) setConflict({ kind: 'worktree', missing: !ev.error.current.exists });
+          const issue = explorer?.saveIssue?.(ev.error);
+          if (issue) setConflict({ kind: issue.kind });
           else if (isIndexConflict(ev.error)) setConflict({ kind: 'index', detail: ev.error.detail });
           return;
         }
@@ -1481,44 +1488,52 @@ export function DiffPane({ m, pane, view, focused, shown: paneShown = true }: Pa
           actions={[{ label: t('git.diff.reload'), onPress: () => void show(false, true) }]}
         />
       )}
-      {(status.kind === 'ready' || status.kind === 'draft') && conflict && (
-        <NoticeBar
-          tone="warning"
-          data-notice="conflict"
-          text={t(
-            conflict.kind === 'index' ? 'git.diff.stagedConflict.banner' : conflict.missing ? 'git.diff.removed' : 'git.diff.conflict',
-            { name },
-          )}
-          actions={[
-            { label: t('git.diff.stagedConflict.reload'), onPress: () => void reload(true), 'data-action': 'reload' },
-            ...(editable
-              ? [
-                  {
-                    label: t(conflict.missing ? 'git.diff.stagedConflict.recreate' : 'git.diff.stagedConflict.overwrite'),
-                    onPress: () => void save(true),
-                    'data-action': 'overwrite',
-                  },
-                  ...(conflict.missing
-                    ? [
-                        {
-                          label: t('git.diff.saveAs'),
-                          onPress: () => {
-                            const copy = copyRef.current;
-                            const files = serviceRegistry.binding(FileExplorerService)?.impl;
-                            if (copy && files) void files.saveAs(copy);
-                          },
-                          'data-action': 'save-as',
-                        },
-                      ]
-                    : []),
-                ]
-              : []),
-            { label: t('git.diff.stagedConflict.keep'), onPress: () => setConflict(undefined), 'data-action': 'keep' },
-          ]}
-          onDismiss={() => setConflict(undefined)}
-          dismissLabel={t('git.diff.stagedConflict.keep')}
-        />
-      )}
+      {(status.kind === 'ready' || status.kind === 'draft') &&
+        conflict &&
+        (conflict.kind === 'saveAs' ? (
+          <NoticeBar
+            tone="warning"
+            data-notice="conflict"
+            text={t('git.diff.unavailable', { name })}
+            actions={
+              editable
+                ? [
+                    {
+                      label: t('git.diff.saveAs'),
+                      onPress: () => {
+                        const copy = copyRef.current;
+                        if (copy) void serviceRegistry.binding(FileExplorerService)?.impl.saveAs(copy);
+                      },
+                      'data-action': 'save-as',
+                    },
+                  ]
+                : []
+            }
+            onDismiss={() => setConflict(undefined)}
+            dismissLabel={t('git.diff.stagedConflict.keep')}
+          />
+        ) : (
+          <NoticeBar
+            tone="warning"
+            data-notice="conflict"
+            text={t(conflict.kind === 'index' ? 'git.diff.stagedConflict.banner' : 'git.diff.conflict', { name })}
+            actions={[
+              { label: t('git.diff.stagedConflict.reload'), onPress: () => void reload(true), 'data-action': 'reload' },
+              ...(editable
+                ? [
+                    {
+                      label: t('git.diff.stagedConflict.overwrite'),
+                      onPress: () => void save(true),
+                      'data-action': 'overwrite',
+                    },
+                  ]
+                : []),
+              { label: t('git.diff.stagedConflict.keep'), onPress: () => setConflict(undefined), 'data-action': 'keep' },
+            ]}
+            onDismiss={() => setConflict(undefined)}
+            dismissLabel={t('git.diff.stagedConflict.keep')}
+          />
+        ))}
       {status.kind === 'ready' && syncNotice && (
         <NoticeBar
           tone="neutral"

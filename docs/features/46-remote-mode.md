@@ -60,7 +60,7 @@ Probe quiet peers because transports can take minutes to detect loss. Deliver th
 
 ## Protocol boundaries
 
-[Upgrade together](../deployment.md#upgrading) for hublink protocol 1 and Hub API 7. L2 sessions require Noise IK. Built-in desktop stdio uses L0 and L1 directly. Check capabilities on the connection carrying the operation. Require `save.preconditions` for digest-guarded file writes and all direct index edits because index conditions travel inside the body. A capability describes the compiled protocol. A [plugin’s availability](27-plugins.md#hub-plugin-lifetimes) can change on that same connection.
+[Upgrade together](../deployment.md#upgrading) for hublink protocol 1 and Hub API 7. L2 sessions require Noise IK. Built-in desktop stdio uses L0 and L1 directly. Check capabilities on the connection carrying the operation. Require `save.preconditions` for digest-guarded file writes and all direct index edits because index conditions travel inside the body. A conditional file save that can recreate a missing path also requires `save.recreate`. A capability describes the compiled protocol. A [plugin’s availability](27-plugins.md#hub-plugin-lifetimes) can change on that same connection.
 
 A private management prefix is valid only on a direct same-user socket. A relay always enters Noise. The native listener keeps the last published policy through workspace replacement, refreshes advertised capabilities when the plugin catalog changes, and retains sessions authenticated as a workspace exits so the replacement workspace receives them (including re-adopting restored RTC sessions into Cloud tracking). It can authenticate a known device and respond to keepalive probes during that gap. Pairing approval and new business streams require a live workspace.
 

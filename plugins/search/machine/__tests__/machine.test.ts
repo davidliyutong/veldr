@@ -9,6 +9,7 @@ import { call } from '../../../../backend/kernel/agent.ts';
 import { machineOf } from '../../../../backend/machine/testing.ts';
 import {
   currentNativePlatform,
+  isMachineNativePlatform,
   loadPluginNativeAddon,
   extractPluginNativeAddon,
   type MachineNativePlatform,
@@ -560,7 +561,7 @@ describe('search', () => {
 
   extended('packaged search.zip runs via the granted native addon and rejects tampering at worker start', async () => {
     const plat = currentNativePlatform();
-    if (!plat || plat === 'windows-amd64') return;
+    if (!plat || !isMachineNativePlatform(plat)) return;
     const nativeDir = join(REPO_ROOT, 'dist', 'native');
     const packed = await packPlugin(join(REPO_ROOT, 'plugins', 'search'), undefined, {
       nativeDir,

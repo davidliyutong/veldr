@@ -160,6 +160,7 @@ export function payloads(o: {
         ...(url ? { url } : {}),
         digests: (x) => rel.digests(key, x),
         load: (d, signal) => waitForResult(rel.load(key, d), signal),
+        loadLocal: (d, signal) => waitForResult(rel.loadLocal(key, d), signal),
       };
       return b;
     },

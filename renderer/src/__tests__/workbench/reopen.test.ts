@@ -6,14 +6,30 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FakeHub, readyMachine, seedMachines } from '../fakeTerms';
 import { layoutOf, splitLayout, splitTab, termTab, workspaceOf } from '../layoutFixtures';
 import { useStore } from '../../state/store';
-import { actions, followShown } from '../../actions';
+import { actions, followShown, placeOpen } from '../../actions';
 import { commandEnabled, runCommand } from '../../commands/keymap';
 import '../../commands/commands';
 import { hasClosed, MAX_REOPEN, resetClosed, takeClosed } from '../../workbench/closedPanes';
 import { resetUndoHistory } from '@workspace/ui/undoHistory';
 import { readPersistent } from '@workspace/ui/persistentState';
 import { useDialog } from '@workspace/ui/dialogState';
-import { canGo, go, isSettingsSpot, isWorkspaceSpot, noteFocus, recentSpots, resetHistory, type Place } from '../../core/paneHistory';
+import {
+  canGo,
+  canGoForPane,
+  go,
+  goForPane,
+  isSettingsSpot,
+  isWorkspaceSpot,
+  noteFocus,
+  recentSpots,
+  resetHistory,
+  subscribeHistory,
+  type Place,
+} from '../../core/paneHistory';
+import { installDocumentLookup, publishDraft, setUnsaved } from '../../state/panes';
+import { useDetachedTabs } from '../../state/tabWindows';
+import { definePlugins } from '../../plugin-host/registry';
+import { stubPlugin } from '../fixtures';
 import * as L from '../../core/layout';
 
 const t = (terminal: string, extra = {}) => ({ terminal, ...extra });
@@ -553,5 +569,277 @@ describe('going back and forward through the settings tab', () => {
     expect(back()).toBe('t3');
     expect(commandEnabled('pane.back')).toBe(false);
     expect(forward()).toBe('t1');
+  });
+});
+
+describe('single-cursor path-aware preview history and draft-safe restoration', () => {
+  let hub: FakeHub;
+  let off: () => void;
+  const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+  const viewLeaf = (id: string, path: string, extra: Record<string, unknown> = {}): L.PluginLeaf => ({
+    view: { id, plugin: 'files', kind: 'editor', path, ...extra },
+  });
+  const docUri = (m: string, v: L.PluginView) => (typeof v.path === 'string' ? `file://${m}${v.path}` : undefined);
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    resetHistory();
+    useStore.getState().openSettings(false);
+    definePlugins([
+      stubPlugin('files', {
+        paneViews: {
+          editor: {
+            icon: () => null,
+            title: (_m, v) => String(v.path ?? ''),
+            preview: (_m, v) => v.preview === true,
+            pathHistory: true,
+            component: () => null,
+          },
+        },
+      }),
+      stubPlugin('other', {
+        paneViews: {
+          diff: {
+            icon: () => null,
+            title: (_m, v) => String(v.path ?? ''),
+            preview: (_m, v) => v.preview === true,
+            component: () => null,
+          },
+        },
+      }),
+    ]);
+    installDocumentLookup(docUri);
+    hub = new FakeHub();
+    hub.machine(
+      'm',
+      [FakeHub.term('t1', { pid: 10, cwd: '/srv' })],
+      layoutOf(
+        workspaceOf([termTab('t1'), { id: 'ed', root: viewLeaf('a', '/docs/a.md', { preview: true }), focused: 'view:a' }], {
+          selected: 1,
+        }),
+      ),
+    );
+    hub.install();
+    seedMachines([readyMachine('m', { kind: 'local' })], 'm');
+    hub.model.subscribe('m');
+    await tick();
+    off = followShown();
+  });
+
+  afterEach(() => {
+    off();
+    publishDraft('file://m/docs/a.md', undefined);
+    publishDraft('file://m/docs/b.md', undefined);
+    setUnsaved('m', 'view:a', undefined);
+    useDetachedTabs.setState({ records: {} });
+    installDocumentLookup(() => undefined);
+    resetHistory();
+    vi.useRealTimers();
+  });
+
+  const panePath = (pane: string) => {
+    const leaf = L.findLeaf(hub.model.layout('m')!, pane);
+    if (!leaf) return undefined;
+    if (L.isPluginLeaf(leaf)) return leaf.view.path;
+    if (L.isPreviewLeaf(leaf)) return leaf.preview.path;
+    return undefined;
+  };
+  const paneViewOf = (pane: string) => {
+    const leaf = L.findLeaf(hub.model.layout('m')!, pane);
+    return leaf && L.isPluginLeaf(leaf) ? leaf.view : undefined;
+  };
+
+  it('keeps interleaved Pane A file1 -> Pane B -> Pane A file2 -> Pane A Back -> Cmd+] consistent on one cursor', () => {
+    const ticks = vi.fn();
+    const unsub = subscribeHistory(ticks);
+    try {
+      // Seed initial spot on Pane A file1.
+      noteFocus({ m: 'm', pane: 'view:a', path: '/docs/a.md' });
+      // Focus Pane B (terminal t1).
+      actions.focusPane('m', 't1');
+      expect(L.focusedPane(hub.model.layout('m')!)).toBe('t1');
+      // Navigate Pane A in place to file2 (with line/col metadata that restore should clear).
+      hub.model.mutate('m', (l) =>
+        L.focusPane(L.setViewFields(l, 'view:a', { path: '/docs/b.md', preview: true, line: 12, col: 4, reveal: 9 }), 'view:a'),
+      );
+      expect(panePath('view:a')).toBe('/docs/b.md');
+      expect(canGoForPane('m', 'view:a', '/docs/b.md', -1, () => true)).toBe(true);
+
+      // In-pane Back jumps over Pane B back to Pane A file1 and moves the single cursor.
+      actions.goPaneInPane('m', 'view:a', -1);
+      expect(L.focusedPane(hub.model.layout('m')!)).toBe('view:a');
+      expect(panePath('view:a')).toBe('/docs/a.md');
+      expect(paneViewOf('view:a')?.line).toBeUndefined();
+      expect(paneViewOf('view:a')?.col).toBeUndefined();
+      expect(paneViewOf('view:a')?.reveal).toBeUndefined();
+      expect(commandEnabled('pane.forward')).toBe(true);
+
+      // Global Cmd+] now steps forward from that exact cursor: Pane B first, then Pane A file2.
+      runCommand('pane.forward');
+      expect(L.focusedPane(hub.model.layout('m')!)).toBe('t1');
+      runCommand('pane.forward');
+      expect(L.focusedPane(hub.model.layout('m')!)).toBe('view:a');
+      expect(panePath('view:a')).toBe('/docs/b.md');
+      expect(commandEnabled('pane.forward')).toBe(false);
+      expect(ticks).toHaveBeenCalled();
+    } finally {
+      unsub();
+    }
+  });
+
+  it('reuses an existing open leaf for the target document in the same workspace instead of duplicating it', () => {
+    noteFocus({ m: 'm', pane: 'view:a', path: '/docs/a.md' });
+    hub.model.mutate('m', (l) => L.setViewFields(l, 'view:a', { path: '/docs/b.md', preview: true }));
+    // Open /docs/a.md in a second pinned editor tab in the same workspace, then return to view:a.
+    hub.model.mutate('m', (l) => L.openPane(l, viewLeaf('existing', '/docs/a.md', { preview: false })));
+    hub.model.mutate('m', (l) => L.focusPane(l, 'view:a'));
+
+    actions.goPaneInPane('m', 'view:a', -1);
+    // Focuses existing pinned pane instead of overwriting view:a with a duplicate /docs/a.md.
+    expect(L.focusedPane(hub.model.layout('m')!)).toBe('view:existing');
+    expect(panePath('view:a')).toBe('/docs/b.md');
+    // A layout event after the redirect must not turn that focus into a new visit.
+    hub.model.mutate('m', (l) => L.setViewFields(l, 'view:a', { line: 10 }));
+    // Forward history stays intact so Cmd+] returns to view:a (/docs/b.md).
+    expect(commandEnabled('pane.forward')).toBe(true);
+    runCommand('pane.forward');
+    expect(L.focusedPane(hub.model.layout('m')!)).toBe('view:a');
+    expect(panePath('view:a')).toBe('/docs/b.md');
+  });
+
+  it('refuses to overwrite a current pane holding an unsaved draft or pinned view, and skips stale entries cleanly', () => {
+    noteFocus({ m: 'm', pane: 't1' });
+    noteFocus({ m: 'm', pane: 'view:a', path: '/docs/a.md' });
+    hub.model.mutate('m', (l) => L.setViewFields(l, 'view:a', { path: '/docs/b.md', preview: true }));
+
+    // Current document (/docs/b.md) has an unsaved draft even while preview is still true.
+    publishDraft('file://m/docs/b.md', { m: 'm', pane: 'view:a', guard: { name: 'b.md', save: async () => true } });
+    expect(goForPane('m', 'view:a', '/docs/b.md', -1, () => false)).toBeUndefined();
+    actions.goPaneInPane('m', 'view:a', -1);
+    expect(panePath('view:a')).toBe('/docs/b.md');
+    // Global Cmd+[ skips /docs/a.md (would overwrite dirty view:a) and jumps to t1.
+    runCommand('pane.back');
+    expect(L.focusedPane(hub.model.layout('m')!)).toBe('t1');
+    expect(panePath('view:a')).toBe('/docs/b.md');
+
+    // Pinning view:a also prevents history from replacing it and produces no no-op step.
+    publishDraft('file://m/docs/b.md', undefined);
+    actions.focusPane('m', 'view:a');
+    hub.model.mutate('m', (l) => L.setViewFields(l, 'view:a', { preview: false }));
+    actions.goPaneInPane('m', 'view:a', -1);
+    expect(panePath('view:a')).toBe('/docs/b.md');
+    runCommand('pane.back');
+    expect(L.focusedPane(hub.model.layout('m')!)).toBe('t1');
+    runCommand('pane.forward');
+    expect(L.focusedPane(hub.model.layout('m')!)).toBe('view:a');
+    expect(commandEnabled('pane.forward')).toBe(false);
+  });
+
+  it('promotes a dirty target document to preview: false on restore so no unpinned preview holds unsaved edits', () => {
+    noteFocus({ m: 'm', pane: 'view:a', path: '/docs/a.md' });
+    hub.model.mutate('m', (l) => L.setViewFields(l, 'view:a', { path: '/docs/b.md', preview: true }));
+    // Target /docs/a.md has a retained unsaved draft and is not open in another pane.
+    publishDraft('file://m/docs/a.md', { m: 'm', pane: 'view:a', guard: { name: 'a.md', save: async () => true } });
+
+    actions.goPaneInPane('m', 'view:a', -1);
+    expect(L.focusedPane(hub.model.layout('m')!)).toBe('view:a');
+    expect(panePath('view:a')).toBe('/docs/a.md');
+    expect(paneViewOf('view:a')?.preview).toBe(false);
+  });
+
+  it('tracks and restores Quick Look preview leaf path transitions with Cmd+[/] and goPaneInPane', () => {
+    hub.model.mutate('m', (l) => L.openPane(l, { preview: { id: 'q1', path: '/docs/one.md' } }));
+    hub.model.mutate('m', (l) => L.setPreviewPath(l, 'preview:q1', '/docs/two.md'));
+    expect(panePath('preview:q1')).toBe('/docs/two.md');
+
+    actions.goPaneInPane('m', 'preview:q1', -1);
+    expect(panePath('preview:q1')).toBe('/docs/one.md');
+    runCommand('pane.forward');
+    expect(panePath('preview:q1')).toBe('/docs/two.md');
+    runCommand('pane.back');
+    expect(panePath('preview:q1')).toBe('/docs/one.md');
+  });
+
+  it('does not record or rewrite path spots for preview PluginLeaf views without pathHistory opt-in', () => {
+    const diffLeaf = (path: string, mode: string): L.PluginLeaf => ({
+      view: { id: 'd1', plugin: 'other', kind: 'diff', preview: true, path, mode, repo: '/srv/repo' },
+    });
+    hub.model.mutate('m', (l) => L.openPane(l, diffLeaf('a.txt', 'staged')));
+    hub.model.mutate('m', (l) => L.setViewFields(l, 'view:d1', { path: 'b.txt', mode: 'worktree' }));
+    expect(canGoForPane('m', 'view:d1', 'b.txt', -1, () => true)).toBe(false);
+    // Even if a stale path spot existed for view:d1, neither goPane nor goPaneInPane rewrites it.
+    noteFocus({ m: 'm', pane: 'view:d1', path: 'a.txt' });
+    hub.model.mutate('m', (l) => L.focusPane(l, 'view:d1'));
+    actions.goPaneInPane('m', 'view:d1', -1);
+    expect(paneViewOf('view:d1')).toMatchObject({ path: 'b.txt', mode: 'worktree', repo: '/srv/repo' });
+  });
+
+  it('avoids dead no-op steps when mixing path/non-path spots and when redirecting to an already-focused open leaf', () => {
+    // 1. Mixing { m, pane, path } and { m, pane } (pinned after revisiting earlier path).
+    noteFocus({ m: 'm', pane: 't1' });
+    noteFocus({ m: 'm', pane: 'view:a', path: '/docs/a.md' });
+    noteFocus({ m: 'm', pane: 'view:a', path: '/docs/b.md' });
+    noteFocus({ m: 'm', pane: 'view:a' });
+    // After stepping back to t1 and forward to view:a(/docs/a.md), no dead forward remains to { m, pane: 'view:a' }.
+    runCommand('pane.back');
+    expect(L.focusedPane(hub.model.layout('m')!)).toBe('t1');
+    runCommand('pane.forward');
+    expect(L.focusedPane(hub.model.layout('m')!)).toBe('view:a');
+    expect(commandEnabled('pane.forward')).toBe(false);
+
+    // 2. Redirecting to an already-focused existing leaf skips the duplicate spot in one step.
+    resetHistory();
+    noteFocus({ m: 'm', pane: 't1' });
+    noteFocus({ m: 'm', pane: 'view:a', path: '/docs/a.md' });
+    hub.model.mutate('m', (l) => L.openPane(l, viewLeaf('existing', '/docs/a.md', { preview: false })));
+    hub.model.mutate('m', (l) => L.setViewFields(l, 'view:a', { path: '/docs/b.md', preview: true }));
+    hub.model.mutate('m', (l) => L.focusPane(l, 'view:a'));
+    // First Back moves from view:a(/b.md) -> view:existing(/a.md).
+    runCommand('pane.back');
+    expect(L.focusedPane(hub.model.layout('m')!)).toBe('view:existing');
+    // Second Back skips { view:a, /a.md } (would redirect to already-focused view:existing) and lands on t1.
+    runCommand('pane.back');
+    expect(L.focusedPane(hub.model.layout('m')!)).toBe('t1');
+  });
+
+  it('refuses to overwrite a current preview pane guarded only by pane-level setUnsaved', () => {
+    noteFocus({ m: 'm', pane: 't1' });
+    noteFocus({ m: 'm', pane: 'view:a', path: '/docs/a.md' });
+    hub.model.mutate('m', (l) => L.setViewFields(l, 'view:a', { path: '/docs/b.md', preview: true }));
+    // Register pane-level guard without a documentGuard entry.
+    setUnsaved('m', 'view:a', { name: 'b.md', save: async () => true });
+
+    expect(canGoForPane('m', 'view:a', '/docs/b.md', -1, placeOpen)).toBe(false);
+    actions.goPaneInPane('m', 'view:a', -1);
+    expect(panePath('view:a')).toBe('/docs/b.md');
+    runCommand('pane.back');
+    expect(L.focusedPane(hub.model.layout('m')!)).toBe('t1');
+    expect(panePath('view:a')).toBe('/docs/b.md');
+  });
+
+  it('restores a detached preview pane path without selecting the detached tab in the main window', () => {
+    noteFocus({ m: 'm', pane: 'view:a', path: '/docs/a.md' });
+    hub.model.mutate('m', (l) => L.setViewFields(l, 'view:a', { path: '/docs/b.md', preview: true }));
+    hub.model.mutate('m', (l) => L.focusPane(l, 't1'));
+    // Main window shows tab 0 (t1); tab 1 (view:a) lives in a detached window.
+    useDetachedTabs.setState({
+      records: { win1: { winId: 'win1', m: 'm', panes: ['view:a'] } },
+    });
+
+    actions.goPaneInPane('m', 'view:a', -1);
+    expect(panePath('view:a')).toBe('/docs/a.md');
+    expect(hub.model.layout('m')!.workspaces[0].selected).toBe(0);
+
+    // Same for Quick Look PreviewLeaf inside a detached tab.
+    hub.model.mutate('m', (l) => L.openPane(l, { preview: { id: 'q2', path: '/docs/one.md' } }));
+    hub.model.mutate('m', (l) => L.setPreviewPath(l, 'preview:q2', '/docs/two.md'));
+    hub.model.mutate('m', (l) => L.focusPane(l, 't1'));
+    useDetachedTabs.setState({
+      records: { win2: { winId: 'win2', m: 'm', panes: ['preview:q2'] } },
+    });
+
+    actions.goPaneInPane('m', 'preview:q2', -1);
+    expect(panePath('preview:q2')).toBe('/docs/one.md');
+    expect(hub.model.layout('m')!.workspaces[0].selected).toBe(0);
   });
 });

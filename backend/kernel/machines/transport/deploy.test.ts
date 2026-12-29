@@ -9,6 +9,7 @@ import {
   chmodSync,
   closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -318,6 +319,142 @@ test.skipIf(!process.env.EXTENDED_TESTS || !supported)(
     } finally {
       ac.abort();
       await done.catch(() => {});
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+  10000,
+);
+
+test.skipIf(!process.env.EXTENDED_TESTS || !supported)(
+  'direct uncompressed local install verifies digest and host probe, rejects symlinks and bad digests, and cleans up on abort',
+  async () => {
+    const home = mkdtempSync('/tmp/hie-raw-local-');
+    try {
+      const okProbe = Buffer.from('#!/bin/sh\n[ "$1" = verify-host ] || exit 1\necho host-ok\n');
+      const okSha = sha256(okProbe);
+      const rawBuild: MachineBuild = {
+        key,
+        async digests() {
+          return { exe: okSha, source: 'raw-fixture' };
+        },
+        async load() {
+          throw new Error('should not fall back to compressed load()');
+        },
+        async loadLocal() {
+          return { kind: 'raw', bytes: okProbe };
+        },
+      };
+      const installedRes = await installBuild(rawBuild, home);
+      expect(readFileSync(installedRes.exe).equals(okProbe)).toBe(true);
+      if (process.platform !== 'win32') expect(lstatSync(installedRes.exe).mode & 0o7777).toBe(0o700);
+      expect(readFileSync(join(home, AGENT_DIR, buildVersion(okSha), '.sha256'), 'utf8').trim()).toBe(okSha);
+
+      // Corrupt digest is rejected before publication.
+      const badSha = 'a'.repeat(64);
+      const corruptBuild: MachineBuild = {
+        key,
+        async digests() {
+          return { exe: badSha, source: 'corrupt-fixture' };
+        },
+        async load() {
+          throw new Error('unexpected compressed load');
+        },
+        async loadLocal() {
+          return { kind: 'raw', bytes: okProbe };
+        },
+      };
+      await expect(installBuild(corruptBuild, home)).rejects.toThrow(/sha256/);
+      expect(existsSync(join(home, AGENT_DIR, buildVersion(badSha), HUB_BIN))).toBe(false);
+
+      // Failed verify-host is rejected and leaves no published binary or leftover temp files.
+      const failProbe = Buffer.from('#!/bin/sh\necho bad-host\nexit 1\n');
+      const failSha = sha256(failProbe);
+      const failBuild: MachineBuild = {
+        key,
+        async digests() {
+          return { exe: failSha, source: 'fail-fixture' };
+        },
+        async load() {
+          throw new Error('unexpected compressed load');
+        },
+        async loadLocal() {
+          return { kind: 'raw', bytes: failProbe };
+        },
+      };
+      await expect(installBuild(failBuild, home)).rejects.toThrow(/machine host probe failed/);
+      expect(readdirSync(join(home, AGENT_DIR, buildVersion(failSha)))).toEqual([]);
+
+      // Symlinked build directory is rejected.
+      const symTarget = join(home, 'outside');
+      mkdirSync(symTarget, { recursive: true });
+      const symProbe = Buffer.from('#!/bin/sh\n[ "$1" = verify-host ] && echo host-ok\n# sym\n');
+      const symSha = sha256(symProbe);
+      mkdirSync(join(home, AGENT_DIR), { recursive: true });
+      symlinkSync(symTarget, join(home, AGENT_DIR, buildVersion(symSha)));
+      const symBuild: MachineBuild = {
+        key,
+        async digests() {
+          return { exe: symSha, source: 'sym-fixture' };
+        },
+        async load() {
+          throw new Error('unexpected compressed load');
+        },
+        async loadLocal() {
+          return { kind: 'raw', bytes: symProbe };
+        },
+      };
+      await expect(installBuild(symBuild, home)).rejects.toThrow(/symlink/);
+
+      // Group/world-accessible existing build directory is rejected.
+      const looseProbe = Buffer.from('#!/bin/sh\n[ "$1" = verify-host ] && echo host-ok\n# loose\n');
+      const looseSha = sha256(looseProbe);
+      const looseDir = join(home, AGENT_DIR, buildVersion(looseSha));
+      mkdirSync(looseDir, { recursive: true, mode: 0o755 });
+      chmodSync(looseDir, 0o755);
+      const looseBuild: MachineBuild = {
+        key,
+        async digests() {
+          return { exe: looseSha, source: 'loose-fixture' };
+        },
+        async load() {
+          throw new Error('unexpected compressed load');
+        },
+        async loadLocal() {
+          return { kind: 'raw', bytes: looseProbe };
+        },
+      };
+      await expect(installBuild(looseBuild, home)).rejects.toThrow(/unsafe machine build directory/);
+
+      // Permissive umask (0o000) still produces strict 0o700 dir/exe and 0o600 .sha256.
+      const umaskProbe = Buffer.from('#!/bin/sh\n[ "$1" = verify-host ] && echo host-ok\n# umask\n');
+      const umaskSha = sha256(umaskProbe);
+      const prevUmask = process.umask(0o000);
+      try {
+        const res = await installBuild(
+          {
+            key,
+            async digests() {
+              return { exe: umaskSha, source: 'umask-fixture' };
+            },
+            async load() {
+              throw new Error('unexpected compressed load');
+            },
+            async loadLocal() {
+              return { kind: 'raw', bytes: umaskProbe };
+            },
+          },
+          home,
+        );
+        const dir = join(home, AGENT_DIR, buildVersion(umaskSha));
+        if (process.platform !== 'win32') {
+          expect(lstatSync(dir).mode & 0o7777).toBe(0o700);
+          expect(lstatSync(res.exe).mode & 0o7777).toBe(0o700);
+          expect(lstatSync(join(dir, '.sha256')).mode & 0o7777).toBe(0o600);
+        }
+      } finally {
+        process.umask(prevUmask);
+      }
+    } finally {
       rmSync(home, { recursive: true, force: true });
     }
   },

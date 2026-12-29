@@ -25,58 +25,12 @@ import { createServer, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ASKPASS_CMD, ASKPASS_SOCK, ASKPASS_TOKEN, type AskpassReply, type AskpassRequest } from './askpass-client.ts';
+import { TRUST_HOST_KEY, classifyPrompt, unknownHost, type HostKeyQuestion, type Prompt, type PromptKind } from '#shared/lib/sshAskpass.ts';
 import { AuthRequiredError, remoteSh, shQuote, sshArgs } from './ssh.ts';
 import { findSSH, resolveTargets, type HubSSH, type HubSSHSpawnConfig } from './hubssh.ts';
 import { userHomeDir } from '#shared/host/hostdirs.ts';
 
-/** What ssh asks for: the account's password (also through
- * keyboard-interactive), a private key's passphrase, whether to trust a
- * host key, or anything else (a one-time code, a server's own question). */
-export type PromptKind = 'password' | 'passphrase' | 'hostkey' | 'other';
-
-export interface Prompt {
-  kind: PromptKind;
-  /** ssh's prompt, word for word. */
-  text: string;
-  /** A host key question about a key never seen: the host as ssh names it
-   * and the key's fingerprint (unknownHost). */
-  hostKey?: HostKeyQuestion;
-}
-
-export interface HostKeyQuestion {
-  host: string;
-  /** SHA256:…, as ssh and ssh-keygen show it. */
-  fingerprint: string;
-}
-
-/** What ssh asks about a host whose key it has never seen ("The
- * authenticity of host '…' can't be established. … key fingerprint is
- * SHA256:…"), with one fingerprint; undefined for any other question. */
-export function unknownHost(text: string): HostKeyQuestion | undefined {
-  const host = /authenticity of host '([^'\n]{1,300})' can't be established/i.exec(text)?.[1];
-  const prints = [...text.matchAll(/SHA256:[A-Za-z0-9+/]{43}(?![A-Za-z0-9+/])/g)].map((m) => m[0]);
-  // A key of another type for a host whose key is known ("but keys of
-  // different type are already known") is no key never seen: someone
-  // between the hub and the machine may offer it.
-  if (!host || prints.length !== 1 || /differs|changed|warning|different type|already known/i.test(text)) return undefined;
-  return { host, fingerprint: prints[0]! };
-}
-
-/** The only answer the hub gives to a host key question: ssh's word for
- * trusting the key. */
-export const TRUST_HOST_KEY = 'yes';
-
-/** The kind of ssh's prompt text (hint: SSH_ASKPASS_PROMPT). OpenSSH's
- * prompts are not translated; a server's own wording of a password prompt
- * that is none of these is "other". */
-export function classifyPrompt(text: string, hint = ''): PromptKind {
-  const s = text.trim();
-  if (hint === 'confirm' || /\(yes\/no(\/\[fingerprint\])?\)\??$/i.test(s) || /continue connecting/i.test(s)) return 'hostkey';
-  // A key's passphrase, and ssh asking again after a wrong one.
-  if (/^(enter passphrase|bad passphrase, try again) for /i.test(s)) return 'passphrase';
-  if (/'s password:$/i.test(s) || /^(\([^)]*\)\s*)?password( for \S+)?:$/i.test(s)) return 'password';
-  return 'other';
-}
+export { TRUST_HOST_KEY, classifyPrompt, unknownHost, type HostKeyQuestion, type Prompt, type PromptKind };
 
 /** Why a sign-in failed: the server refused what was offered (denied), the
  * host's key is unknown or changed, which only the user's own ssh settles

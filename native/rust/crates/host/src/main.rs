@@ -155,6 +155,31 @@ fn run() -> Result<i32> {
         return node::restart_host(image.slug, &args[3..]);
     }
     let exe = env::current_exe()?;
+    // Pure-Rust `node stop` fast path: stops the node via node.lock/node.sock
+    // (and built-in termcore via Services::open/stop_offline when `--terminal-core`
+    // is given) before opening the runtime cache or hashing the full image.
+    // Only falls through to cache::open + Bun when a legacy herdr-core is active.
+    #[cfg(unix)]
+    let mut node_stop_fallback = false;
+    #[cfg(unix)]
+    if role == "node" && args.get(2).is_some_and(|s| s == "stop") {
+        match machine_services::admin::Options::parse(&args[2..]) {
+            Ok(Some(machine_services::admin::Options {
+                instance,
+                mode: machine_services::admin::Mode::Stop(command),
+            })) => {
+                if let Some(result) = node::stop(&image, &exe, instance, command)? {
+                    return Ok(result);
+                }
+                node_stop_fallback = true;
+            }
+            Ok(_) => unreachable!(),
+            Err(error) => {
+                eprintln!("{} node: {error}", image.slug);
+                return Ok(2);
+            }
+        }
+    }
     let mut outer = File::open(if cfg!(target_os = "linux") {
         Path::new("/proc/self/exe")
     } else {
@@ -185,7 +210,7 @@ fn run() -> Result<i32> {
     #[cfg(unix)]
     release_pages(image.bytes);
     #[cfg(unix)]
-    if role == "node" {
+    if role == "node" && !node_stop_fallback {
         match machine_services::admin::Options::parse(&args[2..]) {
             Ok(Some(options)) => {
                 if let Some(result) = node::run(&image, &cache, &exe, &build, options)? {

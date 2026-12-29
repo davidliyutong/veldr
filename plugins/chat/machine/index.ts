@@ -22,6 +22,8 @@ import { GROUPS_DIR, sweepGroups, type SweepTiming } from './groups.ts';
 import {
   JsRuntimeStore,
   defaultJsRuntimePin,
+  formatRuntimeChoice,
+  inspectManagedRuntime,
   jsRuntimePinKey,
   normalizeJsRuntimePin,
   probeJsRuntime,
@@ -30,9 +32,11 @@ import {
   runtimeFailures,
   sameJsRuntimePin,
   writeActiveJsRuntimePin,
+  type ChatHostRuntimeChoice,
   type JsRuntimeWirePin,
   type ProbedRuntime,
 } from './jsruntime.ts';
+import type { HostRuntimeInfo } from './host/host.ts';
 import { normalizeSdkPin, readActiveSdkPin, sameSdkPin, sdkPinKey, SdkStore, writeActiveSdkPin } from './sdkstore.ts';
 import { NOT_RUNNING, chatProtocol } from '../protocol.ts';
 
@@ -125,6 +129,7 @@ interface HostConn {
   /** What came after the hello (the rest of the socket's stream). */
   reader: Reader;
   info: chat.HostInfo;
+  runtime?: HostRuntimeInfo;
   token: string | null;
   cacheable?: boolean;
 }
@@ -158,6 +163,10 @@ function dial(path: string, t: ChatMachineTiming): Promise<HostConn> {
               pid?: unknown;
               modes?: unknown;
             };
+            runtime?: {
+              kind?: unknown;
+              version?: unknown;
+            };
           } | null = null;
           try {
             hello = JSON.parse(line);
@@ -176,6 +185,11 @@ function dial(path: string, t: ChatMachineTiming): Promise<HostConn> {
             return fail(e as Error);
           }
           const modes = Array.isArray(h.modes) ? chat.MODES.filter((m) => (h.modes as unknown[]).includes(m)) : undefined;
+          const rt = hello?.runtime;
+          const runtime: HostRuntimeInfo | undefined =
+            rt && (rt.kind === 'node' || rt.kind === 'bun' || rt.kind === 'builtin') && typeof rt.version === 'string'
+              ? { kind: rt.kind, version: rt.version }
+              : undefined;
           done = true;
           clearTimeout(timer);
           sock.off('error', fail);
@@ -188,6 +202,7 @@ function dial(path: string, t: ChatMachineTiming): Promise<HostConn> {
               pid,
               ...(modes ? { modes } : {}),
             },
+            ...(runtime ? { runtime } : {}),
             token: pid ? startToken(pid) : null,
           });
         },
@@ -635,20 +650,40 @@ export function chatMachine(o: ChatMachineOptions = {}) {
         verifyExecutable: o.verifyRuntimeExecutable,
         avoid: failed.avoid,
       });
-      if (launch.tier === 3) {
-        needsRuntime = launch.why === 'no_runtime';
+      env.logger(formatRuntimeChoice(launch.choice));
+      if (launch.choice.tier === 3) {
+        needsRuntime = launch.choice.reason === 'no_runtime';
         return serveWith(launch.argv, signal, old);
       }
       needsRuntime = false;
-      const { kind, version, bin } = launch.runtime;
-      env.logger(`chat: starting chat-host.mjs via ${kind} ${version} (${bin})`);
+      const { kind, version, bin } = launch.choice;
       try {
         const holder = await prepareHolder(env.host);
         return await serveWith([...launch.argv, '--holder-sha256', holder.digest], signal, old, true);
       } catch (e) {
         if (!(e instanceof RuntimeFailed)) throw e;
         failed.record(bin);
-        env.logger(`chat: no host served with ${kind} ${version} (${bin}): ${e.message}; starting the built-in one`);
+        env.logger(`chat: no host served with ${kind} ${version} (${bin}): ${e.message}`);
+        if (launch.choice.tier === 1) {
+          const managed = await inspectManagedRuntime({
+            base: env.base,
+            logger: env.logger,
+            managedPin: o.runtimePin,
+            verifyExecutable: o.verifyRuntimeExecutable,
+            avoid: failed.avoid,
+          });
+          needsRuntime = managed.status === 'absent';
+        } else {
+          // Tier 2 itself failed and was quarantined; do not re-trigger provisioning.
+          needsRuntime = false;
+        }
+        const fallback: ChatHostRuntimeChoice = {
+          tier: 3,
+          source: 'builtin',
+          kind: 'builtin',
+          reason: 'trial_failed',
+        };
+        env.logger(formatRuntimeChoice(fallback));
       }
       return serveWith([...builtinCommand(), 'chat-host', '--base', env.base, '--run', env.run, '--host', env.host], signal, old);
     }

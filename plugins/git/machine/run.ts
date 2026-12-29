@@ -55,6 +55,31 @@ const MAX_ERRORS = 64 << 10;
 /** The runs of git at once on a machine. */
 export const MAX_RUNS = 8;
 
+/** Allows an interactive caller (SSH askpass prompt wait) to pause and resume
+ * git's execution timeout without disabling external abort cancellation. */
+export class TimeoutGate {
+  private depth = 0;
+  private readonly listeners = new Set<(paused: boolean) => void>();
+
+  get isPaused(): boolean {
+    return this.depth > 0;
+  }
+
+  pause(): void {
+    if (++this.depth === 1) for (const fn of this.listeners) fn(true);
+  }
+
+  resume(): void {
+    if (this.depth === 0) return;
+    if (--this.depth === 0) for (const fn of this.listeners) fn(false);
+  }
+
+  subscribe(fn: (paused: boolean) => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+}
+
 /** One run of git. */
 export interface Run {
   args: string[];
@@ -69,6 +94,10 @@ export interface Run {
   ok?: number[];
   /** Internal override for GIT_INDEX_FILE (used only by machine-side index CAS, never from requests). */
   indexFile?: string;
+  /** Internal environment overrides (used only by machine-side SSH askpass, never from requests). */
+  extraEnv?: Record<string, string>;
+  /** Pauses git's execution timeout while waiting on an interactive SSH prompt. */
+  pauseTimeout?: TimeoutGate;
   /** Takes the output as git prints it instead of keeping it (a file's
    * bytes sent on to the hub, raw): git waits while the sink is full (its
    * write said false) until it drains. limit bounds what it is given. */
@@ -111,7 +140,7 @@ const READ_CONFIG = ['-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=fa
  * so are the askpass programs and the locale; the run sets its own. */
 const KEPT = new Set(['GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_SSH_VARIANT']);
 const KEPT_PREFIXES = ['GIT_AUTHOR_', 'GIT_COMMITTER_'];
-const DROPPED = new Set(['SSH_ASKPASS', 'LC_ALL', 'LANG', 'LANGUAGE']);
+const DROPPED = new Set(['SSH_ASKPASS', 'SSH_ASKPASS_PROMPT', 'DISPLAY', 'LC_ALL', 'LANG', 'LANGUAGE']);
 
 /** Whether the variable k of the agent's environment is passed to git. */
 export function keepVar(k: string): boolean {
@@ -120,13 +149,17 @@ export function keepVar(k: string): boolean {
   return KEPT_PREFIXES.some((p) => k.startsWith(p));
 }
 
-/** The environment of a run of git, from the agent's. */
-export function gitEnv(base: Record<string, string>, read: boolean): Record<string, string> {
+/** The environment of a run of git, from the agent's. GIT_ASKPASS is set to
+ * the empty string unconditionally so Git never falls back to SSH_ASKPASS for
+ * HTTP/HTTPS credential prompts (hitting GIT_TERMINAL_PROMPT=0 instead), while
+ * OpenSSH still uses SSH_ASKPASS when extraEnv enables interactive SSH auth. */
+export function gitEnv(base: Record<string, string>, read: boolean, extraEnv?: Record<string, string>): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(base)) if (keepVar(k)) env[k] = v;
   Object.assign(env, {
     LC_ALL: 'C',
     GIT_TERMINAL_PROMPT: '0',
+    GIT_ASKPASS: '',
     GIT_PAGER: 'cat',
     GIT_EDITOR: 'true',
     GIT_SEQUENCE_EDITOR: 'true',
@@ -135,6 +168,10 @@ export function gitEnv(base: Record<string, string>, read: boolean): Record<stri
     SSH_ASKPASS_REQUIRE: 'never',
   });
   if (read) env.GIT_OPTIONAL_LOCKS = '0';
+  if (extraEnv) {
+    for (const [k, v] of Object.entries(extraEnv)) env[k] = v;
+    env.GIT_ASKPASS = '';
+  }
   return env;
 }
 
@@ -214,25 +251,60 @@ function cancelled(what: string, signal: AbortSignal): Fail {
  * no pull.rebase or pull.ff says how. */
 const DIVERGED = /reconcile divergent branches/i;
 const AUTH_FAILURE =
-  /terminal prompts disabled|could not read (username|password)|authentication failed|permission denied \(publickey|host key verification failed|askpass|invalid username or password|access denied|HTTP Basic: Access denied/i;
+  /terminal prompts disabled|could not read (username|password)|authentication failed|permission denied \([^)]*(?:publickey|password|keyboard-interactive|gssapi)|too many authentication failures|enter passphrase for |bad passphrase|load key [^:\n]+: (?:error in libcrypto|invalid format|permission denied|bad permissions)|sign_and_send_pubkey: signing failed|remote host identification has changed|host key verification failed|no mutual signature algorithm|askpass|invalid username or password|access denied|HTTP Basic: Access denied/i;
+
+const PRIORITY_ERROR_LINE =
+  /permission denied|fatal:|error:|host key|load key|sign_and_send_pubkey|remote host identification|too many authentication failures|no mutual signature algorithm|bad passphrase|enter passphrase|! \[rejected\]/i;
+
+/** Bounds the display detail passed to Fail (matches MAX_EXTERNAL_TEXT = 500)
+ * while keeping meaningful tail/error lines when git printed verbose progress
+ * or SSH banners before the failure. */
+export function extractErrorDetail(raw: string, maxChars = 500): string {
+  const singleLine = raw.replace(/\s+/g, ' ').trim();
+  if (singleLine.length <= maxChars) return raw;
+  const lines = raw
+    .split('\n')
+    .map((line) => {
+      const cr = line.lastIndexOf('\r');
+      return (cr >= 0 ? line.slice(cr + 1) : line).replace(/\s+/g, ' ').trim();
+    })
+    .filter(Boolean);
+  if (!lines.length) return raw;
+  const prioritized = lines.filter((l) => PRIORITY_ERROR_LINE.test(l));
+  const pool = prioritized.length > 0 ? prioritized : lines;
+  const picked: string[] = [];
+  let len = 0;
+  for (let i = pool.length - 1; i >= 0; i--) {
+    const line = pool[i]!;
+    const added = picked.length > 0 ? line.length + 1 : line.length;
+    if (picked.length > 0 && len + added > maxChars) break;
+    picked.push(line);
+    len += added;
+    if (len >= maxChars) break;
+  }
+  picked.reverse();
+  const joined = picked.join(' ');
+  if (joined.length <= maxChars) return joined;
+  return '…' + joined.slice(-(maxChars - 1));
+}
 
 /** The failure of a run of git that exited otherwise than its run allows:
  * not_a_repo, auth_required, conflicts, diverged, or git_failed, with what
  * git said as the detail where the UI's text cannot say it (a refused
  * sign-in, the conflicts, any other refusal). */
 export function classify(sub: string, res: Pick<Result, 'out' | 'err'>): Fail {
-  let msg = res.err.toString('utf8').trim();
-  if (msg === '') msg = res.out.toString('utf8').trim();
-  if (msg.length > 4000) msg = msg.slice(0, 4000) + '…';
+  let raw = res.err.toString('utf8').trim();
+  if (raw === '') raw = res.out.toString('utf8').trim();
+  const msg = raw.length > 4000 ? raw.slice(0, 4000) + '…' : raw;
   const out = res.out.toString('utf8');
-  if (msg.includes('not a git repository')) return new Fail('not_a_repo', 400, msg);
-  if (AUTH_FAILURE.test(msg)) return new Fail('auth_required', 400, msg, { detail: msg });
-  if (out.includes('CONFLICT') || msg.includes('CONFLICT') || msg.includes('could not apply')) {
-    const said = conflictLines(`${out}\n${msg}`);
-    return new Fail('conflicts', 409, `${out}\n${msg}`.trim(), { detail: said || msg });
+  if (raw.includes('not a git repository')) return new Fail('not_a_repo', 400, msg);
+  if (AUTH_FAILURE.test(raw)) return new Fail('auth_required', 400, msg, { detail: extractErrorDetail(raw) });
+  if (out.includes('CONFLICT') || raw.includes('CONFLICT') || raw.includes('could not apply')) {
+    const said = conflictLines(`${out}\n${raw}`);
+    return new Fail('conflicts', 409, `${out}\n${msg}`.trim(), { detail: said || extractErrorDetail(raw) });
   }
-  if (DIVERGED.test(msg)) return new Fail('diverged', 409, msg);
-  return new Fail('git_failed', 400, `git ${sub}: ${msg}`, { detail: msg });
+  if (DIVERGED.test(raw)) return new Fail('diverged', 409, msg);
+  return new Fail('git_failed', 400, `git ${sub}: ${msg}`, { detail: extractErrorDetail(raw) });
 }
 
 /** git's lines that name a conflict ("CONFLICT (content): Merge conflict
@@ -270,19 +342,38 @@ export async function execGit(
   const timeoutMs = rn.timeoutMs ?? o.timing.readMs;
   const limit = rn.limit ?? MAX_OUTPUT;
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(TIMED_OUT), timeoutMs);
+  let remainingMs = timeoutMs;
+  let startedAt = Date.now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const armTimer = () => {
+    if (ac.signal.aborted || timer !== undefined) return;
+    startedAt = Date.now();
+    timer = setTimeout(() => ac.abort(TIMED_OUT), remainingMs);
+  };
+  const pauseTimer = () => {
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    timer = undefined;
+    remainingMs = Math.max(1, remainingMs - (Date.now() - startedAt));
+  };
+  if (!rn.pauseTimeout?.isPaused) armTimer();
+  const unsubPause = rn.pauseTimeout?.subscribe((paused) => {
+    if (paused) pauseTimer();
+    else armTimer();
+  });
   const onAbort = () => ac.abort(signal.reason);
   if (signal.aborted) onAbort();
   signal.addEventListener('abort', onAbort, { once: true });
   let release: (() => void) | undefined;
   try {
     release = await o.slots.take(o.timing.slotWaitMs, ac.signal, what);
-    const childEnv = gitEnv(env, read);
+    const childEnv = gitEnv(env, read, rn.extraEnv);
     if (rn.indexFile) childEnv.GIT_INDEX_FILE = rn.indexFile;
     return await spawnGit(bin, dir, read, rn, limit, childEnv, ac.signal, o.timing.waitDelayMs, what);
   } finally {
     release?.();
-    clearTimeout(timer);
+    unsubPause?.();
+    if (timer !== undefined) clearTimeout(timer);
     signal.removeEventListener('abort', onAbort);
   }
 }

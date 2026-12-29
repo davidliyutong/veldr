@@ -135,7 +135,8 @@
     "trash_unavailable"
   ],
   "capabilities": [
-    "save.preconditions"
+    "save.preconditions",
+    "save.recreate"
   ],
   "protocols": {}
 }

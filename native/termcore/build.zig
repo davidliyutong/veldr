@@ -220,6 +220,16 @@ fn addBinary(
     return exe;
 }
 
+fn platformSelected(filter: ?[]const u8, name: []const u8) bool {
+    const csv = filter orelse return true;
+    if (csv.len == 0) return true;
+    var it = std.mem.splitScalar(u8, csv, ',');
+    while (it.next()) |item| {
+        if (std.mem.eql(u8, item, name)) return true;
+    }
+    return false;
+}
+
 pub fn build(b: *std.Build) void {
     const ghostty_src = b.option([]const u8, "ghostty-src", "Path to pinned Ghostty source tree") orelse
         @panic("missing required -Dghostty-src=<path>");
@@ -229,6 +239,7 @@ pub fn build(b: *std.Build) void {
     const holder_src = b.fmt("../{s}/src/main.zig", .{holder});
     const only = b.option([]const u8, "only", "Which binary to build") orelse "all";
     const host_only = b.option(bool, "host-only", "Build only for the current host platform") orelse false;
+    const targets_filter = b.option([]const u8, "targets", "Comma-separated subset of platforms to build");
     const strip = b.option(bool, "strip", "Strip debug symbols (default: true)") orelse true;
 
     const uucode_config = ghosttyPath(b, ghostty_src, "src/build/uucode_config.zig");
@@ -288,6 +299,7 @@ pub fn build(b: *std.Build) void {
         }
     } else {
         for (platforms) |p| {
+            if (!platformSelected(targets_filter, p.name)) continue;
             const target = resolvePlatform(b, p);
             if (build_holder) {
                 b.installArtifact(addBinary(

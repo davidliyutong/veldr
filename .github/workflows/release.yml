@@ -16,7 +16,7 @@ jobs:
   # Stage 1: Full-featured headless core executables for all 6 POSIX platforms
   # (with pinned encoders, herdr-core, the helpers built from native/ and the
   # VS Code bridge embedded), packaged with
-  # licenses and SHA256SUMS, plus the Windows hub executable and the native
+  # licenses and SHA256SUMS, plus the Windows hub executables and the native
   # helpers (the transport helpers Stage 2 stages beside the hub) for Stage 2's
   # installers.
   archives:
@@ -74,7 +74,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hub-windows
-          path: dist/*-windows-amd64.exe
+          path: dist/*-windows-*.exe
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -104,6 +104,7 @@ jobs:
           - { os: macos-26, platform: mac, arch: arm64 }
           - { os: macos-26, platform: mac, arch: x64 }
           - { os: windows-2025, platform: win, arch: x64 }
+          - { os: windows-11-arm, platform: win, arch: arm64 }
           - { os: ubuntu-24.04, platform: linux, arch: x64 }
           - { os: ubuntu-24.04-arm, platform: linux, arch: arm64 }
     runs-on: ${{ matrix.os }}
@@ -151,9 +152,14 @@ jobs:
           export STAGE1_ARCHIVES=dist/archives
           export STAGE1_UI=dist/ui
           if [[ "${{ matrix.platform }}" == "win" ]]; then
-            export STAGE1_HUB_EXE="dist/hub-windows/$slug-windows-amd64.exe"
+            win_cpu=$([[ "${{ matrix.arch }}" == "arm64" ]] && echo arm64 || echo amd64)
+            export STAGE1_HUB_EXE="dist/hub-windows/$slug-windows-$win_cpu.exe"
           fi
           scripts/desktop.sh build
+          if [[ "${{ matrix.platform }}" == "win" && "${{ matrix.arch }}" == "arm64" ]]; then
+            # windows-11-arm runners have a 14 GB SSD; drop redundant Stage 1 inputs once staged.
+            rm -rf dist/archives dist/hub-windows dist/native dist/ui
+          fi
       - name: Package
         run: scripts/desktop.sh dist
         env:

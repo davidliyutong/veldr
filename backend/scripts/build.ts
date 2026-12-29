@@ -31,6 +31,7 @@ import { iconFile, iconSource } from '../hosts/bun/workbench-icons.ts';
 import { shippedArchiveName } from '../shared/plugins/archive.ts';
 import { shippedArchive } from '../hosts/bun/distributions.ts';
 import { distributedIds } from '../hosts/common/distributions.ts';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -52,6 +53,9 @@ const { values: o } = parseArgs({
     version: { type: 'string', default: 'dev' },
     'release-url': { type: 'string', default: '' },
     'plugins-out': { type: 'string' },
+    'plugins-in': { type: 'string' },
+    'shared-stage': { type: 'string' },
+    'no-require-all-native': { type: 'boolean', default: false },
     'plugin-key': { type: 'string' },
     'payload-out': { type: 'string', default: '' },
     hc: { type: 'string', default: '' },
@@ -61,7 +65,52 @@ const { values: o } = parseArgs({
   },
 });
 if (!o.out) throw new Error('--out is required');
+if (o['plugins-in'] && o['plugins-out']) throw new Error('--plugins-in and --plugins-out are mutually exclusive');
 if (o['release-url'] && !/^https:\/\/[^\s"'\\]+$/.test(o['release-url'])) throw new Error('--release-url is an https URL');
+
+/** Atomically reads or populates a shared compressed asset inside --shared-stage. */
+async function cachedSharedAsset(dir: string, filename: string, build: () => Promise<Buffer> | Buffer): Promise<Buffer> {
+  mkdirSync(dir, { recursive: true });
+  const dest = join(dir, filename);
+  if (existsSync(dest)) return readFileSync(dest);
+  const bytes = await build();
+  const tmp = join(dir, `.${filename}.${process.pid}.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(tmp, bytes);
+    renameSync(tmp, dest);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    if (existsSync(dest)) return readFileSync(dest);
+    throw e;
+  }
+  return bytes;
+}
+
+/** Reads and verifies pre-built plugin ZIP archives from --plugins-in against SHA256SUMS. */
+function readPrebuiltPlugins(dir: string): Map<string, Buffer> {
+  const sumsPath = join(dir, 'SHA256SUMS');
+  if (!existsSync(sumsPath)) throw new Error(`${sumsPath} is missing in --plugins-in`);
+  const sums = new Map<string, string>();
+  for (const line of readFileSync(sumsPath, 'utf8').split('\n')) {
+    if (!line.trim()) continue;
+    const m = /^([0-9a-f]{64}) {2}([A-Za-z0-9._-]+)$/.exec(line);
+    if (!m) throw new Error(`${sumsPath}: malformed line "${line}"`);
+    sums.set(m[2]!, m[1]!);
+  }
+  const out = new Map<string, Buffer>();
+  for (const id of distributedIds) {
+    const name = id + '.zip';
+    const expected = sums.get(name);
+    if (!expected) throw new Error(`${sumsPath} does not list ${name}`);
+    const file = join(dir, name);
+    if (!existsSync(file)) throw new Error(`missing prebuilt plugin archive ${file}`);
+    const bytes = readFileSync(file);
+    const actual = sha256Hex(bytes);
+    if (actual !== expected) throw new Error(`${file}: sha256 ${actual} does not match ${expected}`);
+    out.set(id, bytes);
+  }
+  return out;
+}
 
 /** The platform of the executable: of --target, else this host's. */
 function ownKey(target: string): string {
@@ -70,11 +119,16 @@ function ownKey(target: string): string {
   return `${process.platform}-${process.arch === 'x64' ? 'amd64' : process.arch}`;
 }
 
+const windowsPlatform = (target: string): string => {
+  if (target) return target.includes('arm64') || target.includes('aarch64') ? 'windows-arm64' : 'windows-amd64';
+  return process.arch === 'arm64' ? 'windows-arm64' : 'windows-amd64';
+};
+
 const entries: Record<string, Uint8Array> = {};
 /** Files embedded beside the payload archive (Bun.embeddedFiles). */
 const extra: Record<string, Uint8Array> = {};
 const key = ownKey(o.target);
-const platform = key || 'windows-amd64';
+const platform = key || windowsPlatform(o.target);
 if (o.native && !key && !(o.target ? o.target.startsWith('bun-windows-') : process.platform === 'win32'))
   throw new Error('No machine platform for native helpers');
 // The platform, os-arch, of the herdr-core this build carries.
@@ -129,9 +183,20 @@ if (key && o.native) {
 if (key) {
   // Standalone ESM chat-host.mjs (node:* built-ins only, zero Agent SDK code),
   // staged to <hostDir>/chat-host.mjs at runtime when an external/managed JS runtime is used.
-  const chatHostMjs = await buildChatHostBundle({ version: o.version });
-  extra[CHAT_HOST_EMBED_NAME] = gzipSync(chatHostMjs, { level: 9 });
-  digests[CHAT_HOST_EMBED_NAME] = sha256Hex(chatHostMjs);
+  // Strictly isolated by version when --shared-stage is used because BUILD_VERSION is compiled in.
+  if (o['shared-stage']) {
+    const safeVersion = o.version.replace(/[^A-Za-z0-9._-]/g, '_');
+    const gz = await cachedSharedAsset(o['shared-stage'], `chat-host-${safeVersion}.mjs.gz`, async () =>
+      gzipSync(await buildChatHostBundle({ version: o.version }), { level: 9 }),
+    );
+    const raw = gunzipSync(gz, { maxOutputLength: MAX_EXECUTABLE });
+    extra[CHAT_HOST_EMBED_NAME] = gz;
+    digests[CHAT_HOST_EMBED_NAME] = sha256Hex(raw);
+  } else {
+    const chatHostMjs = await buildChatHostBundle({ version: o.version });
+    extra[CHAT_HOST_EMBED_NAME] = gzipSync(chatHostMjs, { level: 9 });
+    digests[CHAT_HOST_EMBED_NAME] = sha256Hex(chatHostMjs);
+  }
 }
 if (Object.keys(digests).length) {
   const sorted = Object.fromEntries(Object.entries(digests).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
@@ -149,21 +214,29 @@ if (o.encoder) {
 }
 
 extra['plugin-rpc.bin'] = readFileSync(join(import.meta.dir, '../../packages/services/src/rpc.ts'));
-extra[iconFile] = gzipSync(await iconSource(), { level: 9 });
-const signingKey = o['plugin-key'] === undefined ? undefined : await openSigningKey(o['plugin-key']);
-const sums: string[] = [];
-if (o['plugins-out']) mkdirSync(o['plugins-out'], { recursive: true });
-const packNative = o.native ? { nativeDir: o.native, requireAllNative: true, requireNativeSums: true } : { nativeDir: null };
-for (const id of distributedIds) {
-  const bytes = await shippedArchive(id, signingKey, packNative);
-  extra[shippedArchiveName(id)] = bytes;
-  if (o['plugins-out']) {
-    const name = id + '.zip';
-    writeFileSync(join(o['plugins-out'], name), bytes);
-    sums.push(sha256Hex(bytes) + '  ' + name);
+extra[iconFile] = o['shared-stage']
+  ? await cachedSharedAsset(o['shared-stage'], 'icons.js.gz', async () => gzipSync(await iconSource(), { level: 9 }))
+  : gzipSync(await iconSource(), { level: 9 });
+const requireAllNative = !o['no-require-all-native'];
+if (o['plugins-in']) {
+  const prebuilt = readPrebuiltPlugins(o['plugins-in']);
+  for (const id of distributedIds) extra[shippedArchiveName(id)] = prebuilt.get(id)!;
+} else {
+  const signingKey = o['plugin-key'] === undefined ? undefined : await openSigningKey(o['plugin-key']);
+  const sums: string[] = [];
+  if (o['plugins-out']) mkdirSync(o['plugins-out'], { recursive: true });
+  const packNative = o.native ? { nativeDir: o.native, requireAllNative, requireNativeSums: true } : { nativeDir: null };
+  for (const id of distributedIds) {
+    const bytes = await shippedArchive(id, signingKey, packNative);
+    extra[shippedArchiveName(id)] = bytes;
+    if (o['plugins-out']) {
+      const name = id + '.zip';
+      writeFileSync(join(o['plugins-out'], name), bytes);
+      sums.push(sha256Hex(bytes) + '  ' + name);
+    }
   }
+  if (o['plugins-out']) writeFileSync(join(o['plugins-out'], 'SHA256SUMS'), sums.join('\n') + '\n');
 }
-if (o['plugins-out']) writeFileSync(join(o['plugins-out'], 'SHA256SUMS'), sums.join('\n') + '\n');
 if (o['payload-out'])
   for (const [path, b] of Object.entries(entries)) {
     const f = join(o['payload-out'], path);
@@ -185,7 +258,7 @@ try {
     writeFileSync(join(stage, name), b);
     files.push(join(stage, name));
   }
-  const runtime = join(stage, platform === 'windows-amd64' ? 'runtime.exe' : 'runtime');
+  const runtime = join(stage, platform.startsWith('windows-') ? 'runtime.exe' : 'runtime');
   const args = [
     'build',
     '--compile',
@@ -218,7 +291,7 @@ try {
   const sha256 = sha256Hex(host);
   const packed = join(stage, 'host.pack');
   writeFileSync(packed, packHost(host, SLUG, platform, o.version, { ...extra, 'payload.tar': readFileSync(payload) }));
-  const core = join(stage, platform === 'windows-amd64' ? 'core.exe' : 'core');
+  const core = join(stage, platform.startsWith('windows-') ? 'core.exe' : 'core');
   const build = Bun.spawnSync(['bash', 'native/build.sh', 'core', platform, packed, core], {
     cwd: join(import.meta.dir, '../..'),
     env: { ...process.env, CORE_DIGEST: sha256 },
@@ -227,7 +300,7 @@ try {
   });
   if (build.exitCode !== 0) throw new Error('native core build failed');
   const image = readFileSync(core);
-  await verifyHost(image, SLUG, platform, Boolean(o.hc && o.native));
+  await verifyHost(image, SLUG, platform, Boolean(o.hc && o.native), undefined, { requireAllNative });
   renameSync(core, resolve(o.out));
   console.log(`${o.out}: ${Object.keys(entries).length} payload files`);
 } finally {

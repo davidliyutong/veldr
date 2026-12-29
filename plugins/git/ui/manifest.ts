@@ -103,6 +103,7 @@ export const gitManifest = {
   activationEvents: ['onService:git.repo', 'onView:files', 'onPane:files.editor'],
   settings: { section: 'git' },
   panels: [{ id: 'git', title: 'git.title', icon: GitBranch, command: 'view.panel.git', keepMounted: true }],
+  overlays: [{ id: 'git.auth' }],
   hasAgentContext: ['gitChange', 'commit'],
   paneViews: {
     graph: {

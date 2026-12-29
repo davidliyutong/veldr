@@ -10,7 +10,7 @@ CLOUD_WRANGLER_CONFIG = $(if $(wildcard cloud/wrangler.local.toml),wrangler.loca
 MOBILE_WRANGLER_CONFIG = $(if $(wildcard mobile/wrangler.local.toml),wrangler.local.toml,wrangler.toml)
 SITE_WRANGLER_CONFIG = $(if $(wildcard site/wrangler.local.jsonc),wrangler.local.jsonc,wrangler.jsonc)
 
-.PHONY: test-offline deps deps-js build native native-test test test-cloud test-extended test-databases test-gui-latency test-grammars test-changed test-linux test-win test-remote check tokens it e2e screenshots ci-local test-doctor test-clean dev-hub desktop-app desktop-dist desktop-install desktop-icons dev-desktop dev-desktop-build dev-cloud dev-cloud-worker dev-mobile cloud-cf-init cloud-cf-config cloud-cf-secrets cloud-preview cloud-deploy mobile-cf-config mobile-deploy site-cf-config site-dev site-deploy clean
+.PHONY: test-offline deps deps-js build native native-test test test-cloud test-extended test-databases test-gui-latency test-grammars test-changed test-linux test-win test-remote check tokens it e2e e2e-headless e2e-changed screenshots ci-local test-doctor test-clean dev-hub desktop-app desktop-dist desktop-install desktop-icons dev-desktop dev-desktop-build dev-cloud dev-cloud-worker dev-mobile cloud-cf-init cloud-cf-config cloud-cf-secrets cloud-preview cloud-deploy mobile-cf-config mobile-deploy site-cf-config site-dev site-deploy clean
 
 # Electron's binary runs the desktop app in development; checks and the
 # launcher tests need only its types (ELECTRON_SKIP_BINARY_DOWNLOAD=1, as CI
@@ -138,6 +138,16 @@ test-clean:
 # Arguments for Playwright: make e2e E2E_ARGS='plugins/chat/tests/chat.spec.ts'.
 e2e:
 	scripts/e2e.sh $(E2E_ARGS)
+
+# Headless Docker-SSH and multi-version node-upgrade Bun E2E suite (zero
+# Electron, Playwright, renderer or Xvfb; reuses incremental dist/e2e artifacts).
+e2e-headless:
+	scripts/e2e.sh --headless $(E2E_ARGS)
+
+# Runs only the E2E specs (and headless SSH tests) impacted by git-changed files.
+# Pass CHANGED_ARGS='--list' to inspect or CHANGED_ARGS='--base origin/main'.
+e2e-changed:
+	bun scripts/test-changed.ts --e2e $(CHANGED_ARGS)
 
 # Documentation screenshots of every feature, in English and Chinese, from
 # fixed demo data on isolated instances and Docker SSH machines (e2e/screenshots).

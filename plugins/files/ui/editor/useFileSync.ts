@@ -11,10 +11,10 @@ import { useStore } from '@host/windowState';
 
 import { setLanguage } from '@host/editor';
 import { saveHandlers } from '@host/saveKey';
-import { ConflictError, errorText, FilesError, filesApi } from '../api';
+import { errorText, FilesError, filesApi } from '../api';
 import { dropCachedFile, getCachedFile, observeFileConnection, putCachedFile, touchCachedFile } from '../fileCache';
 import { followFile, noteFile, type FileState } from '../gone';
-import { recoverFile, saveCopy, savingFile } from '../writeReceipt';
+import { recoverFile, saveCopy, saveIssue, savingFile } from '../writeReceipt';
 
 import { useEditorSession } from './session';
 import { acquireLoad, diskKey, loadText, noteLoaded, type EditorInstance, type Loaded, type Version } from './model';
@@ -27,10 +27,10 @@ function saveError(err: unknown, retry?: { label: string; run(): void }) {
   else toast(t('files.saveFailed', { error: errorText(err) }), retry, undefined, 'error');
 }
 
-function saveConflictError(err: ConflictError, name: string) {
+function saveConflictError(name: string, issue: 'changed' | 'saveAs') {
   useStore
     .getState()
-    .toast(t(err.current.exists ? 'files.conflict.changed' : 'files.conflict.removed', { name }), undefined, undefined, 'error');
+    .toast(t(issue === 'saveAs' ? 'files.conflict.unavailable' : 'files.conflict.changed', { name }), undefined, undefined, 'error');
 }
 
 export interface FileLifecycleCallbacks {
@@ -170,9 +170,10 @@ export function useFileSync({
       // A clean Monaco attachment during a preview read is not a user edit.
       const edited = model ? copy.revision !== revision : copy.dirty;
       if (edited || (background && copy.dirty)) {
-        if (r.kind === 'text' || r.kind === 'missing') {
-          const disk = r.kind === 'text' ? diskKey({ exists: true, ...r.version }) : 'gone';
-          send({ type: 'disk', disk, same: false });
+        if (r.kind === 'text') send({ type: 'disk', conflict: diskKey(r.version) });
+        else if (r.kind === 'missing') {
+          dropCachedFile(m, path);
+          send({ type: 'disk' });
         }
         return;
       }
@@ -180,6 +181,10 @@ export function useFileSync({
         if (!showText(r.text, r.version)) return;
       } else if (r.kind === 'missing') {
         dropCachedFile(m, path);
+        if (!copy.hydrated && !copy.dirty) {
+          send({ type: 'block', status: { kind: 'missing' } });
+          return r;
+        }
         if (!showText('', undefined)) return;
       } else {
         dropCachedFile(m, path);
@@ -247,14 +252,18 @@ export function useFileSync({
       const revision = copy.revision;
       const permitted = captureMachine(m);
       try {
-        const missing = previous.kind === 'editing' && previous.notice.kind === 'conflict' && previous.notice.disk === 'gone';
-        return await saveCopy(copy, path, force && missing ? 'recreate' : force);
+        return await saveCopy(copy, path, force);
       } catch (err) {
+        const issue = saveIssue(err);
         const mounted = session.current === attempt && copyRef.current === copy;
         if (mounted) {
-          if (err instanceof ConflictError) {
-            send({ type: 'failed', attempt, conflict: diskKey(err.current) });
-            if (!paneShownRef.current) saveConflictError(err, copy.name);
+          if (issue) {
+            send({
+              type: 'failed',
+              attempt,
+              notice: issue.kind === 'changed' ? { kind: 'conflict', disk: diskKey(issue.current) } : issue,
+            });
+            if (!paneShownRef.current) saveConflictError(copy.name, issue.kind);
           } else {
             reportSaveFailure(err, copy, base, revision, permitted);
           }
@@ -263,7 +272,7 @@ export function useFileSync({
         // Pane unmounted or switched away while saveCopy was in flight: do not
         // swallow the error while this WorkingCopy is still live at the same baseline.
         if (!copy.disposed && copy.fileVersion === base && workingCopies.get(copy.uri) === copy) {
-          if (err instanceof ConflictError) saveConflictError(err, copy.name);
+          if (issue) saveConflictError(copy.name, issue.kind);
           else saveError(err);
         }
         return false;
@@ -312,11 +321,15 @@ export function useFileSync({
     if (!active() || !e || e.error) return;
     lastCheckedRef.current = Date.now();
     noteFile(m, path, e.exists);
+    if (!e.exists) {
+      dropCachedFile(m, path);
+      send({ type: 'disk' });
+      return;
+    }
     const same = matchesDisk(baseline, e);
     if (same) touchCachedFile(m, path, lastCheckedRef.current);
-    if (same || copy.dirty || observed.notice.kind === 'conflict') send({ type: 'disk', same, disk: diskKey(e) });
-    else if (e.exists) await reload(true);
-    else dropCachedFile(m, path);
+    if (same || copy.dirty || observed.notice.kind === 'conflict') send({ type: 'disk', conflict: same ? undefined : diskKey(e) });
+    else await reload(true);
   }, [m, path, currentKey, reload, send, session, cancelRead]);
 
   // Split EditorPanes and worktree DiffPanes share one file:// WorkingCopy
@@ -331,10 +344,12 @@ export function useFileSync({
     const offCopy = copy.subscribe((ev) => {
       if (disposed || loadKeyRef.current !== currentKey) return;
       if (ev.type === 'save-failed') {
-        if (ev.error instanceof ConflictError) {
-          send({ type: 'disk', same: false, disk: diskKey(ev.error.current) });
+        const issue = saveIssue(ev.error);
+        if (issue) {
+          if (issue.kind === 'changed') send({ type: 'disk', conflict: diskKey(issue.current) });
+          else send({ type: 'saveAs' });
           if (!paneShownRef.current && copy.owners.values().next().value?.pane === pane) {
-            saveConflictError(ev.error, copy.name);
+            saveConflictError(copy.name, issue.kind);
           }
         } else if (copy.owners.values().next().value?.pane === pane)
           reportSaveFailure(ev.error, copy, ev.baseline, ev.revision, captureMachine(m));
@@ -349,8 +364,9 @@ export function useFileSync({
         lastCheckedRef.current = copy.lastCheckedAt || Date.now();
         setMixed(isMixed(copy.raw));
         setDirty(copy.dirty);
-        if (preview.mode === 'active') setContent(copy.model ? copy.model.getValue() : copy.raw);
-        if (ev.type !== 'loaded' || (session.current.kind === 'editing' && session.current.notice.kind === 'conflict'))
+        const missing = session.current.kind === 'unavailable' && session.current.status.kind === 'missing';
+        if (missing || preview.mode === 'active') setContent(copy.model?.getValue() ?? copy.raw);
+        if (ev.type !== 'loaded' || missing || (session.current.kind === 'editing' && session.current.notice.kind !== 'ready'))
           send({ type: 'loaded', key: currentKey });
         return;
       }
@@ -379,7 +395,7 @@ export function useFileSync({
       const cached = getCachedFile(m, path);
       if (cached) {
         noteFile(m, path, true);
-        copy.loadFileText(cached.text, cached.version, cached.verifiedAt);
+        copy.initializeFileText(cached.text, cached.version, cached.verifiedAt);
         finishHydrated(Date.now() - cached.verifiedAt >= REVALIDATE_MS);
       } else {
         send({ type: 'block', status: { kind: 'loading' } });
@@ -400,12 +416,7 @@ export function useFileSync({
             if (first.kind === 'text') {
               const now = Date.now();
               putCachedFile(m, path, first.text, first.version, now);
-              copy.loadFileText(first.text, first.version, now);
-              finishHydrated(false);
-            } else if (first.kind === 'missing') {
-              dropCachedFile(m, path);
-              const now = Date.now();
-              copy.loadFileText('', undefined, now);
+              copy.initializeFileText(first.text, first.version, now);
               finishHydrated(false);
             } else {
               dropCachedFile(m, path);
@@ -502,6 +513,16 @@ export function useFileSync({
     };
   }, [paneShown, isTextReady, checkDisk, m, path, session]);
 
+  /** Transitions a cold 404 (`missing`) pane into an empty editable buffer so
+   * the user can write and save a new file on disk. */
+  const createMissing = useCallback(() => {
+    if (locked || loadKeyRef.current !== currentKey) return false;
+    const copy = copyRef.current;
+    if (!copy || session.current.kind !== 'unavailable' || session.current.status.kind !== 'missing') return false;
+    cancelRead();
+    return copy.initializeFileText('', undefined, Date.now());
+  }, [currentKey, locked, session, cancelRead]);
+
   return {
     status,
     onEditorError: (message: string) => send({ type: 'block', status: { kind: 'error', message } }),
@@ -517,8 +538,9 @@ export function useFileSync({
     contentRef,
     paneShownRef,
     reload,
+    createMissing,
     save,
     saveKeys,
-    dismissConflict: (disk: string) => send({ type: 'dismiss', disk }),
+    dismissConflict: (disk?: string) => send({ type: 'dismiss', disk }),
   };
 }

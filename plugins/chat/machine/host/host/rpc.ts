@@ -19,6 +19,7 @@ import {
   QUEUED_WINDOW_MAX,
   fitBytes,
   refusal,
+  type HostRuntimeInfo,
   type HostTiming,
 } from './runtime.ts';
 
@@ -78,6 +79,7 @@ export class ProbeGate {
 /** Narrow Host surface required by socket RPC dispatch and attach/watch loops. */
 export interface RpcHost {
   readonly o: HostTiming;
+  readonly runtime?: HostRuntimeInfo;
   readonly journal: Journal;
   readonly stopping: boolean;
   readonly conns: Map<Socket, boolean>;
@@ -168,7 +170,10 @@ export function acceptConnection(h: RpcHost, sock: Socket): void {
 }
 
 function writeHello(h: RpcHost, sock: Socket): Promise<boolean> {
-  return writeJsonLine(h, sock, { host: { proto: chat.PROTO, version: VERSION, pid: process.pid, modes: [...chat.MODES] } });
+  return writeJsonLine(h, sock, {
+    host: { proto: chat.PROTO, version: VERSION, pid: process.pid, modes: [...chat.MODES] },
+    ...(h.runtime ? { runtime: h.runtime } : {}),
+  });
 }
 
 function writeReply(h: RpcHost, sock: Socket, res: chat.Response): Promise<boolean> {

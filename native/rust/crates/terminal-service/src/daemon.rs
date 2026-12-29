@@ -10,11 +10,10 @@ use std::{
     io,
     os::unix::fs::FileTypeExt,
     path::Path,
-    process::Stdio,
+    process::{Command, Stdio},
     time::Duration,
 };
 use tokio::{
-    process::Command,
     task::spawn_blocking,
     time::{sleep, timeout},
 };
@@ -61,18 +60,66 @@ pub async fn facts(binary: Executable) -> io::Result<Value> {
     .map_err(io::Error::other)
 }
 
+struct SpawnedProcess(Option<(tokio::process::Child, tokio::runtime::Handle)>);
+
+impl SpawnedProcess {
+    fn into_inner(mut self) -> tokio::process::Child {
+        self.0.take().expect("child already taken").0
+    }
+}
+
+impl Drop for SpawnedProcess {
+    fn drop(&mut self) {
+        if let Some((mut child, rt)) = self.0.take() {
+            let _ = child.start_kill();
+            rt.spawn(async move {
+                let _ = child.wait().await;
+            });
+        }
+    }
+}
+
 async fn invoke(mut cmd: Command) -> io::Result<std::process::Output> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     for (key, _) in std::env::vars_os() {
         let name = key.to_string_lossy().to_ascii_uppercase();
         if name.starts_with("BUN_") || name == "NODE_OPTIONS" || name == "NODE_PATH" {
             cmd.env_remove(key);
         }
     }
-    timeout(Duration::from_secs(15), cmd.output()).await?
+    timeout(Duration::from_secs(15), async move {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let rt = tokio::runtime::Handle::current();
+        spawn_blocking(move || {
+            if tx.is_closed() {
+                return;
+            }
+            let res = {
+                let _enter = rt.enter();
+                tokio::process::Command::from(cmd)
+                    .kill_on_drop(true)
+                    .spawn()
+                    .map(|child| SpawnedProcess(Some((child, rt.clone()))))
+            };
+            // If the receiver dropped before send, dropping the `SpawnedProcess`
+            // kills and reaps the child asynchronously via the captured runtime handle.
+            let _ = tx.send(res);
+        });
+        let child = rx.await.map_err(io::Error::other)??.into_inner();
+        child.wait_with_output().await
+    })
+    .await?
+}
+
+// Dropping a waiter cannot cancel a running installer. The worker owns
+// termcore.lock until it stops publishing binaries, even on retirement.
+pub(super) async fn install_locked<T: Send + 'static>(
+    lock: File,
+    install: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<(File, T)> {
+    spawn_blocking(move || install().map(|result| (lock, result))).await?
 }
 
 impl Config {
@@ -102,7 +149,10 @@ impl Config {
     }
 
     async fn lock(&self) -> io::Result<File> {
-        let lock = lock_file(&self.run.join("termcore.lock"))?;
+        let path = self.run.join("termcore.lock");
+        let lock = spawn_blocking(move || lock_file(&path))
+            .await
+            .map_err(io::Error::other)??;
         timeout(Duration::from_secs(15), async {
             loop {
                 match lock.try_lock() {
@@ -118,8 +168,17 @@ impl Config {
     async fn prepare_socket(&self) -> io::Result<()> {
         match probe(&self.run).await? {
             Probe::Absent(None) => Ok(()),
-            Probe::Absent(Some(id)) if id.matches(&self.run.join("hc.sock")) => {
-                fs::remove_file(self.run.join("hc.sock"))
+            Probe::Absent(Some(id)) => {
+                let path = self.run.join("hc.sock");
+                spawn_blocking(move || {
+                    if id.matches(&path) {
+                        fs::remove_file(&path)
+                    } else {
+                        Err(occupied())
+                    }
+                })
+                .await
+                .map_err(io::Error::other)?
             }
             _ => Err(occupied()),
         }
@@ -135,11 +194,11 @@ impl Config {
         self.prepare_socket().await?;
         let core = self.binary.clone();
         let holder = self.holder.clone();
-        let (core_digest, holder_digest) = spawn_blocking(move || -> io::Result<_> {
+        let (lock, (core_digest, holder_digest)) = install_locked(lock, move || {
             let holder_digest = holder.install()?;
             Ok((core.install()?, holder_digest))
         })
-        .await??;
+        .await?;
         self.prepare_socket().await?;
         let mut cmd = Command::new(self.binary.path());
         cmd.current_dir(&self.home)
@@ -177,7 +236,7 @@ impl Config {
                 "--lock-fd",
                 "3",
             ]);
-        inherit_lock(cmd.as_std_mut(), &lock, 3)?;
+        inherit_lock(&mut cmd, &lock, 3)?;
         let output = invoke(cmd).await?;
         drop(lock);
         let reply: Value = serde_json::from_slice(&output.stdout)?;
@@ -203,22 +262,27 @@ impl Config {
 
     pub async fn detach(&self, peer: &Peer) -> io::Result<()> {
         self.available().await?;
-        if !matches!(peer.kind, Kind::Standalone { .. }) || !peer.current(&self.run) {
+        if !matches!(peer.kind, Kind::Standalone { .. }) {
             return Err(occupied());
         }
-        if unsafe { libc::kill(peer.identity.pid, libc::SIGTERM) } != 0 {
-            let e = io::Error::last_os_error();
-            if e.raw_os_error() != Some(libc::ESRCH) {
-                return Err(e);
+        peer.with_current(&self.run, |pid| {
+            if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(e);
+                }
             }
-        }
+            Ok(())
+        })
+        .await
+        .ok_or_else(occupied)??;
         // The daemon closes its socket before releasing the lock.
         // launch() also verifies the socket after acquisition.
         self.wait_for_release(peer).await
     }
     pub async fn wait_for_release(&self, peer: &Peer) -> io::Result<()> {
         timeout(Duration::from_secs(15), async {
-            while peer.current(&self.run) {
+            while peer.is_current(&self.run).await {
                 sleep(Duration::from_millis(35)).await;
             }
         })
@@ -229,10 +293,10 @@ impl Config {
         if !self.has_holders().await? {
             return Ok(());
         }
-        let _lock = self.lock().await?;
+        let lock = self.lock().await?;
         self.prepare_socket().await?;
         let binary = self.binary.clone();
-        spawn_blocking(move || binary.install()).await??;
+        let (_lock, _) = install_locked(lock, move || binary.install()).await?;
         let mut cmd = Command::new(self.binary.path());
         cmd.arg("--stop-all")
             .arg("--pty-dir")

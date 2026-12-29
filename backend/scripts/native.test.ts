@@ -10,7 +10,7 @@ import { HOLDER_BIN, SLUG } from '../shared/lib/brand.ts';
 import { syntheticCore } from './test-host.ts';
 import { SDK_MARKER } from './chat-host-bundle.ts';
 import { packHost, verifyHost } from './host-package.ts';
-import { NATIVE_PLATFORMS, rustRequirements, NATIVE_MATRIX, readNativeSums, REPO, verified } from './native.ts';
+import { checkNative, NATIVE_PLATFORMS, rustRequirements, NATIVE_MATRIX, readNativeSums, REPO, toolchainPins, verified } from './native.ts';
 
 describe('native helpers', () => {
   extended('the matrix is the one native/build.sh builds', () => {
@@ -48,12 +48,43 @@ describe('native helpers', () => {
     await expect(verifyHost(sdk, SLUG, platform, true)).rejects.toThrow('restricted');
   });
 
-  test('native Rust addon targets cover all 6 POSIX machine targets plus windows-amd64', () => {
-    expect([...NATIVE_PLATFORMS.native].sort()).toEqual([...MACHINE_KEYS, 'windows-amd64'].sort());
+  test('native Rust addon targets cover all 6 POSIX machine targets plus windows-amd64 and windows-arm64', async () => {
+    expect([...NATIVE_PLATFORMS.native].sort()).toEqual([...MACHINE_KEYS, 'windows-amd64', 'windows-arm64'].sort());
+    expect(compileTarget('windows-amd64')).toBe('bun-windows-x64-baseline');
+    expect(compileTarget('windows-arm64')).toBe('bun-windows-arm64');
+    for (const platform of ['windows-amd64', 'windows-arm64'] as const) {
+      const bundle = await syntheticCore(SLUG, platform);
+      await verifyHost(bundle, SLUG, platform, true);
+      const other = platform === 'windows-amd64' ? 'windows-arm64' : 'windows-amd64';
+      await expect(verifyHost(bundle, SLUG, other, true)).rejects.toThrow('wrong host identity');
+    }
     const reqs = rustRequirements();
     expect(reqs.some((r) => r.startsWith('napi '))).toBe(true);
     expect(reqs.some((r) => r.startsWith('str0m '))).toBe(true);
     expect(reqs.some((r) => r.startsWith('quinn '))).toBe(true);
+  });
+
+  test('toolchainPins parses lowercase-suffixed URL and SHA-256 entries including windows_arm64', () => {
+    const pins = toolchainPins(REPO);
+    for (const key of [
+      'ZIG_URL_windows_arm64',
+      'ZIG_SHA256_windows_arm64',
+      'RUSTC_URL_windows_arm64',
+      'RUSTC_SHA256_windows_arm64',
+      'CARGO_URL_windows_arm64',
+      'CARGO_SHA256_windows_arm64',
+      'CLIPPY_URL_windows_arm64',
+      'CLIPPY_SHA256_windows_arm64',
+      'RUSTFMT_URL_windows_arm64',
+      'RUSTFMT_SHA256_windows_arm64',
+      'RUST_MINGW_URL_windows_arm64',
+      'RUST_MINGW_SHA256_windows_arm64',
+      'RUST_STD_URL_windows_arm64',
+      'RUST_STD_SHA256_windows_arm64',
+    ]) {
+      expect(pins[key]).toBeTruthy();
+    }
+    expect(checkNative(REPO)).toEqual([]);
   });
 
   test('verified refuses files SHA256SUMS does not record', () => {

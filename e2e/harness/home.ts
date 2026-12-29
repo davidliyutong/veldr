@@ -17,10 +17,108 @@
 // that was killed (sweepLeftovers).
 
 import { spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
+import { AGENT_DIR, DATA_DIR_NAME, HUB_BIN } from '../../backend/shared/lib/brand.ts';
+import { buildVersion } from '../../backend/kernel/machines/transport/builds.ts';
 import { paths } from './paths.ts';
+
+/** Copies a regular file using APFS clonefile (macOS) or reflink (Linux) when
+ * supported, falling back to copyFileSync, and sets exact POSIX permissions.
+ * Because clones have nlink === 1 and identical bytes, cache::open() and
+ * local.ts:valid() still run their full production SHA-256 + mode checks. */
+function cowCopyFile(src: string, dst: string, mode: number): void {
+  let cloned = false;
+  if (process.platform === 'darwin') {
+    cloned = spawnSync('/bin/cp', ['-c', src, dst], { stdio: 'ignore' }).status === 0;
+  } else if (process.platform === 'linux') {
+    cloned = spawnSync('cp', ['--reflink=auto', src, dst], { stdio: 'ignore' }).status === 0;
+  }
+  if (!cloned) copyFileSync(src, dst);
+  chmodSync(dst, mode);
+}
+
+/** Pre-warms `$OUT/runtime-seed` once before test workers start by executing
+ * `paths.hub verify-host` into an isolated seed HOME so each TestHome can
+ * CoW-clone `{runtime, core}` and `.<slug>-agent/<ver>/<slug>` without
+ * repeating 300 MB of disk writes + fsyncs per test (preserving every
+ * production SHA-256 and permission check in `cache::open()` & `local.ts`). */
+export function warmRuntimeSeed(hubExe = paths.hub, seedDir = paths.runtimeSeed): void {
+  if (!existsSync(hubExe)) return;
+  const hubSha = createHash('sha256').update(readFileSync(hubExe)).digest('hex');
+  const stampPath = join(seedDir, 'hub.sha256');
+  const runtimeDir = join(seedDir, `.${paths.slug}-runtime`);
+  if (existsSync(stampPath) && existsSync(runtimeDir) && readFileSync(stampPath, 'utf8').trim() === hubSha) {
+    return;
+  }
+  rmSync(seedDir, { recursive: true, force: true });
+  mkdirSync(seedDir, { recursive: true, mode: 0o700 });
+  const r = spawnSync(hubExe, ['verify-host'], {
+    env: { HOME: seedDir, PATH: '/usr/bin:/bin' },
+    encoding: 'utf8',
+    timeout: 60_000,
+  });
+  if (r.status !== 0 || r.stdout.trim() !== 'host-ok') {
+    rmSync(seedDir, { recursive: true, force: true });
+    throw new Error(`warming runtime seed failed (exit ${r.status}): ${r.stderr || r.stdout}`);
+  }
+  writeFileSync(stampPath, `${hubSha}\n`, { mode: 0o600 });
+}
+
+/** Clones the pre-warmed runtime cache (`{runtime, core}`) and local machine
+ * build (`hubExe`) from `$OUT/runtime-seed` into `homeDir`. */
+function preseedFromRuntimeSeed(homeDir: string, hubExe = paths.hub): void {
+  const seedDir = paths.runtimeSeed;
+  const stampPath = join(seedDir, 'hub.sha256');
+  const srcRuntime = join(seedDir, `.${paths.slug}-runtime`);
+  if (!existsSync(stampPath) || !existsSync(srcRuntime) || !existsSync(hubExe)) return;
+  const hubSha = readFileSync(stampPath, 'utf8').trim();
+  if (!/^[0-9a-f]{64}$/.test(hubSha)) return;
+  // Only clone the seed when it matches the executable this home will run.
+  if (hubExe !== paths.hub) {
+    const exeSha = createHash('sha256').update(readFileSync(hubExe)).digest('hex');
+    if (exeSha !== hubSha) return;
+  }
+
+  const cloneRuntimeTree = (src: string, dst: string) => {
+    mkdirSync(dst, { recursive: true, mode: 0o700 });
+    chmodSync(dst, 0o700);
+    for (const entry of readdirSync(src, { withFileTypes: true })) {
+      const s = join(src, entry.name);
+      const d = join(dst, entry.name);
+      if (entry.isDirectory()) {
+        cloneRuntimeTree(s, d);
+      } else if (entry.isFile() && (entry.name === 'runtime' || entry.name === 'core')) {
+        cowCopyFile(s, d, 0o500);
+      }
+    }
+  };
+  cloneRuntimeTree(srcRuntime, join(homeDir, `.${paths.slug}-runtime`));
+
+  const dataRoot = join(homeDir, DATA_DIR_NAME);
+  const agentRoot = join(homeDir, AGENT_DIR);
+  const agentVer = join(agentRoot, buildVersion(hubSha));
+  for (const dir of [dataRoot, agentRoot, agentVer]) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    chmodSync(dir, 0o700);
+  }
+  cowCopyFile(hubExe, join(agentVer, HUB_BIN), 0o700);
+  const sumPath = join(agentVer, '.sha256');
+  writeFileSync(sumPath, `${hubSha}\n`, { mode: 0o600 });
+  chmodSync(sumPath, 0o600);
+}
 
 /** The marker that makes a directory below /tmp one of ours, and its owner. */
 export const MARKER = 'e2e-instance.json';
@@ -57,12 +155,15 @@ export class TestHome {
   readonly bin = join(this.dir, 'bin');
   /** The settings the instance started with. */
   readonly settings: Readonly<Record<string, unknown>>;
+  /** Hub executable used to manage this home's node and terminal core. */
+  readonly executable: string;
   private removing?: Promise<void>;
 
   /** A new home with the instance's settings: BASE_SETTINGS and these;
    * peer names the namespace of another home, whose hub this home's is a
-   * peer of. */
-  constructor(settings: Record<string, unknown> = {}, peer?: string) {
+   * peer of. Pass `{ preseed: false }` to test cold runtime/agent install. */
+  constructor(settings: Record<string, unknown> = {}, peer?: string, opts: { preseed?: boolean; executable?: string } = {}) {
+    this.executable = opts.executable ?? paths.hub;
     this.name = peer ?? 'e2e-' + randomBytes(4).toString('hex');
     this.instance = peer ? `${peer}-p${randomBytes(1).toString('hex')}` : this.name;
     this.settings = { ...BASE_SETTINGS, ...settings };
@@ -78,6 +179,9 @@ export class TestHome {
     const data = join(this.dir, `.${paths.slug}-${this.name}`);
     mkdirSync(data, { recursive: true, mode: 0o700 });
     writeFileSync(join(data, 'settings.json'), JSON.stringify(this.settings, null, 2), { mode: 0o600 });
+    if (opts.preseed !== false) {
+      preseedFromRuntimeSeed(this.dir, this.executable);
+    }
   }
 
   /** The environment of the instance's processes: nothing inherited but
@@ -117,8 +221,9 @@ export class TestHome {
   }
 
   private async removeOnce(): Promise<void> {
-    stopNodes(this.dir, this.name);
-    stopTerminalCore(this.dir, this.name);
+    // Single `node stop --instance <name> --terminal-core` stops both the
+    // instance's nodes and its terminal core in one invocation.
+    stopTerminalCore(this.dir, this.name, this.executable);
     stopChat(this.dir, this.name);
     // A process started while the instance stopped (code-server's
     // extension host starts some) ends a moment later.
@@ -200,9 +305,9 @@ function stopChat(home: string, name: string) {
 }
 
 /** Stops the nodes of an instance of ours, with its own name and home. */
-export function stopNodes(home: string, name: string) {
-  if (!existsSync(paths.hub)) return;
-  spawnSync(paths.hub, ['node', 'stop', '--instance', name], {
+export function stopNodes(home: string, name: string, exe = paths.hub) {
+  if (!existsSync(exe)) return;
+  spawnSync(exe, ['node', 'stop', '--instance', name], {
     env: { HOME: home, PATH: '/usr/bin:/bin' },
     timeout: 15_000,
     stdio: 'ignore',
@@ -212,9 +317,9 @@ export function stopNodes(home: string, name: string) {
 /** Stops the terminal core of an instance of ours, if it still runs: with
  * the instance's own name and home (the hub's command finds its
  * executable, session and socket), nothing else. */
-export function stopTerminalCore(home: string, name: string) {
-  if (!existsSync(paths.hub)) return;
-  spawnSync(paths.hub, ['node', 'stop', '--instance', name, '--terminal-core'], {
+export function stopTerminalCore(home: string, name: string, exe = paths.hub) {
+  if (!existsSync(exe)) return;
+  spawnSync(exe, ['node', 'stop', '--instance', name, '--terminal-core'], {
     env: { HOME: home, PATH: '/usr/bin:/bin' },
     timeout: 30_000,
     stdio: 'ignore',
@@ -234,7 +339,6 @@ export function sweepLeftovers() {
       continue;
     }
     if (alive(owner.pid)) continue;
-    stopNodes(home, owner.name);
     stopTerminalCore(home, owner.name);
     stopChat(realpathSync(home), owner.name);
     rmSync(home, RM);

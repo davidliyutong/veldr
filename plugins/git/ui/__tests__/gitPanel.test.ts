@@ -273,9 +273,15 @@ describe('GitPanel', () => {
   let postImpl: ((action: string, body: Record<string, unknown>) => Promise<Response>) | undefined;
   // One reply at a time, including consecutive optimistic index operations.
   const holdPosts = () => {
-    let release!: (reply: Response) => void;
-    postImpl = () => new Promise((resolve) => (release = resolve));
-    return async (reply = Response.json({})) => {
+    let release!: (reply?: Response) => void;
+    let lastAction = '';
+    postImpl = (action) => {
+      lastAction = action;
+      return new Promise(
+        (resolve) => (release = (reply) => resolve(reply ?? Response.json(lastAction === 'remote' ? { done: true, ok: true } : {}))),
+      );
+    };
+    return async (reply?: Response) => {
       await act(async () => release(reply));
       await flush();
     };
@@ -322,6 +328,7 @@ describe('GitPanel', () => {
         const body = JSON.parse(String(init.body)) as Record<string, unknown>;
         posts.push({ action, body });
         if (postImpl) return postImpl(action, body);
+        if (action === 'remote') return Response.json({ done: true, ok: true });
         return new Response('{}');
       }
       switch (action) {
@@ -1119,19 +1126,22 @@ describe('GitPanel', () => {
         'upstreamhttps://example.com/upstream.git',
       ]);
       await choose('upstream');
-      expect(posts[0]).toEqual({ action: 'push', body: { remote: 'upstream', branch: 'main', setUpstream: true, repo: ROOT } });
+      expect(posts[0]).toEqual({
+        action: 'remote',
+        body: { action: 'push', remote: 'upstream', branch: 'main', setUpstream: true, repo: ROOT },
+      });
     });
 
     it('fetches from and pulls from a remote chosen', async () => {
       await more(t('git.fetchFrom'));
       await choose('upstream');
-      expect(posts[0]).toEqual({ action: 'fetch', body: { remote: 'upstream', prune: true, repo: ROOT } });
+      expect(posts[0]).toEqual({ action: 'remote', body: { action: 'fetch', remote: 'upstream', prune: true, repo: ROOT } });
       await more(t('git.pullFrom'));
       await choose('origin');
       // The remote's branches, by their names there.
       expect(rows().map((r) => r.textContent?.split(/s|older/)[0])).toEqual(['main', 'feature']);
       await choose('feature');
-      expect(posts[1]).toEqual({ action: 'pull', body: { remote: 'origin', branch: 'feature', repo: ROOT } });
+      expect(posts[1]).toEqual({ action: 'remote', body: { action: 'pull', remote: 'origin', branch: 'feature', repo: ROOT } });
     });
 
     it('lists the remotes with their URLs', async () => {
@@ -1143,7 +1153,7 @@ describe('GitPanel', () => {
       ]);
       await act(async () => button(t('git.graph.fetchRemote', { remote: 'upstream' }), list)!.click());
       await flush();
-      expect(posts[0]).toEqual({ action: 'fetch', body: { remote: 'upstream', prune: true, repo: ROOT } });
+      expect(posts[0]).toEqual({ action: 'remote', body: { action: 'fetch', remote: 'upstream', prune: true, repo: ROOT } });
     });
   });
 
@@ -1154,7 +1164,7 @@ describe('GitPanel', () => {
     await more(t('git.pull'));
     expect((await answer()).message).toBe(t('git.confirm.pull', { target: 'origin/main' }));
     await flush();
-    expect(posts[0]).toEqual({ action: 'pull', body: { repo: ROOT } });
+    expect(posts[0]).toEqual({ action: 'remote', body: { action: 'pull', repo: ROOT } });
     useSettings.setState((st) => ({ values: { ...st.values, 'git.confirmSync': { value: false, source: 'global' } } }));
   });
 
@@ -1168,7 +1178,7 @@ describe('GitPanel', () => {
     await more(t('git.forcePush'));
     await answer();
     await flush();
-    expect(posts[0]).toEqual({ action: 'push', body: { forceWithLease: true, repo: ROOT } });
+    expect(posts[0]).toEqual({ action: 'remote', body: { action: 'push', forceWithLease: true, repo: ROOT } });
   });
 
   it('offers the graph’s commit menu on a commit of the history, and its files’ menu', async () => {
@@ -1878,13 +1888,13 @@ describe('GitPanel', () => {
       const branchRow = host.querySelector<HTMLElement>('.git-branch')!;
       await act(async () => button(t('git.pull'), branchRow)!.click());
       await flush();
-      expect(posts[0]).toEqual({ action: 'pull', body: { repo: ROOT } });
+      expect(posts[0]).toEqual({ action: 'remote', body: { action: 'pull', repo: ROOT } });
       await act(async () => button(t('git.push'), branchRow)!.click());
       await flush();
-      expect(posts[1]).toEqual({ action: 'push', body: { repo: ROOT } });
+      expect(posts[1]).toEqual({ action: 'remote', body: { action: 'push', repo: ROOT } });
       await more(t('git.push'));
       await flush();
-      expect(posts[2]).toEqual({ action: 'push', body: { repo: ROOT } });
+      expect(posts[2]).toEqual({ action: 'remote', body: { action: 'push', repo: ROOT } });
       // The empty space's menu is the panel's.
       await act(async () =>
         host.querySelector<HTMLElement>('.git-groups')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })),

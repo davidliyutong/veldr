@@ -635,11 +635,28 @@ describe('DiffPane', () => {
     expect(sent.body).toBe('mine\n');
     expect(Object.fromEntries(sent.q!)).toEqual({
       path: '/r/f.txt',
+      recreate: '1',
       mtime: '5000',
       size: String(original.worktree.text.length),
       sha256: await sha256Hex(original.worktree.text),
     });
     expect(getCachedFile('m', '/r/f.txt')).toMatchObject({ text: 'mine\n', version: { mtime: 6000, size: 5 } });
+  });
+
+  it('offers Save As without overwrite when the working tree directory has gone', async () => {
+    await render({ mode: 'worktree' });
+    await act(async () => editor.model!.modified.setValue('keep me'));
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', (input: string, init?: RequestInit) =>
+      init?.method === 'POST' && new URL(input, 'http://x').pathname.endsWith('/files/write')
+        ? Promise.resolve(Response.json({ error: 'not_found' }, { status: 404 }))
+        : originalFetch(input, init),
+    );
+    await act(async () => editor.modifiedSide.commands[0]());
+    await flush();
+    expect(button(t('git.diff.saveAs'))).toBeDefined();
+    expect(button(t('git.diff.stagedConflict.overwrite'))).toBeUndefined();
+    expect(editor.model!.modified.getValue()).toBe('keep me');
   });
 
   // Reload never drops unsaved text without asking (doc 28): cancel keeps

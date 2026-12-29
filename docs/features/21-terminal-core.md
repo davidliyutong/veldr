@@ -24,7 +24,7 @@ Always adopt the core answering on `hc.sock`. A connection with an inconclusive 
 
 Three generations interoperate without losing user terminals:
 - A live `herdr-core` on `hc.sock` is always adopted and never displaced.
-- A Generation-2 in-node TS server can release `node.lock` before it finishes detaching `hc.sock` on takeover. The successor waits for `termcore.lock` and checks again for holders before accepting clients. With holders left, standalone `termcore` adopts their `protocol.h` v1 sockets and `termcore-<hostid>.db` v1. A concurrent stop that removed the last holder stays in effect.
+- A Generation-2 in-node TS server can release `node.lock` before it finishes detaching `hc.sock` on takeover. An in-flight installation retains the lock through publication even when the requesting node retires. The successor waits for `termcore.lock` and checks again for holders before accepting clients. With holders left, standalone `termcore` adopts their `protocol.h` v1 sockets and `termcore-<hostid>.db` v1. A concurrent stop that removed the last holder stays in effect.
 - A standalone `termcore` matching the node’s version and executable digests is reused without disconnecting viewers. The retiring node releases its owner connection. The successor checks the live socket, daemon metadata and process identity again before detaching a different build. It waits for the core lock and reconnects surviving holders. An inconclusive identity blocks replacement.
 
 A retiring node never starts another core. A hub can still request one from the old node before it learns of the handover.

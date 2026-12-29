@@ -267,6 +267,7 @@ export const filesApi = {
     if (expect === 'new') q.set('new', '1');
     else if (expect === 'force') q.set('force', '1');
     else {
+      q.set('recreate', '1');
       q.set('mtime', String(expect.mtime));
       q.set('size', String(expect.size));
       q.set('sha256', await sha256Hex(expect.original));

@@ -120,6 +120,7 @@ async function buildSyntheticRelease(
       `${productName}-${version}-mac-arm64.zip`,
       `${productName}-${version}-mac-x64.zip`,
       `${productName}-${version}-win-x64.exe`,
+      `${productName}-${version}-win-arm64.exe`,
       `${productName}-${version}-linux-amd64.deb`,
       `${productName}-${version}-linux-arm64.deb`,
       `${productName}-${version}-linux-x86_64.AppImage`,
@@ -176,6 +177,7 @@ describe('checkTransitionRepo', () => {
     expect(res.ok).toBe(false);
     expect(res.errors.some((e) => e.includes('mac/x64'))).toBe(true);
     expect(res.errors.some((e) => e.includes('win/x64'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('win/arm64'))).toBe(true);
     expect(res.errors.some((e) => e.includes('linux/x64'))).toBe(true);
     expect(res.errors.some((e) => e.includes('linux/arm64'))).toBe(true);
   });
@@ -207,12 +209,12 @@ describe('verifyReleaseDir', () => {
     expect(res.verifiedMembers.length).toBe(6);
   });
 
-  test('verifies all 9 desktop installers and rejects missing mac zip or unlisted files even when ai-runtime zip exists', async () => {
+  test('verifies all 10 desktop installers and rejects missing mac zip or unlisted files even when ai-runtime zip exists', async () => {
     const full = await buildSyntheticRelease({ withDesktop: true, withAiRuntimeZip: true });
     const ok = await verifyReleaseDir(full.root, { expectDesktop: true });
     expect(ok.errors).toEqual([]);
     expect(ok.ok).toBe(true);
-    expect(ok.desktopInstallers.length).toBe(9);
+    expect(ok.desktopInstallers.length).toBe(10);
 
     const changed = ok.desktopInstallers[0]!;
     full.write('evidence/' + changed + '.json', '{}');
@@ -256,6 +258,14 @@ describe('verifyReleaseDir', () => {
     const linuxRes = await verifyReleaseDir(noLinuxArmDeb.root, { expectDesktop: true });
     expect(linuxRes.ok).toBe(false);
     expect(linuxRes.errors.some((e) => e.includes('linux-arm64.deb'))).toBe(true);
+
+    const noWinArmExe = await buildSyntheticRelease({
+      withDesktop: true,
+      omitInstallers: [`${NAME}-1.0.0-win-arm64.exe`],
+    });
+    const winArmRes = await verifyReleaseDir(noWinArmExe.root, { expectDesktop: true });
+    expect(winArmRes.ok).toBe(false);
+    expect(winArmRes.errors.some((e) => e.includes('win-arm64.exe'))).toBe(true);
   });
 
   test('rejects mixed desktop installer versions', async () => {
@@ -268,7 +278,7 @@ describe('verifyReleaseDir', () => {
     expect(res.errors.some((e) => e.includes('1.0.0') && e.includes('2.0.0'))).toBe(true);
   });
 
-  test('rejects non-standard desktop installer filename alongside a complete 9-installer set', async () => {
+  test('rejects non-standard desktop installer filename alongside a complete 10-installer set', async () => {
     const stale = `${NAME}-0.9.0-linux-x64.AppImage`;
     const repo = await buildSyntheticRelease({
       withDesktop: true,

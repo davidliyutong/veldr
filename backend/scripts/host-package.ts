@@ -45,7 +45,14 @@ export function packHost(host: Buffer, slug: string, target: string, version: st
   return Buffer.concat([Buffer.from(magic + JSON.stringify(record) + '\n'), host]);
 }
 
-export async function verifyHost(image: Buffer, slug: string, target: string, release: boolean, probe?: (holder: Buffer) => Promise<void>) {
+export async function verifyHost(
+  image: Buffer,
+  slug: string,
+  target: string,
+  release: boolean,
+  probe?: (holder: Buffer) => Promise<void>,
+  opts?: { requireAllNative?: boolean },
+) {
   const marker = magic + '{"slug":';
   const start = image.indexOf(marker);
   if (start < 0 || image.indexOf(marker, start + 1) !== -1) throw new Error('missing or duplicate embedded host');
@@ -90,7 +97,7 @@ export async function verifyHost(image: Buffer, slug: string, target: string, re
     return result;
   };
   let holder: Buffer | undefined;
-  if (target !== 'windows-amd64') {
+  if (!target.startsWith('windows-')) {
     if (!take('machine-services.bin').equals(machineServiceManifest())) throw Error('wrong machine service manifest');
     const checksums = JSON.parse(take(EMBEDDED_DIGESTS_NAME).toString());
     const unpack = (name: string) => {
@@ -121,13 +128,16 @@ export async function verifyHost(image: Buffer, slug: string, target: string, re
     if (manifest.native)
       for (const platform of nativePlatformsFor(manifest.native.targets)) {
         const addon = native?.[platform];
-        if (!addon) throw Error(`missing native plugin: ${id} (${platform})`);
+        if (!addon) {
+          if (opts?.requireAllNative === false && platform !== target) continue;
+          throw Error(`missing native plugin: ${id} (${platform})`);
+        }
         verifyBinary(Buffer.from(addon), platform, id, 'addon');
       }
   }
   const payload = await new Bun.Archive(take('payload.tar')).files();
   const info = await payload.get('machine/release.json')?.json();
-  if (info?.version !== record.version || info?.key !== (target === 'windows-amd64' ? '' : target))
+  if (info?.version !== record.version || info?.key !== (target.startsWith('windows-') ? '' : target))
     throw Error('payload release identity mismatch');
   if (!payload.has('machine/hc.json')) throw Error('missing core inventory');
   for (const [path, asset] of payload) {

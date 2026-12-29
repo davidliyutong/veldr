@@ -10,12 +10,17 @@ import { Fail } from '#shared/lib/fail.ts';
 import { preloadNativeAddon } from '#shared/native/index.ts';
 import { readRegular } from '#shared/host/regular.ts';
 import { importModule } from '#shared/plugins/loader.ts';
-import { createPluginNativeLoader, currentNativePlatform, pluginNativeExtractedFilename } from '#shared/plugins/native.ts';
+import {
+  createPluginNativeLoader,
+  currentNativePlatform,
+  isMachineNativePlatform,
+  pluginNativeExtractedFilename,
+} from '#shared/plugins/native.ts';
 import type { PackageActions, PackageWorkerData } from '#machine/package-action.ts';
 
 function packagedNativeLoader(m: PackageWorkerData['module'], directory: string): <T = Record<string, unknown>>() => T {
   const plat = currentNativePlatform();
-  const spec = plat && plat !== 'windows-amd64' ? m.native?.[plat] : undefined;
+  const spec = plat && isMachineNativePlatform(plat) ? m.native?.[plat] : undefined;
   if (spec) {
     return createPluginNativeLoader({
       pluginId: m.id,

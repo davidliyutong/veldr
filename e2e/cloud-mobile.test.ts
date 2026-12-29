@@ -61,18 +61,39 @@ import { pairDuplex } from '../backend/shared/proto/yamux.ts';
 import { SLUG } from '../backend/shared/lib/brand.ts';
 import { discard } from '../backend/shared/lib/log.ts';
 import { base64UrlEncode } from '../backend/shared/push/hpke.ts';
-import { keyFingerprint } from '../backend/shared/proto/pairing/request.ts';
+import { createRequire } from 'node:module';
+import {
+  acceptServerSession,
+  generateX25519KeyPair,
+  HUBLINK_API_VERSION,
+  HUBLINK_PROTO_VERSION,
+  type MuxStream,
+} from '../backend/shared/proto/hublink/index.ts';
+import { AUX_CHUNK, AUX_JSON } from '../backend/shared/proto/hublink/bridgewire.ts';
+import { generateSelfSignedCert } from '../backend/shared/proto/hublink-transports/cert.ts';
+import { WssEndpointServer } from '../backend/shared/proto/hublink-transports/wss.ts';
+import { encodePairingOffer } from '../backend/shared/proto/pairing/offer.ts';
+import {
+  keyFingerprint,
+  PAIR_REQUEST_TYPE,
+  PAIRING_CODE_CAPABILITY,
+  PairReplyStatus,
+  type PairRequestMessage,
+} from '../backend/shared/proto/pairing/request.ts';
 
 import { CloudApiError, MobileCloudClient } from '../mobile/src/auth/cloudClient.ts';
+import { pairWithOffer, readPairingInput, PairingInputKind } from '../mobile/src/auth/directPairing.ts';
 import { claimQrPairing, finalizeConfirmedPairing, parseQrPairingPayload, waitForPairingConfirmation } from '../mobile/src/auth/pairing.ts';
+import { hostNameOfMachines, hubNameOfConfig } from '../mobile/src/model/hubName.ts';
 import { MobileOpsClient } from '../mobile/src/ops/client.ts';
 import { HubOpsLink } from '../mobile/src/ops/hubLink.ts';
 import { reportPushTarget } from '../mobile/src/push/hubTarget.ts';
 import { subscribeWebPush, type BrowserPushSubscriptionLike } from '../mobile/src/push/subscription.ts';
 import { resolvePushNotificationDisplay } from '../mobile/src/push/swHandler.ts';
-import { MemoryIndexedDbDriver, MobileNamespaceStore } from '../mobile/src/storage/idb.ts';
+import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore } from '../mobile/src/storage/idb.ts';
 import { hubHost, hublinkRequest } from '../mobile/src/transport/bridge.ts';
 import { MobileNoiseError, openMobileHublinkSession } from '../mobile/src/transport/hublink.ts';
+import { connectBrowserWssTransport, type BrowserWebSocketLike } from '../mobile/src/transport/wss.ts';
 import { nativeDevFile } from '../backend/shared/lib/nativefile.ts';
 
 const REPO_ROOT = resolve(import.meta.dir, '..');
@@ -284,6 +305,7 @@ function localMachineBuild(dir: string): { exe: string; machine: Payloads['machi
       'e2e-cloud-mobile',
       '--native',
       join(REPO_ROOT, 'dist', 'native'),
+      '--no-require-all-native',
     ],
     { stdio: 'ignore' },
   );
@@ -1440,4 +1462,150 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
     expect((renewErr as CloudApiError).status).toBe(403);
     expect(['lease_revoked', 'device_revoked']).toContain((renewErr as CloudApiError).code);
   }, 180_000);
+
+  test('direct WSS pairing against a legacy Hub omitting hub_name falls back to local machine hostname', async () => {
+    const WebSocketWithCA = createRequire(join(REPO_ROOT, 'backend', 'package.json'))('ws') as new (
+      url: string,
+      opts: { ca: string },
+    ) => BrowserWebSocketLike;
+    const cert = generateSelfSignedCert({ commonName: 'localhost', dnsNames: ['localhost'], ipAddresses: ['127.0.0.1'] });
+    const hubKeyPair = generateX25519KeyPair();
+    const hubId = randomBytes(16).toString('hex');
+    const pairCode = '23456789AB';
+    const pairedPubkeys = new Set<string>();
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+
+    const sendJsonResponse = (stream: MuxStream, status: number, body: unknown) => {
+      stream.trySend(encoder.encode(JSON.stringify({ t: 'head', head: { status, headers: [['content-type', 'application/json']] } })), {
+        aux: AUX_JSON,
+      });
+      stream.trySend(encoder.encode(JSON.stringify(body)), { aux: AUX_CHUNK });
+      stream.trySend(encoder.encode(JSON.stringify({ t: 'end' })), { aux: AUX_JSON });
+      stream.end();
+    };
+
+    const wssServer = new WssEndpointServer({
+      enabled: true,
+      host: '127.0.0.1',
+      port: 0,
+      tls: { mode: 'provided', cert: cert.certPem, key: cert.keyPem },
+      onConnection: (transport) => {
+        let peerHex = '';
+        void acceptServerSession(transport, {
+          hello: {
+            proto: { min: HUBLINK_PROTO_VERSION, max: HUBLINK_PROTO_VERSION },
+            api: { min: HUBLINK_API_VERSION, max: HUBLINK_API_VERSION },
+            caps: [PAIRING_CODE_CAPABILITY],
+            build: '0.9.0-legacy',
+          },
+          staticKeyPair: hubKeyPair,
+          lookupDevice: (remotePubkey) => {
+            peerHex = Buffer.from(remotePubkey).toString('hex');
+            if (pairedPubkeys.has(peerHex)) return { status: 'ok', deviceId: 'dev_legacy_1' };
+            return { status: 'unknown', allowPairing: true };
+          },
+          mux: {
+            onStream: (stream) => {
+              let openMsg: Record<string, unknown> | null = null;
+              try {
+                openMsg = JSON.parse(decoder.decode(stream.openPayload)) as Record<string, unknown>;
+              } catch {
+                openMsg = null;
+              }
+              if (!openMsg) {
+                stream.end();
+                return;
+              }
+              if (openMsg.t === PAIR_REQUEST_TYPE) {
+                const req = openMsg as unknown as PairRequestMessage;
+                if (req.code === pairCode && peerHex) {
+                  pairedPubkeys.add(peerHex);
+                  stream.trySend(
+                    encoder.encode(
+                      JSON.stringify({
+                        ok: true,
+                        status: PairReplyStatus.Approved,
+                        hubId,
+                        device: { id: 'dev_legacy_1', user: 'owner', deviceClass: 'mobile' },
+                      }),
+                    ),
+                  );
+                } else {
+                  stream.trySend(encoder.encode(JSON.stringify({ ok: false, error: 'pairing_code_invalid' })));
+                }
+                stream.end();
+                return;
+              }
+              if (openMsg.t === 'request') {
+                const head = openMsg.head as { url?: string } | undefined;
+                const pathname = head?.url ? new URL(head.url).pathname : '/';
+                if (pathname === '/api/backend/config') {
+                  sendJsonResponse(stream, 200, { version: '0.9.0' });
+                  return;
+                }
+                if (pathname === '/api/machines') {
+                  sendJsonResponse(stream, 200, [
+                    {
+                      id: 'local',
+                      label: 'LegacyBox (local)',
+                      kind: 'local',
+                      status: 'ready',
+                      enabled: true,
+                      info: { hostname: 'legacy-workstation.local' },
+                    },
+                  ]);
+                  return;
+                }
+                sendJsonResponse(stream, 200, {});
+              }
+            },
+          },
+        }).catch(() => {});
+      },
+    });
+
+    const started = await wssServer.start();
+    try {
+      const legacyOffer = encodePairingOffer({
+        v: 2,
+        t: 'hublink-pair',
+        hub: hubId,
+        key: base64UrlEncode(hubKeyPair.publicKey),
+        code: pairCode,
+        exp: Date.now() + 10 * 60_000,
+        cls: 'mobile',
+        wss: [{ url: started.url }],
+      });
+      const parsed = readPairingInput(legacyOffer, Date.now());
+      expect(parsed.kind).toBe(PairingInputKind.Offer);
+      if (parsed.kind !== PairingInputKind.Offer) throw new Error('expected offer');
+
+      const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
+      const connect = (url: string) =>
+        connectBrowserWssTransport({ url, createWebSocket: (u) => new WebSocketWithCA(u, { ca: cert.certPem }) });
+      const paired = await pairWithOffer({ offer: parsed.offer, store, deviceName: 'Legacy Test Phone', connect });
+      expect(paired.hubId).toBe(hubId);
+      expect(paired.hubName).toBe('');
+
+      const keys = (await store.getDeviceKeys(LOCAL_ACCOUNT_ID))!;
+      const session = await openMobileHublinkSession(await connect(started.url), {
+        staticKeyPair: { privateKey: keys.noisePrivateKey, publicKey: keys.noisePublicKeyRaw },
+        pinnedHubPubkey: hubKeyPair.publicKey,
+      });
+      try {
+        const host = hubHost(hubId, SLUG);
+        const cfg = await hublinkRequest(session.mux, host, { method: 'GET', path: '/api/backend/config' });
+        expect(cfg.status).toBe(200);
+        expect(hubNameOfConfig(JSON.parse(new TextDecoder().decode(cfg.body)))).toBeUndefined();
+        const machines = await hublinkRequest(session.mux, host, { method: 'GET', path: '/api/machines' });
+        expect(machines.status).toBe(200);
+        expect(hostNameOfMachines(JSON.parse(new TextDecoder().decode(machines.body)))).toBe('legacy-workstation');
+      } finally {
+        session.close('done');
+      }
+    } finally {
+      await wssServer.close();
+    }
+  }, 30_000);
 });

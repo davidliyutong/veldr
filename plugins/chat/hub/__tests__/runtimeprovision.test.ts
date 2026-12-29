@@ -21,10 +21,14 @@ import {
 } from '../../../../backend/shared/artifacts/pins/js-runtime.ts';
 import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
 import { ZipFile } from '../../../../backend/shared/testdata/vendor/yazl.ts';
+import { duplexPair } from 'node:stream';
+import { Reader } from '../../../../backend/shared/lib/streamio.ts';
+import * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
 import { chatMachine } from '../../machine/index.ts';
-import type { JsRuntimeWirePin } from '../../machine/jsruntime.ts';
+import { runtimeFailures, type JsRuntimeWirePin } from '../../machine/jsruntime.ts';
 import { fakeRegistry } from '../../machine/__tests__/testdata/sdk.ts';
 import { chatProtocol } from '../../protocol.ts';
+import { HostConn } from '../hostconn.ts';
 import { RUNTIME_RETRY_MS, RuntimeProvision } from '../runtimeprovision.ts';
 
 const cleanups: Array<() => unknown> = [];
@@ -385,5 +389,68 @@ describe.skipIf(process.platform === 'win32')('Hub RuntimeProvision (js-runtime 
     expect(await last).toBe(false);
     expect(await prov.prepare(m)).toBe(false);
     expect(calls).toHaveLength(4);
+  });
+
+  test('provisions Tier 2 managed runtime after a Tier 1 binary is quarantined by trial failure', async () => {
+    const dir = tempDir('rtp-t1-quarantine-');
+    const { plat, info } = hostPlatformInfo();
+    const bytes = await makeRuntimeZip('1.9.8', plat);
+    const file = `bun-${plat}.zip`;
+    const reg = fakeRegistry({ files: new Map([[file, bytes]]) });
+    cleanups.push(reg.stop);
+    const rel: JsRuntimeRelease = {
+      version: '1.9.8',
+      urlTemplate: `${reg.url}/releases/-/{file}`,
+      artifacts: { [plat]: { name: file, sha256: sha256(bytes), sizeBytes: bytes.byteLength } },
+    };
+    const r = await rig({
+      features: [
+        chatMachine({
+          probeRuntime: async () => ({ kind: 'node', bin: '/broken/node', version: '22.14.0', source: 'path' }),
+          verifyRuntimeExecutable: async () => {},
+        }),
+      ],
+    });
+    cleanups.push(() => r.close());
+    // Simulate Tier 1 trial failure recording the broken binary into chat.runtime-failures.
+    runtimeFailures(r.dirs.run).record('/broken/node');
+
+    const m = makeMachine(r.session, 'm-t1-failed', info);
+    const prov = new RuntimeProvision({ transport, signal: sig(), cacheDir: join(dir, 'cache'), release: rel, logger: () => {} });
+    expect(await prov.prepare(m)).toBe(true);
+    expect(existsSync(jsRuntimeBin(r.dirs.base, '1.9.8'))).toBe(true);
+    expect(reg.hits).toHaveLength(1);
+  });
+
+  test('HostConn.hello parses optional Hello.runtime metadata and tolerates hosts without it', async () => {
+    const readHello = async (payload: Record<string, unknown>) => {
+      const [a, b] = duplexPair();
+      const conn = new HostConn({ stream: a, reader: new Reader(a) }, { signal: sig(), writeMs: 1000, release: () => {} });
+      b.write(chat.line(payload));
+      try {
+        await conn.hello(1000);
+        return { info: conn.info, runtime: conn.runtime };
+      } finally {
+        conn.close();
+        b.destroy();
+      }
+    };
+
+    const withRuntime = await readHello({
+      host: { proto: chat.PROTO, version: 'v1.2.3', pid: 42, modes: [...chat.MODES] },
+      runtime: { kind: 'node', version: '22.14.0' },
+    });
+    expect(withRuntime.runtime).toEqual({ kind: 'node', version: '22.14.0' });
+
+    const withBuiltin = await readHello({
+      host: { proto: chat.PROTO, version: 'v1.2.3', pid: 42 },
+      runtime: { kind: 'builtin', version: '1.3.11' },
+    });
+    expect(withBuiltin.runtime).toEqual({ kind: 'builtin', version: '1.3.11' });
+
+    const legacy = await readHello({
+      host: { proto: chat.PROTO, version: 'v1.0.0', pid: 42 },
+    });
+    expect(legacy.runtime).toBeUndefined();
   });
 });

@@ -367,6 +367,10 @@ if (import.meta.main) {
             ? ['bun', 'scripts/test-changed.ts']
             : undefined;
     if (!cmd) throw new Error('Expected plugin, inventory, inspect, dataset, replay, guide, test, check or playground');
-    process.exitCode = await run([...cmd, ...args], REPO_ROOT);
+    let code = await run([...cmd, ...args], REPO_ROOT);
+    if (task === 'playground' && code === 0 && args.includes('--check') && !args.includes('--scene') && !args.includes('--case')) {
+      code = await run([process.execPath, 'e2e/harness/playgroundInspectionCheck.ts'], REPO_ROOT);
+    }
+    process.exitCode = code;
   }
 }

@@ -124,8 +124,30 @@ export class RunningError extends Error {
   }
 }
 
+/** Runtime metadata reported optionally in `Hello.runtime` so diagnostics
+ * can identify which runtime is actually serving `chat.sock`. */
+export type HostRuntimeKind = 'node' | 'bun' | 'builtin';
+
+export interface HostRuntimeInfo {
+  readonly kind: HostRuntimeKind;
+  readonly version: string;
+}
+
+/** Derives `Hello.runtime` metadata from `process.versions` and whether the
+ * process is the compiled standalone executable. */
+export function detectHostRuntime(
+  versions: Readonly<{ bun?: string; node?: string }> = process.versions,
+  standalone = false,
+): HostRuntimeInfo {
+  if (standalone) return { kind: 'builtin', version: versions.bun ?? versions.node ?? '' };
+  if (versions.bun) return { kind: 'bun', version: versions.bun };
+  return { kind: 'node', version: versions.node ?? '' };
+}
+
 export interface HostOptionsBase<THost = unknown> {
   holder?: () => Promise<string>;
+  /** Optional active runtime metadata surfaced in `Hello.runtime`. */
+  runtime?: HostRuntimeInfo;
   /** The instance's data directory: the journal is this host's DB_NAME in it. */
   base: string;
   /** The instance's run directory, which exists and is the user's alone

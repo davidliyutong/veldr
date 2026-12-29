@@ -21,6 +21,15 @@ function executable(key: string, name: string) {
     head.writeUInt32LE(0xfeedfacf);
     head.writeUInt32LE(arm ? 0x100000c : 0x1000007, 4);
     head.writeUInt32LE(addon ? 6 : 2, 12);
+  } else if (key.startsWith('windows-')) {
+    const pe = 64;
+    head.writeUInt16LE(0x5a4d, 0);
+    head.writeUInt32LE(pe, 60);
+    head.writeUInt32LE(0x4550, pe);
+    head.writeUInt16LE(arm ? 0xaa64 : 0x8664, pe + 4);
+    head.writeUInt16LE(addon ? 0x2000 : 0, pe + 22);
+    head.writeUInt16LE(0x20b, pe + 24);
+    return Buffer.concat([head, Buffer.from(name)]);
   } else {
     head.writeUInt32LE(0x464c457f);
     head[4] = 2;
@@ -71,21 +80,24 @@ export async function syntheticCore(slug: string, key: string, options: { holder
     assets[name] = gzipSync(data);
     sums[name] = digest(data);
   };
-  for (const helper of [HOLDER_BIN, 'termcore', 'native.node', 'herdr-core']) {
-    embed(helper + '.gz', executable(helper === HOLDER_BIN ? (options.holder ?? key) : key, helper));
+  const isWindows = key.startsWith('windows-');
+  if (!isWindows) {
+    for (const helper of [HOLDER_BIN, 'termcore', 'native.node', 'herdr-core']) {
+      embed(helper + '.gz', executable(helper === HOLDER_BIN ? (options.holder ?? key) : key, helper));
+    }
+    if (key.startsWith('linux-')) {
+      embed('gui-helper.gz', executable(key, 'gui-helper'));
+      assets['gpupick.so'] = executable(key, 'gpupick.so');
+    }
+    embed(CHAT_HOST_EMBED_NAME, Buffer.from(options.chat ?? 'export const chat=true'));
+    assets[EMBEDDED_DIGESTS_NAME] = Buffer.from(JSON.stringify(sums));
+    assets['machine-services.bin'] = machineServiceManifest();
   }
-  if (key.startsWith('linux-')) {
-    embed('gui-helper.gz', executable(key, 'gui-helper'));
-    assets['gpupick.so'] = executable(key, 'gpupick.so');
-  }
-  embed(CHAT_HOST_EMBED_NAME, Buffer.from(options.chat ?? 'export const chat=true'));
-  assets[EMBEDDED_DIGESTS_NAME] = Buffer.from(JSON.stringify(sums));
   assets[iconFile] = gzipSync('icons');
-  assets['machine-services.bin'] = machineServiceManifest();
   assets['plugin-rpc.bin'] = Buffer.from('export const rpc=true');
   assets['payload.tar'] = Buffer.from(
     await new Bun.Archive({
-      'machine/release.json': JSON.stringify({ version: 'test', key }),
+      'machine/release.json': JSON.stringify({ version: 'test', key: isWindows ? '' : key }),
       'machine/hc.json': '{}',
     }).bytes(),
   );

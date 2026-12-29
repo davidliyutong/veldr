@@ -25,10 +25,16 @@ export const MAX_PATCH = 4 << 20;
 
 /** Runs a change: what git printed (at most 4000 characters). changeMs is
  * the timeout of each of its runs. */
-export async function change(r: Repo, action: Write, p: Params, changeMs: number): Promise<{ output?: string }> {
+export async function change(
+  r: Repo,
+  action: Write,
+  p: Params,
+  changeMs: number,
+  runOpts?: Pick<Run, 'extraEnv' | 'pauseTimeout'>,
+): Promise<{ output?: string }> {
   let out = '';
   for (const rn of await runsOf(r, action, p)) {
-    const res = await r.git({ ...rn, timeoutMs: rn.timeoutMs ?? changeMs });
+    const res = await r.git({ ...rn, ...runOpts, timeoutMs: rn.timeoutMs ?? changeMs });
     if (out.length < 4000) out += `${text(res.out)}\n${text(res.err)}`.trim() + '\n';
   }
   let s = out.trim();

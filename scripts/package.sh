@@ -32,7 +32,7 @@ rm -f dist/release/*.tar.gz dist/release/*.gz dist/release/*.zip dist/release/SH
 packaged=
 for p in $TARGETS; do
   # Windows ships only in the desktop app.
-  [[ "$p" == windows/amd64 ]] && continue
+  [[ "$p" == windows/* ]] && continue
   packaged=1
   os=${p%/*}; arch=${p#*/}
   name=${SLUG}-${os}-${arch}

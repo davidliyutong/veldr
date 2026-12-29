@@ -9,7 +9,7 @@
 // the UI translates (not_found, exists, denied, refused, conflict,
 // partial_write, …).
 //
-// write and upload stream: the reply has no result; the hub then sends
+// save and upload stream: the reply has no result; the hub then sends
 // the body as ChunkWriter chunks with their end marker, and the agent
 // answers a second line, {ok, plugin: Result} or {ok: false, code, error}.
 // A body that ends without the marker leaves nothing on the machine.
@@ -165,7 +165,16 @@ export const usage = z.object({
 });
 export type Usage = z.infer<typeof usage>;
 
-const saveParams = z.object({ path, expect: entry.optional(), force: z.boolean().optional() });
+const saveParams = z.discriminatedUnion('mode', [
+  z.strictObject({ path, mode: z.literal('create') }),
+  z.strictObject({ path, mode: z.literal('overwrite') }),
+  z.strictObject({
+    path,
+    mode: z.literal('updateOrCreate'),
+    expect: entry.pick({ size: true, mtime: true, sha256: true }),
+  }),
+]);
+export type SaveParams = z.infer<typeof saveParams>;
 
 export const filesProtocol = defineProtocol('files', {
   /** The state of paths, in their order. The agent waits at most 10 s for
@@ -233,23 +242,9 @@ export const filesProtocol = defineProtocol('files', {
    * index of dests, replacing nothing; a freedesktop.org trash's info file
    * for it goes too. A node of an earlier release refuses the action. */
   untrash: { params: z.object({ paths, dests: paths }), result, timeoutMs: CHANGE_MS },
-  /** Saves an editor's text (at most MAX_WRITE bytes) into path, which must
-   * be as the editor loaded it (expect; none: the file must not exist)
-   * unless force. A file changed since fails with conflict, whose message
-   * is "conflict: " and its state now as JSON. Streams (above). */
-  write: {
-    transfer: 'file',
-    params: saveParams,
-    result: z.object({}),
-    stream: true,
-  },
-  // An integrity-checked save must never silently drop its digest.
-  writeChecked: {
-    transfer: 'file',
-    params: saveParams.refine((p) => !!p.expect?.sha256 && !p.force),
-    result: z.object({}),
-    stream: true,
-  },
+  // A distinct action keeps peers with different existence or digest
+  // preconditions from accepting a save before they receive the body.
+  save: { transfer: 'file', params: saveParams, result: z.object({}), stream: true },
   /** Shows path in the system's file manager (the hub asks only for its
    * own machine, for a client on its host). */
   reveal: { params: z.object({ path }), result, timeoutMs: 30_000 },

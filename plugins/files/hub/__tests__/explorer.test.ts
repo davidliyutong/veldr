@@ -173,24 +173,33 @@ test('usage params', async () => {
 
 test('write params', () => {
   const q = (s: string) => new URLSearchParams(s);
-  expect(writeParams(q('path=/a&mtime=12&size=3'))).toEqual({ path: '/a', expect: { path: '/a', exists: true, size: 3, mtime: 12 } });
-  // A file changed before 1970: the time its stat said, below 0.
-  expect(writeParams(q('path=/a&mtime=-14182940000&size=3'))).toEqual({
+  expect(writeParams(q('path=/a&recreate=1&mtime=12&size=3'))).toEqual({
     path: '/a',
-    expect: { path: '/a', exists: true, size: 3, mtime: -14182940000 },
+    mode: 'updateOrCreate',
+    expect: { size: 3, mtime: 12 },
   });
-  expect(writeParams(q('path=/a&new=1'))).toEqual({ path: '/a' });
-  expect(writeParams(q('path=/a&force=1'))).toEqual({ path: '/a', force: true });
+  // A file changed before 1970: the time its stat said, below 0.
+  expect(writeParams(q('path=/a&recreate=1&mtime=-14182940000&size=3'))).toEqual({
+    path: '/a',
+    mode: 'updateOrCreate',
+    expect: { size: 3, mtime: -14182940000 },
+  });
+  expect(writeParams(q('path=/a&new=1'))).toEqual({ path: '/a', mode: 'create' });
+  expect(writeParams(q('path=/a&force=1'))).toEqual({ path: '/a', mode: 'overwrite' });
   for (const bad of [
-    'mtime=1&size=1',
+    'recreate=1&mtime=1&size=1',
+    'path=/a&mtime=1&size=1',
+    'path=/a&force=1&new=1',
+    'path=/a&force=1&recreate=1&mtime=1&size=1',
+    'path=/a&new=1&sha256=' + 'a'.repeat(64),
     'path=/a',
-    'path=/a&mtime=x&size=1',
-    'path=/a&mtime=1',
-    'path=/a&mtime=1&size=-1',
-    'path=/a&mtime=1.5&size=1',
-    'path=/a&mtime=--1&size=1',
-    'path=/a&mtime=-&size=1',
-    'path=/a&mtime=99999999999999999999&size=1',
+    'path=/a&recreate=1&mtime=x&size=1',
+    'path=/a&recreate=1&mtime=1',
+    'path=/a&recreate=1&mtime=1&size=-1',
+    'path=/a&recreate=1&mtime=1.5&size=1',
+    'path=/a&recreate=1&mtime=--1&size=1',
+    'path=/a&recreate=1&mtime=-&size=1',
+    'path=/a&recreate=1&mtime=99999999999999999999&size=1',
   ])
     expect(() => writeParams(q(bad))).toThrow(expect.objectContaining({ code: 'bad_request', status: 400 }));
 });
@@ -236,9 +245,8 @@ describe('through the machine', () => {
     calls.push(call);
     const reply = (r: Reply) => writeLine(conn.stream, r);
     const path = String(params.path ?? '');
-    if (action === 'writeChecked' && path === '/old')
-      return reply({ ok: false, code: 'bad_params', error: 'unknown action "writeChecked"' });
-    if (action === 'write' || action === 'writeChecked' || action === 'fs.write') {
+    if (action === 'save' && path === '/old') return reply({ ok: false, code: 'bad_params', error: 'unknown action "save"' });
+    if (action === 'save' || action === 'fs.write') {
       if (path === '/conflict')
         return reply({ ok: false, code: 'conflict', error: `conflict: ${JSON.stringify({ path, exists: true, size: 3, mtime: 7 })}` });
       if (action === 'fs.write' && path === '/in/offset-err')
@@ -365,31 +373,34 @@ describe('through the machine', () => {
   test('an older node cannot silently drop the content precondition', async () => {
     const hash = 'a'.repeat(64);
     const before = calls.length;
-    const save = (path: string) => post('write', 'edit', `?path=/${path}&mtime=12&size=3&sha256=${hash}`);
+    const save = (path: string) => post('write', 'edit', `?path=/${path}&recreate=1&mtime=12&size=3&sha256=${hash}`);
+    const legacy = await post('write', 'edit', `?path=/old&mtime=12&size=3&sha256=${hash}`);
+    expect(legacy.status).toBe(400);
+    expect(calls).toHaveLength(before);
     const old = await save('old');
     expect([old.status, await old.json()]).toEqual([400, expect.objectContaining({ error: 'outdated' })]);
-    expect(calls.slice(before)).toEqual([expect.objectContaining({ action: 'writeChecked' })]);
+    expect(calls.slice(before)).toEqual([expect.objectContaining({ action: 'save' })]);
     expect(calls.at(-1)?.body).toBeUndefined();
     expect((await save('new-node')).status).toBe(200);
-    expect(calls.at(-1)).toMatchObject({ action: 'writeChecked', body: 'edit', params: { expect: { sha256: hash } } });
+    expect(calls.at(-1)).toMatchObject({ action: 'save', body: 'edit', params: { expect: { sha256: hash } } });
   });
 
   test('write', async () => {
-    let res = await post('write', 'héllo', '?path=/f.txt&mtime=12&size=3');
+    let res = await post('write', 'héllo', '?path=/f.txt&recreate=1&mtime=12&size=3');
     expect([res.status, await res.json()]).toEqual([
       200,
       { paths: ['/f.txt'], entry: { path: '/f.txt', exists: true, size: 5, mtime: 1 } },
     ]);
     expect(calls.at(-1)).toEqual({
-      action: 'write',
-      params: { path: '/f.txt', expect: { path: '/f.txt', exists: true, size: 3, mtime: 12 } },
+      action: 'save',
+      params: { path: '/f.txt', mode: 'updateOrCreate', expect: { size: 3, mtime: 12 } },
       body: 'héllo',
     });
-    res = await post('write', 'x', '?path=/f.txt&mtime=-14182940000&size=3');
+    res = await post('write', 'x', '?path=/f.txt&recreate=1&mtime=-14182940000&size=3');
     expect(res.status).toBe(200);
-    expect(calls.at(-1)!.params).toEqual({ path: '/f.txt', expect: { path: '/f.txt', exists: true, size: 3, mtime: -14182940000 } });
+    expect(calls.at(-1)!.params).toEqual({ path: '/f.txt', mode: 'updateOrCreate', expect: { size: 3, mtime: -14182940000 } });
     res = await post('write', 'x', '?path=/f.txt&force=1');
-    expect(calls.at(-1)!.params).toEqual({ path: '/f.txt', force: true });
+    expect(calls.at(-1)!.params).toEqual({ path: '/f.txt', mode: 'overwrite' });
     expect(lastAudit()).toMatchObject({ event: 'files.write', path: '/f.txt', force: true, status: 200 });
 
     // A file changed since the editor loaded it: its state now.

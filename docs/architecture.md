@@ -141,6 +141,8 @@ Reconcile snapshots with events by revision. On a gap, request a fresh snapshot.
 
 Capture the target, revision and session when the user confirms a write. Recheck them after asynchronous work. A lost acknowledgement can follow a successful commit. Reconcile from durable state before another decision. The [editor](features/28-file-explorer.md#an-interrupted-save) and [Git](features/31-git.md) share that working-copy lifetime.
 
+The initiating [Git](features/31-git.md) request carries SSH prompt changes and the final result until the operation ends. The hub expires prompts even when the client is idle. A reply applies only to the named prompt and cannot advance a newer one.
+
 ## Renderer and plugin lifetimes
 
 A window owns the plugin registry. Each activation owns its subscriptions, pending work and service publications. Retire the old activation before calling cleanup. Loading a replacement with the same ID cannot revive the previous instance. A listener waiting for a service follows the current publication. An action already confirmed against the previous provider cannot transfer to the replacement.
@@ -175,6 +177,6 @@ The hub, node, shell and renderer have independent clocks. Only the initiating w
 
 The [terminal core](features/21-terminal-core.md#removing-herdr-core) must recognize and adopt a running herdr-core without disrupting its terminals. A valid live session takes precedence over starting a different implementation. Retiring the legacy startup chain follows the [transition release gate](../RELEASING.md#terminal-core-transition).
 
-Other components can require a coordinated upgrade. A mismatch must never weaken authentication or turn a conditional write into an unchecked one. If a peer cannot enforce a precondition, refuse the operation. The files plugin owns saves from both the text editor and Git working-tree views. When a save loses its acknowledgement, [the working copy](features/28-file-explorer.md#an-interrupted-save) owns reconciliation.
+Other components can require a coordinated upgrade. A mismatch must never weaken authentication or turn a conditional write into an unchecked one. If a peer cannot enforce a precondition, refuse the operation. The files plugin owns saves from both the text editor and Git working-tree views. The desktop and hub negotiate exclusive recreation separately from digest verification. The node admits a single explicit save intent before receiving the body and carries that decision through commit. When a save loses its acknowledgement, [the working copy](features/28-file-explorer.md#an-interrupted-save) owns reconciliation.
 
 Upgrades must protect existing data and active work. Terminal adoption depends on the holder identity, exit record and database migrations. A busy chat host can defer replacement until it signals idle.

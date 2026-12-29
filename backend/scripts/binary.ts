@@ -16,13 +16,13 @@ export function verifyBinary(file: Buffer, target: string, name: string, kind: K
       file.readUInt32LE(12) !== (library ? 6 : 2)
     )
       fail();
-  } else if (target === 'windows-amd64') {
+  } else if (target.startsWith('windows-')) {
     const pe = file.readUInt32LE(60);
     if (
       file.readUInt16LE(0) !== 0x5a4d ||
       pe > file.length - 26 ||
       file.readUInt32LE(pe) !== 0x4550 ||
-      file.readUInt16LE(pe + 4) !== 0x8664 ||
+      file.readUInt16LE(pe + 4) !== (arm ? 0xaa64 : 0x8664) ||
       file.readUInt16LE(pe + 24) !== 0x20b ||
       Boolean(file.readUInt16LE(pe + 22) & 0x2000) !== library
     )

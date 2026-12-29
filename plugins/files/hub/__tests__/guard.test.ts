@@ -98,7 +98,7 @@ async function startFixtureHub(o: { home: string; dataDir: string; uploads: stri
   const plugin: PluginHandler = async (action, params, conn) => {
     const reply = (r: Reply) => writeLine(conn.stream, r);
     const path = String(params.path ?? params.dir ?? '');
-    if (action === 'write' || action === 'fs.write') {
+    if (action === 'save' || action === 'fs.write') {
       await reply({ ok: true });
       const parts: Buffer[] = [];
       const cr = new ChunkReader(conn.reader);

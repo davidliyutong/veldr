@@ -243,6 +243,8 @@ export const ROUTE_OWNERSHIP = [
   { method: 'POST', path: '/api/m/:id/p/git/push', kind: 'http', owner: 'backend', operation: 'git', machineParam: 'id' },
   { method: 'GET', path: '/api/m/:id/p/git/raw', kind: 'http', owner: 'backend', operation: 'git', machineParam: 'id' },
   { method: 'POST', path: '/api/m/:id/p/git/rebase', kind: 'http', owner: 'backend', operation: 'git', machineParam: 'id' },
+  { method: 'POST', path: '/api/m/:id/p/git/remote', kind: 'http', owner: 'backend', operation: 'git', machineParam: 'id' },
+  { method: 'DELETE', path: '/api/m/:id/p/git/remote/:op', kind: 'http', owner: 'backend', operation: 'git', machineParam: 'id' },
   { method: 'GET', path: '/api/m/:id/p/git/repo', kind: 'http', owner: 'backend', operation: 'git', machineParam: 'id' },
   { method: 'GET', path: '/api/m/:id/p/git/repos', kind: 'http', owner: 'backend', operation: 'git', machineParam: 'id' },
   { method: 'POST', path: '/api/m/:id/p/git/reset', kind: 'http', owner: 'backend', operation: 'git', machineParam: 'id' },

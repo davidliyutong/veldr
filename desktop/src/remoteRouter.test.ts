@@ -200,8 +200,8 @@ test('early rejection of unread bulk POST body discards and resumes stream clean
 });
 
 test('a paired desktop only sends protected saves over a session that negotiated the preconditions', async () => {
-  const capability = 'save.preconditions';
-  for (const supported of [false, true]) {
+  const caps = ['save.preconditions', 'save.recreate'];
+  for (const offered of [[], caps.slice(0, 1), caps]) {
     const received: string[] = [];
     const { client, server } = await openSessionPair(
       (stream) => {
@@ -212,23 +212,25 @@ test('a paired desktop only sends protected saves over a session that negotiated
           return Response.json({ ok: true });
         });
       },
-      supported ? [capability] : [],
-      [capability],
+      offered,
+      caps,
     );
     try {
       const send = (path: string, body: string) =>
         sendHublinkRequest(client, new Request(APP_ORIGIN + '/api/m/local/p/' + path, { method: 'POST', body }));
       const staged = JSON.stringify({ expectedMode: '100755', text: 'staged edit' });
-      for (const [path, body] of [
-        ['files/write?size=4&mtime=12&sha256=' + 'a'.repeat(64), 'text edit'],
-        ['git/writeIndex', staged],
+      const sent: string[] = [];
+      for (const [path, body, supported] of [
+        ['files/write?recreate=1&size=4&mtime=12&sha256=' + 'a'.repeat(64), 'text edit', offered.includes('save.recreate')],
+        ['git/writeIndex', staged, offered.includes('save.preconditions')],
       ] as const) {
+        if (supported) sent.push(body);
         const response = await send(path, body);
         assert.equal(response.status, supported ? 200 : 400);
         assert.deepEqual(await response.json(), supported ? { ok: true } : { error: 'hub_outdated' });
       }
       assert.equal((await send('files/write?new=1', 'new file')).status, 200);
-      assert.deepEqual(received, supported ? ['text edit', staged, 'new file'] : ['new file']);
+      assert.deepEqual(received, [...sent, 'new file']);
     } finally {
       client.close('done');
       server.close('done');

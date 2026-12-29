@@ -15,7 +15,9 @@ import { gitContext } from './context';
 import { followFiles } from './follow';
 import { DiffPane, registerIndexWriter } from './DiffPane';
 import { diffMenu } from './diffMenu';
+import { GitAuthDialog } from './GitAuthDialog';
 import { GitPanel } from './GitPanel';
+import { bindGitAuth } from './auth';
 import { bindGitWork } from './gitWork';
 import { GraphPane } from './GraphPane';
 import { diffOf, gitManifest } from './manifest';
@@ -49,6 +51,7 @@ export const gitPlugin: PluginDef = {
       readDiff: (m, view, other, maxBytes) => loadSides(m, view, requestSignal(other), { maxBytes }),
     });
     provideGitAiHooks(ctx);
+    bindGitAuth(ctx);
     bindGitWork(ctx.signal);
     bindPanelMemory(ctx);
     followGitActivity(ctx);
@@ -59,6 +62,7 @@ export const gitPlugin: PluginDef = {
     gitWatchMessage(m, data);
   },
   panels: [{ ...gitManifest.panels[0], component: GitPanel }],
+  overlays: [{ ...gitManifest.overlays[0], component: GitAuthDialog }],
   agentContext: gitContext,
   paneViews: {
     graph: {

@@ -655,6 +655,419 @@ describe("the browser's database", () => {
     await driver.get('prefs', 'language');
     expect(fake.opened).toHaveLength(2);
   });
+
+  // In-memory transactional IDBFactory supporting version upgrades, cursors,
+  // VersionError on downgrade, and multi-connection atomic transactions.
+  function createTransactionalIdb() {
+    const dbs = new Map<string, { version: number; stores: Map<string, Map<string, unknown>> }>();
+    const clone = <T>(v: T): T => (v === undefined ? v : structuredClone(v));
+    type KeyRange = { only?: string; lower?: string; upper?: string };
+    const inRange = (k: string, range?: KeyRange) => {
+      if (!range) return true;
+      if (range.only !== undefined) return k === range.only;
+      if (range.lower !== undefined && k < range.lower) return false;
+      if (range.upper !== undefined && k > range.upper) return false;
+      return true;
+    };
+    const IDBKeyRange = {
+      only: (v: string): KeyRange => ({ only: v }),
+      bound: (lower: string, upper: string): KeyRange => ({ lower, upper }),
+    };
+    const indexedDB = {
+      open(name: string, requestedVersion?: number) {
+        const req: {
+          result?: unknown;
+          error?: { name: string; message: string };
+          transaction?: unknown;
+          onupgradeneeded?: (event: { oldVersion: number }) => void;
+          onsuccess?: () => void;
+          onerror?: () => void;
+        } = {};
+        queueMicrotask(() => {
+          let state = dbs.get(name);
+          const oldVersion = state?.version ?? 0;
+          const targetVersion = requestedVersion ?? (state ? state.version : 1);
+          if (state && requestedVersion !== undefined && requestedVersion < state.version) {
+            req.error = { name: 'VersionError', message: `requested ${requestedVersion} < ${state.version}` };
+            req.onerror?.();
+            return;
+          }
+          if (!state) {
+            state = { version: targetVersion, stores: new Map() };
+            dbs.set(name, state);
+          }
+          const cur = state;
+          let activeUpgradeOps = 0;
+          const makeTx = (storeNames: string | readonly string[], isUpgrade = false) => {
+            const names = Array.isArray(storeNames) ? [...storeNames] : [storeNames];
+            const snapshots = new Map<string, Map<string, unknown>>();
+            for (const s of names) {
+              const map = cur.stores.get(s);
+              if (map) snapshots.set(s, new Map([...map.entries()].map(([k, v]) => [k, clone(v)])));
+            }
+            let aborted = false;
+            let pending = 0;
+            let scheduledComplete = false;
+            const inc = () => {
+              pending++;
+              if (isUpgrade) activeUpgradeOps++;
+            };
+            const dec = () => {
+              pending--;
+              if (isUpgrade) activeUpgradeOps--;
+            };
+            const tx = {
+              error: null as Error | null,
+              oncomplete: undefined as (() => void) | undefined,
+              onabort: undefined as (() => void) | undefined,
+              onerror: undefined as (() => void) | undefined,
+              abort() {
+                if (aborted) return;
+                aborted = true;
+                for (const [s, snap] of snapshots) cur.stores.set(s, snap);
+                queueMicrotask(() => tx.onabort?.());
+              },
+              objectStore(storeName: string) {
+                const map = cur.stores.get(storeName);
+                if (!map) throw new Error(`missing store ${storeName}`);
+                const finishSoon = () => {
+                  if (aborted || pending > 0 || scheduledComplete) return;
+                  scheduledComplete = true;
+                  queueMicrotask(() => {
+                    if (!aborted && pending === 0) tx.oncomplete?.();
+                    else scheduledComplete = false;
+                  });
+                };
+                return {
+                  get(key: string) {
+                    const r: { result?: unknown; onsuccess?: () => void; onerror?: () => void } = {};
+                    inc();
+                    queueMicrotask(() => {
+                      dec();
+                      if (aborted) return;
+                      r.result = clone(map.get(key));
+                      r.onsuccess?.();
+                      finishSoon();
+                    });
+                    return r;
+                  },
+                  put(value: unknown, key: string) {
+                    if (!aborted) map.set(key, clone(value));
+                    finishSoon();
+                    return {};
+                  },
+                  delete(key: string) {
+                    if (!aborted) map.delete(key);
+                    finishSoon();
+                    return {};
+                  },
+                  getAll() {
+                    const r: { result?: unknown[]; onsuccess?: () => void } = {};
+                    inc();
+                    queueMicrotask(() => {
+                      dec();
+                      if (aborted) return;
+                      r.result = [...map.values()].map(clone);
+                      r.onsuccess?.();
+                      finishSoon();
+                    });
+                    return r;
+                  },
+                  clear() {
+                    if (!aborted) map.clear();
+                    finishSoon();
+                    return {};
+                  },
+                  openCursor(range?: KeyRange) {
+                    const r: { result?: unknown; onsuccess?: () => void } = {};
+                    const entries = [...map.entries()].filter(([k]) => inRange(k, range));
+                    let idx = 0;
+                    const step = () => {
+                      inc();
+                      queueMicrotask(() => {
+                        dec();
+                        if (aborted) return;
+                        if (idx >= entries.length) {
+                          r.result = null;
+                          r.onsuccess?.();
+                          finishSoon();
+                          return;
+                        }
+                        const [k, v] = entries[idx++]!;
+                        r.result = {
+                          key: k,
+                          primaryKey: k,
+                          value: clone(v),
+                          update(next: unknown) {
+                            if (!aborted) map.set(k, clone(next));
+                          },
+                          delete() {
+                            if (!aborted) map.delete(k);
+                          },
+                          continue() {
+                            step();
+                          },
+                        };
+                        r.onsuccess?.();
+                        finishSoon();
+                      });
+                    };
+                    step();
+                    return r;
+                  },
+                };
+              },
+            };
+            queueMicrotask(() => {
+              if (!aborted && pending === 0 && !scheduledComplete) {
+                scheduledComplete = true;
+                tx.oncomplete?.();
+              }
+            });
+            return tx;
+          };
+          const db = {
+            version: targetVersion,
+            onversionchange: null as (() => void) | null,
+            objectStoreNames: { contains: (n: string) => cur.stores.has(n) },
+            createObjectStore(n: string) {
+              const map = new Map<string, unknown>();
+              cur.stores.set(n, map);
+              return { put: (v: unknown, k: string) => map.set(k, clone(v)) };
+            },
+            transaction: (stores: string | readonly string[]) => makeTx(stores),
+            close() {},
+          };
+          req.result = db;
+          if (targetVersion > oldVersion) {
+            cur.version = targetVersion;
+            const upgradeTx = makeTx([...cur.stores.keys()], true);
+            req.transaction = {
+              objectStore: (s: string) => {
+                if (!cur.stores.has(s)) cur.stores.set(s, new Map());
+                return makeTx(s, true).objectStore(s);
+              },
+            };
+            req.onupgradeneeded?.({ oldVersion });
+            void upgradeTx;
+            // Drain cursor microtasks from upgrade deterministically before firing onsuccess.
+            let idleTurns = 0;
+            const drain = () => {
+              if (activeUpgradeOps > 0) {
+                idleTurns = 0;
+                queueMicrotask(drain);
+              } else if (++idleTurns < 2) {
+                queueMicrotask(drain);
+              } else {
+                req.onsuccess?.();
+              }
+            };
+            queueMicrotask(drain);
+          } else {
+            req.onsuccess?.();
+          }
+        });
+        return req;
+      },
+    };
+    return { indexedDB, IDBKeyRange, dbs };
+  }
+
+  it('v2 IndexedDB upgrade retains pairing and pending reviews while removing terminal input and rejecting downgrade', async () => {
+    const fake = createTransactionalIdb();
+    vi.stubGlobal('indexedDB', fake.indexedDB);
+    vi.stubGlobal('IDBKeyRange', fake.IDBKeyRange);
+    const key = encodeNamespaceKey('fixture', 'hub');
+    const dbName = 'upgrade-test';
+
+    // Seed a v2 database with pairings and a session containing terminal input, approval, and expired chat.
+    await new Promise<void>((resolve, reject) => {
+      const open = fake.indexedDB.open(dbName, 2);
+      open.onupgradeneeded = () => {
+        const db = open.result as { createObjectStore(n: string): { put(v: unknown, k: string): void } };
+        const owner = { nsKey: key, accountId: 'fixture', hubId: 'hub' };
+        db.createObjectStore('pairings').put({ ...owner, hubName: 'Demo', directEndpoints: [], pairedAt: 1 }, key);
+        db.createObjectStore('sessions').put(
+          {
+            ...owner,
+            leaseId: 'test-lease',
+            uncertainActions: [
+              {
+                id: 'op',
+                kind: 'terminal',
+                targetId: 't',
+                summary: 'private-preview',
+                payload: { machineId: 'm', terminal: 't', data: 'private-input', bytes: 'private-binary' },
+                sentAt: Date.now() - 100,
+                disconnectedAt: Date.now() - 50,
+              },
+              {
+                id: 'review',
+                kind: 'approval',
+                targetId: 'q',
+                summary: 'Review',
+                payload: { machineId: 'm', chatId: 'c', approvalId: 'q' },
+                sentAt: Date.now() - 100,
+                disconnectedAt: Date.now() - 50,
+              },
+              {
+                id: 'aged',
+                kind: 'chat',
+                targetId: 'c',
+                summary: 'private-old',
+                payload: { machineId: 'm', chatId: 'c', text: 'private-old' },
+                sentAt: 1,
+                disconnectedAt: 2,
+              },
+            ],
+          },
+          key,
+        );
+      };
+      open.onsuccess = () => resolve();
+      open.onerror = () => reject(open.error);
+    });
+
+    const driver = new BrowserIndexedDbDriver(dbName);
+    const pair = await driver.get('pairings', key);
+    const session = await driver.get('sessions', key);
+    driver.close();
+
+    expect(fake.dbs.get(dbName)?.version).toBe(IDB_VERSION);
+    const oldWriter = await new Promise<string>((resolve) => {
+      const attempt = fake.indexedDB.open(dbName, 3);
+      attempt.onerror = () => resolve(attempt.error?.name ?? 'unknown');
+      attempt.onsuccess = () => resolve('opened');
+    });
+    expect(oldWriter).toBe('VersionError');
+    expect(pair).toMatchObject({ hubName: 'Demo' });
+    expect(session).toMatchObject({
+      leaseId: 'test-lease',
+      uncertainActions: [
+        { id: 'op', summary: '', payload: { machineId: 'm', terminal: 't' } },
+        { id: 'review', payload: { approvalId: 'q' } },
+        { id: 'aged', reviewOnly: 'expired', summary: '', payload: {}, targetId: '' },
+      ],
+    });
+    expect(JSON.stringify([pair, session])).not.toContain('private-');
+  });
+
+  it('two IndexedDB connections merge pairing changes, guard reviews, and reject forged account namespaces', async () => {
+    const fake = createTransactionalIdb();
+    vi.stubGlobal('indexedDB', fake.indexedDB);
+    vi.stubGlobal('IDBKeyRange', fake.IDBKeyRange);
+    const open = () => new MobileNamespaceStore(new BrowserIndexedDbDriver('pairing-test'));
+    const page = open();
+    const worker = open();
+    try {
+      const record = await page.savePairing({
+        accountId: 'test',
+        hubId: 'hub',
+        hubName: 'First',
+        deviceId: 'device',
+        deviceName: 'phone',
+        hubPubkey: 'key',
+        directEndpoints: [],
+        pushRoutingId: 'old',
+        pushPubkey: 'push',
+        pairedAt: 123,
+        revoked: false,
+      });
+      const observed = await worker.getPairing('test', 'hub');
+      await Promise.all([page.renamePairing('test', 'hub', { customName: 'Mine' }, record), worker.changePushRoute(observed!, 'new')]);
+      const latest = await page.getPairing('test', 'hub');
+      await page.savePairing({ ...record, hubName: 'Replacement' });
+      const replaced = await worker.changePushRoute(observed!, 'late');
+      const current = await page.getPairing('test', 'hub');
+      const sentAt = Date.now();
+      const action = (id: string) => ({
+        id,
+        kind: 'chat' as const,
+        targetId: 'c',
+        summary: id,
+        payload: { machineId: 'm', chatId: 'c', text: id },
+        sentAt,
+        disconnectedAt: sentAt,
+      });
+      const old = action('old');
+      await page.updateSession(current!, { added: [old], removed: [] });
+      await Promise.all([
+        page.updateSession(current!, { added: [action('first')], removed: ['old'] }),
+        worker.updateSession(current!, { added: [action('second')], removed: [] }),
+        worker.updateSession(current!, { transport: 'wss', connectedAt: 15, leaseExpiresAt: null }),
+      ]);
+      const combined = await worker.getSession('test', 'hub');
+      const reservations = await Promise.all([
+        page.reserveReview(current!, action('first')),
+        worker.reserveReview(current!, action('first')),
+      ]);
+      const pending = await page.getSession('test', 'hub');
+      await reservations.find(Boolean)?.settle();
+      const remaining = await page.getSession('test', 'hub');
+      const renewed = await page.savePairing({ ...current! });
+      const retired = await worker.getSession('test', 'hub', renewed);
+      const priorRead = await worker.getSession('test', 'hub', current!);
+      const lateRetry = await worker.reserveReview(renewed, action('second'));
+      const staleRemoval = await worker.purgeHubNamespace(observed!);
+      const kept = await worker.getPairing('test', 'hub');
+      await page.purgeHubNamespace(renewed);
+      await worker.updateSession(current!, { added: [], removed: [] });
+      const session = await page.getSession('test', 'hub');
+      const removed = await worker.changePushRoute(current!, 'later');
+      const other = await page.savePairing({ ...record, accountId: 'another' });
+      const bad = await page.savePairing({ ...record, hubId: 'bad' });
+      await page.updateSession(bad, { added: [], removed: [] });
+      const driver = new BrowserIndexedDbDriver('pairing-test');
+      let accountSafe = false;
+      try {
+        await driver.put('pairings', bad.nsKey, { ...bad, nsKey: other.nsKey });
+        try {
+          await worker.purgeAccount('test');
+        } catch {
+          accountSafe = true;
+        }
+        accountSafe = accountSafe && !!(await page.getSession('test', 'bad')) && !!(await page.getPairing('another', 'hub'));
+        await driver.put('pairings', bad.nsKey, bad);
+        await worker.purgeAccount('test');
+        accountSafe = accountSafe && !(await page.getSession('test', 'bad')) && !!(await page.getPairing('another', 'hub'));
+      } finally {
+        driver.close();
+      }
+
+      expect({
+        latest,
+        name: current?.hubName,
+        accountSafe,
+        previousRead: !!priorRead,
+        previousReplay: !!lateRetry,
+        retired,
+        queue: combined?.uncertainActions.map((item) => item.id).sort(),
+        connectedAt: combined?.lastConnectedAt,
+        retries: reservations.filter(Boolean).length,
+        reviewOnly: pending?.uncertainActions.filter((item) => item.reviewOnly).length,
+        remaining: remaining?.uncertainActions.map((item) => item.id),
+        changed: !!replaced || !!removed || !!staleRemoval || !!session || kept?.hubName !== 'Replacement',
+        restored: !!(await page.getPairing('test', 'hub')),
+      }).toMatchObject({
+        latest: { customName: 'Mine', pushRoutingId: 'new' },
+        name: 'Replacement',
+        accountSafe: true,
+        previousRead: false,
+        previousReplay: false,
+        retired: { lastConnectedAt: null, uncertainActions: [{ id: 'second', summary: '', payload: {}, reviewOnly: 'previous_pairing' }] },
+        queue: ['first', 'second'],
+        connectedAt: 15,
+        retries: 1,
+        reviewOnly: 1,
+        remaining: ['second'],
+        changed: false,
+        restored: false,
+      });
+    } finally {
+      page.close();
+      worker.close();
+    }
+  });
 });
 
 it('reconciles a queue receipt that beats review hydration and removes only the matching durable prompt', async () => {

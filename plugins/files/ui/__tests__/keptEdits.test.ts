@@ -267,7 +267,7 @@ describe('EditorPane kept edits', () => {
   });
 
   it('surfaces save errors and conflicts globally when EditorPane unmounts or is hidden while saving', async () => {
-    let finishWrite!: (r: Response) => void;
+    let finishWrite: ((r: Response) => void) | undefined;
     vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
       const url = new URL(input, 'http://x');
       if (url.pathname === '/api/m/m/file') {
@@ -285,9 +285,11 @@ describe('EditorPane kept edits', () => {
     await mount(editorPane());
     await act(async () => editor.model!.setValue('unsaved-1'));
     const saveBtn = () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('files.save')}"]`)!;
+    finishWrite = undefined;
     await act(async () => saveBtn().click());
+    await vi.waitFor(() => expect(finishWrite).toBeDefined());
     await unmount();
-    await act(async () => finishWrite(new Response(JSON.stringify({ error: 'denied' }), { status: 403 })));
+    await act(async () => finishWrite!(new Response(JSON.stringify({ error: 'denied' }), { status: 403 })));
     await flush();
     expect(useStore.getState().toasts.at(-1)).toMatchObject({
       kind: 'error',
@@ -297,10 +299,12 @@ describe('EditorPane kept edits', () => {
     // 2. Unmount while saveCopy is in flight, then reject with 409 conflict -> global conflict toast fires.
     useStore.setState({ toasts: [] });
     await mount(editorPane());
+    finishWrite = undefined;
     await act(async () => saveBtn().click());
+    await vi.waitFor(() => expect(finishWrite).toBeDefined());
     await unmount();
     await act(async () =>
-      finishWrite(new Response(JSON.stringify({ error: 'conflict', current: { exists: true, size: 9, mtime: 8888 } }), { status: 409 })),
+      finishWrite!(new Response(JSON.stringify({ error: 'conflict', current: { exists: true, size: 9, mtime: 8888 } }), { status: 409 })),
     );
     await flush();
     expect(useStore.getState().toasts.at(-1)).toMatchObject({
@@ -311,15 +315,17 @@ describe('EditorPane kept edits', () => {
     // 3. Hidden kept EditorPane (shown={false}) hitting 409 conflict also surfaces a global conflict toast.
     useStore.setState({ toasts: [] });
     await mount(editorPane(true));
+    finishWrite = undefined;
     await act(async () => saveBtn().click());
+    await vi.waitFor(() => expect(finishWrite).toBeDefined());
     await act(async () => root.render(editorPane(false)));
     await act(async () =>
-      finishWrite(new Response(JSON.stringify({ error: 'conflict', current: { exists: false, size: 0, mtime: 0 } }), { status: 409 })),
+      finishWrite!(new Response(JSON.stringify({ error: 'conflict', current: { exists: true, size: 10, mtime: 9999 } }), { status: 409 })),
     );
     await flush();
     expect(useStore.getState().toasts.at(-1)).toMatchObject({
       kind: 'error',
-      msg: t('files.conflict.removed', { name: 'notes.txt' }),
+      msg: t('files.conflict.changed', { name: 'notes.txt' }),
     });
     await unmount();
   });

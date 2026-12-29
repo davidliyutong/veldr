@@ -14,6 +14,8 @@ import { closeStream } from '../../../backend/plugin-api/machines.ts';
 import { CoalesceCache } from '../../../backend/plugin-api/async.ts';
 import { BODY_READS, gitProtocol, params, rawFollows, READS, WRITES, type BodyRead, type Params, type Read } from '../protocol.ts';
 import { watchPaths } from '../../../backend/plugin-api/watches.ts';
+import { isRemoteAction, requiresRemoteName } from '../shared/contract.ts';
+import { GitRemoteOps, MAX_ANSWER } from './remoteOps.ts';
 import { GitWatches } from './watch.ts';
 
 /** Bounds a change's JSON (a patch or a commit message with the rest). */
@@ -59,6 +61,8 @@ export interface GitOptions {
   now?: () => number;
   /** Byte budget for the hub-side read cache (defaults to GIT_CACHE_MAX_BYTES; tests). */
   cacheMaxBytes?: number;
+  /** Interactive remote operation bounds (tests). */
+  remoteOps?: { maxOps?: number; promptTimeoutMs?: number; totalTimeoutMs?: number };
 }
 
 const canonicalParams = (p: Params): string => {
@@ -171,6 +175,8 @@ export const blobTag = (oid: string): string => `"${oid}"`;
 /** The object id an If-None-Match names (one blobTag). */
 const TAG = /^"([0-9a-f]{40}|[0-9a-f]{64})"$/;
 
+const MAX_REMOTE_BODY = 64 << 10;
+
 export const gitPlugin = (o: GitOptions = {}) =>
   defineHubPlugin(manifest, declarations, (ctx) => {
     const cache = new CoalesceCache<unknown>({
@@ -179,9 +185,24 @@ export const gitPlugin = (o: GitOptions = {}) =>
       maxBytes: o.cacheMaxBytes ?? GIT_CACHE_MAX_BYTES,
       now: o.now,
     });
+    const remoteOps = new GitRemoteOps({
+      open: (m, p, signal) => ctx.open(m, gitProtocol, 'remoteRun', p, { signal }),
+      audit: ctx.audit,
+      onDone: (machineId, repo, action, ok) => {
+        cache.invalidatePrefix(`${machineId}\0`);
+        if (ok) ctx.broadcast({ t: 'mutated', repo, action }, machineId);
+      },
+      ...o.remoteOps,
+    });
     watchPaths(ctx, 'repos', GitWatches, (m, signal) => ctx.open(m, gitProtocol, 'watchStream', {}, { signal }));
-    ctx.machines.onForget((m) => cache.invalidatePrefix(`${m}\0`, { abort: true }));
-    ctx.dispose(() => cache.clear({ abort: true }));
+    ctx.machines.onForget((m) => {
+      cache.invalidatePrefix(`${m}\0`, { abort: true });
+      remoteOps.cancelMachine(m);
+    });
+    ctx.dispose(() => {
+      cache.clear({ abort: true });
+      return remoteOps.close();
+    });
     ctx.provide(mutations, (machineId, paths) => {
       if (!paths.length) return;
       cache.invalidatePrefix(`${machineId}\0status\0`);
@@ -275,6 +296,58 @@ export const gitPlugin = (o: GitOptions = {}) =>
       return new Response(agentBody(conn, { length: result.size }, { request: signal }), { status: 200, headers });
     });
     for (const action of BODY_READS) ctx.http.machine.post(`/${action}`, async (c) => cached(c, action, changeParams(await changeBody(c))));
+
+    ctx.http.machine.post('/remote', async (c) => {
+      const body = await changeBody(c, MAX_REMOTE_BODY);
+      const m = c.var.machine;
+      const signal = c.req.raw.signal;
+      if (typeof body.op === 'string' && body.op !== '') {
+        if (body.op.length > 64) throw new Fail('bad_params', 400, 'invalid op');
+        const id = typeof body.id === 'string' ? body.id : '';
+        if (!id || id.length > 64) throw new Fail('bad_params', 400, 'id is required');
+        if (body.decline === true) {
+          c.var.audit.step = 'decline';
+          remoteOps.decline(m.id, body.op, id);
+          return answer(c, { accepted: true });
+        }
+        if (typeof body.acceptHostKey === 'string') {
+          if (body.acceptHostKey.length > 128) throw new Fail('bad_params', 400, 'invalid host key fingerprint');
+          c.var.audit.step = 'host_key';
+          // Do not record unvalidated client input in audit; git.ssh.hostkey_accepted logs the verified fingerprint.
+          remoteOps.acceptHostKey(m.id, body.op, id, body.acceptHostKey, c.var.who);
+          return answer(c, { accepted: true });
+        }
+        if (typeof body.value === 'string') {
+          if (body.value.length > MAX_ANSWER) throw new Fail('bad_params', 400, `answer exceeds ${MAX_ANSWER} characters`);
+          // Never copy body.value into audit metadata or logs.
+          c.var.audit.step = 'answer';
+          remoteOps.answer(m.id, body.op, id, body.value);
+          return answer(c, { accepted: true });
+        }
+        throw new Fail('bad_params', 400, 'expected value, acceptHostKey or decline');
+      }
+      const action = typeof body.action === 'string' ? body.action : '';
+      if (!isRemoteAction(action)) throw new Fail('bad_params', 400, `unsupported remote action ${JSON.stringify(action)}`);
+      const p = changeParams(body);
+      if (requiresRemoteName(action) && !p.remote) {
+        throw new Fail('bad_params', 400, `${action} requires a remote`);
+      }
+      const fields = auditFields(body);
+      Object.assign(c.var.audit, fields, { action });
+      const stream = await remoteOps.start(m, action, p, c.var.who, fields, signal);
+      return new Response(stream, {
+        headers: {
+          'Content-Type': 'application/x-ndjson; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    });
+
+    ctx.http.machine.delete('/remote/:op', (c) => {
+      const op = c.req.param('op');
+      return answer(c, { cancelled: remoteOps.cancel(c.var.machine.id, op) });
+    });
 
     for (const action of WRITES)
       ctx.http.machine.post(`/${action}`, async (c) => {

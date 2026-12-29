@@ -261,6 +261,7 @@ export const filesPlugin: PluginDef = {
       path: (_m, v) => pathOf(v) || undefined,
       directory: (_m, v) => (pathOf(v) ? parentOf(pathOf(v)) : undefined),
       preview: (_m, v) => v.preview === true,
+      pathHistory: true,
       useGone: useEditorGone,
       menu: (m, v) => {
         const path = pathOf(v);

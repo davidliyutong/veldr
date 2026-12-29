@@ -20,7 +20,7 @@ import { HUB_BIN, SLUG } from '#shared/lib/brand.ts';
 import { preloadNativeAddon } from '#shared/native/index.ts';
 import { chatSpec } from '#shared/agents/kinds.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
-import { RunningError, serveHost } from '../../../plugins/chat/machine/host/host.ts';
+import { RunningError, detectHostRuntime, serveHost } from '../../../plugins/chat/machine/host/host.ts';
 import { LogFile, hostLogger } from '../../../plugins/chat/machine/host/log.ts';
 import { collabMcpServer } from './collabmcp.ts';
 import { chatAdapters } from './chat-adapters.ts';
@@ -65,6 +65,7 @@ export async function chatHostCommand(argv: string[]): Promise<number> {
   try {
     await serveHost({
       holder: async () => (await prepareHolder(resolvedHost)).path,
+      runtime: detectHostRuntime(process.versions, Bun.isStandaloneExecutable),
       base,
       run,
       logger,

@@ -444,6 +444,7 @@ function wrapPaneView(owner: PluginDef, kind: string, raw: PaneViewDef): PaneVie
       : {}),
     ...(raw.doc ? { doc: (m, view) => safeInvoke(plugin, `paneViews.${kind}.doc`, () => raw.doc!(m, view)) } : {}),
     ...(raw.preview ? { preview: (m, view) => safeInvoke(plugin, `paneViews.${kind}.preview`, () => raw.preview!(m, view), false) } : {}),
+    ...(raw.pathHistory ? { pathHistory: true } : {}),
     ...(raw.subscribe
       ? {
           subscribe: (fn) =>
