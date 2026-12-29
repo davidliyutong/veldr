@@ -2,6 +2,10 @@
 // Focused unit tests for the AI overlay cancellation, speech client, and dictation
 // start/stop discriminated-union lifecycles.
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { applySession, useAccess } from '../../../../renderer/src/platform/access';
+import { useStore } from '../../../../renderer/src/state/store';
+import { readyMachine } from '@test/hub';
+import { bindRepoTasks, MAX_SETTLED, repoTasks, taskKey } from '../repoTasks';
 import {
   cancelOverlayRequest,
   completeOverlayRequest,
@@ -408,5 +412,79 @@ describe('dictation start/stop lifecycle', () => {
     const ended = endDictation(resumed.state);
     expect(ended).toEqual({ transitioned: true, state: { phase: 'idle' } });
     expect(restoreDictationPaused(ended.state)).toEqual({ transitioned: true, state: { phase: 'paused', auto: false } });
+  });
+});
+
+describe('repoTasks authority delegation', () => {
+  const initialAccess = useAccess.getState();
+
+  afterEach(() => {
+    useAccess.setState(initialAccess, true);
+    useStore.setState({ machines: {}, order: [] });
+  });
+
+  it('retires only affected machine tasks on removal or replacement, and all tasks on access change or unbind', () => {
+    type TaskState = { kind: 'running' } | { kind: 'done'; text: string };
+    useStore.setState({
+      machines: {
+        m1: readyMachine('m1', { target: 'host-1' }),
+        m2: readyMachine('m2', { target: 'host-2' }),
+      },
+      order: ['m1', 'm2'],
+    });
+    const tasks = repoTasks<TaskState>((s) => s.kind === 'running');
+    const unbind = bindRepoTasks();
+    try {
+      const k1 = taskKey('m1', '/repo-a');
+      const k2 = taskKey('m2', '/repo-b');
+      const sig1 = tasks.start(k1, { kind: 'running' });
+      const sig2 = tasks.start(k2, { kind: 'running' });
+
+      // Replacing m1's target retires only m1's task.
+      useStore.getState().upsertMachine(readyMachine('m1', { target: 'host-1-new' }));
+      expect(sig1.aborted).toBe(true);
+      expect(tasks.get(k1)).toBeUndefined();
+      expect(sig2.aborted).toBe(false);
+      expect(tasks.get(k2)).toEqual({ kind: 'running' });
+
+      // stop() aborts the signal while keeping the domain state; end() clears both.
+      const sig1b = tasks.start(k1, { kind: 'running' });
+      tasks.stop(k1);
+      expect(sig1b.aborted).toBe(true);
+      expect(tasks.get(k1)).toEqual({ kind: 'running' });
+      tasks.end(k1);
+      expect(tasks.get(k1)).toBeUndefined();
+
+      // Access identity change retires all machines' tasks.
+      applySession({ user: 'other' });
+      expect(sig2.aborted).toBe(true);
+      expect(tasks.get(k2)).toBeUndefined();
+
+      // MAX_SETTLED evicts oldest settled entries while preserving running entries.
+      const liveKey = taskKey('m2', '/live');
+      const liveSig = tasks.start(liveKey, { kind: 'running' });
+      for (let i = 0; i < MAX_SETTLED + 2; i++) {
+        const sk = taskKey('m2', `/settled-${i}`);
+        tasks.start(sk, { kind: 'running' });
+        tasks.update(sk, () => ({ kind: 'done', text: String(i) }));
+      }
+      expect(tasks.get(liveKey)).toEqual({ kind: 'running' });
+      expect(liveSig.aborted).toBe(false);
+      expect(tasks.get(taskKey('m2', '/settled-0'))).toBeUndefined();
+      expect(tasks.get(taskKey('m2', `/settled-${MAX_SETTLED + 1}`))).toEqual({ kind: 'done', text: String(MAX_SETTLED + 1) });
+    } finally {
+      unbind();
+    }
+
+    // After unbinding, rebinding re-enables task starts cleanly.
+    const rebind = bindRepoTasks();
+    try {
+      const k = taskKey('m2', '/after-rebind');
+      const sig = tasks.start(k, { kind: 'running' });
+      expect(sig.aborted).toBe(false);
+      expect(tasks.get(k)).toEqual({ kind: 'running' });
+    } finally {
+      rebind();
+    }
   });
 });

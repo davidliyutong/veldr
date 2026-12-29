@@ -5,21 +5,24 @@
 // What the user asked the assistant to do in a repository: its state belongs
 // to the repository, not to the button that started it, so a task goes on
 // and its result waits while the panel is hidden or shows something else.
+// Authority binding (plugin activation, access identity, machine removal or
+// replacement) and per-key cancellation are delegated to @host/workOwner's
+// shared AuthorityScope while keeping each consumer's closed domain state machine.
 import { create } from 'zustand';
-import { useAccess } from '@host/access';
-import { useStore } from '@host/windowState';
+import { createAuthorityScope, machineOfWorkKey, workKey } from '@host/workOwner';
 
 /** The most settled tasks of a kind kept (the oldest go first). */
 export const MAX_SETTLED = 16;
 
 /** A task's key: its machine first. */
-export const taskKey = (machine: string, repo: string, ...rest: readonly string[]): string => [machine, repo, ...rest].join('\0');
+export const taskKey = (machine: string, repo: string, ...rest: readonly string[]): string => workKey(machine, repo, ...rest);
 
-const groups = new Set<{ end(match: (machine: string) => boolean): void }>();
+const groups = new Set<{ bind(signal: AbortSignal): void }>();
+let activeBinding: { controller: AbortController; detach?: () => void } | undefined;
 
 export function repoTasks<S extends { kind: string }>(isRunning: (state: S) => boolean) {
   const store = create<Readonly<Record<string, S>>>(() => ({}));
-  const owners = new Map<string, AbortController>();
+  const scope = createAuthorityScope<string>({ machineOf: machineOfWorkKey });
 
   const set = (key: string, state: S | undefined) => {
     // The one changed last is last.
@@ -28,33 +31,45 @@ export function repoTasks<S extends { kind: string }>(isRunning: (state: S) => b
     const settled = Object.keys(next).filter((k) => !isRunning(next[k]!));
     for (const k of settled.slice(0, Math.max(0, settled.length - MAX_SETTLED))) {
       delete next[k];
-      owners.get(k)?.abort();
-      owners.delete(k);
+      scope.release(k);
     }
     store.setState(next, true);
   };
-  const end = (key: string) => {
-    const owner = owners.get(key);
-    owners.delete(key);
-    if (key in store.getState()) set(key, undefined);
-    owner?.abort();
+
+  const clearMatching = (match: (key: string) => boolean) => {
+    const cur = store.getState();
+    let changed = false;
+    const next: Record<string, S> = {};
+    for (const [k, v] of Object.entries(cur)) {
+      if (match(k)) changed = true;
+      else next[k] = v;
+    }
+    if (changed) store.setState(next, true);
   };
-  groups.add({
-    end(match) {
-      for (const key of new Set([...owners.keys(), ...Object.keys(store.getState())])) if (match(key.split('\0', 1)[0]!)) end(key);
-    },
-  });
+
+  const end = (key: string) => {
+    if (key in store.getState()) set(key, undefined);
+    scope.release(key);
+  };
+
+  const bind = (signal: AbortSignal) => {
+    scope.bind(signal, (match) => clearMatching(match));
+  };
+
+  groups.add({ bind });
+  if (activeBinding && !activeBinding.controller.signal.aborted) {
+    bind(activeBinding.controller.signal);
+  }
 
   return {
     use: (key: string): S | undefined => store((s) => s[key]),
     get: (key: string): S | undefined => store.getState()[key],
     /** Starts a task in place of the key's; the signal ends with it. */
     start(key: string, state: S): AbortSignal {
-      owners.get(key)?.abort();
-      const owner = new AbortController();
-      owners.set(key, owner);
+      const signal = scope.acquire(key);
+      if (signal.aborted) return signal;
       set(key, state);
-      return owner.signal;
+      return signal;
     },
     /** Changes the state of the key's task; nothing once it ended. */
     update(key: string, change: (state: S) => S) {
@@ -64,30 +79,32 @@ export function repoTasks<S extends { kind: string }>(isRunning: (state: S) => b
       if (next !== state) set(key, next);
     },
     /** Stops what the key's task does and keeps its state. */
-    stop: (key: string) => owners.get(key)?.abort(),
+    stop: (key: string) => {
+      scope.abort(key);
+    },
     end,
   };
 }
 
-function endTasks(match: (machine: string) => boolean = () => true) {
-  for (const group of groups) group.end(match);
-}
-
-/** Ends the tasks whose machine or access changes, and all of them with
- * the returned function. */
-export function bindRepoTasks(): () => void {
-  const offAccess = useAccess.subscribe(() => endTasks());
-  const offMachines = useStore.subscribe((next, prev) => {
-    if (next.machines === prev.machines) return;
-    endTasks((m) => {
-      const a = prev.machines[m];
-      const b = next.machines[m];
-      return !b || (!!a && (a.kind !== b.kind || a.target !== b.target));
-    });
-  });
+/** Binds every repository task group to the shared work authority scope
+ * (machine removal/replacement, window access changes, and deactivation). */
+export function bindRepoTasks(signal?: AbortSignal): () => void {
+  activeBinding?.detach?.();
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  }
+  const detach = () => {
+    signal?.removeEventListener('abort', onAbort);
+  };
+  const entry = { controller, detach };
+  activeBinding = entry;
+  for (const group of groups) group.bind(controller.signal);
   return () => {
-    offAccess();
-    offMachines();
-    endTasks();
+    detach();
+    if (activeBinding === entry) activeBinding = undefined;
+    controller.abort();
   };
 }

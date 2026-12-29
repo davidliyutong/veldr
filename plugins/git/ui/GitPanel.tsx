@@ -44,13 +44,13 @@ import { confirmDialog } from '@workspace/ui/dialogState';
 import { dirtyGitIndexCopies } from './indexCopy';
 import type { WorkingCopy } from '@host/documents';
 import { captureWrite } from '@host/writeContext';
+import { useWork } from '@host/workOwner';
 import { askUnsaved } from '@host/unsaved';
 import { isMac } from '@workspace/input/keys';
 import { isDeleteKey } from '@host/rowKeys';
 import { t, type MessageKey } from '@host/i18n';
 import { setSetting, settingValue, useSettings } from '@host/settings';
 import { confirmOrStopAsking } from '@host/askAgain';
-import { startVisiblePolling } from '@workspace/ui/scheduler';
 import { useSize } from '@host/sizes';
 import { usePersistentChoice } from '@workspace/ui/persistentState';
 import { revealTop, useScrollView, visibleRange } from '@workspace/ui/windowed';
@@ -86,6 +86,8 @@ import { folderOf, leafName, letterColor, letterMark } from './shared';
 import { baseName, discard, join, openDiff, openGraph, openStatusDiff, short } from './ops';
 import { onChangeAction, showRepo } from './shownRepo';
 import { fileEntries } from './fileMenu';
+import { AUTO_FETCH } from './autoFetch';
+import { commitWorkKey, gitWork, gitWorkVisibility } from './gitWork';
 import { History } from './History';
 import { changed, forgetRepos, repoKey, runGit, useGit, useRepo, useReposOf, type RepoState } from './state';
 import { lastShown, panelMemory, useCommitAmend, useCommitDraft, useKept } from './memory';
@@ -137,7 +139,7 @@ export interface GroupedFile {
 /** The settings of the panel (plugins/git). */
 export const CHANGES_VIEW = 'git.changesView';
 export const UNTRACKED_CHANGES = 'git.untrackedChanges';
-export const AUTO_FETCH = 'git.autoFetch';
+export { AUTO_FETCH };
 
 const settingsStore = useSettings;
 
@@ -557,26 +559,7 @@ function RepoView({
       await runGit(m, root, 'push', force ? { forceWithLease: true } : {});
   };
 
-  // Fetches every remote now and then while the panel shows the
-  // repository and the page is visible (git.autoFetch, minutes); pauses
-  // completely when hidden and resumes cleanly on visible.
-  const autoFetch = Number(useWhenShown(settingsStore, (s) => s.values[AUTO_FETCH]?.value, shown) ?? 0);
   const hasRemotes = !!info?.remotes.length;
-  useEffect(() => {
-    if (!shown || !(autoFetch > 0) || !hasRemotes) return;
-    const intervalMs = autoFetch * 60_000;
-    return startVisiblePolling(
-      intervalMs,
-      () => {
-        if (useGit.getState().repos[repoKey(m, root)]?.busy) return;
-        return gitApi.run(m, root, 'fetch', { all: true, prune: true }).then(
-          () => changed(m, root),
-          () => undefined,
-        );
-      },
-      { maxBackoffMs: intervalMs, immediate: false, runOnShow: false },
-    );
-  }, [m, root, autoFetch, hasRemotes, shown]);
 
   const refreshRepo = () => (forgetRepos(), void changed(m, root, { all: true }));
 
@@ -881,6 +864,7 @@ const CommitBox = memo(function CommitBox({
   staged: readonly GroupedFile[];
   hasUnstaged: boolean;
 }) {
+  const shown = usePanelShown();
   const box = useRef<HTMLTextAreaElement>(null);
   const [boxHeight] = useState(() => panelMemory(m, root).draftHeight);
   useLayoutEffect(() => {
@@ -896,7 +880,9 @@ const CommitBox = memo(function CommitBox({
   );
   const CommitAiAction = useGitAiHooks((s) => s.commitAction);
   const { message, amend, edit, toggle, pending, submit } = useCommitDraft(m, root, head);
-  const busy = repoBusy || pending;
+  const commitJobKey = commitWorkKey(m, root);
+  const commitState = useWork(gitWork, commitJobKey, { visibility: gitWorkVisibility, shown });
+  const busy = repoBusy || pending || commitState?.kind === 'running';
   const setDraft = (value: string) => {
     if (box.current) edit(value);
   };
@@ -920,49 +906,58 @@ const CommitBox = memo(function CommitBox({
       useStore.getState().toast(t('git.commit.noMessage'));
       return;
     }
-    const target = box.current;
     const permitted = captureWrite(m);
-    if (!target || !permitted()) return;
+    if (!permitted() || gitWork.isRunning(commitJobKey)) return;
     return submit(async (ownsDraft) => {
-      const current = () => target === box.current && permitted() && ownsDraft();
-      const dirtyStaged = dirtyGitIndexCopies(m, root);
-      let savedDirtyStaged = false;
-      if (dirtyStaged.length > 0) {
-        const guard = (copy: WorkingCopy) => ({
-          name: copy.name,
-          resource: copy.uri,
-          revision: () => copy.revision,
-          save: async () => {
-            if (!current() || !(await copy.save(false)) || copy.dirty) return false;
-            savedDirtyStaged = true;
-            return true;
-          },
-        });
-        // Keep the same guards for the prompt and each subsequent read.
-        const guards = new Map(dirtyStaged.map((copy) => [copy, guard(copy)]));
-        const read = () => dirtyGitIndexCopies(m, root).map((copy) => guards.get(copy) ?? guard(copy));
-        if (!(await askUnsaved([...guards.values()], read)) || !current()) return;
-      }
-      if (!staged.length && !savedDirtyStaged && !amend) {
-        if (!hasUnstaged) {
-          useStore.getState().toast(t('git.commit.nothing'));
-          return;
-        }
-        // Asked unless the setting no longer asks (stage all can be undone).
-        const ok =
-          settingValue(CONFIRM_COMMIT_ALL) === false ||
-          (await confirmOrStopAsking({
-            setting: CONFIRM_COMMIT_ALL,
-            page: 'git',
-            title: t('git.commit.stageAllTitle'),
-            message: t('git.commit.stageAll'),
-            confirm: t('git.commit.stageAllConfirm'),
-          }));
-        if (!ok || !current() || dirtyGitIndexCopies(m, root).length || !(await runGit(m, root, 'stage', { all: true }))) return;
-        if (dirtyGitIndexCopies(m, root).length) return;
-      }
-      if (!current()) return;
-      return runGit(m, root, 'commit', { message, amend });
+      const outcome = await gitWork.run(
+        commitJobKey,
+        async ({ permitted: workPermitted }) => {
+          // Bound to plugin/machine write authority and unchanged draft — never
+          // to textarea DOM identity, so hiding or unmounting during staging or
+          // dirty index saves never aborts the commit.
+          const current = () => workPermitted() && ownsDraft();
+          const dirtyStaged = dirtyGitIndexCopies(m, root);
+          let savedDirtyStaged = false;
+          if (dirtyStaged.length > 0) {
+            const guard = (copy: WorkingCopy) => ({
+              name: copy.name,
+              resource: copy.uri,
+              revision: () => copy.revision,
+              save: async () => {
+                if (!current() || !(await copy.save(false)) || copy.dirty) return false;
+                savedDirtyStaged = true;
+                return true;
+              },
+            });
+            // Keep the same guards for the prompt and each subsequent read.
+            const guards = new Map(dirtyStaged.map((copy) => [copy, guard(copy)]));
+            const read = () => dirtyGitIndexCopies(m, root).map((copy) => guards.get(copy) ?? guard(copy));
+            if (!(await askUnsaved([...guards.values()], read)) || !current()) return false;
+          }
+          if (!staged.length && !savedDirtyStaged && !amend) {
+            if (!hasUnstaged) {
+              useStore.getState().toast(t('git.commit.nothing'));
+              return false;
+            }
+            // Asked unless the setting no longer asks (stage all can be undone).
+            const ok =
+              settingValue(CONFIRM_COMMIT_ALL) === false ||
+              (await confirmOrStopAsking({
+                setting: CONFIRM_COMMIT_ALL,
+                page: 'git',
+                title: t('git.commit.stageAllTitle'),
+                message: t('git.commit.stageAll'),
+                confirm: t('git.commit.stageAllConfirm'),
+              }));
+            if (!ok || !current() || dirtyGitIndexCopies(m, root).length || !(await runGit(m, root, 'stage', { all: true }))) return false;
+            if (dirtyGitIndexCopies(m, root).length) return false;
+          }
+          if (!current()) return false;
+          return runGit(m, root, 'commit', { message, amend });
+        },
+        { authority: permitted, retain: 'none' },
+      );
+      return outcome?.kind === 'done' ? !!outcome.value : false;
     });
   };
 

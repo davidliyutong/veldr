@@ -1,4 +1,5 @@
 import { provideGitAiHooks } from './aiHooks';
+import { bindAutoFetch } from './autoFetch';
 // Git (docs/features/31-git.md): VS Code's Source Control and the Git
 // Graph extension in one, without VS Code. A panel of the right sidebar
 // for the focused pane's repository, a graph pane and a diff pane in
@@ -15,6 +16,7 @@ import { followFiles } from './follow';
 import { DiffPane, registerIndexWriter } from './DiffPane';
 import { diffMenu } from './diffMenu';
 import { GitPanel } from './GitPanel';
+import { bindGitWork } from './gitWork';
 import { GraphPane } from './GraphPane';
 import { diffOf, gitManifest } from './manifest';
 import { bindPanelMemory } from './memory';
@@ -47,9 +49,11 @@ export const gitPlugin: PluginDef = {
       readDiff: (m, view, other, maxBytes) => loadSides(m, view, requestSignal(other), { maxBytes }),
     });
     provideGitAiHooks(ctx);
+    bindGitWork(ctx.signal);
     bindPanelMemory(ctx);
     followGitActivity(ctx);
     followFiles(ctx);
+    bindAutoFetch(ctx);
   },
   onMessage(m, data) {
     gitWatchMessage(m, data);

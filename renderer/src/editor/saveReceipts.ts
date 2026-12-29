@@ -73,7 +73,7 @@ export function saveReceipts<P extends Submission, T>(
       if (pending.get(copy) !== p || p.phase.kind !== 'queued' || saving(copy)) return;
       p.phase = { kind: 'idle' };
       const state = useStore.getState();
-      if (!copy.holderCount || !state.connected || state.machines[p.data.m]?.status !== 'ready') return;
+      if (copy.disposed || (!copy.holderCount && !copy.dirty) || !state.connected || state.machines[p.data.m]?.status !== 'ready') return;
       void recover(copy);
     });
   }

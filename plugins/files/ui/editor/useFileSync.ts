@@ -27,6 +27,12 @@ function saveError(err: unknown, retry?: { label: string; run(): void }) {
   else toast(t('files.saveFailed', { error: errorText(err) }), retry, undefined, 'error');
 }
 
+function saveConflictError(err: ConflictError, name: string) {
+  useStore
+    .getState()
+    .toast(t(err.current.exists ? 'files.conflict.changed' : 'files.conflict.removed', { name }), undefined, undefined, 'error');
+}
+
 export interface FileLifecycleCallbacks {
   onBeforeLoad?: (m: string, pane: string, path: string, isMarkdown: boolean, hasKept: boolean) => void;
   onBeforeCleanup?: (m: string, pane: string, path: string, isMarkdown: boolean) => void;
@@ -244,9 +250,22 @@ export function useFileSync({
         const missing = previous.kind === 'editing' && previous.notice.kind === 'conflict' && previous.notice.disk === 'gone';
         return await saveCopy(copy, path, force && missing ? 'recreate' : force);
       } catch (err) {
-        if (session.current !== attempt || copyRef.current !== copy) return false;
-        if (err instanceof ConflictError) send({ type: 'failed', attempt, conflict: diskKey(err.current) });
-        else reportSaveFailure(err, copy, base, revision, permitted);
+        const mounted = session.current === attempt && copyRef.current === copy;
+        if (mounted) {
+          if (err instanceof ConflictError) {
+            send({ type: 'failed', attempt, conflict: diskKey(err.current) });
+            if (!paneShownRef.current) saveConflictError(err, copy.name);
+          } else {
+            reportSaveFailure(err, copy, base, revision, permitted);
+          }
+          return false;
+        }
+        // Pane unmounted or switched away while saveCopy was in flight: do not
+        // swallow the error while this WorkingCopy is still live at the same baseline.
+        if (!copy.disposed && copy.fileVersion === base && workingCopies.get(copy.uri) === copy) {
+          if (err instanceof ConflictError) saveConflictError(err, copy.name);
+          else saveError(err);
+        }
         return false;
       } finally {
         // A committed save already published 'loaded' through the working copy.
@@ -312,8 +331,12 @@ export function useFileSync({
     const offCopy = copy.subscribe((ev) => {
       if (disposed || loadKeyRef.current !== currentKey) return;
       if (ev.type === 'save-failed') {
-        if (ev.error instanceof ConflictError) send({ type: 'disk', same: false, disk: diskKey(ev.error.current) });
-        else if (copy.owners.values().next().value?.pane === pane)
+        if (ev.error instanceof ConflictError) {
+          send({ type: 'disk', same: false, disk: diskKey(ev.error.current) });
+          if (!paneShownRef.current && copy.owners.values().next().value?.pane === pane) {
+            saveConflictError(ev.error, copy.name);
+          }
+        } else if (copy.owners.values().next().value?.pane === pane)
           reportSaveFailure(ev.error, copy, ev.baseline, ev.revision, captureMachine(m));
         return;
       }

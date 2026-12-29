@@ -18,7 +18,8 @@ import { useKeys, type Binding } from '@host/keybindings';
 import { applies, handleForwardedShortcut } from '@host/keymap';
 import { gestureOf } from '@workspace/input/keys';
 import { useNativeViewSlot, nudgeNativeViews } from '@host/nativeViews';
-import { startVisiblePolling } from '@workspace/ui/scheduler';
+import { onReconnect } from '@host/reconnect';
+import { startKeepAlive } from '@workspace/ui/scheduler';
 import { isPluginOn } from '@host/registry';
 import {
   boundPopupViews,
@@ -175,6 +176,16 @@ export function destroyLiveFrames() {
   }
   forgetFrames({});
   useFrames.setState({ frames: {}, pages: {}, nav: {}, viewErrors: {} });
+  for (const [fk, entry] of [...keepAlives]) {
+    for (const frameK of [...entry.frames]) {
+      if (!(frameK in useFrames.getState().pages)) entry.frames.delete(frameK);
+    }
+    if (entry.frames.size === 0) {
+      entry.stop?.();
+      entry.stop = undefined;
+      keepAlives.delete(fk);
+    }
+  }
 }
 
 /** Per-frame subscribers for Electron `browser.foundInPage` updates. */
@@ -386,6 +397,8 @@ interface SharedKeepAlive {
   m: string;
   port: number;
   frames: Set<string>;
+  inFlight?: Promise<void>;
+  pending?: boolean;
   stop?: () => void;
 }
 
@@ -396,24 +409,49 @@ function retainKeepAlive(k: string, m: string, port: number): () => void {
   let entry = keepAlives.get(fk);
   if (!entry) {
     const next: SharedKeepAlive = { m, port, frames: new Set() };
-    next.stop = startVisiblePolling(
-      KEEPALIVE_MS,
-      () => {
-        const targets = [...next.frames];
-        if (targets.length === 0) return;
-        if (useFrames.getState().forwardIntent[fk] === 'stopped') {
-          for (const frameK of targets) unloadPage(frameK);
-          return;
-        }
-        return attachForward(m, port).then(
-          (f) => {
-            if (!f) for (const frameK of [...next.frames]) unloadPage(frameK);
-          },
-          (e) => console.warn(errorText(e, m)),
-        );
-      },
-      { maxBackoffMs: KEEPALIVE_MS, immediate: false, runOnShow: true },
-    );
+    const sync = () => {
+      if (next.inFlight) {
+        next.pending = true;
+        return next.inFlight;
+      }
+      const run = async () => {
+        do {
+          next.pending = false;
+          const targets = [...next.frames];
+          if (targets.length === 0 || keepAlives.get(fk) !== next) return;
+          if (useFrames.getState().forwardIntent[fk] === 'stopped') {
+            for (const frameK of targets) unloadPage(frameK);
+            return;
+          }
+          try {
+            const f = await attachForward(m, port);
+            if (!f && keepAlives.get(fk) === next) {
+              for (const frameK of [...next.frames]) unloadPage(frameK);
+              return;
+            }
+          } catch (e) {
+            console.warn(errorText(e, m));
+          }
+        } while (next.pending && keepAlives.get(fk) === next && next.frames.size > 0);
+      };
+      const promise = run().finally(() => {
+        if (next.inFlight === promise) next.inFlight = undefined;
+      });
+      next.inFlight = promise;
+      return promise;
+    };
+    const stopLoop = startKeepAlive(KEEPALIVE_MS, sync, { immediate: false, runOnWake: true });
+    const stopReconnect = onReconnect(() => {
+      // Wait one microtask so bindForwardReads resets/reloads the forward list
+      // before attachForward joins or checks it.
+      queueMicrotask(() => {
+        if (keepAlives.get(fk) === next && next.frames.size > 0) void sync();
+      });
+    });
+    next.stop = () => {
+      stopLoop();
+      stopReconnect();
+    };
     entry = next;
     keepAlives.set(fk, entry);
   }
@@ -429,7 +467,7 @@ function retainKeepAlive(k: string, m: string, port: number): () => void {
   };
 }
 
-/** One keepalive per machine and port, shared by visible frames. */
+/** One keepalive per machine and port, shared by live frames across a window's lifetime. */
 function useKeepAlive(k: string, page: Page) {
   const fw = page.forward;
   const m = fw?.m;
