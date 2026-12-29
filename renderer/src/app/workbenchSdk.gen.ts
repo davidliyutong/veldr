@@ -41,6 +41,7 @@ export const workbenchGroups: ReadonlyMap<string, LoadGroup> = new Map<string, L
   ['@host/settingRow', host],
   ['@host/shortcuts', host],
   ['@host/sizes', host],
+  ['@host/workOwner', host],
   ['@workspace/client-core/cloudRequest', shared],
   ['@workspace/client-core/domFind', shared],
   ['@workspace/client-core/textFind', shared],

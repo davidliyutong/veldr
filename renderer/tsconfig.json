@@ -123,6 +123,7 @@
       "@host/visibility": ["./src/attention/seen.ts"],
       "@host/windowMode": ["./src/platform/windowMode.ts"],
       "@host/windowState": ["./src/plugin-host/windowState.ts"],
+      "@host/workOwner": ["./src/plugin-host/workOwner.ts"],
       "@host/workspace": ["./src/plugin-host/workspace.ts"],
       "@host/workspaceBanners": ["./src/workbench/workspaceBanners.ts"],
       "@host/writeContext": ["./src/plugin-host/writeContext.ts"],

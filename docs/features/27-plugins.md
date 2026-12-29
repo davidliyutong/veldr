@@ -122,6 +122,8 @@ A preview becomes pinned on the first edit and stays pinned after a save. A view
 
 Work the user asked for (a generated text, a review, a write) is owned by state outside the component that started it. Unmounting cancels only what the view reads for itself. A hidden sidebar unmounts its panels, and `keepMounted` retains only a few, so neither can own such work. It ends when the user cancels it, or with its plugin, machine or access.
 
+Plugins and workbench surfaces share `@host/workOwner`, split into three layers so the core cannot grow UI policy or an unchecked mutation escape hatch: a pure state and authority core (`workOwner`, `createAuthorityScope` for custom domain state machines), a React effective-visibility layer (`useWork`, `createWorkVisibility`) that separates mounted subscriptions from effective user visibility (`mounted && shown && pageVisible`) for `keepMounted` panels and hidden windows, and opt-in adapters (`toastUnhandledErrors`, `bridgeTaskProgress`, `confirmWork`). Production `workOwner` callers declare `// @state ...`, and sensitive outputs such as Vault secrets opt out of state retention (`retain: 'none'`).
+
 ### Swiping through tools and tabs
 
 The [layout](04-layout-and-keyboard.md#the-rail-and-the-dock) owns modified swipes until release. Ordinary [wheel stepping](52-ui-components.md#wheel-stepping) acts on the hovered control. One gesture must never drive both.

@@ -105,6 +105,160 @@ export function startVisiblePolling(ms: number, poll: () => unknown, opts: Visib
   };
 }
 
+export interface KeepAliveOptions {
+  /** Run tick immediately on start (default false). */
+  immediate?: boolean;
+  /** External abort signal that stops this keep-alive loop. */
+  signal?: AbortSignal;
+  /** Trigger an immediate wake sync when page visibility returns from hidden
+   * to visible (default true), without overlapping an in-flight tick. */
+  runOnWake?: boolean;
+}
+
+type KeepAliveState = { kind: 'idle' | 'running' | 'stopped' } | { kind: 'waiting'; timer: ReturnType<typeof setTimeout> };
+
+/** Keeps a live-window resource lease alive regardless of page visibility.
+ * Never pauses when hidden, never overlaps async ticks, and optionally runs
+ * a wake sync on hidden -> visible transitions (e.g. after OS sleep). */
+export function startKeepAlive(ms: number, tick: () => unknown, opts: KeepAliveOptions = {}): () => void {
+  const interval = Math.max(1, ms);
+  if (opts.signal?.aborted) return () => {};
+  let phase: KeepAliveState = { kind: 'idle' };
+  let wasHidden = !isPageVisible();
+
+  function transition(next: KeepAliveState) {
+    if (phase.kind === 'waiting') clearTimeout(phase.timer);
+    phase = next;
+  }
+  function schedule() {
+    if (phase.kind === 'stopped') return;
+    transition({ kind: 'waiting', timer: setTimeout(run, interval) });
+  }
+  function finish() {
+    if (phase.kind !== 'running') return;
+    schedule();
+  }
+  function run() {
+    if (phase.kind === 'stopped' || phase.kind === 'running') return;
+    transition({ kind: 'running' });
+    try {
+      const result = tick();
+      if (typeof (result as PromiseLike<unknown> | undefined)?.then === 'function') Promise.resolve(result).then(finish, finish);
+      else finish();
+    } catch {
+      finish();
+    }
+  }
+
+  const unsubscribe =
+    opts.runOnWake === false
+      ? undefined
+      : onVisibilityChange((visible) => {
+          if (!visible) {
+            wasHidden = true;
+            return;
+          }
+          if (!wasHidden) return;
+          wasHidden = false;
+          if (phase.kind === 'waiting') run();
+        });
+
+  const stop = () => {
+    if (phase.kind === 'stopped') return;
+    transition({ kind: 'stopped' });
+    unsubscribe?.();
+    opts.signal?.removeEventListener('abort', stop);
+  };
+  opts.signal?.addEventListener('abort', stop, { once: true });
+
+  if (opts.immediate) run();
+  else schedule();
+  return stop;
+}
+
+export interface PeriodicTaskOptions {
+  /** External abort signal that stops this periodic task. */
+  signal?: AbortSignal;
+  /** Pause timer wakeups while hidden while preserving the absolute nextDueAt
+   * deadline so hiding never resets or starves the countdown (default true).
+   * Pass false to keep firing on schedule even while hidden. */
+  pauseWhenHidden?: boolean;
+  /** Run immediately on start when permitted (default false). */
+  immediate?: boolean;
+}
+
+type PeriodicState = { kind: 'paused' | 'running' | 'stopped' } | { kind: 'waiting'; timer: ReturnType<typeof setTimeout> };
+
+/** Schedules a periodic background task against an absolute deadline (nextDueAt).
+ * Hiding the page never resets the countdown; when returning to visible, a task
+ * whose deadline has passed fires immediately without overlapping prior runs. */
+export function startPeriodicTask(ms: number, runTask: () => unknown, opts: PeriodicTaskOptions = {}): () => void {
+  const interval = Math.max(1, ms);
+  if (opts.signal?.aborted) return () => {};
+  const pauseWhenHidden = opts.pauseWhenHidden !== false;
+  let nextDueAt = opts.immediate ? Date.now() : Date.now() + interval;
+  let phase: PeriodicState = { kind: 'paused' };
+
+  function transition(next: PeriodicState) {
+    if (phase.kind === 'waiting') clearTimeout(phase.timer);
+    phase = next;
+  }
+  function arm() {
+    if (phase.kind === 'stopped') return;
+    if (pauseWhenHidden && !isPageVisible()) {
+      transition({ kind: 'paused' });
+      return;
+    }
+    const remaining = nextDueAt - Date.now();
+    if (remaining <= 0) {
+      execute();
+      return;
+    }
+    transition({ kind: 'waiting', timer: setTimeout(execute, remaining) });
+  }
+  function finish() {
+    if (phase.kind !== 'running') return;
+    nextDueAt = Date.now() + interval;
+    arm();
+  }
+  function execute() {
+    if (phase.kind === 'stopped' || phase.kind === 'running') return;
+    if (pauseWhenHidden && !isPageVisible()) {
+      transition({ kind: 'paused' });
+      return;
+    }
+    transition({ kind: 'running' });
+    try {
+      const result = runTask();
+      if (typeof (result as PromiseLike<unknown> | undefined)?.then === 'function') Promise.resolve(result).then(finish, finish);
+      else finish();
+    } catch {
+      finish();
+    }
+  }
+
+  const unsubscribe = onVisibilityChange((visible) => {
+    if (phase.kind === 'stopped') return;
+    if (!visible) {
+      if (pauseWhenHidden && phase.kind === 'waiting') transition({ kind: 'paused' });
+      return;
+    }
+    if (phase.kind === 'paused') arm();
+    else if (phase.kind === 'waiting' && Date.now() >= nextDueAt) execute();
+  });
+
+  const stop = () => {
+    if (phase.kind === 'stopped') return;
+    transition({ kind: 'stopped' });
+    unsubscribe();
+    opts.signal?.removeEventListener('abort', stop);
+  };
+  opts.signal?.addEventListener('abort', stop, { once: true });
+
+  arm();
+  return stop;
+}
+
 interface SharedClock {
   listeners: Set<(time: number) => void>;
   stop(): void;

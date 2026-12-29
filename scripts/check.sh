@@ -83,8 +83,8 @@
 #      and no plugin imports the old components/Picker (the kit's dropdowns)
 #  24. external reference datasets have a local owner, review and failure policy,
 #      replay tests and no raw snapshot imports outside the declared owner
-#  25. shared renderer reader factories have state declarations at direct
-#      production callers, including renamed imports and re-exports
+#  25. shared renderer reader and work-owner factories have state declarations
+#      at direct production callers, including renamed imports and re-exports
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail=0
@@ -447,8 +447,11 @@ echo "==> web plugin import and string boundaries"
 bun backend/scripts/plugin-boundaries.ts --check || fail=1
 bun backend/scripts/renderer-layers.ts || fail=1
 
-echo "==> shared renderer reads have state owners"
-bun scripts/dev.ts inventory --readers >/dev/null || fail=1
+echo "==> shared renderer reads and work owners have state declarations"
+readers_json=$(bun scripts/dev.ts inventory --readers) || fail=1
+if [[ -n "${readers_json:-}" ]]; then
+  bun -e 'const r = JSON.parse(process.argv[1]!); if (!r.workOwnerEntry) throw Error("Missing @host/workOwner check in readerInventory");' "$readers_json" || fail=1
+fi
 
 echo "==> backend layer order and hublink transport boundaries"
 bun backend/scripts/layers.ts --check || fail=1

@@ -115,6 +115,7 @@ export const workbenchExports: ReadonlySet<string> = new Set([
   '@host/visibility',
   '@host/windowMode',
   '@host/windowState',
+  '@host/workOwner',
   '@host/workspace',
   '@host/workspaceBanners',
   '@host/writeContext',

@@ -32,3 +32,4 @@ export * as '@host/scrollLink' from '../lib/scrollLink';
 export * as '@host/settingRow' from '../components/settings/SettingRow';
 export * as '@host/shortcuts' from '../components/KeyboardShortcuts';
 export * as '@host/sizes' from '../core/sizes';
+export * as '@host/workOwner' from '../plugin-host/workOwner';
