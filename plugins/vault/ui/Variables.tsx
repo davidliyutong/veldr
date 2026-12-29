@@ -28,10 +28,11 @@ import {
 import { confirmDialog } from '@workspace/ui/dialogState';
 import { t } from '@host/i18n';
 import { selectScope } from '@workspace/session-views/selectionScope';
-import { errorText, loadVault, useVault, vaultApi, type VaultGroup, type VaultVariable } from './api';
+import { isVaultUnlocked, loadVault, useVault, vaultApi, VaultError, type VaultGroup, type VaultVariable } from './api';
 import { openVaultExport, openVaultImport } from './dialogs';
 import { anchorNow, watchPresses } from './anchor';
 import { Editor, GroupFormPopover, MovePopover } from './VariableForms';
+import { confirmVaultWork, runVaultWork, useVaultVisibility } from './work';
 import {
   CopyButton,
   copyWithFeedback,
@@ -90,6 +91,24 @@ export function Variables({ unlocked }: { unlocked: boolean }) {
   const [values, setValues] = useState<Record<string, string>>({});
   const [rowErr, setRowErr] = useState<Record<string, string>>({});
   const list = useRef<HTMLDivElement>(null);
+  const mountedRef = useRef(true);
+
+  useVaultVisibility('vars:remove');
+  useVaultVisibility('vars:group-delete');
+  useVaultVisibility('vars:release');
+  useVaultVisibility('vars:rename');
+
+  // Strict secret lifetime: clear revealed plaintext on unmount or whenever the vault locks.
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      setValues({});
+    };
+  }, []);
+  useEffect(() => {
+    if (!unlocked) setValues({});
+  }, [unlocked]);
 
   // A value shown hides itself a while after it was shown, each its own.
   const shownAt = useRef(new Map<string, number>());
@@ -154,57 +173,95 @@ export function Variables({ unlocked }: { unlocked: boolean }) {
   const removeNames = async (names: string[]) => {
     if (!names.length) return;
     const one = names.length === 1;
-    const ok = await confirmDialog({
-      title: one ? t('vault.deleteTitle') : t('vault.bulk.deleteTitle', { n: names.length }),
-      message: one ? t('vault.deleteMessage', { name: names[0] }) : t('vault.bulk.deleteMessage', { names: names.join(', ') }),
-      confirm: one ? t('vault.delete') : t('vault.bulk.deleteConfirm', { n: names.length }),
-      danger: true,
-    });
-    if (!ok) return;
-    try {
-      await vaultApi.removeMany(names);
-      setBulkErr('');
-    } catch (e) {
-      setBulkErr(errorText(e));
-    }
+    const settled = await confirmVaultWork(
+      'vars:remove',
+      (signal) =>
+        confirmDialog(
+          {
+            title: one ? t('vault.deleteTitle') : t('vault.bulk.deleteTitle', { n: names.length }),
+            message: one ? t('vault.deleteMessage', { name: names[0] }) : t('vault.bulk.deleteMessage', { names: names.join(', ') }),
+            confirm: one ? t('vault.delete') : t('vault.bulk.deleteConfirm', { n: names.length }),
+            danger: true,
+          },
+          signal,
+        ),
+      async () => {
+        try {
+          await vaultApi.removeMany(names);
+        } finally {
+          await loadVault();
+        }
+      },
+    );
+    if (!settled || !mountedRef.current) return;
+    if (settled.kind === 'done') setBulkErr('');
+    else if (settled.kind === 'failed') setBulkErr(settled.error);
     setSelection((s) => ({ ...s, selection: s.selection.filter((n) => !names.includes(n)) }));
-    await loadVault();
   };
 
   const removeGroup = async (group: VaultGroup) => {
-    const ok = await confirmDialog({
-      title: t('vault.group.deleteTitle'),
-      message: t('vault.group.deleteMessage', { name: group.name }),
-      confirm: t('vault.delete'),
-      danger: true,
-    });
-    if (!ok) return;
-    try {
-      await vaultApi.deleteGroup(group.id);
+    const settled = await confirmVaultWork(
+      'vars:group-delete',
+      (signal) =>
+        confirmDialog(
+          {
+            title: t('vault.group.deleteTitle'),
+            message: t('vault.group.deleteMessage', { name: group.name }),
+            confirm: t('vault.delete'),
+            danger: true,
+          },
+          signal,
+        ),
+      async () => {
+        await vaultApi.deleteGroup(group.id);
+        await loadVault();
+      },
+    );
+    if (!settled || !mountedRef.current) return;
+    if (settled.kind === 'done') {
+      setBulkErr('');
       if (groupFilter === group.id) setGroupFilter(FILTER_ALL);
-      await loadVault();
-    } catch (e) {
-      setBulkErr(errorText(e));
+    } else if (settled.kind === 'failed') {
+      setBulkErr(settled.error);
     }
   };
 
   /** A value released to this page (shown, or copied): after a confirmation,
-   * since it is recorded in the access log. */
+   * since it is recorded in the access log. Plaintext is NEVER cached in
+   * vaultWork (retain: 'none', void return); revealed values live only in
+   * mounted & unlocked component-local state. */
   const release = async (name: string, purpose: 'reveal' | 'copy') => {
     const copy = purpose === 'copy';
-    const ok = await confirmDialog({
-      title: copy ? t('vault.copyValueTitle') : t('vault.revealTitle'),
-      message: copy ? t('vault.copyValueMessage', { name }) : t('vault.revealMessage', { name }),
-      confirm: copy ? t('vault.copyValue') : t('vault.reveal'),
-    });
-    if (!ok) return;
-    try {
-      const res = await vaultApi.reveal(name);
-      setRowErr(({ [name]: _gone, ...rest }) => rest);
-      if (copy) await copyWithFeedback(res.value);
-      else setValues((v) => ({ ...v, [name]: res.value }));
-    } catch (e) {
-      setRowErr((cur) => ({ ...cur, [name]: errorText(e) }));
+    const settled = await confirmVaultWork(
+      `vars:release:${purpose}:${name}`,
+      (signal) =>
+        confirmDialog(
+          {
+            title: copy ? t('vault.copyValueTitle') : t('vault.revealTitle'),
+            message: copy ? t('vault.copyValueMessage', { name }) : t('vault.revealMessage', { name }),
+            confirm: copy ? t('vault.copyValue') : t('vault.reveal'),
+          },
+          signal,
+        ),
+      async () => {
+        if (!isVaultUnlocked(useVault.getState().status)) throw new VaultError('vault_locked');
+        if (!copy && !mountedRef.current) return;
+        const res = await vaultApi.reveal(name);
+        const secret = res.value;
+        if (copy) {
+          if (!isVaultUnlocked(useVault.getState().status)) return;
+          await copyWithFeedback(secret);
+          if (mountedRef.current) setRowErr(({ [name]: _gone, ...rest }) => rest);
+          return;
+        }
+        // Discard immediately if unmounted or vault locked while reveal was in flight.
+        if (!mountedRef.current || !isVaultUnlocked(useVault.getState().status)) return;
+        setRowErr(({ [name]: _gone, ...rest }) => rest);
+        setValues((v) => ({ ...v, [name]: secret }));
+      },
+    );
+    if (settled?.kind === 'failed' && mountedRef.current) {
+      setRowErr((cur) => ({ ...cur, [name]: settled.error }));
     }
   };
   const toggleValue = (name: string) => {
@@ -534,8 +591,11 @@ function VariableRow({
   err?: string;
 }) {
   const rename = async (to: string) => {
-    await vaultApi.set(v.name, { to });
-    await loadVault();
+    const settled = await runVaultWork(`vars:rename:${v.name}`, async () => {
+      await vaultApi.set(v.name, { to });
+      await loadVault();
+    });
+    if (settled?.kind === 'failed') throw new Error(settled.error);
   };
   return (
     <div className="vault-row" data-name={v.name}>
@@ -549,7 +609,7 @@ function VariableRow({
             empty="cancel"
             unchanged="cancel"
             validate={(name) => (validName(name) ? undefined : t('vault.error.invalid_name'))}
-            commit={(name) => rename(name).catch((e: unknown) => Promise.reject(new Error(errorText(e))))}
+            commit={rename}
             onDone={() => onRename(false)}
           />
         ) : (

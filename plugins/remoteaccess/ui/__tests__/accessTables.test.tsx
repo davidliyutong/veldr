@@ -199,4 +199,80 @@ describe('Remote Access: rows selected together', () => {
     expect(withdraw).toMatchObject({ danger: true, title: 'Withdraw 2 codes?' });
     await vi.waitFor(() => expect(calls.filter((c) => c.method === 'DELETE' && c.url.includes('/c'))).toHaveLength(2));
   });
+
+  it('toasts device revocation and pairing request errors and still refreshes when tab unmounts mid-flight', async () => {
+    useStore.setState({ toasts: [] });
+    let finishRevoke!: (res: Response) => void;
+    let finishApprove!: (res: Response) => void;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (init?.method === 'DELETE' && String(url).startsWith('/api/devices/')) {
+          return new Promise<Response>((resolve) => {
+            finishRevoke = resolve;
+          });
+        }
+        if (init?.method === 'POST' && String(url).endsWith('/approve')) {
+          return new Promise<Response>((resolve) => {
+            finishApprove = resolve;
+          });
+        }
+        return Response.json({ rev: 2 });
+      }),
+    );
+
+    const onChangedDevices = vi.fn();
+    const devices: PairedDevicesSnapshot = {
+      hubId: 'hub',
+      pubkey: 'pk',
+      rev: 1,
+      readOnly: false,
+      maxDevices: 8,
+      online: [],
+      devices: [{ id: 'd1', name: 'Phone', user: 'alice', deviceClass: 'mobile', pubkey: 'pk1', createdAt: 1, lastSeen: 2 }],
+    };
+    await ui.renderAsync(createElement(DevicesTab, { devices, onChanged: onChangedDevices }));
+    const items = await menuOn(rowOf('devices', 'd1')!);
+    const revokeItem = items.find((i) => i.label === 'Revoke…')!;
+    await closeMenu();
+    await act(async () => revokeItem.run!());
+    await answer(true);
+    // Unmount DevicesTab (sub-tab switch / Settings close) while DELETE is in flight.
+    await ui.unmount();
+    await act(async () => finishRevoke(Response.json({ error: 'failed' }, { status: 500 })));
+    await vi.waitFor(() => expect(useStore.getState().toasts.at(-1)).toMatchObject({ kind: 'error' }));
+
+    // PairingTab request approve succeeds after unmount -> onChanged still fires.
+    const onChangedPairing = vi.fn();
+    const access: PairingSnapshot = {
+      rev: 1,
+      readOnly: false,
+      limits: { maxPendingPairRequests: 16, pairRequestTtlMs: 86_400_000 },
+      pendingPairRequests: [
+        {
+          id: 'r1',
+          pubkey: 'r1-key-0123456789abcdef',
+          deviceName: 'Mac mini',
+          deviceClass: 'desktop',
+          createdAt: 1,
+          expiresAt: Date.now() + 60_000,
+        },
+      ],
+    };
+    await ui.renderAsync(
+      createElement(PairingTab, {
+        status: undefined,
+        codes: { rev: 1, codes: [], limits: { max: 8, ttlMs: 600_000 } },
+        access,
+        onPair: () => {},
+        onError: () => {},
+        onChanged: onChangedPairing,
+      }),
+    );
+    await act(async () => q<HTMLButtonElement>('[data-table="requests"] [data-action="approve"]')!.click());
+    await answer(true);
+    await ui.unmount();
+    await act(async () => finishApprove(Response.json({ rev: 2 })));
+    await vi.waitFor(() => expect(onChangedPairing).toHaveBeenCalledTimes(1));
+  });
 });

@@ -1177,4 +1177,75 @@ describe('whiteboard plugin', () => {
     const labels = [...document.querySelectorAll<HTMLElement>('.picker [role=option] .picker-label')].map((o) => o.textContent);
     expect(labels).toContain('Inference');
   });
+
+  it('still binds the empty landing pane when WhiteboardPane unmounts mid-create', async () => {
+    const landingLayout: L.Layout = {
+      version: 2,
+      selected: 0,
+      workspaces: [
+        {
+          id: 'ws-a',
+          name: 'Frontend',
+          cwd: '/repo/a',
+          selected: 0,
+          tabs: [
+            {
+              id: 'landing-1',
+              root: { view: { id: 'landing-1', plugin: 'whiteboard', kind: 'board', boardId: '' } },
+              focused: 'view:landing-1',
+            },
+          ],
+        },
+      ],
+    };
+    useTerms.setState({ machines: { local: { layout: landingLayout } as never } });
+    const created = makeRecord({ id: 'board-new', title: 'Untitled' });
+    let finishCreate!: (res: Response) => void;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url === '/api/p/whiteboard/boards' && method === 'GET') return jsonResponse({ boards: [] });
+        if (url === '/api/p/whiteboard/boards' && method === 'POST') {
+          return new Promise<Response>((resolve) => {
+            finishCreate = resolve;
+          });
+        }
+        return jsonResponse({ error: 'not_found' }, 404);
+      }),
+    );
+
+    let boundLayout: L.Layout = landingLayout;
+    const mutateSpy = vi.spyOn(terms, 'mutate').mockImplementation((_m, fn) => {
+      boundLayout = fn(boundLayout);
+      return true;
+    });
+
+    await act(async () =>
+      root.render(
+        createElement(WhiteboardPane, {
+          m: 'local',
+          pane: 'view:landing-1',
+          view: { id: 'landing-1', plugin: 'whiteboard', kind: 'board', boardId: '' },
+          focused: true,
+        }),
+      ),
+    );
+    await flushMicrotasks();
+
+    // Click New Whiteboard on the landing view, then immediately unmount (switch tab) mid-create.
+    const createBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes(t('whiteboard.newBoard')),
+    )!;
+    await act(async () => createBtn.click());
+    await act(async () => root.render(null));
+
+    // Creation completes after unmount -> pane MUST still be bound to board-new (no orphaned board).
+    await act(async () => finishCreate(jsonResponse(created, 201)));
+    await flushMicrotasks();
+    expect(mutateSpy).toHaveBeenCalledTimes(1);
+    const leaf = L.findLeaf(boundLayout, 'view:landing-1');
+    expect(leaf && L.isPluginLeaf(leaf) ? leaf.view.boardId : undefined).toBe('board-new');
+  });
 });

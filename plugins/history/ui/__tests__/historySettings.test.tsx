@@ -152,6 +152,7 @@ describe('the history plugin’s settings page', () => {
 
   it.each([true, false])('a completed clear stays with its original page and machine (success %s)', async (success) => {
     const notified = vi.spyOn(follow, 'historyCleared');
+    useStore.setState({ toasts: [] });
     let finish!: (reply: Response) => void;
     pendingClear = new Promise((resolve) => {
       finish = resolve;
@@ -167,6 +168,25 @@ describe('the history plugin’s settings page', () => {
     expect(requests).toEqual(['GET /api/m/gpu/p/history', 'DELETE /api/m/gpu/p/history', 'GET /api/m/other/p/history']);
     expect(q('[data-summary]')?.textContent).toContain('other-box keeps 3 snapshots');
     expect(q('[data-removed]')).toBeNull();
+    if (success) {
+      expect(useStore.getState().toasts).toEqual([]);
+    } else {
+      expect(useStore.getState().toasts).toContainEqual(expect.objectContaining({ kind: 'error', msg: 'The machine is not connected.' }));
+    }
+  });
+
+  it('surfaces confirmed clearHistory failure via global toast when Settings unmounts mid-flight', async () => {
+    useStore.setState({ toasts: [] });
+    let finish!: (reply: Response) => void;
+    pendingClear = new Promise((resolve) => {
+      finish = resolve;
+    });
+    await render('gpu');
+    const pending = await askToClear();
+    await act(async () => pending.resolve(true));
+    ui.unmount();
+    await act(async () => finish(Response.json({ error: 'offline' }, { status: 409 })));
+    expect(useStore.getState().toasts).toContainEqual(expect.objectContaining({ kind: 'error', msg: 'The machine is not connected.' }));
   });
 
   it("clears one terminal's snapshots from its row's menu, after asking", async () => {

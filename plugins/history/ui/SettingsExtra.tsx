@@ -1,3 +1,5 @@
+// @state history-settings-work | Terminal history clear mutation flight state | machine replacement or access change | keep confirmed history clears notifying followers and reporting failures after settings close | toast unhandled failures when the machine settings page is unmounted | Terminal history snapshots
+// @state-input write-context | Machine or access changes retire pending history clears
 // The end of the terminal history plugin's page in Settings: for the
 // machine whose scope the page shows (else the workspace's), how many snapshots of terminal output it keeps and their
 // size, whether the terminal core restores screens itself (its own
@@ -12,12 +14,21 @@ import { formatSize } from '@host/files';
 import { terminalTitle } from '@host/machine';
 import { useStore } from '@host/windowState';
 import { captureMachine, captureNavigation } from '@host/writeContext';
+import { createWorkVisibility, toastUnhandledErrors, useWork, workOwner } from '@host/workOwner';
 import { terms } from '@host/terminals';
 import { SettingItem } from '@host/settingItem';
-import { disabledTriggerProps, IconButton, List, ListRow, openMenu, Tooltip, useAsyncAction, type DisabledReason } from '@workspace/ui';
+import { disabledTriggerProps, IconButton, List, ListRow, openMenu, Tooltip, type DisabledReason } from '@workspace/ui';
 import type { PluginSettingsProps } from '@host/contributions';
 import { clearHistory, historyErrorText, listHistory, type HistoryEntry, type HistoryList } from './api';
 import { historyCleared } from './follow';
+
+const historyWork = workOwner<string, void, string>({
+  formatError: historyErrorText,
+  maxSettled: 0,
+});
+const historyVisibility = createWorkVisibility<string>();
+const offHistoryToast = toastUnhandledErrors(historyWork, historyVisibility);
+if (import.meta.hot) import.meta.hot.dispose(offHistoryToast);
 
 /** The generations a list holds and the bytes they take. */
 export function listTotals(l: HistoryList): { count: number; bytes: number } {
@@ -44,10 +55,16 @@ export function HistorySettingsExtra({ machine: scope }: PluginSettingsProps) {
 }
 
 /** A confirmation belongs to the displayed list. An issued DELETE may
- * outlive this page and still has to notify the original machine's follower. */
+ * outlive this page, still notifies the original machine's follower, and
+ * surfaces failures via global toast if Settings closes before completion. */
 function MachineHistory({ m, machine, followsSelection }: { m?: string; machine: string; followsSelection: boolean }) {
   const [page, setPage] = useState<{ list: HistoryList; signal: AbortSignal } | { error: string }>();
   const [removed, setRemoved] = useState<{ count: number }>();
+  const [confirming, setConfirming] = useState(false);
+  const [clearError, setClearError] = useState<string>();
+  const workKey = m ? `history:clear:${m}` : undefined;
+  const clearWork = useWork(historyWork, workKey, { visibility: historyVisibility });
+  const busy = confirming || clearWork?.kind === 'running';
   useLayoutEffect(() => {
     if (!m) return;
     const owner = new AbortController();
@@ -60,35 +77,44 @@ function MachineHistory({ m, machine, followsSelection }: { m?: string; machine:
     return () => owner.abort();
   }, [m, removed]);
 
-  const [clear, action] = useAsyncAction(async (entry?: HistoryEntry) => {
-    if (!m || !page || !('list' in page) || (entry && !page.list.terminals.includes(entry))) return;
+  const clear = async (entry?: HistoryEntry) => {
+    if (busy || !m || !workKey || !page || !('list' in page) || (entry && !page.list.terminals.includes(entry))) return;
     const target = captureMachine(m);
     const selected = followsSelection ? captureNavigation(m) : target;
     const current = () => !page.signal.aborted && selected() && (!followsSelection || useStore.getState().machineId === m);
     if (!current()) return;
-    const ok = await confirmDialog(
-      {
-        title: t(entry ? 'history.settings.clearOneTitle' : 'history.settings.clearTitle'),
-        message: entry
-          ? t('history.settings.clearOneMessage', { terminal: terminalTitle(terms.terminal(m, entry.terminal), entry.terminal), machine })
-          : t('history.settings.clearMessage', { machine }),
-        confirm: t('history.settings.clearConfirm'),
-        danger: true,
-      },
-      page.signal,
-    );
-    if (!ok || !current()) return;
+    setConfirming(true);
+    let ok = false;
     try {
-      const count = await clearHistory(m, entry?.terminal);
-      if (target()) historyCleared(m);
-      if (current()) setRemoved({ count });
-    } catch (e) {
-      if (current()) throw e;
+      ok = await confirmDialog(
+        {
+          title: t(entry ? 'history.settings.clearOneTitle' : 'history.settings.clearTitle'),
+          message: entry
+            ? t('history.settings.clearOneMessage', { terminal: terminalTitle(terms.terminal(m, entry.terminal), entry.terminal), machine })
+            : t('history.settings.clearMessage', { machine }),
+          confirm: t('history.settings.clearConfirm'),
+          danger: true,
+        },
+        page.signal,
+      );
+    } finally {
+      if (!page.signal.aborted) setConfirming(false);
     }
-  }, historyErrorText);
+    if (!ok || !current()) return;
+    setClearError(undefined);
+    const settled = await historyWork.run(
+      workKey,
+      async () => {
+        const count = await clearHistory(m, entry?.terminal);
+        if (target()) historyCleared(m);
+        if (current()) setRemoved({ count });
+      },
+      { authority: target, retain: 'none' },
+    );
+    if (current() && settled?.kind === 'failed') setClearError(settled.error);
+  };
   const list = page && 'list' in page ? page.list : undefined;
-  const error = page && 'error' in page ? page.error : action.error;
-  const { busy } = action;
+  const error = page && 'error' in page ? page.error : clearError;
 
   const totals = list && listTotals(list);
   const summary = !m

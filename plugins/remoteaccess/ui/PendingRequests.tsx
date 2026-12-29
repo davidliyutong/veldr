@@ -18,7 +18,7 @@ export function PendingRequests({
   onError(msg: string | undefined): void;
   onChanged(): void;
 }) {
-  const { reason, run } = useTableChanges(onError, onChanged, readOnly && t('access.readOnlyDb'));
+  const { reason, run } = useTableChanges('pairing:requests', onError, onChanged, readOnly && t('access.readOnlyDb'));
 
   const view = useTableView(
     'requests',
@@ -33,7 +33,12 @@ export function PendingRequests({
   );
 
   const approveMany = (list: readonly PendingPairRequest[]) =>
-    run(list, approvePairRequest, () => confirmPairing(list.map((r) => ({ device: r.deviceName, key: shortKey(r.pubkey) }))));
+    run(list, approvePairRequest, (signal) =>
+      confirmPairing(
+        list.map((r) => ({ device: r.deviceName, key: shortKey(r.pubkey) })),
+        signal,
+      ),
+    );
   const rejectMany = (list: readonly PendingPairRequest[]) => {
     const n = list.length;
     return run(
@@ -41,13 +46,16 @@ export function PendingRequests({
       rejectPairRequest,
       n === 1
         ? undefined
-        : () =>
-            confirmDialog({
-              title: t('access.pairing.rejectNTitle', { n }),
-              message: t('access.pairing.rejectNMessage', { n, names: namesOf(list.map((r) => r.deviceName)) }),
-              confirm: t('access.pairing.rejectNConfirm', { n }),
-              danger: true,
-            }),
+        : (signal) =>
+            confirmDialog(
+              {
+                title: t('access.pairing.rejectNTitle', { n }),
+                message: t('access.pairing.rejectNMessage', { n, names: namesOf(list.map((r) => r.deviceName)) }),
+                confirm: t('access.pairing.rejectNConfirm', { n }),
+                danger: true,
+              },
+              signal,
+            ),
     );
   };
 

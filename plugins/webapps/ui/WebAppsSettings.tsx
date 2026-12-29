@@ -1,3 +1,5 @@
+// @state webapps-settings-work | Web Apps settings mutation flight state | access change or reload | keep in-flight catalog and profile writes completing across settings close | toast unhandled failures when settings are closed or hidden | Verified Web App catalog
+// @state-input write-context | Window access changes retire active Web Apps settings writes
 // Settings › Web Apps & Profiles (`GET/PUT /api/ui/web-apps`, desktop
 // only): a master–detail list. On one side the Web Apps and the identity
 // profiles (up to 64 each), filtered by a search; on the other the one
@@ -28,6 +30,7 @@ import { useStore } from '@host/windowState';
 import { host } from '@host/desktop';
 import { errorText } from '@host/http';
 import { t } from '@host/i18n';
+import { createWorkVisibility, toastUnhandledErrors, useWork, useWorkVisibility, workOwner } from '@host/workOwner';
 import { ActionBar, type ActionBarItem } from '@workspace/ui/ActionBar';
 import { List } from '@workspace/ui/Collection';
 import { disabledTriggerProps, type DisabledReason } from '@workspace/ui/disabled';
@@ -563,6 +566,16 @@ function ColorField({
   );
 }
 
+const CATALOG_WORK = 'webapps:catalog';
+const CLEAR_DATA_WORK = 'webapps:clearData';
+const webAppsWork = workOwner<string, void, string>({
+  formatError: (e) => (e instanceof Error ? e.message : String(e)),
+  maxSettled: 0,
+});
+const webAppsVisibility = createWorkVisibility<string>();
+const offWebAppsToast = toastUnhandledErrors(webAppsWork, webAppsVisibility);
+if (import.meta.hot) import.meta.hot.dispose(offWebAppsToast);
+
 export function WebAppsSettings(_props: CorePageProps) {
   const stale = useWebApps((s) => s.refreshFailed);
 
@@ -587,7 +600,16 @@ export function WebAppsSettings(_props: CorePageProps) {
   const [appDraft, setAppDraft] = useState<AppDraft>(NEW_APP);
   const [profileDraft, setProfileDraft] = useState<ProfileDraft>({ name: '', color: PROFILE_COLORS[0]! });
   const [error, setError] = useState('');
-  const [saving, setSaving] = useState(false);
+  const catalogWork = useWork(webAppsWork, CATALOG_WORK, { visibility: webAppsVisibility });
+  useWorkVisibility(webAppsVisibility, CLEAR_DATA_WORK);
+  const saving = catalogWork?.kind === 'running';
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const load = useCallback(() => {
     setFailed(false);
@@ -601,16 +623,23 @@ export function WebAppsSettings(_props: CorePageProps) {
 
   const persist = async (nextApps: WebApp[], nextProfiles: WebProfile[]) => {
     setError('');
-    setSaving(true);
-    try {
-      await saveWebApps({ version: WEBAPPS_VERSION, apps: nextApps, profiles: nextProfiles });
-      return true;
-    } catch (e) {
-      setError(t('webapps.saveFailed', { error: errorText(e) }));
+    const settled = await webAppsWork.run(
+      CATALOG_WORK,
+      async () => {
+        try {
+          await saveWebApps({ version: WEBAPPS_VERSION, apps: nextApps, profiles: nextProfiles });
+        } catch (e) {
+          throw new Error(t('webapps.saveFailed', { error: errorText(e) }));
+        }
+      },
+      { retain: 'none' },
+    );
+    if (!settled) return false;
+    if (settled.kind === 'failed') {
+      if (mountedRef.current) setError(settled.error);
       return false;
-    } finally {
-      setSaving(false);
     }
+    return settled.kind === 'done';
   };
 
   /** An app's fields as saved: the Default profile has no user agent of its own. */
@@ -661,15 +690,20 @@ export function WebAppsSettings(_props: CorePageProps) {
   // At once, with Undo (webApps.ts removeWebApp): only the launcher goes.
   const removeApp = async (app: WebApp) => {
     setError('');
-    setSaving(true);
-    try {
-      await removeWebApp(app);
-      setSelected(undefined);
-    } catch (e) {
-      setError(t('webapps.saveFailed', { error: errorText(e) }));
-    } finally {
-      setSaving(false);
-    }
+    const settled = await webAppsWork.run(
+      CATALOG_WORK,
+      async () => {
+        try {
+          await removeWebApp(app);
+        } catch (e) {
+          throw new Error(t('webapps.saveFailed', { error: errorText(e) }));
+        }
+      },
+      { retain: 'none' },
+    );
+    if (!mountedRef.current || !settled) return;
+    if (settled.kind === 'done') setSelected(undefined);
+    else if (settled.kind === 'failed') setError(settled.error);
   };
 
   const updateProfile = async (profile: WebProfile, patch: Partial<ProfileDraft>) => {
@@ -699,14 +733,21 @@ export function WebAppsSettings(_props: CorePageProps) {
 
   const removeProfile = async (profileId: string) => {
     setError('');
-    setSaving(true);
-    try {
-      if (await deleteProfileWithFlow(profileId)) setSelected(undefined);
-    } catch (e) {
-      setError(t('webapps.saveFailed', { error: errorText(e) }));
-    } finally {
-      setSaving(false);
-    }
+    let deleted = false;
+    const settled = await webAppsWork.run(
+      CATALOG_WORK,
+      async () => {
+        try {
+          deleted = await deleteProfileWithFlow(profileId);
+        } catch (e) {
+          throw new Error(t('webapps.saveFailed', { error: errorText(e) }));
+        }
+      },
+      { retain: 'none' },
+    );
+    if (!mountedRef.current || !settled) return;
+    if (settled.kind === 'done' && deleted) setSelected(undefined);
+    else if (settled.kind === 'failed') setError(settled.error);
   };
 
   // A profile's cookies and storage, Default included: its sites' sign-ins
@@ -714,7 +755,20 @@ export function WebAppsSettings(_props: CorePageProps) {
   const canClear = host().profiles.canClearData && !stale;
   const clearSiteData = async (profileId: string, name: string) => {
     setError('');
-    await confirmAndClearProfileData(profileId, name, { onFailed: setError });
+    const settled = await webAppsWork.run(
+      CLEAR_DATA_WORK,
+      async () => {
+        let failure: string | undefined;
+        await confirmAndClearProfileData(profileId, name, {
+          onFailed: (msg) => {
+            failure = msg;
+          },
+        });
+        if (failure) throw new Error(failure);
+      },
+      { retain: 'none' },
+    );
+    if (mountedRef.current && settled?.kind === 'failed') setError(settled.error);
   };
 
   /** A profile's menu: edit it, clear its sites' data, delete it (the

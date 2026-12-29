@@ -1,3 +1,5 @@
+// @state machines-work | Machine creation flight state | access change or reload | keep submitted machine additions completing after dialog close | toast unhandled failures and watch SSH login once settled | Hub machines configuration
+// @state-input write-context | Window access changes retire active machine additions
 // Machine management actions: add, enable/disable, remove, rename, replace target, reorder, and terminal core control.
 
 import { closeDialog, currentDialog, openLogin, type MachineDialog } from './dialogState';
@@ -8,12 +10,23 @@ import { workingCopies } from '@host/documents';
 import { terms } from '@host/terminals';
 import { captureMachineWrite } from '@host/owned/machines';
 import { useStore } from '@host/windowState';
+import { createWorkVisibility, toastUnhandledErrors, workOwner } from '@host/workOwner';
 import { isAttempting } from './connection';
 import { backendText, type MachineState } from '@host/machine';
 import { t } from '@host/i18n';
 import { codeText, failureCode, jsonBody, jsonInit, request } from '@host/http';
 import { confirmCheckDialog, confirmDialog } from '@workspace/ui/dialogState';
 import { quotedNames, report } from '@host/actionContext';
+
+export const machinesWork = workOwner<string, void, string>({
+  formatError: (error) => (error instanceof Error ? error.message : String(error)),
+  maxSettled: 0,
+});
+export const machinesVisibility = createWorkVisibility<string>();
+export const addMachineWorkKey = (dialogId: number) => `machines:add:${dialogId}`;
+
+const offMachinesToast = toastUnhandledErrors(machinesWork, machinesVisibility);
+if (import.meta.hot) import.meta.hot.dispose(offMachinesToast);
 
 function removalMessage(message: string, paths: string[]) {
   return paths.length ? message + '\n\n' + t('unsaved.replace', { names: paths.join('\n') }) : message;
@@ -82,17 +95,26 @@ function awaitLogin(m: string, permitted: ReturnType<typeof captureMachineWrite>
 async function addMachine(form: { target: string; label: string }, owner: Extract<MachineDialog, { kind: 'add' }>) {
   const permitted = captureMachineWrite();
   const machine = form.label.trim() || form.target.trim();
-  const res = await request('/api/machines', jsonInit('POST', { target: form.target.trim(), label: form.label.trim() }));
-  if (!res.ok) {
-    const body = await jsonBody(res.clone());
-    const message = t('machine.addFailed', { machine, detail: await machineError(res) });
-    throw Object.assign(new Error(message), { code: failureCode(res, body), params: { message } });
+  const settled = await machinesWork.run(
+    addMachineWorkKey(owner.id),
+    async ({ permitted: stillPermitted }) => {
+      const res = await request('/api/machines', jsonInit('POST', { target: form.target.trim(), label: form.label.trim() }));
+      if (!res.ok) {
+        const body = await jsonBody(res.clone());
+        const message = t('machine.addFailed', { machine, detail: await machineError(res) });
+        throw Object.assign(new Error(message), { code: failureCode(res, body), params: { message } });
+      }
+      const st = (await res.json()) as { id: string };
+      if (!stillPermitted()) return;
+      if (currentDialog() === owner) closeDialog(owner);
+      useStore.getState().toast(t('addMachine.addedToast', { machine }));
+      awaitLogin(st.id, permitted);
+    },
+    { authority: permitted, retain: 'none' },
+  );
+  if (settled?.kind === 'failed') {
+    throw Object.assign(new Error(settled.error), { code: settled.code, params: { message: settled.error } });
   }
-  const st = (await res.json()) as { id: string };
-  if (currentDialog() !== owner || !permitted()) return;
-  closeDialog(owner);
-  useStore.getState().toast(t('addMachine.addedToast', { machine }));
-  awaitLogin(st.id, permitted);
 }
 
 /** Enables or disables a machine (PUT /api/m/{id}/enabled); failures are reported. */

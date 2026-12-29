@@ -1,7 +1,8 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Server } from 'lucide-react';
-import { machineActions } from './actions';
+import { addMachineWorkKey, machineActions, machinesVisibility, machinesWork } from './actions';
 import { t } from '@host/i18n';
+import { useWork } from '@host/workOwner';
 import { addMachineProblem, hostDetail, loadHosts, matchHosts, type SSHHost } from './sshHosts';
 import { closeDialog, currentDialog, useMachineDialog, type MachineDialog } from './dialogState';
 import { Combobox, Dialog, disabledTriggerProps, failureCode, Presence, Tooltip, type DisabledReason } from '@workspace/ui';
@@ -23,8 +24,10 @@ function AddMachineForm({ owner }: { owner: Extract<MachineDialog, { kind: 'add'
   const [hosts, setHosts] = useState<SSHHost[]>([]);
   // A submit was tried: an empty destination is called wrong from then on.
   const [tried, setTried] = useState(false);
+  const workKey = addMachineWorkKey(owner.id);
+  const workState = useWork(machinesWork, workKey, { visibility: machinesVisibility });
+  const sending = workState?.kind === 'running';
   const pending = useRef(false);
-  const [sending, setSending] = useState(false);
   // The hub's refusal: about a field, or the form's; it stands until that
   // field (any, for the form's) is typed again.
   const [served, setServed] = useState<{ field?: Field; message: string }>();
@@ -80,7 +83,6 @@ function AddMachineForm({ owner }: { owner: Extract<MachineDialog, { kind: 'add'
       return;
     }
     pending.current = true;
-    setSending(true);
     try {
       await machineActions.addMachine({ target, label }, owner);
     } catch (e) {
@@ -91,7 +93,6 @@ function AddMachineForm({ owner }: { owner: Extract<MachineDialog, { kind: 'add'
       if (field) requestAnimationFrame(() => focus(field));
     } finally {
       pending.current = false;
-      setSending(false);
     }
   };
 

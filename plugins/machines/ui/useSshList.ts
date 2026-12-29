@@ -9,7 +9,13 @@ import { observeConnection } from './connection';
 
 type ListState<T> = { kind: 'loading' } | { kind: 'failed'; error: string } | { kind: 'ready' | 'removing'; data: T; signal: AbortSignal };
 
+function isAbortError(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'name' in error && (error as { name?: unknown }).name === 'AbortError';
+}
+
 // The list and any confirmation opened from it share one lifetime.
+// Once a DELETE has been submitted, leaving Settings aborts only the
+// follow-up read refresh — never the write's success or failure toast.
 export function useSshList<T>(read: (signal: AbortSignal) => Promise<T>, machine?: string) {
   const [state, set] = useState<ListState<T>>({ kind: 'loading' });
   useLayoutEffect(() => {
@@ -47,13 +53,14 @@ export function useSshList<T>(read: (signal: AbortSignal) => Promise<T>, machine
     set({ kind: 'removing', data, signal });
     try {
       const next = await update(data, signal);
-      if (signal.aborted) return;
-      set({ kind: 'ready', data: next, signal });
-      if (notice) useStore.getState().toast(notice);
+      if (!signal.aborted) set({ kind: 'ready', data: next, signal });
+      if (notice && current()) useStore.getState().toast(notice);
     } catch (e) {
-      if (signal.aborted) return;
-      set(state);
-      useStore.getState().toast(errorText(e), undefined, undefined, 'error');
+      if (!signal.aborted) set(state);
+      // Only a post-write read refresh aborted on unmount is suppressed; a
+      // submitted DELETE failure still surfaces as a global error toast.
+      if (signal.aborted && isAbortError(e)) return;
+      if (current()) useStore.getState().toast(errorText(e), undefined, undefined, 'error');
     }
   }
   return { state, remove };

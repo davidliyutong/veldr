@@ -1808,4 +1808,106 @@ describe('DatabasePane navigation and editing', () => {
       changes: { count: long995 },
     });
   });
+
+  it('toasts 409 CONFLICT from handleDeleteRow when DatabasePane is hidden (!paneShown) or unmounted, without duplicate toast when visible', async () => {
+    const cols = [
+      { name: 'id', type: 'integer', nullable: false, primaryKey: true },
+      { name: 'name', type: 'text', nullable: false, primaryKey: false },
+    ];
+    let finishDelete!: (res: Response) => void;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url === '/api/p/databases/connections') return Response.json({ connections: [], sessions: [], maxSessions: 16 });
+        if (url.endsWith('/schema')) {
+          return Response.json({
+            engine: 'postgres',
+            database: 'app',
+            readOnly: false,
+            objects: [{ schema: 'public', name: 'users', kind: 'table', columns: cols }],
+          });
+        }
+        if (url.includes('/rows?') && method === 'GET') {
+          return Response.json({
+            columns: cols,
+            rows: [{ id: 1, name: 'Alice' }],
+            page: 1,
+            pageSize: 50,
+            total: 1,
+            hasMore: false,
+            primaryKeys: ['id'],
+            readOnly: false,
+          });
+        }
+        if (method === 'POST' && (url.endsWith('/rows/delete') || url.endsWith('/rows/delete-many'))) {
+          return new Promise<Response>((resolve) => {
+            finishDelete = resolve;
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const mountPane = async (shown: boolean) => {
+      await act(async () =>
+        root.render(
+          createElement(DatabasePane, {
+            m: 'm1',
+            pane: 'view:db-hide',
+            view: { id: 'db-hide', plugin: 'databases', kind: 'explorer', connId: 'db_0123456789abcdef' },
+            focused: shown,
+            shown,
+          }),
+        ),
+      );
+      await flush();
+    };
+
+    const conflict409 = () =>
+      new Response(JSON.stringify({ error: 'conflict', message: 'modified', current: { id: 1, name: 'Bob' } }), {
+        status: 409,
+        headers: { 'Content-Type': 'application/json' },
+      });
+
+    // 1. keepMounted hidden (!paneShown): 409 conflict MUST emit a global error toast.
+    useStore.setState({ toasts: [] });
+    await mountPane(true);
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('databases.rows.delete')}"]`)!.click());
+    const ask1 = useDialog.getState().current;
+    await act(async () => {
+      if (ask1?.kind === 'confirm') ask1.resolve(true);
+    });
+    await mountPane(false);
+    await act(async () => finishDelete(conflict409()));
+    await flush();
+    expect(useStore.getState().toasts).toContainEqual(expect.objectContaining({ msg: t('databases.error.conflict'), kind: 'error' }));
+
+    // 2. Unmounted (LRU-evicted) during delete: 409 conflict MUST emit a global error toast.
+    useStore.setState({ toasts: [] });
+    await mountPane(true);
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('databases.rows.delete')}"]`)!.click());
+    const ask2 = useDialog.getState().current;
+    await act(async () => {
+      if (ask2?.kind === 'confirm') ask2.resolve(true);
+    });
+    await act(async () => root.render(null));
+    await act(async () => finishDelete(conflict409()));
+    await flush();
+    expect(useStore.getState().toasts).toContainEqual(expect.objectContaining({ msg: t('databases.error.conflict'), kind: 'error' }));
+
+    // 3. Visible pane: 409 shows inline ConflictNotice without a duplicate error toast.
+    useStore.setState({ toasts: [] });
+    await mountPane(true);
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('databases.rows.delete')}"]`)!.click());
+    const ask3 = useDialog.getState().current;
+    await act(async () => {
+      if (ask3?.kind === 'confirm') ask3.resolve(true);
+    });
+    await act(async () => finishDelete(conflict409()));
+    await flush();
+    expect(host.querySelector('.db-conflict')).not.toBeNull();
+    expect(useStore.getState().toasts).toEqual([]);
+  });
 });
