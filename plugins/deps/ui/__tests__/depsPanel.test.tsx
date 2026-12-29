@@ -16,6 +16,8 @@ import { pluginMessage } from '../../../../renderer/src/plugin-host/registry';
 import { locale } from '@host/i18n';
 import { hoverText } from '@test/hover';
 import { installMessages, onDepsChanged, notifyDepsChanged, type DependencyDoctorReport, type DepsStatusResponse } from '../api';
+import { resetDepsWork } from '../work';
+import { resetTasks, tasks } from '@workspace/ui/tasks';
 
 function makeStatus(overrides: Partial<DepsStatusResponse> = {}): DepsStatusResponse {
   return {
@@ -191,6 +193,10 @@ describe('DependenciesPanel', () => {
   let calls: Array<{ method: string; url: string; body?: unknown }>;
 
   beforeEach(() => {
+    resetDepsWork();
+    resetTasks();
+    useDialog.setState({ current: undefined });
+    useStore.setState({ toasts: [], connected: true });
     currentStatus = makeStatus();
     currentDoctor = makeDoctor();
     calls = [];
@@ -285,6 +291,9 @@ describe('DependenciesPanel', () => {
   });
 
   afterEach(() => {
+    resetTasks();
+    useDialog.setState({ current: undefined });
+    useStore.setState({ toasts: [] });
     vi.unstubAllGlobals();
   });
 
@@ -664,6 +673,159 @@ describe('DependenciesPanel', () => {
       const styleAttr = el.getAttribute('style') ?? '';
       expect(styleAttr).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
       expect(styleAttr).not.toMatch(/\brgba?\s*\(/i);
+    }
+  });
+
+  it('keeps checkDepsUpdates running across panel unmount, moves task to background, and shows results on remount', async () => {
+    let finishCheck!: (res: Response) => void;
+    let checkSignal: AbortSignal | undefined;
+    const baseFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url === '/api/p/deps/check' && init?.method === 'POST') {
+        checkSignal = init.signal ?? undefined;
+        return new Promise<Response>((resolve) => {
+          finishCheck = resolve;
+        });
+      }
+      return baseFetch(url, init);
+    });
+
+    await ui.renderAsync(<DependenciesPanel />);
+    await flush();
+
+    const checkBtn = ui.host.querySelector<HTMLButtonElement>('[data-deps-channel-summary] [data-action="check"]')!;
+    await act(async () => checkBtn.click());
+    expect(checkSignal?.aborted).toBe(false);
+    expect(tasks()).toHaveLength(1);
+    expect(tasks()[0]!.background).toBe(false);
+
+    // Switch Settings pages / leave Settings (unmounts DependenciesPanel).
+    ui.unmount();
+    expect(checkSignal?.aborted).toBe(false);
+    expect(tasks()).toHaveLength(1);
+    expect(tasks()[0]!.background).toBe(true);
+
+    // Hub finishes while unmounted.
+    currentStatus = makeStatus({ manifestSeq: 13 });
+    currentDoctor = makeDoctor({
+      manifest: { ...currentDoctor.manifest, seq: 13 },
+    });
+    await act(async () => {
+      finishCheck(
+        Response.json({
+          ok: true,
+          seq: 13,
+          channel: 'stable',
+          publishedAt: '2026-12-05T00:00:00Z',
+          expiresAt: '2027-01-01T00:00:00Z',
+          checkedAt: '2026-12-05T01:00:00Z',
+          keyId: 'release-2026-v1',
+          changed: [{ id: 'code-server', from: '4.144.0', to: '4.150.0' }],
+          status: currentStatus,
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(tasks()).toHaveLength(0);
+
+    // Remounting shows the retained check result immediately.
+    await ui.renderAsync(<DependenciesPanel />);
+    await flush();
+    expect(ui.host.querySelector('[data-deps-check-result]')?.textContent).toContain('#13');
+    expect(ui.host.querySelector('[data-deps-manifest-seq]')?.textContent).toBe('#13');
+  });
+
+  it('keeps SDK update alive across unmount, bridges task progress, and toasts failures when hidden', async () => {
+    let finishUpdate!: (res: Response) => void;
+    let updateSignal: AbortSignal | undefined;
+    const baseFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url === '/api/p/deps/sdk/check') return Response.json({ version: '0.3.355' });
+      if (url === '/api/p/deps/sdk/update') {
+        updateSignal = init?.signal ?? undefined;
+        return new Promise<Response>((resolve) => {
+          finishUpdate = resolve;
+        });
+      }
+      return baseFetch(url, init);
+    });
+
+    await ui.renderAsync(<DependenciesPanel />);
+    await flush();
+    await act(async () => ui.host.querySelector<HTMLButtonElement>('[data-dep-update-btn]')!.click());
+    await flush();
+    const ask = useDialog.getState().current;
+    expect(ask?.kind).toBe('confirm');
+
+    // Unmount panel BEFORE user clicks Confirm in the dialog!
+    ui.unmount();
+    expect(useDialog.getState().current).toBe(ask);
+
+    await act(async () => {
+      if (ask?.kind === 'confirm') ask.resolve(true);
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(updateSignal?.aborted).toBe(false);
+    expect(tasks()).toHaveLength(1);
+    expect(tasks()[0]!.background).toBe(true);
+
+    // Server fails while panel is still unmounted -> global error toast fires.
+    await act(async () => {
+      finishUpdate(Response.json({ error: 'offline' }, { status: 400 }));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(tasks()).toHaveLength(0);
+    expect(useStore.getState().toasts).toContainEqual(
+      expect.objectContaining({
+        msg: depsEn['deps.error.offline'],
+        kind: 'error',
+      }),
+    );
+
+    // Remounting shows the retained error banner.
+    await ui.renderAsync(<DependenciesPanel />);
+    await flush();
+    expect(ui.host.querySelector('[data-deps-error]')?.textContent).toBe(depsEn['deps.error.offline']);
+  });
+
+  it('does not abort setDepOverride or rollbackDepOverride on unmount and aborts on resident teardown', async () => {
+    let finishOverride!: (res: Response) => void;
+    let overrideSignal: AbortSignal | undefined;
+    const baseFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url === '/api/p/deps/override' && init?.method === 'PUT') {
+        overrideSignal = init.signal ?? undefined;
+        return new Promise<Response>((resolve) => {
+          finishOverride = resolve;
+        });
+      }
+      return baseFetch(url, init);
+    });
+
+    const release = mountResidents(install);
+    try {
+      await ui.renderAsync(<DependenciesPanel />);
+      await flush();
+
+      await act(async () => ui.host.querySelector<HTMLButtonElement>('[data-dep-override-btn="code-server"]')!.click());
+      const form = document.querySelector('[role="dialog"]') as HTMLFormElement;
+      await fillInput(form.querySelector('input[name="version"]') as HTMLInputElement, '4.160.0');
+      await act(async () => {
+        form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      });
+      expect(overrideSignal?.aborted).toBe(false);
+
+      // Unmount panel while override save is in flight -> NOT aborted.
+      ui.unmount();
+      expect(overrideSignal?.aborted).toBe(false);
+
+      // Resident teardown aborts active work.
+      release();
+      expect(overrideSignal?.aborted).toBe(true);
+      finishOverride(Response.json({ ok: true }));
+    } finally {
+      release();
+      resetDepsWork();
     }
   });
 });

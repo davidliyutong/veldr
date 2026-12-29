@@ -1,19 +1,26 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useState } from 'react';
 import { t } from '@host/i18n';
-import { answer, ApiError, jsonInit, request } from '@host/http';
+import { useWork } from '@host/workOwner';
 import { ErrorState, LoadingState } from '@workspace/ui';
 import type { FileEditorApi, EditorSnapshot } from '@host/services';
 import { citationText, hasKey } from './model';
+import {
+  clearReferenceLookup,
+  latexVisibility,
+  latexWork,
+  referenceKey,
+  startReferenceLookup,
+  syncReferenceDocument,
+  type RecordData,
+} from './work';
 
-export interface RecordData {
-  purpose: 'doi' | 'arxiv';
-  id: string;
-  title: string;
-  authors: string[];
-  year?: string;
-}
+export type { RecordData };
 
-const special: Record<string, string> = { '\\': '\\textbackslash{}', '~': '\\textasciitilde{}', '^': '\\textasciicircum{}' };
+const special: Record<string, string> = {
+  '\\': '\\textbackslash{}',
+  '~': '\\textasciitilde{}',
+  '^': '\\textasciicircum{}',
+};
 const plain = (s: string) =>
   s.replace(/[\s\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]+/g, ' ').replace(/[\\{}%&$#_~^]/g, (c) => special[c] ?? '\\' + c);
 
@@ -29,50 +36,57 @@ export function addition(source: string, key: string, record: RecordData) {
 }
 
 export function Reference({ snapshot, editor }: { snapshot: EditorSnapshot; editor: FileEditorApi }) {
-  const [identifier, setIdentifier] = useState('');
-  const [key, setKey] = useState('');
-  const [error, setError] = useState<string>();
-  const [record, setRecord] = useState<RecordData>();
-  const [busy, setBusy] = useState(false);
-  const current = useRef<AbortController | undefined>(undefined);
-  useLayoutEffect(() => () => current.current?.abort(), []);
+  const workKeyId = referenceKey(snapshot.machine);
+  const workState = useWork(latexWork, workKeyId, {
+    visibility: latexVisibility,
+  });
+
+  // Cancel any prior lookup owned by a different document or editor version.
+  // Unmounting on sidebar hide does not cancel the active lookup.
+  useLayoutEffect(() => {
+    syncReferenceDocument(snapshot, editor);
+  }, [snapshot, editor]);
+
+  const settled =
+    workState?.kind === 'done' &&
+    workState.value.kind === 'reference' &&
+    workState.value.source.machine === snapshot.machine &&
+    workState.value.source.pane === snapshot.pane &&
+    workState.value.source.path === snapshot.path &&
+    workState.value.source.version === snapshot.version
+      ? workState.value
+      : undefined;
+
+  const [identifier, setIdentifier] = useState(() => settled?.identifier ?? '');
+  const [editedKey, setEditedKey] = useState<{
+    readonly id: number;
+    readonly value: string;
+  }>();
+  const [applyError, setApplyError] = useState<string>();
+
+  const busy = workState?.kind === 'running';
+  const record = settled?.record;
+  const key = workState?.kind === 'done' && editedKey?.id === workState.id ? editedKey.value : (settled?.key ?? '');
+  const error = applyError ?? (workState?.kind === 'failed' ? workState.error : undefined);
+
   const reset = () => {
-    current.current?.abort();
-    setBusy(false);
-    setError(undefined);
-    setRecord(undefined);
+    setApplyError(undefined);
+    setEditedKey(undefined);
+    clearReferenceLookup(snapshot.machine);
   };
+
   const id = identifier.trim().replace(/^(?:doi|arxiv):\s*/i, '');
   const purpose = id.startsWith('10.') ? 'doi' : 'arxiv';
-  const lookup = async () => {
-    reset();
-    const ctl = new AbortController();
-    current.current = ctl;
-    setBusy(true);
-    try {
-      const res = await request('/api/m/' + encodeURIComponent(snapshot.machine) + '/p/latex/reference', {
-        ...jsonInit('POST', { purpose, id }),
-        signal: ctl.signal,
-      });
-      const data = await answer<RecordData>(res);
-      if (ctl.signal.aborted || !editor.currentVersion(snapshot)) return;
-      if (data.purpose !== purpose || data.id !== id.toLowerCase()) throw new Error();
-      setKey((purpose + '-' + id.replace(/[^a-z0-9.-]+/gi, '-')).slice(0, 128));
-      setRecord(data);
-    } catch (e) {
-      if (!ctl.signal.aborted) {
-        const code = e instanceof ApiError ? e.code : '';
-        setError(t(code === 'offline' ? 'latex.offline' : code === 'busy' ? 'latex.wait' : 'latex.noReference'));
-      }
-    } finally {
-      if (!ctl.signal.aborted) setBusy(false);
-    }
+  const lookup = () => {
+    setApplyError(undefined);
+    setEditedKey(undefined);
+    void startReferenceLookup(snapshot, editor, identifier);
   };
   const change = record && addition(snapshot.text, key, record);
   const duplicate = change && hasKey(snapshot.text, key);
   const apply = () => {
     if (!change || duplicate || snapshot.readOnly) return;
-    if (!editor.replace(snapshot, snapshot.text.length, snapshot.text.length, change)) setError(t('latex.stale'));
+    if (!editor.replace(snapshot, snapshot.text.length, snapshot.text.length, change)) setApplyError(t('latex.stale'));
     else reset();
   };
   return (
@@ -97,15 +111,22 @@ export function Reference({ snapshot, editor }: { snapshot: EditorSnapshot; edit
           </button>
         </>
       ) : (
-        <button className="btn sm" disabled={!id || snapshot.readOnly} onClick={() => void lookup()}>
-          {t('latex.searchReference', { source: purpose === 'doi' ? 'Crossref' : 'arXiv' })}
+        <button className="btn sm" disabled={!id || snapshot.readOnly} onClick={lookup}>
+          {t('latex.searchReference', {
+            source: purpose === 'doi' ? 'Crossref' : 'arXiv',
+          })}
         </button>
       )}
       {error && <ErrorState>{error}</ErrorState>}
       {record && (
         <>
           <label>
-            {t('latex.key')} <input maxLength={128} value={key} onChange={(e) => setKey(e.target.value)} />
+            {t('latex.key')}{' '}
+            <input
+              maxLength={128}
+              value={key}
+              onChange={(e) => workState?.kind === 'done' && setEditedKey({ id: workState.id, value: e.target.value })}
+            />
           </label>
           {change ? <pre className="latex-log">{change}</pre> : <ErrorState>{t('latex.invalidKey')}</ErrorState>}
           {duplicate && <ErrorState>{t('latex.exists')}</ErrorState>}

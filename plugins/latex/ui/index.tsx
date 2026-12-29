@@ -1,23 +1,22 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { useAccess } from '@host/access';
 import { t } from '@host/i18n';
-import { answer, errorText, request } from '@host/http';
+import { useWork } from '@host/workOwner';
 import { findMath } from '@workspace/terminal/math';
 import { renderMath } from '@workspace/terminal/mathRender';
 import { EmptyState, ErrorState, LoadingState } from '@workspace/ui';
 import { FileEditorService, useService, type EditorSnapshot, type FileEditorApi } from '@host/services';
-import type { ToolReport } from '../shared/contract.ts';
 import { Reference } from './Reference';
 import { Compilation } from './Compilation';
 import { Bibliography } from './Bibliography';
 import { MAX_SOURCE, outline } from './model';
+import { latexVisibility, latexWork, runToolsCheck, toolsKey } from './work';
 import './latex.css';
 
 export default function LatexPanel() {
   const editor = useService(FileEditorService);
   const user = useAccess((s) => s.user);
   const [snapshot, setSnapshot] = useState<EditorSnapshot>();
-  const [checked, setChecked] = useState<{ key: string; report: ToolReport }>();
   useLayoutEffect(() => {
     const update = () => setSnapshot(editor?.current());
     update();
@@ -25,7 +24,11 @@ export default function LatexPanel() {
   }, [editor, user]);
   const active = snapshot && /[.](tex|bib)$/i.test(snapshot.path) ? snapshot : undefined;
   const tex = active && /\.tex$/i.test(active.path) && active.text.length <= MAX_SOURCE ? active : undefined;
-  const key = JSON.stringify([snapshot?.machine, user]);
+  const toolsState = useWork(latexWork, active ? toolsKey(active.machine) : undefined, { visibility: latexVisibility });
+  const tools =
+    toolsState?.kind === 'done' && toolsState.value.kind === 'tools' && toolsState.value.report.compiler
+      ? toolsState.value.report
+      : undefined;
   if (!editor) return <EmptyState>{t('latex.empty')}</EmptyState>;
   return (
     <div className="latex-panel">
@@ -35,10 +38,10 @@ export default function LatexPanel() {
         <>
           <strong>{t('latex.target', { machine: active.machine, path: active.path })}</strong>
           <div className="muted">{t('latex.local')}</div>
-          <Tools key={key} machine={active.machine} checked={(report) => setChecked(report?.compiler ? { key, report } : undefined)} />
+          <Tools machine={active.machine} />
         </>
       )}
-      <Compilation key={user} snapshot={tex} editor={editor} tools={checked?.key === key ? checked.report : undefined} />
+      <Compilation key={user} snapshot={tex} editor={editor} tools={tools} />
       {active &&
         (active.text.length > MAX_SOURCE ? (
           <EmptyState>{t('latex.large')}</EmptyState>
@@ -49,39 +52,30 @@ export default function LatexPanel() {
   );
 }
 
-function Tools({ machine, checked }: { machine: string; checked: (report?: ToolReport) => void }) {
-  const [result, setResult] = useState<string[] | string | null>();
-  const controller = useRef<AbortController | undefined>(undefined);
-  useLayoutEffect(() => () => controller.current?.abort(), []);
-  const check = async () => {
-    controller.current?.abort();
-    const ctl = new AbortController();
-    controller.current = ctl;
-    setResult(null);
-    checked();
-    try {
-      const r = await request('/api/m/' + encodeURIComponent(machine) + '/p/latex/tools', { signal: ctl.signal });
-      const report = await answer<ToolReport>(r);
-      if (!ctl.signal.aborted) {
-        checked(report);
-        setResult(report.compiler ? report.available : t('latex.noCompiler'));
-      }
-    } catch (e) {
-      if (!ctl.signal.aborted) setResult(errorText(e));
-    }
-  };
+function Tools({ machine }: { machine: string }) {
+  const state = useWork(latexWork, toolsKey(machine), {
+    visibility: latexVisibility,
+  });
+  const running = state?.kind === 'running';
+  const report = state?.kind === 'done' && state.value.kind === 'tools' ? state.value.report : undefined;
   return (
     <>
-      <button className="btn sm" disabled={result === null} onClick={check}>
+      <button className="btn sm" disabled={running} onClick={() => void runToolsCheck(machine)}>
         {t('latex.check')}
       </button>
-      {result === null ? (
+      {running ? (
         <LoadingState />
-      ) : typeof result === 'string' ? (
-        <ErrorState>{result}</ErrorState>
-      ) : (
-        result && <div role="status">{result.length ? t('latex.toolList', { tools: result.join(', ') }) : t('latex.missing')}</div>
-      )}
+      ) : state?.kind === 'failed' ? (
+        <ErrorState>{state.error}</ErrorState>
+      ) : report ? (
+        report.compiler ? (
+          <div role="status">
+            {report.available.length ? t('latex.toolList', { tools: report.available.join(', ') }) : t('latex.missing')}
+          </div>
+        ) : (
+          <ErrorState>{t('latex.noCompiler')}</ErrorState>
+        )
+      ) : null}
     </>
   );
 }
