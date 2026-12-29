@@ -230,7 +230,7 @@ export class ChatSourceCore implements ChatSource {
   private retry = RETRY_MIN_MS;
   private attachedAt?: number;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
-  private stopped = false;
+  private lifecycle: 'live' | 'detaching' | 'stopped' = 'live';
   /** The hub said there is no such chat. */
   private gone = false;
   private usage?: Usage;
@@ -240,6 +240,9 @@ export class ChatSourceCore implements ChatSource {
   private again = false;
   /** Number of commands currently awaiting an ack on this subscription. */
   private inFlight = 0;
+  /** Total commands still in progress (waiting for attach or awaiting an ack). */
+  private pendingCommands = 0;
+  private readonly idleFns = new Set<() => void>();
   /** A reset event arrived while a command (e.g. rewind) was awaiting its ack. */
   private deferredReset = false;
 
@@ -282,6 +285,21 @@ export class ChatSourceCore implements ChatSource {
   /** Whether this chat's agent is currently active (working, waiting, or starting). */
   get active(): boolean {
     return this.lastState === 'working' || this.lastState === 'waiting' || this.lastState === 'starting';
+  }
+
+  /** Whether any command (waiting to attach or awaiting an ack) is still pending. */
+  get hasPendingCommands(): boolean {
+    return this.pendingCommands > 0;
+  }
+
+  /** Subscribes to transitions from pending commands (>0) back to idle (0). */
+  onCommandsIdle(fn: () => void): () => void {
+    this.idleFns.add(fn);
+    return () => void this.idleFns.delete(fn);
+  }
+
+  private notifyCommandsIdle(): void {
+    for (const fn of [...this.idleFns]) fn();
   }
 
   /** Snapshot for detachedCache when an idle source disconnects its WS subscription.
@@ -627,7 +645,9 @@ export class ChatSourceCore implements ChatSource {
 
   /** Keep the visible history until the replacement tail is ready. */
   jumpToLatest(): Promise<void> {
-    if (this.stopped || this.gone || (this.position.kind !== 'history' && this.position.kind !== 'jump')) return Promise.resolve();
+    if (this.lifecycle !== 'live' || this.gone || (this.position.kind !== 'history' && this.position.kind !== 'jump')) {
+      return Promise.resolve();
+    }
     const p = new Promise<void>((resolve) => this.jumpWaiters.push(resolve));
     if (this.position.kind === 'history') {
       this.replaceWindow('jump');
@@ -692,26 +712,66 @@ export class ChatSourceCore implements ChatSource {
   /** Attaches again now if the chat is not attached (a pane shows it
    * again after the hub ended its subscription). */
   wake() {
-    if (this.stopped || this.gone || this.cur) return;
+    if (this.lifecycle !== 'live' || this.gone || this.cur) return;
     clearTimeout(this.retryTimer);
     this.retryTimer = undefined;
     this.retry = RETRY_MIN_MS;
     this.attach();
   }
 
+  /** Detaches view listeners and subscription without rejecting in-flight
+   * commands with CommandError('ended'). Any command still awaiting attachment
+   * keeps the underlying subscription until dispatched, then detaches cleanly. */
+  detachView() {
+    if (this.lifecycle !== 'live') return;
+    this.fns.clear();
+    this.winFns.clear();
+    this.clearReplay();
+    this.resolveJumpWaiters();
+    this.deferredReset = false;
+    this.host.setLive(this.m, this.chat, undefined);
+    if (this.pendingCommands === 0) {
+      this.finishDetach();
+      return;
+    }
+    this.lifecycle = 'detaching';
+    if (this.pendingCommands === this.inFlight) {
+      this.detachSubscription();
+    }
+  }
+
+  private detachSubscription() {
+    clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+    this.clearReplay();
+    this.attachment = undefined;
+    this.cur?.sub?.detach();
+    this.cur = undefined;
+  }
+
+  private finishDetach() {
+    this.lifecycle = 'stopped';
+    this.detachSubscription();
+    this.resolveJumpWaiters();
+    this.fail(new CommandError('ended'));
+    this.idleFns.clear();
+  }
+
   /** Ends the subscription for good. */
   stop() {
-    this.stopped = true;
+    this.lifecycle = 'stopped';
     this.attachment = undefined;
     this.deferredReset = false;
     this.clearReplay();
     this.resolveJumpWaiters();
     clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
     this.cur?.sub?.detach();
     this.cur = undefined;
     this.fail(new CommandError('ended'));
     this.fns.clear();
     this.winFns.clear();
+    this.idleFns.clear();
     this.host.setLive(this.m, this.chat, undefined);
   }
 
@@ -727,6 +787,7 @@ export class ChatSourceCore implements ChatSource {
   }
 
   private bufferReplay(target: number, batch: SourceEvent[]) {
+    if (this.lifecycle !== 'live') return;
     const start = this.last;
     const replay = {
       kind: 'buffering' as const,
@@ -744,7 +805,7 @@ export class ChatSourceCore implements ChatSource {
     const replay = this.replay;
     this.clearReplay();
     if (replay.kind === 'buffering') {
-      if (!done) this.bufferReplay(replay.target, []);
+      if (!done && this.lifecycle === 'live') this.bufferReplay(replay.target, []);
       for (const fn of [...this.fns]) {
         if (!this.fns.has(fn)) continue;
         if (replay.joined.has(fn)) this.snapshot(fn);
@@ -756,7 +817,7 @@ export class ChatSourceCore implements ChatSource {
   }
 
   private attach() {
-    if (this.stopped) return;
+    if (this.lifecycle === 'stopped') return;
     this.attachment = undefined;
     this.live({ link: 'attaching', linkError: undefined });
     const cur: { sub?: Subscription } = {};
@@ -833,16 +894,21 @@ export class ChatSourceCore implements ChatSource {
       target = totalSeq;
     }
 
-    const batch: SourceEvent[] = replacing ? [{ t: 'reset' }] : [];
-    batch.push(this.latestInfo, ...this.headQueued);
-    if (target > this.last) {
-      this.bufferReplay(target, batch);
-      this.notifyWindow();
-    } else {
+    if (this.lifecycle !== 'live') {
       this.clearReplay();
-      for (const ev of batch) this.emit(ev);
-      this.notifyWindow();
       this.resolveJumpWaiters();
+    } else {
+      const batch: SourceEvent[] = replacing ? [{ t: 'reset' }] : [];
+      batch.push(this.latestInfo, ...this.headQueued);
+      if (target > this.last) {
+        this.bufferReplay(target, batch);
+        this.notifyWindow();
+      } else {
+        this.clearReplay();
+        for (const ev of batch) this.emit(ev);
+        this.notifyWindow();
+        this.resolveJumpWaiters();
+      }
     }
 
     for (const w of this.waiters.splice(0)) {
@@ -852,7 +918,7 @@ export class ChatSourceCore implements ChatSource {
   }
 
   private detached(code: string, error: { code: string; message: string; stderr?: string }) {
-    if (this.stopped) return;
+    if (this.lifecycle === 'stopped') return;
     this.flushReplay();
     if (code === 'unknown_chat') {
       this.gone = true;
@@ -910,7 +976,8 @@ export class ChatSourceCore implements ChatSource {
     this.cur = undefined;
     queueMicrotask(() => {
       prev?.sub?.detach();
-      if (!this.stopped && !this.cur) this.attach();
+      if (this.lifecycle === 'live' && !this.cur) this.attach();
+      else if (this.lifecycle === 'detaching' && !this.cur && this.pendingCommands > this.inFlight) this.attach();
     });
   }
 
@@ -993,7 +1060,7 @@ export class ChatSourceCore implements ChatSource {
   }
 
   private live(patch: Partial<ChatLivePatch>) {
-    if (!this.stopped) this.host.setLive(this.m, this.chat, patch);
+    if (this.lifecycle === 'live') this.host.setLive(this.m, this.chat, patch);
   }
 
   // ---- commands ----
@@ -1008,7 +1075,7 @@ export class ChatSourceCore implements ChatSource {
   /** Resolves once the chat is attached. */
   private ready(): Promise<Attachment> {
     if (this.attachment) return Promise.resolve(this.attachment);
-    if (this.stopped) return Promise.reject(new CommandError('ended'));
+    if (this.lifecycle === 'stopped') return Promise.reject(new CommandError('ended'));
     if (this.gone) return Promise.reject(new CommandError('unknown_chat'));
     const p = new Promise<Attachment>((resolve, reject) => {
       const w = {
@@ -1025,26 +1092,51 @@ export class ChatSourceCore implements ChatSource {
     return p;
   }
 
+  private currentLifecycle(): 'live' | 'detaching' | 'stopped' {
+    return this.lifecycle;
+  }
+
   protected async command(cmd: Command): Promise<void> {
-    if (!this.stopped && this.viewOnly) throw new CommandError('handed_over');
-    const owner = await this.ready();
-    if (owner !== this.attachment) throw new CommandError(this.stopped ? 'ended' : this.gone ? 'unknown_chat' : 'offline');
+    if (this.lifecycle !== 'live') throw new CommandError('ended');
     if (this.viewOnly) throw new CommandError('handed_over');
-    this.inFlight++;
+    this.pendingCommands++;
     try {
-      if (cmd.op === 'permission' && cmd.option) {
-        // Use the same retained history as the card, including pages read
-        // outside the live subscription and restored detached snapshots.
-        const matches = (event: Event) => event.id === cmd.request && (event.t === 'permission' || event.t === 'permission_done');
-        const latest = this.stored.findLast(matches) ?? this.liveEntries.findLast((entry) => matches(entry.ev))?.ev;
-        if (latest?.t === 'permission_done') throw new CommandError('not_found');
-        await this.host.conn.command(this.m, this.chat, cmd, latest);
-      } else await this.host.conn.command(this.m, this.chat, cmd);
+      const owner = await this.ready();
+      if (owner !== this.attachment) {
+        throw new CommandError(this.currentLifecycle() === 'stopped' ? 'ended' : this.gone ? 'unknown_chat' : 'offline');
+      }
+      if (this.viewOnly) throw new CommandError('handed_over');
+      this.inFlight++;
+      try {
+        let pending: Promise<void>;
+        if (cmd.op === 'permission' && cmd.option) {
+          // Use the same retained history as the card, including pages read
+          // outside the live subscription and restored detached snapshots.
+          const matches = (event: Event) => event.id === cmd.request && (event.t === 'permission' || event.t === 'permission_done');
+          const latest = this.stored.findLast(matches) ?? this.liveEntries.findLast((entry) => matches(entry.ev))?.ev;
+          if (latest?.t === 'permission_done') throw new CommandError('not_found');
+          pending = this.host.conn.command(this.m, this.chat, cmd, latest);
+        } else {
+          pending = this.host.conn.command(this.m, this.chat, cmd);
+        }
+        if (this.currentLifecycle() === 'detaching' && this.pendingCommands === this.inFlight) {
+          this.detachSubscription();
+        }
+        await pending;
+      } finally {
+        this.inFlight--;
+        if (this.inFlight === 0 && this.deferredReset && this.currentLifecycle() === 'live') {
+          this.deferredReset = false;
+          this.performReset();
+        }
+      }
     } finally {
-      this.inFlight--;
-      if (this.inFlight === 0 && this.deferredReset && !this.stopped) {
-        this.deferredReset = false;
-        this.performReset();
+      this.pendingCommands--;
+      if (this.pendingCommands === 0) {
+        this.notifyCommandsIdle();
+        if (this.currentLifecycle() === 'detaching') this.finishDetach();
+      } else if (this.currentLifecycle() === 'detaching' && this.pendingCommands === this.inFlight) {
+        this.detachSubscription();
       }
     }
   }

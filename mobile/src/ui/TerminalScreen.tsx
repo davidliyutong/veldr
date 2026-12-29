@@ -337,10 +337,18 @@ class PhoneTerminal {
     const prev = this.prev;
     this.prev = undefined;
     if (!prev || !this.o.ops.connected) return;
+    const s = this.link.activeStream(this.o.m, this.o.terminal);
+    if (!interactive && s === undefined) return;
     this.expected = { ...prev, until: Date.now() + EXPECT_MS };
     try {
       void this.o.ops
-        .call('terminal.resize', { machineId: this.o.m, terminal: this.o.terminal, cols: prev.cols, rows: prev.rows })
+        .call('terminal.resize', {
+          machineId: this.o.m,
+          terminal: this.o.terminal,
+          ...(s !== undefined ? { s } : {}),
+          cols: prev.cols,
+          rows: prev.rows,
+        })
         .promise.then(
           (r) => {
             if (interactive && !this.disposed && !r.ok) this.o.onError(errorText(r.error));

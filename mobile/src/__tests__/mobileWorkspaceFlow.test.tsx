@@ -478,7 +478,7 @@ describe('Mobile PWA End-to-End Flows (Auto-Connect, Workspaces, Notifications, 
       await Promise.resolve();
     });
     const termInputCall = fake.sent.find((s) => s.op === 'terminal.input');
-    expect(termInputCall?.params).toEqual({ machineId: 'local', terminal: 't1', data: 'y' });
+    expect(termInputCall?.params).toEqual({ machineId: 'local', terminal: 't1', s: 1, data: 'y' });
 
     // Disconnect quarantines in-flight chat.answer safely too
     const ans = opsClient.call('chat.answer', {

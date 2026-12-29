@@ -32,7 +32,7 @@ Local pairing must work while Cloud discovery stalls. Bound configuration and cr
 
 Keep a hidden connection for quick app switches and probe it on return. Freezing or leaving cancels pending handshakes and releases the session. Late results cannot displace a resumed connection. Retry transient failures while visible and online. A [displaced tab](46-remote-mode.md#session-liveness-and-replacement) waits until shown to avoid evicting its replacement. A dropped handshake alone cannot prove a key change.
 
-Subscribe before reading a snapshot so no update falls between them. Reconcile [chat revisions](37-agent-chats.md#the-hub-and-the-page) per machine and connection. A gap blocks approval lookups and notifications until resolved. Confirm unversioned changes by reading again. Drop quick approvals on disconnect and recheck blocked chats on return because the question may have changed.
+Subscribe before reading a snapshot so no update falls between them. Reconcile [chat revisions](37-agent-chats.md#the-hub-and-the-page) per machine and connection. A gap blocks approval lookups and notifications until resolved. Confirm unversioned changes by reading again. Drop quick approvals on disconnect and recheck blocked chats on return because the question may have changed. Leaving a chat page while a command awaits acknowledgement detaches the view from future events without detaching the hub subscription until the command settles; returning opens a fresh subscription rather than reusing the draining one.
 
 Passive reads leave stopped [terminal cores](21-terminal-core.md) and chat hosts alone. Only the latest reader can release a shared watch. Temporary downtime preserves machine identity. Removal or retargeting clears cached sessions before a reused ID can expose them.
 
@@ -54,7 +54,7 @@ On iOS the keyboard can shrink only the visual viewport. Anchor pages and backdr
 
 ## Terminals
 
-A resize affects every viewer. Even repeating old dimensions can take control back. Follow the cursor and zoom locally until the user chooses **Fit to phone**. Reattach for more history because a passive history read can scroll herdr-core's alternate screen for everyone.
+A resize affects every viewer. Even repeating old dimensions can take control back. Follow the cursor and zoom locally until the user chooses **Fit to phone**. Reattach for more history because a passive history read can scroll herdr-core's alternate screen for everyone. Terminal input, resize, focus and unsubscribe bind to the active stream ID and drain in order on the terminal queue so restoring size on exit completes before detach, a quick re-entry attaches only after the prior stream finishes detaching, and stale calls from an older stream cannot affect its replacement.
 
 The phone requests a short history with the same [checkpoint protocol](22-terminal-protocol.md) as the desktop. The node trims a private copy so other viewers retain their history. A transport change resumes only a complete emulator.
 

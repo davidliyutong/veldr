@@ -153,7 +153,7 @@ export type AttachmentPhase<TRequestId, TBinding, TResult> =
     };
 
 export interface AttachmentEntry<TMeta, TRequestId, TBinding, TResult> {
-  readonly slotKey: string;
+  slotKey: string;
   readonly gen: number;
   readonly meta: TMeta;
   readonly ready: Promise<TResult>;
@@ -280,6 +280,20 @@ export class AttachmentTable<TMeta, TRequestId, TBinding, TResult> {
   ): AttachmentEntry<TMeta, TRequestId, TBinding, TResult> | undefined {
     for (const entry of this.slots.values()) if (predicate(entry)) return entry;
     return undefined;
+  }
+
+  /** Re-keys an active entry to a free slot without disturbing its phase,
+   * pending request id, or stream binding (e.g. demoting a view slot to a
+   * draining slot so a fresh view attach can occupy the original slot). */
+  moveSlot(fromSlotKey: string, toSlotKey: string): AttachmentEntry<TMeta, TRequestId, TBinding, TResult> | undefined {
+    const entry = this.slots.get(fromSlotKey);
+    if (!entry || entry.phase.kind === 'detached') return undefined;
+    if (fromSlotKey === toSlotKey) return entry;
+    if (this.slots.has(toSlotKey)) throw new Error(`AttachmentTable slot already occupied: ${toSlotKey}`);
+    this.slots.delete(fromSlotKey);
+    entry.slotKey = toSlotKey;
+    this.slots.set(toSlotKey, entry);
+    return entry;
   }
 
   beginPreparing(slotKey: string, meta: TMeta): AttachmentEntry<TMeta, TRequestId, TBinding, TResult> {

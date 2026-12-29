@@ -17,6 +17,7 @@ import { declarations } from './declarations.ts';
 import { manifest } from '../manifest.gen.ts';
 import { resolver } from '../../deps/hub/contract.ts';
 import { Op } from '../../../backend/plugin-api/agentproto.ts';
+import { waitForResult } from '../../../backend/plugin-api/async.ts';
 
 import { defineHubPlugin } from '../../../backend/plugin-api/plugin.ts';
 import { Fail, unknownMachine } from '../../../backend/plugin-api/errors.ts';
@@ -187,10 +188,29 @@ export function vscodePlugin(options: VSCodeOptions = {}) {
       proxies.clear();
     });
 
-    const prepare = (m: Machine) => {
+    const preparing = new WeakMap<Machine, Promise<void>>();
+    const prepare = (m: Machine): Promise<void> => {
+      const active = preparing.get(m);
+      if (active) return active;
       const release = activity.acquire(m.id);
-      // Preparation outlives the HTTP 202 but never its original machine.
-      void ctx.machines.write(m, (retired) => cs.ensure(m, both(ctx.signal, retired))).then(release, release);
+      // Preparation outlives individual HTTP requests (202 or /bridge timeout)
+      // but never its original machine instance or plugin activation.
+      let work: Promise<void>;
+      try {
+        work = ctx.machines.write(m, (retired) => cs.ensure(m, both(ctx.signal, retired)));
+      } catch (e) {
+        release();
+        const failed = Promise.reject(e);
+        failed.catch(() => {});
+        return failed;
+      }
+      const shared = work.finally(() => {
+        if (preparing.get(m) === shared) preparing.delete(m);
+        release();
+      });
+      shared.catch(() => {});
+      preparing.set(m, shared);
+      return shared;
     };
 
     const api = ctx.http.group('/api/m/:id');
@@ -242,7 +262,11 @@ export function vscodePlugin(options: VSCodeOptions = {}) {
               : new Fail('code_server_unavailable', 503, errorText(e));
       const releaseRef = activity.acquire(m.id);
       try {
-        if (!cs.ready(m)) await cs.ensure(m, signal);
+        if (!cs.ready(m)) {
+          await waitForResult(prepare(m), signal);
+          signal.throwIfAborted();
+          if (!cs.ready(m)) throw new Fail('code_server_unavailable', 503);
+        }
         return c.json({ ok: true, window: await bridge.command(m.id, t, cmd, signal) });
       } catch (e) {
         throw unavailable(e);
