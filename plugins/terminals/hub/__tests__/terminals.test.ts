@@ -60,6 +60,7 @@ describe('protocol', () => {
     expect(await c.until('backend')).toMatchObject({ state: 'ready', version: '9.9.9' });
     const snap = await c.until('snapshot');
     expect(snap.terminals).toEqual([{ address: 't1', state: 'live', cols: 80, rows: 24, future_field: 7 }]);
+    core.event('status', 't1', { status: { state: 'working' }, records: {}, reported: true });
     expect(await c.until('event')).toMatchObject({ type: 'status', terminal: 't1' });
 
     // Calls: allowed ones pass with their errors, the rest is refused.
@@ -584,6 +585,11 @@ describe('agents', () => {
     c.send({ t: 'focus', s: sid, focused: true });
     expect((await c.agentData()).agent_status).toBe('idle');
     await waitFor('the seen label', () => JSON.stringify(labels()) === '[{"labels":{"seen":"4"},"terminal":"t1"}]');
+    // A later completion can arrive in a snapshot without the intervening
+    // working event. Focus still sees this turn even though the badge stays idle.
+    r.sim.core!.notify(JSON.stringify({ method: 'missed', params: { seq: 5, terminals: rec(5, { seen: '4' }) } }));
+    expect((await c.until('snapshot')).terminals).toMatchObject([{ agent_status: 'idle' }]);
+    await r.sim.core!.waitFor('"seen":"5"');
     // A done the program does not report itself is never taken for seen.
     ({ c, b } = await begin([{ address: 't1', state: 'live', cols: 80, rows: 24, labels: { seen: '0' } }]));
     b.agents.apply({ terminal: 't1', agent: 'claude', status: 'done' });

@@ -692,7 +692,7 @@ The standard [plugin](features/27-plugins.md) prefixes are `/api/p/<plugin>/` an
 | `GET /api/m/{id}/p/files/uploads/{uploadId}`, `DELETE /api/m/{id}/p/files/uploads/{uploadId}` | Queries the committed byte offset of a leased explorer upload or aborts it and deletes its staged file. |
 | `POST /api/m/{id}/p/files/copy-from` | Copies a file directly from another machine into a path (optionally replacing it), streaming NDJSON progress. Resume uses the same prefix checks as `/copy-from`. |
 | `GET /api/m/{id}/p/files/reveal`, `POST /api/m/{id}/p/files/reveal` | Whether Reveal in Finder is offered; shows a path in the hub host's file manager. |
-| `POST /api/m/{id}/p/search/search` | Searches the contents of the files below a directory ([41](features/41-project-search.md)). |
+| `POST /api/m/{id}/p/search/search` | Searches the contents of the files below a directory in deterministic paginated pages (`cursor` / `nextCursor`) ([41](features/41-project-search.md)). |
 | `POST /api/m/{id}/p/statistics/scan` | Count saved text files by language under the absolute folder `dir`. See [project statistics](features/54-project-statistics.md) and [diagnostics](features/56-diagnostic-evidence.md). |
 | `GET /api/m/{id}/p/latex/tools` | Check the availability of TeX tools on the selected machine. Optional `graphics: true` advertises support for staging figures. |
 | `POST /api/m/{id}/p/latex/source` | Read a bounded relative TeX input and its available file stamp beneath the project root. |

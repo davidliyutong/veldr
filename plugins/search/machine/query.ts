@@ -1,8 +1,8 @@
 // A search's parameters once checked, limits, and VS Code-style glob splitting.
 import type { SearchParams } from '../protocol.ts';
 
-/** The matches a search returns unless it asks for fewer. */
-export const DEFAULT_RESULTS = 2000;
+/** The matches one search page returns unless the caller asks for another page size. */
+export const DEFAULT_RESULTS = 500;
 /** Files larger than this are skipped (4 MiB). */
 export const MAX_FILE_SIZE = 4 << 20;
 /** Bounds the files a search reads. */

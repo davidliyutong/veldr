@@ -744,8 +744,7 @@ export class Backend implements AgentHost {
             delete t.pid;
             delete t.foreground;
           } else if (n.type === 'status') {
-            // A done seen before its report reached the core.
-            this.agents.keepSeen(addr);
+            this.agents.merge(addr);
           }
       }
     }

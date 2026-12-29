@@ -2,6 +2,12 @@
 // of the files below a directory of a machine.
 import { answer, ApiError, failureOf, jsonInit, makeErrorText, request } from '@host/http';
 
+/** Resume position from a previous search page. */
+export interface SearchCursor {
+  path: string;
+  line: number;
+}
+
 /** What a search looks for (the agent's search.Params). */
 export interface SearchParams {
   dir: string;
@@ -17,6 +23,7 @@ export interface SearchParams {
   include?: string;
   exclude?: string;
   maxResults?: number;
+  cursor?: SearchCursor;
 }
 
 /** A line with matches: line and col are 1-based (col in UTF-16 code
@@ -47,6 +54,8 @@ export interface SearchResult {
   reason?: string;
   /** Match lines skipped because they exceeded MAX_LINE (e.g. minified files). */
   skippedLongLines?: number;
+  /** Present when more matches may follow; pass as `cursor` to load the next page. */
+  nextCursor?: SearchCursor;
 }
 
 export class SearchError extends ApiError {

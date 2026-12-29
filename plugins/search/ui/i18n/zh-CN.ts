@@ -31,8 +31,12 @@ export const zhCN: Record<keyof typeof en, string> = {
   'search.expandAll': '全部展开',
   'search.results': '搜索结果',
   'search.searching': '正在搜索…',
+  'search.loadingMore': '正在加载更多…',
+  'search.loadMore': '加载更多结果',
   'search.summary': '{files} 个文件中有 {matches} 个结果',
   'search.summary.one': '1 个文件中有 1 个结果',
+  'search.summary.more': '{files} 个文件中有 {matches}+ 个结果',
+  'search.summary.more.oneFile': '1 个文件中有 {matches}+ 个结果',
   'search.noResults': '未找到结果。',
   'search.hint': '输入内容以搜索该文件夹下的文件。.git、node_modules 等文件夹会被跳过。',
   'search.hint.noIgnore':

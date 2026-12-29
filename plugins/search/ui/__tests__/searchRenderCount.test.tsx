@@ -49,7 +49,9 @@ beforeEach(() => {
     scope: undefined,
     result: undefined,
     busy: false,
+    loadingMore: false,
     error: undefined,
+    loadMoreError: undefined,
     collapsed: {},
     cursor: undefined,
   });

@@ -14,6 +14,8 @@ The [same binary](../../native/veldr-holder/README.md) also supervises chat agen
 
 Each detached `veldr-holder` owns the PTY, its process group and the authoritative Ghostty terminal state. Programs can enter an alternate screen or enable mouse tracking once, long before they go quiet. A byte suffix cannot establish those modes, the cursor, or the state of a split control sequence. The holder consumes every write and answers queries exactly once, including while `termcore` is absent.
 
+Identify the built-in terminal's VT engine with `TERM_PROGRAM=ghostty` so programs such as Codex can opt into live color changes. Keep `TERM=xterm-256color` for machines without Ghostty terminfo. Only the holder sends color scheme reports, since multiple viewers can observe the same change and an unsolicited report can become shell input.
+
 Record ownership before spawning. If the database is full, refuse the launch. A live terminal can tolerate failed title or size updates. An unrecorded holder could be mistaken for an orphan on the next adoption. Give every terminal's program the core's socket and its own terminal id in its environment (`TERMINAL_VARS`): the shell integration and the product's command find their terminal through them, and nothing fails visibly at spawn when they are missing.
 
 ### Whichever core answers is adopted

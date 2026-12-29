@@ -10,7 +10,7 @@ import { walkQueue } from '../../../backend/machine/sys/project.ts';
 import { Fail } from '../../../backend/shared/lib/fail.ts';
 import { Pending } from '../../../backend/shared/lib/wait.ts';
 import { defineMachine } from '../../../backend/machine/feature.ts';
-import { MAX_GLOBS, MAX_QUERY, MAX_RESULTS, searchProtocol, type SearchParams } from '../protocol.ts';
+import { cursorProblem, MAX_GLOBS, MAX_QUERY, MAX_RESULTS, searchProtocol, type SearchParams } from '../protocol.ts';
 import { assertSearchNativeAddon, type SearchNativeAddon, type SearchResult } from './native.ts';
 import { DEFAULT_RESULTS, splitGlobs, type Query } from './query.ts';
 
@@ -41,6 +41,10 @@ export function check(p: SearchParams, expand: (p: string) => string): Query {
   if (bytes(p.include) > MAX_GLOBS || bytes(p.exclude) > MAX_GLOBS || `${p.include ?? ''}${p.exclude ?? ''}`.includes('\0'))
     throw new Fail('bad_params', 400, `patterns of at most ${MAX_GLOBS} bytes`);
   if (!p.dir || p.dir.includes('\0')) throw new Fail('bad_params', 400, 'no directory');
+  if (p.cursor) {
+    const why = cursorProblem(p.cursor);
+    if (why) throw new Fail('bad_params', 400, why);
+  }
   const dir = expand(p.dir);
   const limit = Math.min(p.maxResults && p.maxResults > 0 ? p.maxResults : DEFAULT_RESULTS, MAX_RESULTS);
   return { ...p, dir, includes: splitGlobs(p.include), excludes: splitGlobs(p.exclude), limit };
@@ -102,6 +106,7 @@ export async function runSearch(
             ...(o.maxFileSize !== undefined && { maxFileSize: o.maxFileSize }),
             ...(o.maxFiles !== undefined && { maxFiles: o.maxFiles }),
             ...(o.maxLineBytes !== undefined && { maxLineBytes: o.maxLineBytes }),
+            ...(q.cursor !== undefined && { cursor: q.cursor }),
           },
           token,
         ),

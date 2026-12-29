@@ -10,7 +10,7 @@
 // the agents outlives their detection: only the session binding expires, and
 // an agent is told gone (agent_left) only once the hub found it no more.
 import { setTimeout as delay } from 'node:timers/promises';
-import { validSessionIdFor } from '../../../backend/plugin-api/agents.ts';
+import { nextAgentStatus, validSessionIdFor } from '../../../backend/plugin-api/agents.ts';
 import { retryDelay } from '../../../backend/plugin-api/async.ts';
 import { Op, readLine, SessionFrom, SessionStatus, type DetectEvent } from '../../../backend/plugin-api/agentproto.ts';
 import type { Machine } from '../../../backend/plugin-api/machines.ts';
@@ -97,11 +97,15 @@ const same = (a: DetectEvent, b: DetectEvent) =>
 const continues = (a: DetectEvent, b: DetectEvent) =>
   a.agent === b.agent && (a.status === b.status || (a.status === 'done' && b.status === 'idle'));
 
-/** A terminal's agent as the hub knows it: the machine's last word on it,
- * and since when (ms, the hub's clock) its agent and status are what they
- * are (the records' agent_status_ms). Neither a change of the session nor
- * a client seeing an ended turn (done becoming idle) is a change of the
- * agent's, so neither moves it. */
+function programState(t: Rec | undefined, agent: string): string | undefined {
+  if (t?.state !== 'live' || !isObject(t.status)) return;
+  const { app, state } = t.status;
+  if (app && app !== agent) return;
+  return typeof state === 'string' && state ? state : undefined;
+}
+
+/** The hub timestamps activity changes. A new session binding or a client
+ * seeing an ended turn (done becoming idle) keeps the original time. */
 export interface KnownAgent extends DetectEvent {
   since: number;
 }
@@ -188,7 +192,7 @@ export class Agents {
       // Status survives the observation gap. Write authority does not.
       const next: KnownAgent = { terminal: addr, agent: prev.agent, status: prev.status, since: prev.since };
       this.byTerminal.set(addr, next);
-      this.merge(addr);
+      this.writeRecord(addr);
       this.host.broadcast(this.message(next));
     }
     if (!observing) {
@@ -244,6 +248,11 @@ export class Agents {
       return;
     }
     const prev = this.byTerminal.get(ev.terminal);
+    // The terminal subscription and detect stream can arrive in either order.
+    // Once identified, a reporting program's activity follows the ordered
+    // terminal stream. Detection still owns identity and session changes.
+    const state = ev.agent && programState(h.record(ev.terminal), ev.agent);
+    if (state) ev.status = prev?.agent === ev.agent ? prev.status : nextAgentStatus(undefined, state);
     if (this.unconfirmed.has(ev.terminal)) {
       if (prev && ev.agent === prev.agent && ev.status === 'unknown' && prev.status !== 'unknown') {
         this.pending.set(ev.terminal, ev);
@@ -263,6 +272,11 @@ export class Agents {
       )
         ev.status = prev.status;
     }
+    this.commit(ev, prev);
+  }
+
+  private commit(ev: DetectEvent, prev: KnownAgent | undefined): void {
+    const h = this.host;
     const sessionChanged =
       !!prev &&
       prev.agent === ev.agent &&
@@ -284,15 +298,17 @@ export class Agents {
       if (ev.session) Object.assign(next, { session: ev.session, session_source: ev.session_source });
       else if (ev.session_status) next.session_status = ev.session_status;
       this.byTerminal.set(ev.terminal, next);
-      this.merge(ev.terminal);
+      this.writeRecord(ev.terminal);
       h.broadcast(this.message(next));
       return;
     } else {
-      // Seen: the terminal has a client's focus, or (the first word of a
-      // new detection, after the hub, the core or the agent started again)
-      // the program still reports the turn a client saw before.
-      if (ev.status === 'done' && (h.focused(ev.terminal) || (!prev && this.seenBefore(ev.terminal)))) ev.status = 'idle';
-      if (prev && same(prev, ev)) return;
+      // A snapshot can contain a turn a client already saw before reconnecting.
+      const completed = ev.status === 'done';
+      if (completed && (h.focused(ev.terminal) || this.seenBefore(ev.terminal))) ev.status = 'idle';
+      if (prev && same(prev, ev)) {
+        if (completed) this.keepSeen(ev.terminal);
+        return this.writeRecord(ev.terminal);
+      }
       // The agent's status began when the hub knew it began: an ended turn
       // seen, or the status found again, keeps it. Else the agent or its
       // status changed now.
@@ -300,7 +316,7 @@ export class Agents {
       this.byTerminal.set(ev.terminal, { ...ev, since });
       this.keepSeen(ev.terminal);
     }
-    this.merge(ev.terminal);
+    this.writeRecord(ev.terminal);
     this.notify(this.byTerminal.get(ev.terminal) ?? ev);
   }
 
@@ -311,7 +327,7 @@ export class Agents {
     if (!ev || ev.status !== 'done') return;
     const next = { ...ev, status: 'idle' };
     this.byTerminal.set(addr, next);
-    this.merge(addr);
+    this.writeRecord(addr);
     this.keepSeen(addr);
     this.notify(next);
   }
@@ -345,9 +361,16 @@ export class Agents {
     this.host.label(addr, { [SEEN_LABEL]: turn });
   }
 
-  /** Writes a terminal's agent, status, since when it has that status, and
-   * session (absent when not known) into its record. */
+  /** A fresh report can change activity during a detection gap, but cannot
+   * confirm the agent or restore its session. Snapshots use the same path. */
   merge(addr: string): void {
+    const prev = this.byTerminal.get(addr);
+    const state = prev && programState(this.host.record(addr), prev.agent);
+    if (prev && state) return this.commit({ ...prev, status: nextAgentStatus(prev.status, state) }, prev);
+    this.writeRecord(addr);
+  }
+
+  private writeRecord(addr: string): void {
     const t = this.host.record(addr);
     if (!t) return;
     const ev = this.byTerminal.get(addr);

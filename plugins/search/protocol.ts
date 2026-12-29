@@ -10,14 +10,34 @@ import { z } from '../../backend/shared/vendor/zod.ts';
 import { defineProtocol } from '../../backend/shared/contracts/protocol.ts';
 
 /** Bounds a query and the include or exclude patterns, in bytes (the
- * agent's limits); the matches a search may ask for. */
+ * agent's limits); the matches one search page may ask for. */
 export const MAX_QUERY = 2000;
 export const MAX_GLOBS = 4000;
 export const MAX_RESULTS = 5000;
+export const MAX_CURSOR_PATH = 4096;
+export const MAX_CURSOR_LINE = 0xffff_ffff;
 
-/** How long a search may take: the agent's 30 s and the transfer of what
+/** How long a search page may take: the agent's 30 s and the transfer of what
  * it found. */
 export const SEARCH_MS = 45_000;
+
+/** Where to resume a search after a page filled up: skips files before `path`
+ * and lines up to `line` in `path`. */
+export const searchCursor = z.object({
+  path: z.string().min(1),
+  line: z.int().min(0).max(MAX_CURSOR_LINE),
+});
+export type SearchCursor = z.infer<typeof searchCursor>;
+
+/** Returns why a cursor is invalid, or undefined when valid. */
+export function cursorProblem(cursor: SearchCursor): string | undefined {
+  if (!cursor.path || Buffer.byteLength(cursor.path) > MAX_CURSOR_PATH || /[\0\r\n]/.test(cursor.path))
+    return `cursor path of 1 to ${MAX_CURSOR_PATH} bytes`;
+  if (cursor.path.startsWith('/') || cursor.path.split('/').some((seg) => seg === '..')) return 'cursor path must be relative without ..';
+  if (!Number.isInteger(cursor.line) || cursor.line < 0 || cursor.line > MAX_CURSOR_LINE)
+    return `cursor line between 0 and ${MAX_CURSOR_LINE}`;
+  return undefined;
+}
 
 /** A search's parameters (the agent's Params). */
 export const searchParams = z.object({
@@ -35,8 +55,10 @@ export const searchParams = z.object({
    * exclude. */
   include: z.string().optional(),
   exclude: z.string().optional(),
-  /** The most matches (the agent's 2000 when absent). */
+  /** The most matches in one page (the agent's 500 when absent). */
   maxResults: z.int().optional(),
+  /** Resume strictly after this position from the previous page's nextCursor. */
+  cursor: searchCursor.optional(),
 });
 export type SearchParams = z.infer<typeof searchParams>;
 
@@ -65,6 +87,8 @@ export const searchResult = z.looseObject({
   reason: z.string().optional(),
   /** Match lines skipped because they exceeded MAX_LINE (e.g. minified files). */
   skippedLongLines: z.int().optional(),
+  /** Resume cursor when the page filled up before reaching the end of the tree. */
+  nextCursor: searchCursor.optional(),
 });
 
 export const searchProtocol = defineProtocol('search', {

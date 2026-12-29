@@ -81,7 +81,7 @@ export const liveRecord = (addr: string) => ({
 });
 
 /** A terminal core in memory. Unless snap is set, a subscription gets
- * terminal t1 and then a status event of it. terminal.get answers recs, or
+ * terminal t1. terminal.get answers recs, or
  * with anyTerminal any terminal but t404 (liveRecord); terminal.attach
  * answers the record of attachedRecs, else recs, else with anyTerminal a
  * t1 of 100x30, then a first paint ("paint"); an observer gets a resize
@@ -156,24 +156,8 @@ export class FakeHC {
         case 'events.subscribe': {
           const ch = ++next;
           this.subs.push((l) => write(encodeFrame(ch, Kind.Data, Buffer.from(l + '\n'))));
-          if (this.snap) {
-            write(reply({ result: { channel: ch, seq: 1, terminals: this.snap } }));
-            break;
-          }
-          write(
-            reply({ result: { channel: ch, seq: 1, terminals: [{ address: 't1', state: 'live', cols: 80, rows: 24, future_field: 7 }] } }),
-            encodeFrame(
-              ch,
-              Kind.Data,
-              Buffer.from(
-                JSON.stringify({
-                  jsonrpc: '2.0',
-                  method: 'event',
-                  params: { seq: 2, type: 'status', terminal: 't1', data: { status: { state: 'working' }, records: {}, reported: true } },
-                }) + '\n',
-              ),
-            ),
-          );
+          const terminals = this.snap ?? [{ address: 't1', state: 'live', cols: 80, rows: 24, future_field: 7 }];
+          write(reply({ result: { channel: ch, seq: 1, terminals } }));
           break;
         }
         case 'terminal.attach': {

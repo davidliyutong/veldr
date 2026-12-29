@@ -33,9 +33,11 @@ import { vscodePlugin } from '../../../vscode/ui';
 import { useSettings } from '@host/settings';
 import { vscodeOn } from '@test/settings';
 import { SearchPanel, DEBOUNCE_MS } from '../SearchPanel';
-import { allResultsText, joinPath, matchesOf, paramsKey, resultRows, shortDir, splitPath, stepRow } from '../model';
+import { allResultsText, appendSearchPage, joinPath, matchesOf, paramsKey, resultRows, shortDir, splitPath, stepRow } from '../model';
 import {
+  cancelSearch,
   flushSearchPersistence,
+  loadMore,
   openMatch,
   paramsFor,
   PERSIST_DEBOUNCE_MS,
@@ -104,6 +106,64 @@ describe('model', () => {
     expect(stepRow(rows, 'f:b.md', -1)).toBe('m:1:src/a.go');
     expect(shortDir('/home/u/w1', '/home/u')).toBe('~/w1');
     expect(shortDir('/home/uu', '/home/u')).toBe('/home/uu');
+  });
+
+  it('merges paginated results across split files and accumulates counts without duplicating lines', () => {
+    const page1: SearchResult = {
+      engine: 'native',
+      dir: '/home/u/w1',
+      matchCount: 2,
+      truncated: true,
+      reason: 'max_results',
+      skippedLongLines: 1,
+      nextCursor: { path: 'src/a.go', line: 3 },
+      files: [
+        {
+          path: 'src/a.go',
+          matches: [
+            {
+              line: 3,
+              col: 6,
+              preview: 'func Needle() {} // needle',
+              ranges: [
+                [5, 11],
+                [20, 26],
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const page2: SearchResult = {
+      engine: 'native',
+      dir: '/home/u/w1',
+      matchCount: 2,
+      skippedLongLines: 2,
+      files: [
+        {
+          path: 'src/a.go',
+          matches: [
+            { line: 3, col: 6, preview: 'dup', ranges: [[0, 3]] },
+            { line: 9, col: 1, preview: 'needle', ranges: [[0, 6]] },
+          ],
+        },
+        {
+          path: 'b.md',
+          matches: [{ line: 1, col: 3, preview: 'A needle', ranges: [[2, 8]] }],
+        },
+      ],
+    };
+    const merged = appendSearchPage(page1, page2);
+    expect(merged.files.map((f) => [f.path, f.matches.map((m) => m.line)])).toEqual([
+      ['src/a.go', [3, 9]],
+      ['b.md', [1]],
+    ]);
+    // Duplicate line 3 (1 range) is subtracted from page2's matchCount.
+    expect(merged.matchCount).toBe(3);
+    expect(merged.skippedLongLines).toBe(3);
+    expect(merged.nextCursor).toBeUndefined();
+    expect(merged.reason).toBe('long_line');
+    expect(merged.truncated).toBe(true);
   });
 
   it('sends only the options that are on and distinguishes noIgnore in paramsKey', () => {
@@ -283,7 +343,9 @@ describe('the panel', () => {
       scope: undefined,
       result: undefined,
       error: undefined,
+      loadMoreError: undefined,
       busy: false,
+      loadingMore: false,
       collapsed: {},
       cursor: undefined,
     });
@@ -702,5 +764,146 @@ describe('the panel', () => {
       ),
     );
     expect(useSearch.getState().query).toBe('draft');
+  });
+
+  it('scroll-loads additional pages beyond 2000 matches without a hard-limit warning and recovers from page errors', async () => {
+    const pages: SearchResult[] = [
+      {
+        engine: 'native',
+        dir: '/home/u/w1',
+        matchCount: 1500,
+        truncated: true,
+        reason: 'max_results',
+        nextCursor: { path: 'src/a.go', line: 1500 },
+        files: [
+          {
+            path: 'src/a.go',
+            matches: Array.from({ length: 40 }, (_, i) => ({
+              line: i + 1,
+              col: 1,
+              preview: `needle ${i + 1}`,
+              ranges: [[0, 6]] as Array<[number, number]>,
+            })),
+          },
+        ],
+      },
+      {
+        engine: 'native',
+        dir: '/home/u/w1',
+        matchCount: 1000,
+        files: [
+          {
+            path: 'src/a.go',
+            matches: [{ line: 1501, col: 1, preview: 'needle 1501', ranges: [[0, 6]] }],
+          },
+          {
+            path: 'src/b.go',
+            matches: [{ line: 1, col: 1, preview: 'needle b', ranges: [[0, 6]] }],
+          },
+        ],
+      },
+    ];
+    let failSecond = true;
+    vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+      const url = new URL(input, 'http://x');
+      if (url.pathname === '/api/m/a/p/search/search') {
+        const p = JSON.parse(init!.body as string) as SearchParams;
+        requests.push({ p, signal: init?.signal ?? undefined });
+        if (!p.cursor) return new Response(JSON.stringify(pages[0]));
+        if (failSecond) {
+          failSecond = false;
+          return new Response(JSON.stringify({ error: 'busy', message: 'busy' }), { status: 503 });
+        }
+        return new Response(JSON.stringify(pages[1]));
+      }
+      return new Response('{}');
+    });
+
+    setSearch({ query: 'needle' });
+    await ui.renderAsync(inPanel(SearchPanel));
+    await act(async () => settle());
+
+    // First page loaded with nextCursor: shows "+" summary and NO hard-limit truncation warning.
+    expect(requests.map((r) => r.p)).toEqual([{ dir: '/home/u/w1', query: 'needle' }]);
+    expect(ui.host.querySelector('.search-status')!.textContent).toContain(t('search.summary.more.oneFile', { matches: 1500 }));
+    expect(ui.host.querySelector('.search-warning')).toBeNull();
+
+    // Scrolling near the bottom requests page 2 with nextCursor; a failure keeps page 1 visible and shows Retry.
+    const resultsEl = ui.host.querySelector<HTMLElement>('.search-results')!;
+    Object.defineProperty(resultsEl, 'clientHeight', { value: 240, configurable: true });
+    Object.defineProperty(resultsEl, 'scrollTop', { value: 600, configurable: true });
+    await act(async () => {
+      resultsEl.dispatchEvent(new Event('scroll'));
+    });
+    await act(async () => settle());
+    expect(requests).toHaveLength(2);
+    expect(requests[1].p.cursor).toEqual({ path: 'src/a.go', line: 1500 });
+    expect(useSearch.getState().result?.data.matchCount).toBe(1500);
+    expect(useSearch.getState().loadMoreError).toBe(t('search.error.busy'));
+    const retryBtn = ui.host.querySelector<HTMLButtonElement>('.search-footer [data-action="retry"]')!;
+    expect(retryBtn).toBeTruthy();
+
+    // Clicking Retry loads page 2, merges split src/a.go, appends src/b.go, and exceeds 2000 total matches.
+    await act(async () => retryBtn.click());
+    await act(async () => settle());
+    expect(requests).toHaveLength(3);
+    expect(requests[2].p.cursor).toEqual({ path: 'src/a.go', line: 1500 });
+    const final = useSearch.getState().result!.data;
+    expect(final.matchCount).toBe(2500);
+    expect(final.nextCursor).toBeUndefined();
+    expect(final.files.map((f) => [f.path, f.matches.length])).toEqual([
+      ['src/a.go', 41],
+      ['src/b.go', 1],
+    ]);
+    expect(ui.host.querySelector('.search-status')!.textContent).toContain(t('search.summary', { matches: 2500, files: 2 }));
+    expect(ui.host.querySelector('.search-footer')).toBeNull();
+  });
+
+  it('cancels an in-flight loadMore cleanly when cancelled or replaced by a new search', async () => {
+    let release!: () => void;
+    hold = new Promise((r) => (release = r));
+    reply = {
+      ...result,
+      truncated: true,
+      reason: 'max_results',
+      nextCursor: { path: 'b.md', line: 1 },
+    };
+    setSearch({
+      query: 'needle',
+      result: {
+        m: 'a',
+        dir: '/d',
+        key: paramsKey('a', { dir: '/d', query: 'needle' }),
+        params: { dir: '/d', query: 'needle' },
+        data: reply,
+      },
+    });
+    const more = loadMore(true);
+    await settle();
+    expect(useSearch.getState().loadingMore).toBe(true);
+    expect(requests).toHaveLength(1);
+    expect(requests[0].p.cursor).toEqual({ path: 'b.md', line: 1 });
+
+    // Cancelling aborts the in-flight page load while preserving already-loaded results.
+    cancelSearch();
+    expect(requests[0].signal?.aborted).toBe(true);
+    expect(useSearch.getState().loadingMore).toBe(false);
+    expect(useSearch.getState().result?.data.matchCount).toBe(3);
+    release();
+    await more;
+
+    // A new query also aborts an in-flight loadMore.
+    let release2!: () => void;
+    hold = new Promise((r) => (release2 = r));
+    const more2 = loadMore(true);
+    await settle();
+    expect(requests).toHaveLength(2);
+    setSearch({ query: 'other' });
+    const fresh = runSearch('a', '/d');
+    await settle();
+    expect(requests[1].signal?.aborted).toBe(true);
+    release2();
+    await Promise.all([more2, fresh]);
+    expect(useSearch.getState().result?.key).toContain('other');
   });
 });

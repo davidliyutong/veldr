@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use grep_searcher::{BinaryDetection, MmapChoice, Searcher, SearcherBuilder, Sink, SinkMatch};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
-use crate::excerpt::{decode_lossy_1to1, excerpt};
+use crate::excerpt::{decode_lossy_1to1, excerpt, MAX_PREVIEW};
 use crate::pattern::{GlobMatcher, MatchAbort, QueryMatcher, DEFAULT_IGNORED_DIRS, VCS_DIRS};
 
 /// Maximum size of a single searched file (4 MiB).
@@ -49,6 +49,12 @@ const MAX_IGNORE_TOTAL_RULES: usize = 8192;
 /// Marks a repository's root: a directory, or a file in a worktree or submodule.
 const REPOSITORY_MARKER: &str = ".git";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchCursor {
+    pub path: String,
+    pub line: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchOptions {
     pub dir: String,
@@ -64,6 +70,7 @@ pub struct SearchOptions {
     pub max_file_size: u64,
     pub max_files: usize,
     pub max_line_bytes: usize,
+    pub cursor: Option<SearchCursor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +95,7 @@ pub struct SearchOutput {
     pub truncated: Option<bool>,
     pub reason: Option<String>,
     pub skipped_long_lines: Option<u32>,
+    pub next_cursor: Option<SearchCursor>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,7 +131,9 @@ struct CollectedFile {
     seq: usize,
     path: String,
     hits: Vec<FileHit>,
-    hit_max_results: bool,
+    /// Set when scanning this file stopped at `max_results`; resuming from
+    /// `(path, line)` continues strictly after that line.
+    stopped_after_line: Option<u32>,
 }
 
 #[derive(Default)]
@@ -172,9 +182,9 @@ impl SearchState {
             std::mem::take(&mut *self.found.lock().unwrap_or_else(PoisonError::into_inner));
         let max_results = self.max_results.load(Ordering::Acquire);
 
-        // Trim in deterministic DFS traversal order first so parallel overshoot
-        // yields the exact same prefix as single-threaded traversal, then sort
-        // the kept files in deterministic UTF-8 raw byte order.
+        // Trim in deterministic traversal order (= UTF-8 raw byte order) so
+        // parallel overshoot yields the exact same prefix and resume cursor
+        // as single-threaded traversal.
         if let Some(max_seq) = max_files_cutoff {
             found.files.retain(|f| f.seq <= max_seq);
         }
@@ -183,15 +193,10 @@ impl SearchState {
         let mut kept_files: Vec<SearchFile> = Vec::with_capacity(found.files.len());
         let mut match_count: usize = 0;
         let mut skipped_long_lines: u32 = 0;
-        let mut reached_max = false;
-        let mut trimmed_by_max_results = false;
+        let mut next_cursor: Option<SearchCursor> = None;
 
         for cf in found.files {
-            if reached_max {
-                if cf.hit_max_results || cf.hits.iter().any(|h| matches!(h, FileHit::Match { .. }))
-                {
-                    trimmed_by_max_results = true;
-                }
+            if next_cursor.is_some() {
                 break;
             }
             let mut file_matches: Vec<SearchMatch> = Vec::new();
@@ -200,37 +205,43 @@ impl SearchState {
                     FileHit::SkippedLongLine => {
                         skipped_long_lines = skipped_long_lines.saturating_add(1);
                     }
-                    FileHit::Match {
-                        mut item,
-                        span_count,
-                    } => {
-                        let left = max_results.saturating_sub(match_count);
-                        if left == 0 {
-                            trimmed_by_max_results = true;
-                            reached_max = true;
+                    FileHit::Match { item, span_count } => {
+                        if max_results == 0 {
+                            next_cursor = Some(SearchCursor {
+                                path: cf.path.clone(),
+                                line: item.line.saturating_sub(1),
+                            });
                             break;
                         }
-                        if span_count <= left {
-                            match_count += span_count;
-                            file_matches.push(item);
-                            if match_count >= max_results {
-                                reached_max = true;
-                                break;
-                            }
-                        } else {
-                            item.ranges.truncate(left);
-                            match_count += left;
-                            file_matches.push(item);
-                            trimmed_by_max_results = true;
-                            reached_max = true;
+                        let left = max_results.saturating_sub(match_count);
+                        if match_count > 0 && span_count > left {
+                            // Keep lines atomic: do not split a line across pages.
+                            next_cursor = Some(SearchCursor {
+                                path: cf.path.clone(),
+                                line: item.line.saturating_sub(1),
+                            });
+                            break;
+                        }
+                        let line_no = item.line;
+                        match_count += span_count;
+                        file_matches.push(item);
+                        if match_count >= max_results {
+                            next_cursor = Some(SearchCursor {
+                                path: cf.path.clone(),
+                                line: line_no,
+                            });
                             break;
                         }
                     }
                 }
             }
-            if cf.hit_max_results {
-                trimmed_by_max_results = true;
-                reached_max = true;
+            if next_cursor.is_none() {
+                if let Some(stopped_line) = cf.stopped_after_line {
+                    next_cursor = Some(SearchCursor {
+                        path: cf.path.clone(),
+                        line: stopped_line,
+                    });
+                }
             }
             if !file_matches.is_empty() {
                 kept_files.push(SearchFile {
@@ -240,13 +251,12 @@ impl SearchState {
             }
         }
 
-        kept_files.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
-
         // Priority mirrors single-threaded run_inline:
         // Timeout > MaxResults (within 0..=max_files_cutoff) > MaxFiles / Rules > LongLine.
         let reason = if stopped == Some(StopReason::Timeout) {
+            next_cursor = None;
             Some(StopReason::Timeout)
-        } else if trimmed_by_max_results || reached_max {
+        } else if next_cursor.is_some() {
             Some(StopReason::MaxResults)
         } else {
             stopped.or((skipped_long_lines > 0).then_some(StopReason::LongLine))
@@ -258,14 +268,13 @@ impl SearchState {
             truncated: reason.map(|_| true),
             reason: reason.map(|r| r.as_str().to_string()),
             skipped_long_lines: (skipped_long_lines > 0).then_some(skipped_long_lines),
+            next_cursor,
         }
     }
 
-    /// Records a file with at least one match or skipped long line.
-    /// Returns `Some(cutoff_seq)` once cumulative matches reach `max_results`,
-    /// where `cutoff_seq` is the highest `seq` among all files that contributed
-    /// matches so far (guaranteeing `0..=cutoff_seq` holds at least
-    /// `max_results` matches).
+    /// Records a file with at least one match, skipped long line, or page cutoff.
+    /// Returns `Some(cutoff_seq)` once cumulative matches reach `max_results`
+    /// or this file alone hit `max_results`.
     fn record_file(
         &self,
         file: CollectedFile,
@@ -273,14 +282,20 @@ impl SearchState {
         max_results: usize,
     ) -> Option<usize> {
         let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
+        let file_stopped = file.stopped_after_line.is_some();
+        let seq = file.seq;
         if file_matches > 0 {
             found.match_count = found.match_count.saturating_add(file_matches);
-            if file.seq > found.max_match_seq {
-                found.max_match_seq = file.seq;
+            if seq > found.max_match_seq {
+                found.max_match_seq = seq;
             }
         }
-        let cutoff = (found.match_count >= max_results && (max_results > 0 || file_matches > 0))
+        let mut cutoff = (found.match_count >= max_results
+            && (max_results > 0 || file_matches > 0))
             .then_some(found.max_match_seq);
+        if file_stopped {
+            cutoff = Some(cutoff.map_or(seq, |c| c.min(seq)));
+        }
         found.files.push(file);
         cutoff
     }
@@ -302,11 +317,13 @@ struct FileSink<'a> {
     deadline: Instant,
     max_line_bytes: usize,
     max_results: usize,
+    allow_first_overflow: bool,
+    after_line: u32,
     match_count: usize,
     hits: Vec<FileHit>,
     cancelled_hit: bool,
     timed_out: bool,
-    hit_max_results: bool,
+    stopped_after_line: Option<u32>,
     seq: usize,
     cutoff_seq: Option<&'a AtomicUsize>,
 }
@@ -327,6 +344,11 @@ impl Sink for FileSink<'_> {
             if self.seq > cutoff.load(Ordering::Relaxed) {
                 return Ok(false);
             }
+        }
+
+        let line_no = mat.line_number().unwrap_or(0).min(u64::from(u32::MAX)) as u32;
+        if line_no <= self.after_line {
+            return Ok(true);
         }
 
         let mut line = mat.bytes();
@@ -363,16 +385,39 @@ impl Sink for FileSink<'_> {
             return Ok(true);
         }
 
-        let left = self.max_results.saturating_sub(self.match_count);
-        if left == 0 {
-            self.hit_max_results = true;
-            return Ok(false);
+        if self.max_results == 0 {
+            match self
+                .matcher
+                .has_match_bounded(line, self.cancelled, self.deadline)
+            {
+                Ok(true) => {
+                    self.stopped_after_line = Some(line_no.saturating_sub(1));
+                    return Ok(false);
+                }
+                Ok(false) => return Ok(true),
+                Err(MatchAbort::Cancelled) => {
+                    self.cancelled_hit = true;
+                    return Ok(false);
+                }
+                Err(MatchAbort::TimedOut) => {
+                    self.timed_out = true;
+                    return Ok(false);
+                }
+            }
         }
+
+        let left = self.max_results.saturating_sub(self.match_count);
+        let first_line_of_page = self.match_count == 0 && self.allow_first_overflow;
+        let span_cap = if first_line_of_page {
+            self.max_results.max(MAX_PREVIEW)
+        } else {
+            left.saturating_add(1)
+        };
 
         let spans =
             match self
                 .matcher
-                .line_matches_bounded(line, left, self.cancelled, self.deadline)
+                .line_matches_bounded(line, span_cap, self.cancelled, self.deadline)
             {
                 Ok(s) => s,
                 Err(MatchAbort::Cancelled) => {
@@ -387,9 +432,13 @@ impl Sink for FileSink<'_> {
         if spans.is_empty() {
             return Ok(true);
         }
+        if !first_line_of_page && spans.len() > left {
+            // Stop cleanly before this straddling line so the next page emits it whole.
+            self.stopped_after_line = Some(line_no.saturating_sub(1));
+            return Ok(false);
+        }
 
         let ex = excerpt(line, &spans);
-        let line_no = mat.line_number().unwrap_or(0).min(u64::from(u32::MAX)) as u32;
         self.hits.push(FileHit::Match {
             item: SearchMatch {
                 line: line_no,
@@ -401,7 +450,7 @@ impl Sink for FileSink<'_> {
         });
         self.match_count += spans.len();
         if self.match_count >= self.max_results {
-            self.hit_max_results = true;
+            self.stopped_after_line = Some(line_no);
             return Ok(false);
         }
         Ok(true)
@@ -610,11 +659,19 @@ struct Candidate {
     seq: usize,
     rel: String,
     path: PathBuf,
+    after_line: u32,
+}
+
+struct DirEntry {
+    decoded_name: String,
+    raw_name: OsString,
+    path: PathBuf,
+    is_dir: bool,
 }
 
 struct WalkFrame {
-    dir: PathBuf,
     ignores: IgnoreChain,
+    entries: std::vec::IntoIter<DirEntry>,
 }
 
 enum WalkEvent {
@@ -624,19 +681,59 @@ enum WalkEvent {
     Cancelled,
 }
 
-/// Deterministic DFS directory walker in UTF-8 raw byte order, applying
-/// repository-bounded `.gitignore`/`.ignore`/`.rgignore` rules and
-/// `IgnoreBudget` identically for inline and parallel search.
+enum EnterDir {
+    Pushed,
+    Skipped,
+    Stopped(StopReason),
+    Cancelled,
+}
+
+/// Compares two entries in the same directory so that DFS pre-order traversal
+/// visits every file in exact UTF-8 raw byte order of its full relative path:
+/// a regular file uses `name`, while a directory uses `name + "/"`.
+fn compare_entry_key(a: (&[u8], bool), b: (&[u8], bool)) -> std::cmp::Ordering {
+    let (an, ad) = a;
+    let (bn, bd) = b;
+    let common = an.len().min(bn.len());
+    match an[..common].cmp(&bn[..common]) {
+        std::cmp::Ordering::Equal => {
+            let a_next = an.get(common).copied().or(ad.then_some(b'/'));
+            let b_next = bn.get(common).copied().or(bd.then_some(b'/'));
+            a_next.cmp(&b_next)
+        }
+        ord => ord,
+    }
+}
+
+/// Compares `dir_rel + "/"` against `cursor_path` in UTF-8 raw byte order,
+/// assuming `cursor_path` does not start with `dir_rel + "/"`.
+fn compare_dir_prefix_to_path(dir_rel: &[u8], cursor_path: &[u8]) -> std::cmp::Ordering {
+    let common = dir_rel.len().min(cursor_path.len());
+    match dir_rel[..common].cmp(&cursor_path[..common]) {
+        std::cmp::Ordering::Equal => {
+            if cursor_path.len() <= dir_rel.len() {
+                std::cmp::Ordering::Greater
+            } else {
+                b'/'.cmp(&cursor_path[dir_rel.len()])
+            }
+        }
+        ord => ord,
+    }
+}
+
+/// Deterministic DFS directory walker emitting files in exact UTF-8 raw byte
+/// order of their relative paths, with O(depth) cursor seeking (pruning
+/// subtrees strictly before the cursor while still loading ancestor ignore
+/// rules) and repository-bounded `.gitignore`/`.ignore`/`.rgignore` rules.
 struct Walker<'a> {
     root: &'a Path,
     ctx: &'a SearchCtx<'a>,
     include: &'a GlobMatcher,
     exclude: &'a GlobMatcher,
     ignore_budget: IgnoreBudget,
+    pending_root: Option<(PathBuf, IgnoreChain)>,
     stack: Vec<WalkFrame>,
-    pending_entries: std::vec::IntoIter<(OsString, PathBuf, Option<fs::FileType>)>,
-    current_ignores: IgnoreChain,
-    current_subdirs: Vec<PathBuf>,
+    seek_cursor: Option<SearchCursor>,
     next_seq: usize,
     checks: u32,
 }
@@ -649,6 +746,7 @@ impl<'a> Walker<'a> {
         exclude: &'a GlobMatcher,
         ignore_budget: IgnoreBudget,
         initial_ignores: IgnoreChain,
+        cursor: Option<SearchCursor>,
     ) -> Self {
         Self {
             root,
@@ -656,13 +754,9 @@ impl<'a> Walker<'a> {
             include,
             exclude,
             ignore_budget,
-            stack: vec![WalkFrame {
-                dir: root.to_path_buf(),
-                ignores: initial_ignores,
-            }],
-            pending_entries: Vec::new().into_iter(),
-            current_ignores: IgnoreChain::default(),
-            current_subdirs: Vec::new(),
+            pending_root: Some((root.to_path_buf(), initial_ignores)),
+            stack: Vec::new(),
+            seek_cursor: cursor,
             next_seq: 0,
             checks: 0,
         }
@@ -675,123 +769,207 @@ impl<'a> Walker<'a> {
         (n & 63) == 0 && Instant::now() >= self.ctx.deadline
     }
 
+    fn enter_dir(&mut self, dir: &Path, mut ignores: IgnoreChain) -> EnterDir {
+        if self.ctx.state.is_cancelled() {
+            return EnterDir::Cancelled;
+        }
+        if Instant::now() >= self.ctx.deadline {
+            return EnterDir::Stopped(StopReason::Timeout);
+        }
+        if dir != self.root && !verify_non_symlink_dir(dir) {
+            return EnterDir::Skipped;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            return EnterDir::Skipped;
+        };
+
+        let mut has_git = false;
+        let mut has_gitignore = false;
+        let mut has_ignore = false;
+        let mut has_rgignore = false;
+        let mut entries: Vec<DirEntry> = Vec::new();
+
+        for ent in rd {
+            if self.ctx.state.is_cancelled() {
+                return EnterDir::Cancelled;
+            }
+            if self.check_deadline_amortized() {
+                return EnterDir::Stopped(StopReason::Timeout);
+            }
+            let Ok(ent) = ent else {
+                continue;
+            };
+            let raw_name = ent.file_name();
+            let raw_bytes = raw_name.as_encoded_bytes();
+            if raw_bytes == REPOSITORY_MARKER.as_bytes() {
+                has_git = true;
+            } else if raw_bytes == b".gitignore" {
+                has_gitignore = true;
+            } else if raw_bytes == b".ignore" {
+                has_ignore = true;
+            } else if raw_bytes == b".rgignore" {
+                has_rgignore = true;
+            }
+
+            let path = ent.path();
+            let ft = match ent.file_type() {
+                Ok(ft) => ft,
+                Err(_) => match fs::symlink_metadata(&path) {
+                    Ok(m) => m.file_type(),
+                    Err(_) => continue,
+                },
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let is_dir = ft.is_dir();
+            if !is_dir && !ft.is_file() {
+                continue;
+            }
+            let decoded_name = decode_lossy_1to1(raw_bytes);
+            entries.push(DirEntry {
+                decoded_name,
+                raw_name,
+                path,
+                is_dir,
+            });
+        }
+
+        if !self.ctx.opts.no_ignore {
+            let has = |name: &str| match name {
+                REPOSITORY_MARKER => has_git,
+                ".gitignore" => has_gitignore,
+                ".ignore" => has_ignore,
+                ".rgignore" => has_rgignore,
+                _ => false,
+            };
+            if ignores.enter(dir, has, &mut self.ignore_budget).is_err() {
+                return EnterDir::Stopped(StopReason::Rules);
+            }
+        }
+
+        // Exact UTF-8 raw byte order of full relative paths (`name + "/"` for dirs).
+        entries.sort_by(|a, b| {
+            compare_entry_key(
+                (a.decoded_name.as_bytes(), a.is_dir),
+                (b.decoded_name.as_bytes(), b.is_dir),
+            )
+            .then_with(|| {
+                a.raw_name
+                    .as_encoded_bytes()
+                    .cmp(b.raw_name.as_encoded_bytes())
+            })
+        });
+
+        self.stack.push(WalkFrame {
+            ignores,
+            entries: entries.into_iter(),
+        });
+        EnterDir::Pushed
+    }
+
     fn next_file(&mut self) -> WalkEvent {
+        if let Some((root_dir, initial_ignores)) = self.pending_root.take() {
+            match self.enter_dir(&root_dir, initial_ignores) {
+                EnterDir::Pushed | EnterDir::Skipped => {}
+                EnterDir::Stopped(reason) => return WalkEvent::Stopped(reason),
+                EnterDir::Cancelled => return WalkEvent::Cancelled,
+            }
+        }
+
         loop {
-            while let Some((_name, entry_path, ft_opt)) = self.pending_entries.next() {
-                if self.ctx.state.is_cancelled() {
-                    return WalkEvent::Cancelled;
-                }
-                if self.check_deadline_amortized() {
-                    return WalkEvent::Stopped(StopReason::Timeout);
-                }
-
-                let Some(rel) = rel_posix(self.root, &entry_path) else {
-                    continue;
+            let ent = {
+                let Some(frame) = self.stack.last_mut() else {
+                    return WalkEvent::Done;
                 };
-                if self.exclude.self_matches(&rel) {
-                    continue;
+                match frame.entries.next() {
+                    Some(ent) => ent,
+                    None => {
+                        self.stack.pop();
+                        continue;
+                    }
                 }
-
-                let ft = match ft_opt {
-                    Some(ft) => ft,
-                    None => match fs::symlink_metadata(&entry_path) {
-                        Ok(m) => m.file_type(),
-                        Err(_) => continue,
-                    },
-                };
-                if ft.is_symlink() {
-                    continue;
-                }
-                let is_dir = ft.is_dir();
-                if !is_dir && !ft.is_file() {
-                    continue;
-                }
-                if !self.ctx.opts.no_ignore && self.current_ignores.is_ignored(&entry_path, is_dir)
-                {
-                    continue;
-                }
-
-                if is_dir {
-                    self.current_subdirs.push(entry_path);
-                    continue;
-                }
-
-                if !self.include.is_empty() && !self.include.any_matches(&rel) {
-                    continue;
-                }
-
-                let seq = self.next_seq;
-                self.next_seq += 1;
-                return WalkEvent::File(Candidate {
-                    seq,
-                    rel,
-                    path: entry_path,
-                });
-            }
-
-            // Push subdirectories in reverse sorted order so DFS pops them in
-            // ascending UTF-8 raw byte order.
-            if !self.current_subdirs.is_empty() {
-                let subdirs = std::mem::take(&mut self.current_subdirs);
-                let ignores = std::mem::take(&mut self.current_ignores);
-                for sub in subdirs.into_iter().rev() {
-                    self.stack.push(WalkFrame {
-                        dir: sub,
-                        ignores: ignores.clone(),
-                    });
-                }
-            }
-
-            let Some(frame) = self.stack.pop() else {
-                return WalkEvent::Done;
             };
             if self.ctx.state.is_cancelled() {
                 return WalkEvent::Cancelled;
             }
-            if Instant::now() >= self.ctx.deadline {
+            if self.check_deadline_amortized() {
                 return WalkEvent::Stopped(StopReason::Timeout);
             }
-            if frame.dir != self.root && !verify_non_symlink_dir(&frame.dir) {
-                continue;
-            }
 
-            let Ok(rd) = fs::read_dir(&frame.dir) else {
+            let Some(rel) = rel_posix(self.root, &ent.path) else {
                 continue;
             };
-            let mut entries: Vec<(OsString, PathBuf, Option<fs::FileType>)> = Vec::new();
-            for ent in rd {
-                if self.ctx.state.is_cancelled() {
-                    return WalkEvent::Cancelled;
-                }
-                if self.check_deadline_amortized() {
-                    return WalkEvent::Stopped(StopReason::Timeout);
-                }
-                let Ok(ent) = ent else {
-                    continue;
-                };
-                let ft = ent.file_type().ok();
-                entries.push((ent.file_name(), ent.path(), ft));
+            if self.exclude.self_matches(&rel) {
+                continue;
             }
-            // Deterministic UTF-8 raw byte order per directory.
-            entries.sort_by(|a, b| a.0.as_encoded_bytes().cmp(b.0.as_encoded_bytes()));
-
-            let mut ignores = frame.ignores;
-            if !self.ctx.opts.no_ignore {
-                let has = |name: &str| {
-                    entries
-                        .binary_search_by(|e| e.0.as_encoded_bytes().cmp(name.as_bytes()))
-                        .is_ok()
-                };
-                if ignores
-                    .enter(&frame.dir, has, &mut self.ignore_budget)
-                    .is_err()
-                {
-                    return WalkEvent::Stopped(StopReason::Rules);
-                }
+            if !self.ctx.opts.no_ignore
+                && self
+                    .stack
+                    .last()
+                    .is_some_and(|frame| frame.ignores.is_ignored(&ent.path, ent.is_dir))
+            {
+                continue;
             }
 
-            self.current_ignores = ignores;
-            self.pending_entries = entries.into_iter();
+            if ent.is_dir {
+                if let Some(ref cur) = self.seek_cursor {
+                    let cur_bytes = cur.path.as_bytes();
+                    let rel_bytes = rel.as_bytes();
+                    let is_ancestor = cur_bytes.len() > rel_bytes.len()
+                        && cur_bytes.starts_with(rel_bytes)
+                        && cur_bytes[rel_bytes.len()] == b'/';
+                    if !is_ancestor {
+                        if compare_dir_prefix_to_path(rel_bytes, cur_bytes)
+                            == std::cmp::Ordering::Less
+                        {
+                            continue;
+                        }
+                        self.seek_cursor = None;
+                    }
+                }
+                let child_ignores = self
+                    .stack
+                    .last()
+                    .map(|frame| frame.ignores.clone())
+                    .unwrap_or_default();
+                match self.enter_dir(&ent.path, child_ignores) {
+                    EnterDir::Pushed | EnterDir::Skipped => continue,
+                    EnterDir::Stopped(reason) => return WalkEvent::Stopped(reason),
+                    EnterDir::Cancelled => return WalkEvent::Cancelled,
+                }
+            }
+
+            let mut after_line: u32 = 0;
+            if let Some(ref cur) = self.seek_cursor {
+                match rel.as_bytes().cmp(cur.path.as_bytes()) {
+                    std::cmp::Ordering::Less => continue,
+                    std::cmp::Ordering::Equal => {
+                        let line = cur.line;
+                        self.seek_cursor = None;
+                        if line == u32::MAX {
+                            continue;
+                        }
+                        after_line = line;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        self.seek_cursor = None;
+                    }
+                }
+            }
+
+            if !self.include.is_empty() && !self.include.any_matches(&rel) {
+                continue;
+            }
+
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            return WalkEvent::File(Candidate {
+                seq,
+                rel,
+                path: ent.path,
+                after_line,
+            });
         }
     }
 }
@@ -1049,7 +1227,7 @@ enum ScanFileOutcome {
     Done {
         matches: usize,
         timed_out: bool,
-        hit_max_results: bool,
+        stopped_after_line: Option<u32>,
         cutoff: Option<usize>,
     },
 }
@@ -1057,13 +1235,15 @@ enum ScanFileOutcome {
 /// Opens a candidate regular file without pre-open `lstat`, validates `fstat`
 /// regular-file type and `max_file_size`, reserves a `files_read` slot only
 /// after validation, and scans with `searcher`. Acquires `state.found` only
-/// when the file produced at least one match or skipped long line.
+/// when the file produced at least one match, skipped long line, or page stop.
+#[allow(clippy::too_many_arguments)]
 fn scan_candidate(
     cand: Candidate,
     ctx: &SearchCtx<'_>,
     matcher: &QueryMatcher,
     searcher: &mut Searcher,
     file_max_results: usize,
+    allow_first_overflow: bool,
     cutoff_seq: Option<&AtomicUsize>,
     on_outcome: impl FnOnce(bool) -> bool,
 ) -> ScanFileOutcome {
@@ -1095,11 +1275,13 @@ fn scan_candidate(
         deadline: ctx.deadline,
         max_line_bytes: ctx.opts.max_line_bytes,
         max_results: file_max_results,
+        allow_first_overflow,
+        after_line: cand.after_line,
         match_count: 0,
         hits: Vec::new(),
         cancelled_hit: false,
         timed_out: false,
-        hit_max_results: false,
+        stopped_after_line: None,
         seq: cand.seq,
         cutoff_seq,
     };
@@ -1118,13 +1300,14 @@ fn scan_candidate(
     }
 
     let file_matches = sink.match_count;
-    let cutoff = if !sink.hits.is_empty() || sink.hit_max_results {
+    let stopped_after_line = sink.stopped_after_line;
+    let cutoff = if !sink.hits.is_empty() || stopped_after_line.is_some() {
         ctx.state.record_file(
             CollectedFile {
                 seq: cand.seq,
                 path: cand.rel,
                 hits: sink.hits,
-                hit_max_results: sink.hit_max_results,
+                stopped_after_line,
             },
             file_matches,
             ctx.opts.max_results,
@@ -1136,7 +1319,7 @@ fn scan_candidate(
     ScanFileOutcome::Done {
         matches: file_matches,
         timed_out: sink.timed_out,
-        hit_max_results: sink.hit_max_results,
+        stopped_after_line,
         cutoff,
     }
 }
@@ -1167,6 +1350,7 @@ fn run_inline(
             ctx.matcher,
             &mut searcher,
             remaining,
+            match_count == 0,
             None,
             |is_valid| {
                 if !is_valid || files_read >= ctx.opts.max_files {
@@ -1186,7 +1370,7 @@ fn run_inline(
             ScanFileOutcome::Done {
                 matches,
                 timed_out,
-                hit_max_results,
+                stopped_after_line,
                 ..
             } => {
                 match_count += matches;
@@ -1194,7 +1378,7 @@ fn run_inline(
                     stopped = Some(StopReason::Timeout);
                     return Ok(false);
                 }
-                if hit_max_results
+                if stopped_after_line.is_some()
                     || (ctx.opts.max_results > 0 && match_count >= ctx.opts.max_results)
                 {
                     stopped = Some(StopReason::MaxResults);
@@ -1277,6 +1461,7 @@ fn run_parallel(
                                 &worker_matcher,
                                 &mut searcher,
                                 s.ctx.opts.max_results,
+                                true,
                                 Some(&s.cutoff_seq),
                                 |is_valid| s.record_file_outcome(seq, is_valid, q),
                             ) {
@@ -1295,7 +1480,7 @@ fn run_parallel(
                                 }
                                 ScanFileOutcome::Done {
                                     timed_out,
-                                    hit_max_results,
+                                    stopped_after_line,
                                     cutoff,
                                     ..
                                 } => {
@@ -1306,7 +1491,8 @@ fn run_parallel(
                                         break 'worker;
                                     }
                                     let effective_cutoff = cutoff.or_else(|| {
-                                        (hit_max_results && s.ctx.opts.max_results == 0)
+                                        (stopped_after_line.is_some()
+                                            && s.ctx.opts.max_results == 0)
                                             .then_some(seq)
                                     });
                                     if let Some(c) = effective_cutoff {
@@ -1506,6 +1692,7 @@ fn run_search_with_workers(
         &exclude,
         ignore_budget,
         initial_ignores,
+        opts.cursor.clone(),
     );
 
     let worker_count = max_workers.clamp(1, MAX_WORKERS);
@@ -1593,6 +1780,7 @@ mod tests {
                 max_file_size: MAX_FILE_SIZE,
                 max_files: MAX_FILES,
                 max_line_bytes: MAX_LINE_BYTES,
+                cursor: None,
             }
         }
     }
@@ -2089,9 +2277,10 @@ mod tests {
             let mut opts = t.opts("needle");
             opts.max_results = limit;
             let single = run_search_with_workers(&opts, &SearchState::default(), 1).unwrap();
-            assert_eq!(single.match_count as usize, limit);
+            assert!(single.match_count > 0);
             assert_eq!(single.truncated, Some(true));
             assert_eq!(single.reason.as_deref(), Some("max_results"));
+            assert!(single.next_cursor.is_some());
 
             for iter in 0..8 {
                 let parallel = run_search_with_workers(&opts, &SearchState::default(), 4).unwrap();
@@ -2101,6 +2290,206 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Merges paginated outputs the same way the client does, asserting strict
+    /// monotonic path order, no duplicate lines, and exact cursor advancement.
+    fn collect_all_pages(base_opts: &SearchOptions, workers: usize) -> SearchOutput {
+        let mut opts = base_opts.clone();
+        opts.cursor = None;
+        let mut files: Vec<SearchFile> = Vec::new();
+        let mut match_count: u32 = 0;
+        let mut skipped_long_lines: u32 = 0;
+        let mut prev_cursor: Option<SearchCursor> = None;
+        let mut pages = 0usize;
+
+        loop {
+            pages += 1;
+            assert!(pages <= 2000, "pagination exceeded safety bound");
+            let page = run_search_with_workers(&opts, &SearchState::default(), workers).unwrap();
+            match_count += page.match_count;
+            skipped_long_lines += page.skipped_long_lines.unwrap_or(0);
+            for incoming in page.files {
+                if let Some(last) = files.last_mut() {
+                    if last.path == incoming.path {
+                        let prev_line = last.matches.last().map(|m| m.line).unwrap_or(0);
+                        let first_line = incoming.matches.first().map(|m| m.line).unwrap_or(0);
+                        assert!(
+                            first_line > prev_line,
+                            "overlapping line in {}: {first_line} <= {prev_line}",
+                            incoming.path
+                        );
+                        last.matches.extend(incoming.matches);
+                        continue;
+                    }
+                    assert!(
+                        incoming.path.as_bytes() > last.path.as_bytes(),
+                        "out-of-order file: {:?} <= {:?}",
+                        incoming.path,
+                        last.path
+                    );
+                }
+                files.push(incoming);
+            }
+            match page.next_cursor {
+                Some(cur) => {
+                    if let Some(ref prev) = prev_cursor {
+                        assert!(
+                            (cur.path.as_bytes(), cur.line) > (prev.path.as_bytes(), prev.line),
+                            "cursor did not strictly advance: {cur:?} <= {prev:?}"
+                        );
+                    }
+                    prev_cursor = Some(cur.clone());
+                    opts.cursor = Some(cur);
+                }
+                None => {
+                    let reason =
+                        if page.reason.as_deref() == Some("long_line") || skipped_long_lines > 0 {
+                            page.reason.or(Some("long_line".to_string()))
+                        } else {
+                            page.reason
+                        };
+                    return SearchOutput {
+                        engine: page.engine,
+                        files,
+                        match_count,
+                        truncated: reason.as_ref().map(|_| true),
+                        reason,
+                        skipped_long_lines: (skipped_long_lines > 0).then_some(skipped_long_lines),
+                        next_cursor: None,
+                    };
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_pagination_reconstructs_exact_unbounded_results_across_limits_and_workers() {
+        let mut owned: Vec<(String, Vec<u8>)> = vec![
+            (".git/HEAD".to_string(), b"ref\n".to_vec()),
+            (".gitignore".to_string(), b"ignored/\n*.skip\n".to_vec()),
+            ("sub/.gitignore".to_string(), b"drop.txt\n".to_vec()),
+            // Tricky path byte-order neighbors around `'/'` (0x2F): `'.'` (0x2E) < `'/'` < `'_'` (0x5F).
+            ("a.txt".to_string(), b"needle one\nneedle needle\n".to_vec()),
+            ("a/nested.txt".to_string(), b"needle in dir\n".to_vec()),
+            ("a_file.txt".to_string(), b"needle after dir\n".to_vec()),
+            ("ignored/nope.txt".to_string(), b"needle\n".to_vec()),
+            ("sub/drop.txt".to_string(), b"needle\n".to_vec()),
+            (
+                "sub/keep.txt".to_string(),
+                b"needle\nneedle needle\n".to_vec(),
+            ),
+        ];
+        for i in 0..80usize {
+            let dir = format!("pkg_{:02}", i / 10);
+            let path = format!("{dir}/f_{i:03}.txt");
+            let mut body = Vec::new();
+            body.extend_from_slice(format!("head {i}\n").as_bytes());
+            if i % 5 == 0 {
+                body.extend_from_slice(b"needle and needle\n");
+                body.extend(std::iter::repeat_n(b'x', 400));
+                body.extend_from_slice(b"needle\n");
+                body.extend_from_slice(b"needle and needle and needle\n");
+            } else if i % 3 == 0 {
+                body.extend_from_slice(b"single needle\nsecond needle\n");
+            } else {
+                body.extend_from_slice(b"nothing here\n");
+            }
+            owned.push((path, body));
+        }
+
+        let refs: Vec<(&str, &[u8])> = owned
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        let t = TempTree::new(&refs);
+
+        let mut full_opts = t.opts("needle");
+        full_opts.max_results = 100_000;
+        full_opts.max_line_bytes = 256;
+        let expected = run_search_with_workers(&full_opts, &SearchState::default(), 1).unwrap();
+        assert_eq!(expected.next_cursor, None);
+        assert!(expected.match_count > 100);
+        assert!(expected.skipped_long_lines.unwrap_or(0) > 0);
+        // Verify exact UTF-8 byte order of emitted paths.
+        for pair in expected.files.windows(2) {
+            assert!(pair[0].path.as_bytes() < pair[1].path.as_bytes());
+        }
+
+        for limit in [1, 2, 3, 5, 17, 50, 123] {
+            let mut paged_opts = full_opts.clone();
+            paged_opts.max_results = limit;
+            for workers in [1, 4] {
+                let got = collect_all_pages(&paged_opts, workers);
+                assert_eq!(
+                    got, expected,
+                    "pagination mismatch for limit={limit}, workers={workers}"
+                );
+            }
+        }
+
+        // Cursor pointing to a deleted file or line = u32::MAX advances cleanly.
+        let mut after_deleted = full_opts.clone();
+        after_deleted.cursor = Some(SearchCursor {
+            path: "a/missing.txt".to_string(),
+            line: 0,
+        });
+        let after_del_out =
+            run_search_with_workers(&after_deleted, &SearchState::default(), 4).unwrap();
+        let expected_after_del: Vec<&str> = expected
+            .files
+            .iter()
+            .filter(|f| f.path.as_bytes() > b"a/missing.txt".as_slice())
+            .map(|f| f.path.as_str())
+            .collect();
+        let got_after_del: Vec<&str> = after_del_out
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(got_after_del, expected_after_del);
+
+        let mut skip_file = full_opts.clone();
+        skip_file.cursor = Some(SearchCursor {
+            path: "a.txt".to_string(),
+            line: u32::MAX,
+        });
+        let skip_out = run_search_with_workers(&skip_file, &SearchState::default(), 4).unwrap();
+        assert!(!skip_out.files.iter().any(|f| f.path == "a.txt"));
+        assert_eq!(
+            skip_out.files.first().map(|f| f.path.as_str()),
+            Some("a/nested.txt")
+        );
+    }
+
+    #[test]
+    fn cursor_pagination_handles_wide_line_and_preserves_subsequent_files() {
+        let wide = "ab ".repeat(5000) + "\nsecond ab\n";
+        let t = TempTree::new(&[("a_wide.txt", wide.as_bytes()), ("b_next.txt", b"ab\n")]);
+        let mut opts = t.opts("ab");
+        opts.max_results = 200;
+        let p1 = run_search_with_workers(&opts, &SearchState::default(), 1).unwrap();
+        assert_eq!(p1.files.len(), 1);
+        assert_eq!(p1.files[0].path, "a_wide.txt");
+        assert_eq!(p1.files[0].matches.len(), 1);
+        assert_eq!(p1.files[0].matches[0].line, 1);
+        assert_eq!(
+            p1.next_cursor,
+            Some(SearchCursor {
+                path: "a_wide.txt".to_string(),
+                line: 1,
+            })
+        );
+
+        opts.cursor = p1.next_cursor;
+        let p2 = run_search_with_workers(&opts, &SearchState::default(), 1).unwrap();
+        assert_eq!(p2.next_cursor, None);
+        let got: Vec<(&str, u32)> = p2
+            .files
+            .iter()
+            .flat_map(|f| f.matches.iter().map(move |m| (f.path.as_str(), m.line)))
+            .collect();
+        assert_eq!(got, vec![("a_wide.txt", 2), ("b_next.txt", 1)]);
     }
 
     #[test]
