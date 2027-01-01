@@ -26,7 +26,7 @@ import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { copyFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { TestHome } from './home';
+import { BASE_SETTINGS, TestHome } from './home';
 import {
   generateX25519KeyPair,
   HublinkClient,
@@ -269,8 +269,16 @@ export class Instance {
       ['ui', 'backend'].map((owner) => this.api<{ values: Record<string, { value?: unknown }> }>('GET', '/api/' + owner + '/settings')),
     );
 
+    let plugins: PluginsDocument | undefined;
     for (const [k, v] of Object.entries(this.h.settings)) {
-      const got = owners.find(({ values }) => Object.hasOwn(values, k))?.values[k]?.value;
+      const owner = owners.find(({ values }) => Object.hasOwn(values, k));
+      if (!owner && Object.hasOwn(BASE_SETTINGS, k)) {
+        // A release build can omit Usage. Still require the keychain safeguards
+        // whenever that plugin is installed.
+        plugins ??= await this.api<PluginsDocument>('GET', '/api/plugins');
+        if (!plugins.plugins.some((p) => p.id === 'usage')) continue;
+      }
+      const got = owner?.values[k]?.value;
       if (!isDeepStrictEqual(got, v)) throw new Error(`setting ${k} is ${JSON.stringify(got)}, not ${JSON.stringify(v)}`);
     }
     await waitFor(async () => (await this.machine()).status === 'ready', { what: 'the local machine to connect', timeout: 20_000 });
