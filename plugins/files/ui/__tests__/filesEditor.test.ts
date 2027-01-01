@@ -1334,13 +1334,20 @@ describe('EditorPane', () => {
 
     it('keeps unsaved changes of a removed file and saves them directly without overwriting a competing file', async () => {
       const diskText = () => file?.text;
+      const saveAfterDeletion = async (save: () => void) => {
+        const sent = nextWrite();
+        await act(async () => {
+          save();
+          await sent;
+        });
+        await advance(0);
+      };
       await mount(notes, { id: 'v1', focused: false, preview: true });
       await advance(0, 0);
       await edit('typed');
       // Immediate save after external deletion (before watch notices) writes directly.
       file = undefined;
-      await act(async () => editor.save!());
-      await advance(0);
+      await saveAfterDeletion(() => editor.save!());
       expect(host.querySelector('[data-notice="conflict"]')).toBeNull();
       expect(host.querySelector('.files-dirty')).toBeNull();
       expect(diskText()).toBe('typed');
@@ -1365,8 +1372,7 @@ describe('EditorPane', () => {
       expect(gone()).toBe(true);
       expect(host.querySelector('[data-notice="conflict"]')).toBeNull();
       expect(button(t('files.save'))?.disabled).toBe(false);
-      await act(async () => button(t('files.save'))!.click());
-      await advance(0);
+      await saveAfterDeletion(() => button(t('files.save'))!.click());
       expect(writes.at(-1)?.q.has('force')).toBe(false);
       expect(diskText()).toBe('typed again');
       expect(host.querySelector('.files-dirty')).toBeNull();

@@ -277,13 +277,13 @@ describe('push targets of Cloud-paired phones', () => {
       now += 120_000;
       devices.touchLastSeen(d.id);
       expect(db.get('SELECT last_seen, routing_id FROM paired_devices')).toEqual({ last_seen: d.lastSeen, routing_id: null });
-      const rev = devices.rev;
       db.exec('ALTER TABLE paired_devices RENAME COLUMN push_pubkey TO new_push_key');
-      expect(() => devices.reload()).toThrow();
-      expect(devices.rev).toBe(rev);
-      expect(devices.findByPubkey(d.pubkey)?.id).toBe(d.id);
-      expect(devices.pushOf(d.id)).toEqual(push);
     });
+    const rev = devices.rev;
+    expect(() => devices.reload()).toThrow();
+    expect(devices.rev).toBe(rev);
+    expect(devices.findByPubkey(d.pubkey)?.id).toBe(d.id);
+    expect(devices.pushOf(d.id)).toEqual(push);
   });
 
   test('a database of the first release migrates its devices, and push targets persist and go with a revoked device', () => {
