@@ -1,7 +1,7 @@
 import { inDependencyOrder, type InstalledPackage } from '../../packages/hub-contract/src/plugins';
 import { nextProject, pluginCli as cli } from '../harness/plugins';
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { test, expect } from '../harness/fixtures';
 import { paths, repoRoot } from '../harness/paths';
 import { mod, newTerminalTab, showPanel } from '../harness/ui';
@@ -141,14 +141,21 @@ test.describe('workspace and device ownership', () => {
     const pid = await desktop.hubPid();
     const command = cli(home.work, home.env());
     const change = (...args: string[]) => command(...args, '--instance', home.name).plugins as InstalledPackage[];
-    const shipped = change('list');
-    const installOrder = inDependencyOrder(shipped, (p) => Object.keys(p.dependencies ?? {}), true);
+    // The E2E hub includes every ZIP. Service and shell packages link
+    // repository sources, so only standalone projects can be repacked outside the tree.
     const root = join(repoRoot, 'plugins');
     const projects = readdirSync(root, { withFileTypes: true })
       .filter((d) => d.isDirectory())
-      .map((d) => join(root, d.name))
-      .filter((dir) => JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')).defaultInstall === true);
-    expect(shipped.map((p) => p.id)).toEqual(projects.map((file) => basename(file)).sort());
+      .map((d) => JSON.parse(readFileSync(join(root, d.name, 'manifest.json'), 'utf8')))
+      .filter((m) => m.api);
+    const installed = change('list');
+    expect(installed.map((p) => p.id)).toEqual(projects.map((m) => m.id).sort());
+    const linked = projects
+      .filter((m) => m.service || m.entrypoints.desktop)
+      .map((m) => m.id)
+      .sort();
+    const shipped = installed.filter((p) => !linked.includes(p.id));
+    const installOrder = inDependencyOrder(shipped, (p) => Object.keys(p.dependencies ?? {}), true);
     const releases = new Map<string, string>();
     const panels: string[] = [];
     const loadPanels = async () => {
@@ -202,7 +209,7 @@ test.describe('workspace and device ownership', () => {
     await expect(monitor.locator('[data-pid]').first()).toBeVisible();
     for (const { id } of [...installOrder].reverse()) change('uninstall', id);
     await expect.poll(readViews).toEqual([]);
-    expect(change('list')).toEqual([]);
+    expect(change('list').map((p) => p.id)).toEqual(linked);
     await expect(preview).toHaveCount(0);
     await expect(win.getByRole('navigation', { name: 'Panels' }).getByRole('button', { name: 'Task Manager' })).toHaveCount(0);
     for (const { id } of installOrder) change('install', releases.get(id)!);

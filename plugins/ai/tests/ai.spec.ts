@@ -1,3 +1,4 @@
+import { openPluginSettings } from '../../../e2e/harness/plugins';
 import { switchHot } from '../../../e2e/harness/settings.ts';
 // Hub AI Assistant (docs/features/43-ai-assistant.md): plugin
 // gating, Settings › Plugins enablement and AI Settings UI, offline API
@@ -84,14 +85,8 @@ test('AI Assistant switches on in Settings, validates API inputs, and serves Aud
   }
 
   // Enable AI Assistant through Settings › Plugins in the UI.
-  await app.locator('.sidebar-head button').last().click();
   const dialog = app.locator('[role=tabpanel] .settings-page');
-  await expect(dialog).toBeVisible();
-  await dialog
-    .locator('.settings-nav button')
-    .filter({ hasText: /^Plugins$/ })
-    .click();
-  const aiRow = dialog.locator('[data-plugins-page] [data-plugin="ai"]');
+  const aiRow = (await openPluginSettings(app)).locator('[data-plugin="ai"]');
   await expect(aiRow).toBeVisible();
   await aiRow.locator('[role=switch]').click();
 
