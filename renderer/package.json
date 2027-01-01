@@ -36,7 +36,7 @@
     "zustand": "^5.1.0"
   },
   "devDependencies": {
-    "@babel/core": "^7.29.0",
+    "@babel/core": "^8.1.9",
     "@babel/helper-globals": "^7.28.0",
     "@rolldown/plugin-babel": "^0.3.2",
     "@types/react": "^19.3.4",
