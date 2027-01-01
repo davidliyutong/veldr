@@ -9,7 +9,7 @@ import { Instance } from '../../../e2e/harness/instance';
 import { ALIAS, SSHMachine, sshUnavailable } from '../../../e2e/harness/sshd';
 import { TestHome } from '../../../e2e/harness/home';
 import { expect, test } from '../../../e2e/harness/fixtures';
-import { newTerminalTab, showPanel } from '../../../e2e/harness/ui';
+import { explorer, newTerminalTab, showPanel } from '../../../e2e/harness/ui';
 import { waitFor } from '../../../e2e/harness/wait';
 import { desktopLayoutOperations } from '../../../packages/desktop-contract/src/contract/inspectionRpc';
 import type { InspectionResult } from '../../../packages/desktop-contract/src/contract/inspection';
@@ -509,7 +509,7 @@ test.describe.serial('mcp layout inspection (shared Electron launch)', () => {
     const bar = d.win.getByTestId('layout-notice');
     await expect(bar).toBeVisible();
     await newTerminalTab(d.win);
-    await showPanel(d.win, 'Explorer');
+    await expect(await explorer(d.win)).toBeVisible();
     await d.win
       .getByRole('navigation', { name: 'Panels' })
       .getByRole('button', { name: 'Explorer', exact: true })

@@ -40,8 +40,7 @@ test('the command opens a folder as a workspace, once', async ({ app, instance, 
   await app.keyboard.type(`${HUB_BIN} project`);
   await app.keyboard.press('Enter');
   await expect.poll(async () => (await workspaces()).slice(before)).toEqual([dir]);
-  const shown = app.locator('.pane-header.focused .pane-path');
-  await expect(shown).toContainText('project');
+  await expect(app.locator('.pane-header.focused .pane-cwd')).toHaveAttribute('data-path', dir);
   // Again from the new workspace's own terminal: it is that workspace already.
   await expect(app.locator('.pane:has(> .pane-header.focused) .term-host textarea')).toBeFocused();
   await app.keyboard.type(`${HUB_BIN} . && echo opened-$((40+2))`);

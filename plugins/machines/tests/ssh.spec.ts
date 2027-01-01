@@ -260,6 +260,12 @@ test('node upgrade keeps a live PTY and a busy chat until the host can yield', a
     });
     second = new TermClient(newer, id);
 
+    // Node readiness precedes the new session's machine service selection.
+    await waitFor(async () => (await host(newer))?.pid === original!.pid, {
+      what: 'the new hub observing the busy chat host',
+      timeout: 30_000,
+      interval: 400,
+    });
     // This authorized demand can request an upgrade. Observation below
     // cannot start a host or advance a deferred transition.
     await newer.api('POST', `/api/m/${id}/p/chat/agents?refresh=1`);
