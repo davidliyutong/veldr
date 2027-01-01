@@ -273,7 +273,7 @@ export async function packPlugin(directory: string, signingKey?: KeyObject | Plu
       packages: 'bundle',
       throw: false,
       ...(source.api && {
-        plugins: [workbenchBuild(side, path, imports, release)],
+        plugins: [workbenchBuild(side, root, path, imports, release)],
         define: {
           'import.meta.hot': 'false',
           'import.meta.env.MODE': JSON.stringify(packOpts?.e2e ? 'e2e' : 'production'),

@@ -63,6 +63,8 @@ The local CLI requires ownership of the hub lock or the private package control 
 
 ZIP validation bounds compressed and expanded bytes, rejects unexpected files and links, checks the central and local names, checksums and module digests, and never extracts a supplied pathname. Discovery and inspection read metadata without importing plugin code. After approval, a workbench service can run in the hub. A machine service loads only from its session’s verified selection through the private node control channel. The shell fetches native desktop handlers only from its own hub and retains the compiled IPC allowlist.
 
+The packer resolves service assets imported with `?gzip` or `?base64` inside the plugin’s real project directory, regardless of entrypoint depth.
+
 The packer can sign the manifest and its executable digests with Ed25519. Installation and startup verify the signature and all module hashes. The signer fingerprint is a key identifier. Users establish trust by checking it independently. Signed updates must retain the key or use an official rotation verified by the host. They cannot drop the signature. Invalid and incomplete signatures are rejected. Unsigned external packages require separate approval bound to the exact ZIP digest or the reviewed set of digests. The desktop repeats the warning before accepting that approval. Defaults embedded in a build inherit the build’s trust on first use.
 
 Only the plugin directory's HTML pages permit same-origin form submissions for search and filtering. Other site responses keep form submissions disabled.

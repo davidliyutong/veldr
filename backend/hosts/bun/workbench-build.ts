@@ -11,6 +11,7 @@ import { iconSource } from './workbench-icons.ts';
 // through a URL or import path supplied to the renderer.
 export function workbenchBuild(
   side: Side,
+  root: string,
   entry: string,
   imports: Set<string>,
   descriptor: { panel?: string; service?: boolean },
@@ -22,7 +23,7 @@ export function workbenchBuild(
       // A copy of a source project is self-contained: the checked-in
       // manifest projection is for type checking and source tooling only.
       builder.onResolve({ filter: /\/manifest\.gen(?:\.ts)?$/ }, ({ path, resolveDir }) =>
-        resolve(resolveDir, path).replace(/\.ts$/, '') === join(dirname(entry), '..', 'manifest.gen')
+        resolve(resolveDir, path).replace(/\.ts$/, '') === join(root, 'manifest.gen')
           ? { path: 'manifest', namespace: 'descriptor' }
           : undefined,
       );
@@ -34,7 +35,7 @@ export function workbenchBuild(
         builder.onResolve({ filter: /\?(?:base64|gzip)$/ }, ({ path, resolveDir }) => {
           const [file, format] = path.split('?');
           const asset = realpathSync(resolve(resolveDir, file!));
-          const local = relative(join(dirname(entry), '..'), asset);
+          const local = relative(root, asset);
           if (isAbsolute(local) || local.startsWith('..')) throw Error('asset outside package');
           return { path: asset, namespace: 'asset-' + format };
         });

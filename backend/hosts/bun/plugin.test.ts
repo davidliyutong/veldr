@@ -506,6 +506,24 @@ extended('a workbench package cannot require unavailable libraries or private ho
   await expect(packPlugin(dir)).rejects.toThrow('unknown workbench library');
 });
 
+extended('a service entry at the plugin root cannot embed assets from a sibling directory', async () => {
+  const parent = tempDir('pkg-assets-');
+  const dir = join(parent, 'example');
+  const manifest = {
+    id: 'example',
+    api: 'workbench',
+    version: '1.0.0',
+    engines: { host: '^1' },
+    entrypoints: { hub: 'entry.ts' },
+    hub: {},
+    service: true,
+  };
+  await Bun.write(join(dir, 'manifest.json'), JSON.stringify(manifest));
+  writeFileSync(join(parent, 'other.bin'), 'outside');
+  writeFileSync(join(dir, 'entry.ts'), "import data from '../other.bin?gzip';export const plugin={data};");
+  await expect(packPlugin(dir)).rejects.toThrow('asset outside package');
+});
+
 extended('panel icons are checked at pack time and a named icon does not ship the entire collection', async () => {
   const dir = tempDir('pkg-icons-');
   const manifest = {

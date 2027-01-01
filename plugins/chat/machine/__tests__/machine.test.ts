@@ -1016,17 +1016,18 @@ async function endHost(m: FakeMachine) {
 
 extendedDescribe('the runtime of the chat host', () => {
   const BUILTIN = 'v1.0.0-builtin';
-  const STANDALONE = 'v1.0.0-standalone';
+  const NODE_VERSION = 'v1.0.0-node';
   let bundle: Promise<Buffer> | undefined;
 
   async function serve(m: FakeMachine, o: ChatMachineOptions, environ: Record<string, string> = {}) {
     const file = join(m.base, 'chat-host.mjs');
-    writeFileSync(file, await (bundle ??= buildChatHostBundle({ version: STANDALONE })), { mode: 0o600 });
+    writeFileSync(file, await (bundle ??= buildChatHostBundle()), { mode: 0o600 });
     m.env = { TEST_HOST_VERSION: BUILTIN, NODE_OPTIONS: '--require /nowhere.cjs', BUN_OPTIONS: '--preload /nowhere.js' };
     const env = m.machineEnv();
     return chatMachine({
       timing,
       command: () => cleanStart(runtimeArgv('bun', process.execPath, HOST)),
+      version: NODE_VERSION,
       stageBundle: async () => file,
       ...o,
     }).start({
@@ -1045,7 +1046,7 @@ extendedDescribe('the runtime of the chat host', () => {
       const served = await serve(m, {}, { PATH: path });
       const { c, reply } = await open(m, { served });
       expect(reply).toEqual({ needsRuntime: false });
-      expect(c.hello?.host.version).toBe(STANDALONE);
+      expect(c.hello?.host.version).toBe(NODE_VERSION);
       expect(commandOf(c.hello!.host.pid)).toStartWith(join(path, kind));
       expect(existsSync(join(m.home, 'OWNED'))).toBe(false);
       c.close();
@@ -1090,7 +1091,7 @@ extendedDescribe('the runtime of the chat host', () => {
     await endHost(m);
     const old = new Date(Date.now() - 30 * 24 * 60 * 60_000);
     const next = await open(m, { served });
-    expect(next.c.hello?.host.version).toBe(STANDALONE);
+    expect(next.c.hello?.host.version).toBe(NODE_VERSION);
     expect(commandOf(next.c.hello!.host.pid)).toStartWith(store.bin);
     // The host itself counts its runtime as used: started without the node.
     await endHost(m);
@@ -1127,7 +1128,7 @@ extendedDescribe('the runtime of the chat host', () => {
   test("bun runs collab-mcp in an agent's project without the project's code", async () => {
     const m = trappedMachine();
     const script = join(m.base, 'chat-host.mjs');
-    writeFileSync(script, await (bundle ??= buildChatHostBundle({ version: STANDALONE })));
+    writeFileSync(script, await (bundle ??= buildChatHostBundle()));
     const [file, ...args] = runtimeArgv(
       'bun',
       process.execPath,
