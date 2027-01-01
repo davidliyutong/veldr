@@ -25,6 +25,7 @@ import { RemoteErrorCode } from './remote-types.ts';
 import { saveCloudCredentials, type CloudFetch } from './cloud.ts';
 import { testHublink } from './testing.ts';
 
+const supportsSocket = process.platform !== 'win32';
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()!();
@@ -129,7 +130,6 @@ function supervisedRig(
       offline: opts.offline ?? false,
     },
     system: {
-      platform: 'linux',
       execPath: '/opt/veldr/veldr',
       env: {},
       interfaces: () => ({}),
@@ -161,13 +161,14 @@ describe('HubPublisher supervised mode', () => {
     const wssBind = ops.indexOf('net:wss');
     const lastConfigure = ops.lastIndexOf('net:configure');
     expect(firstConfigure).toBeGreaterThanOrEqual(0);
-    expect(firstConfigure).toBeLessThan(socketBind);
+    if (supportsSocket) expect(firstConfigure).toBeLessThan(socketBind);
+    else expect(socketBind).toBe(-1);
     expect(firstConfigure).toBeLessThan(wssBind);
     expect(lastConfigure).toBeGreaterThan(wssBind);
 
-    // First configure omits listeners (syncListeners: false); final configure includes both 1 and 2.
+    // First configure omits listeners (syncListeners: false); final configure includes all supported listeners.
     expect((r.calls[firstConfigure]!.input as { listeners?: number[] }).listeners).toBeUndefined();
-    expect((r.calls[lastConfigure]!.input as { listeners?: number[] }).listeners?.sort()).toEqual([1, 2]);
+    expect((r.calls[lastConfigure]!.input as { listeners?: number[] }).listeners?.sort()).toEqual(supportsSocket ? [1, 2] : [2]);
 
     // Removing a plugin with capabilities triggers a dynamic publishAdmission() refresh.
     const beforeCount = r.calls.filter((c) => c.method === 'net' && (c.input as { op: string }).op === 'configure').length;
@@ -206,7 +207,7 @@ describe('HubPublisher supervised mode', () => {
     expect(cloudReconciled).toBeGreaterThanOrEqual(1);
   });
 
-  test('applySsh closes sessions with ssh_disabled before awaiting stopListening', async () => {
+  test.skipIf(!supportsSocket)('applySsh closes sessions with ssh_disabled before awaiting stopListening', async () => {
     const r = supervisedRig();
     const kp = generateX25519KeyPair();
     const dev = r.devices.register({ pubkey: kp.publicKey, name: 'Desk', user: 'owner', deviceClass: 'desktop' });
@@ -379,24 +380,13 @@ describe('HubPublisher supervised mode', () => {
     expect(cloudReconciled).toBeGreaterThanOrEqual(1);
   });
 
-  test('admit() reloads stale PairedDevices cache on miss, accepts Rust-admitted relay even if TS policy lags, and disconnectDevice finishes ServiceMux synchronously', async () => {
+  test('admit() reloads a missing device for a Rust-admitted session and disconnectDevice finishes ServiceMux synchronously', async () => {
     const r = supervisedRig();
+    if (!supportsSocket) r.settings.set(RemoteKey.WssListen, '', '127.0.0.1:0');
     await r.publisher.start();
-    // Simulate a device missing from TS cache until reload() runs.
     const kp = generateX25519KeyPair();
+    const { id: addedId } = r.devices.register({ pubkey: kp.publicKey, name: 'Late', user: 'owner', deviceClass: 'desktop' });
     let reloaded = false;
-    let addedId = '';
-    const origReload = r.devices.reload.bind(r.devices);
-    r.devices.reload = () => {
-      reloaded = true;
-      const dev = r.devices.register({ pubkey: kp.publicKey, name: 'Late', user: 'owner', deviceClass: 'desktop' });
-      addedId = dev.id;
-      origReload();
-    };
-    // Precompute deterministic device id by registering in a separate check via reload stub:
-    // Actually register before reload, hide it from get() until reload() runs.
-    const realDev = r.devices.register({ pubkey: kp.publicKey, name: 'Late', user: 'owner', deviceClass: 'desktop' });
-    addedId = realDev.id;
     let hidden = true;
     const origGet = r.devices.get.bind(r.devices);
     r.devices.get = (id) => (hidden && id === addedId ? undefined : origGet(id));
@@ -407,15 +397,15 @@ describe('HubPublisher supervised mode', () => {
 
     // Keep TS policy.relay === false to verify Rust-admitted relayed session is not wrongly rejected.
     r.server.setPolicy({ relay: false });
-    await r.server.listen(join(r.dir, 'client.sock'));
+    if (supportsSocket) await r.server.listen(join(r.dir, 'client.sock'));
 
     r.host.notify({
       op: 'connected',
-      listener: 1,
+      listener: supportsSocket ? 1 : 2,
       session: 77,
       identity: {
         mode: 'normal',
-        transportKind: 'socket',
+        transportKind: supportsSocket ? 'socket' : 'wss',
         proto: 1,
         api: 7,
         caps: [],
@@ -426,7 +416,7 @@ describe('HubPublisher supervised mode', () => {
         verifyKey: null,
       },
       remote: null,
-      relayed: true,
+      relayed: supportsSocket,
     });
     await flushRpc();
     expect(reloaded).toBe(true);
