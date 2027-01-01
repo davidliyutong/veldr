@@ -19,6 +19,7 @@ import {
   withDetail,
 } from '../lib/api';
 import { setLocale, t } from '../i18n';
+import { packageLabel } from '../i18n/runtime';
 import { en } from '../i18n/en';
 import { zhCN } from '../i18n/zh-CN';
 import { UploadCancelled, UploadDisconnected } from '../lib/files';
@@ -146,6 +147,16 @@ describe('error texts', () => {
     expect(codeText('not_found', 'conversation.error', 'backend')).toBe(t('conversation.error.not_found'));
     expect(codeText('forbidden', 'backend')).toBe(t('error.forbidden'));
     expect(apiErrorText(new ApiError('not_found', 'internal', 404, 'ENOENT'), 'backend')).toBe(`${t('backend.not_found')} — ENOENT`);
+  });
+
+  it('uses an installed package’s error messages only for its registration lifetime', () => {
+    const label = packageLabel('backend.package_issue', { en: 'Package issue' }, true);
+    try {
+      expect(codeText('package_issue', 'backend')).toBe('Package issue');
+    } finally {
+      label.dispose();
+    }
+    expect(codeText('package_issue', 'backend')).toBe(t('failure.unexpected', { code: 'package_issue' }));
   });
 
   it('dispatches to the most specific registered class and delegates unrelated failures', () => {

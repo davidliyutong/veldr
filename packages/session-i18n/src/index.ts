@@ -7,18 +7,22 @@ import type { SharedMessages } from './en';
 export { locale };
 export type MessageKey = keyof SharedMessages;
 
-const catalogs: Partial<Record<Locale, SharedMessages>> = {};
-export function installMessages(language: Locale, messages: SharedMessages) {
-  catalogs[language] = messages;
+type Lookup = (key: string) => string | undefined;
+const catalogs: Partial<Record<Locale, Lookup>> = {};
+export function installMessages(language: Locale, messages: SharedMessages, extra?: Lookup) {
+  catalogs[language] = (key) => extra?.(key) ?? (Object.hasOwn(messages, key) ? messages[key as MessageKey] : undefined);
+}
+
+function message(key: string) {
+  return catalogs[locale]?.(key) ?? catalogs.en?.(key);
 }
 
 export function hasMessage(key: string): key is MessageKey {
-  const catalog = catalogs[locale] ?? catalogs.en;
-  return !!catalog && Object.hasOwn(catalog, key);
+  return message(key) !== undefined;
 }
 
 export function t(key: MessageKey, vars?: Record<string, string | number>): string {
-  return formatMessage(catalogs[locale]?.[key] ?? catalogs.en?.[key] ?? key, vars);
+  return formatMessage(message(key) ?? key, vars);
 }
 
 export function lookupFailure(code: string, ...namespaces: string[]): string | undefined {
