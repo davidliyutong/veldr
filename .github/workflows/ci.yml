@@ -493,7 +493,8 @@ jobs:
             desktop/pnpm-lock.yaml
             e2e/pnpm-lock.yaml
             backend/pnpm-lock.yaml
-            mobile/pnpm-lock.yaml
+            packages/*/pnpm-lock.yaml
+            renderer/pnpm-lock.yaml
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.5

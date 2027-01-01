@@ -540,6 +540,13 @@ if ((HEADLESS)); then
   exec bun test "${TEST_ARGS[@]+"${TEST_ARGS[@]}"}"
 fi
 
+# Even with prebuilt apps, Playwright imports the inspection contract
+# during discovery and the hot-update test starts a source renderer.
+if [[ -n "${SKIP_BUILD:-}" ]]; then
+  ensure_client_packages
+  ensure_pnpm renderer
+  bun backend/scripts/fetch-deps.ts --only vt
+fi
 ensure_pnpm e2e
 
 # On Linux, start an isolated ephemeral D-Bus session + unlocked Secret Service
