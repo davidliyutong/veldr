@@ -37,7 +37,7 @@
   },
   "devDependencies": {
     "@babel/core": "^7.29.0",
-    "@babel/helper-globals": "^7.28.0",
+    "@babel/helper-globals": "^8.1.7",
     "@rolldown/plugin-babel": "^0.3.2",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.2.0",
