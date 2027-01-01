@@ -391,16 +391,15 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
   # Machine build inputs & flags.
   # Allow partial dist/native in non-release E2E builds (also when SKIP_NATIVE=1
   # reuses a local release-e2e build).
-  common=(--hc "$OUT/hc" --encoder dist/deps/encoder --native dist/native --shared-stage "$OUT/.shared-stage" --no-require-all-native)
-  [[ -d dist/payload/ext ]] && common+=(--ext dist/payload/ext)
+  common=(--all-plugins --hc "$OUT/hc" --encoder dist/deps/encoder --native dist/native --shared-stage "$OUT/.shared-stage" --no-require-all-native)
+  bash scripts/plugin-assets.sh
 
   V1="0.0.0-1-g0000001"
   V2="0.0.0-2-g0000002"
   musl_key=""
   ((need_docker)) && musl_key="linux-$darch-musl"
 
-  host_inputs=(backend plugins packages spec/generated spec/tokens.json spec/languages.json dist/native/SHA256SUMS dist/deps/.staged-encoder.json "$OUT/hc")
-  [[ -d dist/payload/ext ]] && host_inputs+=(dist/payload/ext)
+  host_inputs=(backend plugins packages spec/plugin-roots.json spec/plugin-distribution.json spec/generated spec/tokens.json spec/languages.json dist/native/SHA256SUMS dist/deps/.staged-encoder.json "$OUT/hc")
 
   plugins_hash=$(bun scripts/e2e-stamp.ts --key "targets=${native_targets[*]}" --key "no_req_all=1" -- "${host_inputs[@]}")
   v1_host_hash=$(bun scripts/e2e-stamp.ts --key "v=$V1" --key "k=$os-$arch" --key "p=$plugins_hash" -- native/rust)
@@ -414,7 +413,7 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
     rm -rf "$OUT/.shared-stage" "$OUT/plugins"
   fi
 
-  # Step 4a: Build host v1 FIRST (populates $OUT/plugins and $OUT/.shared-stage/icons.js.gz + chat-host-$V1.mjs.gz).
+  # Step 4a: Build host v1 FIRST (populates $OUT/plugins and $OUT/.shared-stage/icons.js.gz).
   if stamp_matches machines-v1-host "$v1_host_hash" "$OUT/machines/${SLUG}-${os}-${arch}" "$OUT/hub" "$OUT/plugins/SHA256SUMS"; then
     echo "==> host machine build $V1 (cached)"
   else

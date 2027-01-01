@@ -1,3 +1,5 @@
+import { registerProviderPanel, type ProviderPanel } from '../ai/panels';
+import { localParts } from '../core/hubPlugins.gen';
 import { followWindows } from '@workspace/ui/window';
 import { Puzzle } from 'lucide-react';
 import type { ComponentType } from 'react';
@@ -17,6 +19,8 @@ interface Module {
   manifest?: LazyPluginStub;
   plugin?: PluginDef;
   install?: ResidentInstaller;
+  panels?: ProviderPanel[];
+  localParts?: { manifest: LazyPluginStub; loadPlugin: () => Promise<PluginDef> }[];
   messagesEn?: Record<string, string>;
   messagesZh?: Record<string, string>;
   stylesheet?: string;
@@ -156,6 +160,15 @@ export async function workbenchPackage(
     plugin = { ...mod.plugin };
   }
   if (plugin && pack.workspace) bindHubPlugin(plugin);
+  const parts = (mod.localParts ?? []).map((part) => {
+    if (localParts.get(part.manifest.id) !== id) throw Error('unknown local capability');
+    const partPlugin = lazyPlugin({ ...part.manifest }, async () => {
+      await load(workbench.imports);
+      return part.loadPlugin();
+    });
+    bindHubPlugin(partPlugin);
+    return partPlugin;
+  });
   return () => {
     const labels = Object.entries(mod.messagesEn ?? {}).map(([key, en]) => packageLabel(key, { en, 'zh-CN': mod.messagesZh?.[key] }, true));
     let detach: (() => void) | undefined;
@@ -167,8 +180,12 @@ export async function workbenchPackage(
     };
     try {
       if (mod.stylesheet) removeStyles = attachStylesheet(mod.stylesheet);
-      if (resident) detach = mountResidents(mod.install!);
-      return { plugin, digest, dispose };
+      if (mod.install || mod.panels)
+        detach = mountResidents((plan) => {
+          mod.install?.(plan);
+          for (const panel of mod.panels ?? []) registerProviderPanel(plan, { ...panel, owner: id });
+        });
+      return { plugin, parts, digest, dispose };
     } catch (err) {
       dispose();
       throw err;

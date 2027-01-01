@@ -143,7 +143,7 @@ export interface LocalPackage {
   readonly toggle: string | null;
 }
 
-export const localModulePath = (id: string, digest: string, side: 'ui' | 'extension') =>
+export const localModulePath = (id: string, digest: string, side: 'ui' | 'extension' | 'desktop') =>
   '/api/ui/extensions/' + id + '/' + digest + '/' + side;
 
 export interface UiCapabilities {
@@ -170,13 +170,14 @@ export const packageRoutes = {
   device: '/api/ui/plugin-packages',
   inspect: '/api/ui/plugin-packages/inspect',
 } as const;
-export const pluginEntryPoints = ['hub', 'extension', 'ui', 'machine'] as const;
+export const pluginEntryPoints = ['hub', 'extension', 'ui', 'machine', 'desktop'] as const;
 export type PluginSide = (typeof pluginEntryPoints)[number];
 export const pluginZipLimit = 32 << 20;
 export const packageIssues = [
   'invalid',
   'signature',
   'signer_changed',
+  'revoked',
   'unsigned',
   'incompatible',
   'reserved',
@@ -222,20 +223,24 @@ export interface PackagePreview extends PackageSpec {
 }
 
 export interface SourcePackage extends PackagePreview {
+  category?: 'development' | 'monitoring' | 'documents' | 'ai';
+  description?: LocalizedLabel;
+  size?: number;
   source: string;
   defaultInstall: boolean;
 }
 
 export interface PluginSource {
   id: string;
-  kind: 'directory';
+  kind: 'directory' | 'registry';
   location: string;
   unavailable: boolean;
   rejected: { file: string; issue: PackageIssue }[];
   packages: (SourcePackage & { blocked?: 'version' | 'signer_changed' })[];
 }
 
-export type SourceRequest = { action: 'sources' } | { action: 'addSource'; directory: string } | { action: 'removeSource'; source: string };
+export type SourceRequest =
+  { action: 'sources'; registry?: boolean } | { action: 'addSource'; directory: string } | { action: 'removeSource'; source: string };
 
 export interface PackagePlan {
   add: (SourcePackage & { location: string })[];
@@ -265,6 +270,7 @@ export type PackageChange = PackageApproval &
   );
 
 export interface InstalledPackage extends PluginRequirement {
+  revoked?: boolean;
   source?: string;
   requiredBy?: string[];
   digest?: string;

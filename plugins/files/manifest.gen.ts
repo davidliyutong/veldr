@@ -6,7 +6,7 @@ export const manifest = {
   ui: 'startup',
   hub: { reload: false, uses: ['git'] },
   operation: 'files',
-  machine: 'lazy',
+  machine: true,
   machineOrder: 115,
   shortcuts: [
     {
@@ -20,4 +20,10 @@ export const manifest = {
       ],
     },
   ],
+  version: '1.0.1',
+  engines: { host: '^1.0.0' },
+  api: 'workbench',
+  category: 'development',
+  entrypoints: { hub: 'hub/package.ts', machine: 'machine/package.ts', ui: 'ui/package.ts' },
+  service: true,
 } as const;

@@ -44,7 +44,7 @@ describe('native helpers', () => {
       const wrong = await syntheticCore(SLUG, platform, { holder: key });
       await expect(verifyHost(wrong, SLUG, platform, true)).rejects.toThrow('wrong platform');
     }
-    const sdk = await syntheticCore(SLUG, platform, { chat: SDK_MARKER });
+    const sdk = await syntheticCore(SLUG, platform, { icons: SDK_MARKER });
     await expect(verifyHost(sdk, SLUG, platform, true)).rejects.toThrow('restricted');
   });
 

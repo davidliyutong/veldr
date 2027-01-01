@@ -5,7 +5,7 @@
     "host": "^1.0.0"
   },
   "api": "workbench",
-  "defaultInstall": true,
+  "category": "monitoring",
   "entrypoints": {
     "hub": "hub/index.ts",
     "machine": "machine/index.ts",

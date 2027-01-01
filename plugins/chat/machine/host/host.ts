@@ -280,6 +280,7 @@ export class Host {
       logf: (l) => this.logf(l),
     };
     this.rpcHost = {
+      pluginVersion: o.pluginVersion,
       o: this.o,
       ...(o.runtime ? { runtime: o.runtime } : {}),
       get journal() {

@@ -112,15 +112,17 @@ async function open(
   o: {
     start?: boolean;
     version?: string;
+    packageVersion?: string;
     timing?: Partial<ChatMachineTiming>;
     served?: ReturnType<ReturnType<typeof chatMachine>['start']>;
   } = {},
 ) {
   const served =
     o.served ??
-    chatMachine({ timing: { ...timing, ...o.timing }, command: () => [process.execPath, HOST], version: o.version ?? 'v1.1.0' }).start(
-      m.machineEnv(),
-    );
+    chatMachine({ timing: { ...timing, ...o.timing }, command: () => [process.execPath, HOST], version: o.version ?? 'v1.1.0' }).start({
+      ...m.machineEnv(),
+      packageVersion: o.packageVersion,
+    });
   const grant = await served.actions.open(o.start === undefined ? {} : { start: o.start }, m.machineEnv());
   const c = await Client.dial(join(m.run, grant.socket));
   expect(c.hello?.host.pid).toBe(grant.pid);
@@ -202,12 +204,13 @@ describe('the chat feature on a machine', () => {
     machines.push(m);
     const openSockets = new Set<import('node:net').Socket>();
     let proto = 99;
+    let pluginVersion = '1.0.0';
     let shutdownReply: chat.Response = { error: { code: chat.Code.Busy, message: 'busy' } };
     const { server } = await listenUnix(m.sock, async (s) => {
       openSockets.add(s);
       s.on('close', () => openSockets.delete(s));
       s.on('error', () => {});
-      s.write(chat.line({ host: { proto, version: 'v1.0.0', pid: process.pid } }));
+      s.write(chat.line({ host: { proto, version: 'v1.0.0', pluginVersion, pid: process.pid } }));
       const line = await chat.readLine(new Reader(s)).catch(() => undefined);
       if (!line) return;
       const req = JSON.parse(line.toString('utf8')) as { op?: string };
@@ -217,7 +220,11 @@ describe('the chat feature on a machine', () => {
         s.write(chat.line({ ok: true, states: [{ id: 'c1', state: chat.State.Working }] }));
       }
     });
-    const mkServed = () => chatMachine({ timing, version: 'v1.1.0', command: () => [process.execPath, HOST] }).start(m.machineEnv());
+    const mkServed = () =>
+      chatMachine({ timing, version: 'v1.0.0', command: () => [process.execPath, HOST] }).start({
+        ...m.machineEnv(),
+        packageVersion: '1.1.0',
+      });
     try {
       // 1. Incompatible busy older host: only the first activator holds chat.defer.lock
       //    and stays resident (canSuspend() === false); concurrent retries exit immediately.
@@ -240,6 +247,15 @@ describe('the chat feature on a machine', () => {
       // 2. Compatible busy older host: first activator wins chat.defer.lock (cacheable default);
       //    second activator loses the lock and marks its grant cacheable: false.
       proto = chat.PROTO;
+      pluginVersion = '1.2.0';
+      const newer = mkServed();
+      try {
+        await newer.actions.open({ start: true }, m.machineEnv());
+        expect(await newer.canSuspend?.()).toBe(true);
+      } finally {
+        await newer.close?.();
+      }
+      pluginVersion = '1.0.0';
       const c1 = mkServed();
       const c2 = mkServed();
       try {
@@ -486,6 +502,25 @@ extendedDescribe('the chat feature on a machine (host subprocess lifecycle)', ()
     expect(await again.c.next()).toEqual({ ok: true, states: [] });
     c.close();
     again.c.close();
+  });
+
+  test('a newer Chat package on the same node replaces an idle host only on active demand', async () => {
+    const m = new FakeMachine();
+    machines.push(m);
+    m.env = { TEST_HOST_VERSION: 'v1.1.0' };
+    const first = await open(m, { packageVersion: '1.0.0' });
+    const pid = first.c.hello!.host.pid;
+    first.c.close();
+    const passive = await open(m, { start: false, packageVersion: '1.1.0' });
+    expect(passive.c.hello!.host.pid).toBe(pid);
+    passive.c.close();
+    const second = await open(m, { packageVersion: '1.1.0' });
+    expect(second.c.hello!.host.pid).not.toBe(pid);
+    expect(second.c.hello!.host.pluginVersion).toBe('1.1.0');
+    second.c.close();
+    const older = await open(m, { packageVersion: '1.0.0' });
+    expect(older.c.hello!.host.pid).toBe(second.c.hello!.host.pid);
+    older.c.close();
   });
 
   test('a host of the same build is kept, a newer one never replaced', async () => {

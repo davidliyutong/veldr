@@ -79,6 +79,7 @@ export class ProbeGate {
 /** Narrow Host surface required by socket RPC dispatch and attach/watch loops. */
 export interface RpcHost {
   readonly o: HostTiming;
+  readonly pluginVersion?: string;
   readonly runtime?: HostRuntimeInfo;
   readonly journal: Journal;
   readonly stopping: boolean;
@@ -171,7 +172,7 @@ export function acceptConnection(h: RpcHost, sock: Socket): void {
 
 function writeHello(h: RpcHost, sock: Socket): Promise<boolean> {
   return writeJsonLine(h, sock, {
-    host: { proto: chat.PROTO, version: VERSION, pid: process.pid, modes: [...chat.MODES] },
+    host: { proto: chat.PROTO, version: VERSION, pluginVersion: h.pluginVersion, pid: process.pid, modes: [...chat.MODES] },
     ...(h.runtime ? { runtime: h.runtime } : {}),
   });
 }

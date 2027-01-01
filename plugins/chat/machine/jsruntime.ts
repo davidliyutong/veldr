@@ -53,7 +53,7 @@ import {
   type ArtifactRoot,
   type Staged,
 } from '../../../backend/machine/artifacts.ts';
-import { carriedFile, type Carried } from '../../../backend/machine/exefile.ts';
+import type { Carried } from '../../../backend/machine/exefile.ts';
 import { cleanStart, runtimeArgv, type ExternalRuntimeKind } from '../shared/runtimecommand.ts';
 
 /** Starts run under the transition lock, in a new launcher process each
@@ -93,9 +93,6 @@ export const JS_RUNTIME_ENV = brandEnv('JS_RUNTIME');
 
 /** Environment variable naming an explicit standalone `chat-host.mjs` bundle (dev/tests). */
 export const CHAT_HOST_BUNDLE_ENV = brandEnv('CHAT_HOST_BUNDLE');
-
-/** Embedded gzipped asset name inside compiled executables (`backend/scripts/build.ts`). */
-export const CHAT_HOST_EMBED_NAME = 'chat-host.mjs.gz';
 
 /** Staged filename inside `<hostDir>/` (protected by `backend/machine/housekeeping.ts`). */
 export const CHAT_HOST_BUNDLE_NAME = 'chat-host.mjs';
@@ -786,8 +783,8 @@ export async function stageChatHostBundle(hostDir: string, opts: StageChatHostBu
     }
   }
 
-  // 2. Compiled executable's embedded `chat-host.mjs.gz`.
-  const c = await (opts.carried ? opts.carried() : carriedFile(CHAT_HOST_EMBED_NAME));
+  // 2. The verified machine module carries its own standalone program.
+  const c = await opts.carried?.();
   if (c) {
     await ensurePrivateDir(hostDir, 'chat-host bundle directory');
     if ((await existingFileDigest(dest)) === c.digest) {

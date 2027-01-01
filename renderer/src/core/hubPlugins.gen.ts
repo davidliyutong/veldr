@@ -17,7 +17,6 @@ export const hubPlugins: ReadonlySet<string> = new Set([
   'vault',
   'agents',
   'chat',
-  'history',
   'ai',
   'whiteboard',
   'databases',

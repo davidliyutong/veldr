@@ -4,8 +4,8 @@ export const manifest = {
   order: 3,
   messageNamespaces: ['machine', 'auth', 'addMachine', 'core'],
   ui: 'core',
-  hub: { toggle: false, uses: ['vault'] },
+  hub: { toggle: false },
   operation: 'machines',
   shortcuts: [{ id: 'app.addMachine', section: 'app', before: 'app.undo', order: 1 }],
-  exports: { hub: ['shared/contract.ts'] },
+  exports: { hub: ['shared/contract.ts', 'hub/contract.ts'] },
 } as const;

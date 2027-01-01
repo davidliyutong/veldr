@@ -9,6 +9,7 @@
 // that outlives the terminal core through a label. What the hub knows of
 // the agents outlives their detection: only the session binding expires, and
 // an agent is told gone (agent_left) only once the hub found it no more.
+import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { nextAgentStatus, validSessionIdFor } from '../../../backend/plugin-api/agents.ts';
 import { retryDelay } from '../../../backend/plugin-api/async.ts';
@@ -487,9 +488,14 @@ export async function followAgents(
       if (o.sessions() !== sessions) change.abort();
     });
     try {
+      if (!sessions) {
+        // Only the registered observer supplies the machine's Detect op.
+        if (!attempt.aborted) await once(attempt, 'abort');
+        continue;
+      }
       let openedAt: number | undefined;
       try {
-        const { conn } = await m.open({ op: Op.Detect, ...(sessions ? { sessions } : {}) }, { signal: attempt });
+        const { conn } = await m.open({ op: Op.Detect, sessions }, { signal: attempt });
         openedAt = performance.now();
         if (o.current() && !attempt.aborted) agents.resume();
         const end = () => conn.stream.destroy();

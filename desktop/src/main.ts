@@ -18,7 +18,8 @@ import { createWindowController } from './main/windows';
 import { createNotifications } from './notifications';
 import { APP_ID, type Platform } from './platform';
 import { bindRemoteSession, createDesktopPluginHost } from './pluginHost';
-import { builtinDesktopPlugins } from './plugins';
+import { builtinDesktopPluginEndpoints, builtinDesktopPlugins, packagedShellIds } from './plugins';
+import { shellPackage } from './shellPackage';
 import { applyBrowserSwitches, browserUserAgents, DEFAULT_BROWSER_USER_AGENT_MODE } from './policy';
 import { applyScreenshotSwitches, resolveScreenshotMode } from './screenshotMode';
 
@@ -126,6 +127,7 @@ if (debugPort.kind === 'rejected') {
   });
   state.plugins = plugins;
   plugins.installAll(builtinDesktopPlugins);
+  for (const id of packagedShellIds) plugins.install(shellPackage(id, builtinDesktopPluginEndpoints[id]!, () => state.hub));
   const unwiredIpc = ipc.missingEndpoints();
   if (unwiredIpc.length > 0) throw new Error(`unwired IPC endpoints: ${unwiredIpc.join(', ')}`);
   void app

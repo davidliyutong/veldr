@@ -1,5 +1,4 @@
-// The AI assistant (docs/features/43-ai-assistant.md): a plugin, off by
-// default, whose tasks reach their models through the AI provider registry
+// The AI assistant (docs/features/43-ai-assistant.md): a built-in plugin whose tasks reach their models through the AI provider registry
 // (plugins/providers). It serves two kinds of the registry's
 // entries itself: verified coding agents run once for text (the hub's
 // subscription runner), and the local engine (its workers and models).
@@ -90,7 +89,9 @@ export function aiPlugin(options: AiOptions = {}) {
     const o = { offline: ctx.host.offline, runtimeDir: ctx.host.aiRuntimeDir, seedDirs: ctx.host.seedDirs, ...options };
     const registry = ctx.required(registryToken);
     const deps = ctx.required(resolver);
-    const store = o.store ?? new WorkerAiStore(aiHubDBFile(ctx.settings.path), ctx.logger, false, { pool: ctx.host.stateWorkerPool });
+    const store =
+      o.store ??
+      new WorkerAiStore(aiHubDBFile(ctx.settings.path), ctx.logger, false, { pool: ctx.host.stateWorkerPool, openWorker: ctx.host.worker });
     const limits: AiLimits = {
       ...DEFAULT_AI_LIMITS,
       ...o.limits,

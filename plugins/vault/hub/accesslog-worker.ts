@@ -7,6 +7,7 @@ type Worker = StateWorkerClient<ReturnType<typeof operations>>;
 export interface WorkerAccessLogOptions extends AccessLogOptions {
   /** Shared hub-db state worker pool (priority: high so audit writes are never starved). */
   pool?: StateWorkerPool;
+  openWorker?: typeof hubWorker;
 }
 
 /** The persisted log runs on the hub's worker, including durable releases. */
@@ -19,7 +20,7 @@ export class WorkerAccessLog {
 
   constructor(options: WorkerAccessLogOptions) {
     this.options = options;
-    const { logger, pool, ...opts } = options;
+    const { logger, pool, openWorker = hubWorker, ...opts } = options;
     if (opts.db) {
       const data: AccessLogWorkerData = { kind: 'vault', options: opts };
       if (pool?.ownsDomain(opts.db)) {
@@ -27,7 +28,7 @@ export class WorkerAccessLog {
         this.worker = pool.open<ReturnType<typeof operations>>(data, { name: 'vault', priority: 'high', onLog: logger });
       } else {
         this.pooled = false;
-        this.worker = new StateWorker(() => hubWorker<AccessLogWorkerData>(data), logger);
+        this.worker = new StateWorker(() => openWorker(data), logger);
       }
     } else {
       this.pooled = false;

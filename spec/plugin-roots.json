@@ -1,0 +1,22 @@
+[
+  {
+    "signed": {
+      "type": "plugin-root",
+      "version": 1,
+      "expires": "2028-12-31T00:00:00Z",
+      "keys": [
+        "MCowBQYDK2VwAyEAWBK8DDLe3zqGgfrv9YXzaxfr4uTHHHVDQZz6d65NZk8="
+      ],
+      "threshold": 1,
+      "release": "MCowBQYDK2VwAyEA2sE1/vikRXfd36iX8d1ayojtE0Ntv7HyQdG337BmGuE=",
+      "revokedKeys": [],
+      "revokedDigests": []
+    },
+    "signatures": [
+      {
+        "key": "MCowBQYDK2VwAyEAWBK8DDLe3zqGgfrv9YXzaxfr4uTHHHVDQZz6d65NZk8=",
+        "signature": "b9nRBL8Zuz3edwmPOv9kiZ3DPm5oiwhOjn1e0VmAIlnN64wt6Fp3K+i1j2egPuwRGyW1AXaH4Fk9ZWLcsnm+Dw=="
+      }
+    ]
+  }
+]

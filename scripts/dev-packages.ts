@@ -1,6 +1,18 @@
 // Merge only package-owned inputs in a disposable repository. Generate
 // derived files from the merged inputs, never from a branch's stale output.
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import {
+  existsSync,
+  writeFileSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { inDependencyOrder, type PluginRequirement } from '../packages/hub-contract/src/plugins.ts';
@@ -25,7 +37,8 @@ const commands = [
   ['bun', 'backend/scripts/contributions.ts', '--check'],
   ['pnpm', '-C', 'backend', 'typecheck'],
   ['pnpm', '-C', 'renderer', 'typecheck'],
-  ['bun', 'backend/scripts/build.ts', '--out', 'build/hub', '--plugins-out', 'build/plugins', '--native', 'dist/native'],
+  ['bash', 'scripts/plugin-assets.sh'],
+  ['bun', 'backend/scripts/build.ts', '--all-plugins', '--out', 'build/hub', '--plugins-out', 'build/plugins', '--native', 'dist/native'],
   ['pnpm', '-C', 'renderer', 'exec', 'vite', 'build', '--manifest'],
   ...clients.map((pkg) => ['pnpm', '-C', pkg, 'run', 'build']),
 ];
@@ -150,8 +163,8 @@ function contributions(root: string, order: readonly string[]) {
   });
 }
 
-// Run the actual installer from a build made without the source of any
-// shipped ZIP. Restrict all state, including the offline lock, to the copy.
+// Exercise the installer without any defaults. Repack SDK projects outside
+// the workspace and install service and shell archives from the release build.
 function installIntoEmptyHost(root: string, kit: string, shipped: string[], archives: Record<string, string>) {
   const home = join(root, 'build', 'home');
   mkdirSync(home);
@@ -168,8 +181,15 @@ function installIntoEmptyHost(root: string, kit: string, shipped: string[], arch
   };
   const list = (): { id: string; digest: string }[] => run('list', '--instance', 'dev').plugins;
   if (list().length) throw Error('Unexpected preinstalled package');
-  const manifests: PluginRequirement[] = shipped.map((id) => JSON.parse(readFileSync(join(kit, 'plugins', id, 'manifest.json'), 'utf8')));
+  const standalone = (id: string) => existsSync(join(kit, packagePath(id), 'manifest.json'));
+  const manifests: PluginRequirement[] = shipped.map((id) =>
+    JSON.parse(readFileSync(join(standalone(id) ? kit : root, packagePath(id), 'manifest.json'), 'utf8')),
+  );
   for (const { id } of inDependencyOrder(manifests, (m) => Object.keys(m.dependencies ?? {}), true)) {
+    if (!standalone(id)) {
+      run('install', join(root, 'build/plugins', id + '.zip'), '--allow-unsigned', archives[id + '.zip']!, '--instance', 'dev');
+      continue;
+    }
     const path = join(kit, id + '.zip');
     const { sha256 } = run('pack', join(kit, 'plugins', id), '--out', path, '--native', join(root, 'dist/native'));
     if (archives[id + '.zip'] !== sha256) throw Error('Standalone build differs for ' + id);
@@ -283,7 +303,9 @@ export async function verifyPackages(root: string, execute: boolean, run: (cmd: 
         }
         const sdk = join(inputs, 'backend/hosts/bun/workbench-exports.ts');
         const publicApi = readFileSync(sdk);
-        for (const id of shipped) rmSync(join(inputs, packagePath(id)), { recursive: true });
+        const selection = join(inputs, 'spec/plugin-distribution.json');
+        writeFileSync(selection, JSON.stringify({ ...JSON.parse(readFileSync(selection, 'utf8')), bundled: [] }));
+        for (const id of shipped) if (existsSync(join(kit, packagePath(id)))) rmSync(join(inputs, packagePath(id)), { recursive: true });
         for (const cmd of [['pnpm', '-C', 'renderer', 'exec', 'tsc', '-p', kit], ...bareCommands]) {
           phase = '[no default packages] ' + cmd.join(' ');
           console.error(phase);

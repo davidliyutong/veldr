@@ -204,6 +204,17 @@ export class PluginRuntime {
     return distributionOf(this.#catalog.byId.get(id));
   }
 
+  // A switch changes intent before disposal. The outgoing activation
+  // still needs its selected machine code to release acquired resources.
+  machinePackages() {
+    return this.#catalog.entries.flatMap((entry) => {
+      const kind = this.#states.get(entry.manifest.id)?.kind;
+      if (kind !== 'activating' && kind !== 'active' && kind !== 'retiring') return [];
+      const dist = distributionOf(entry);
+      return dist?.modules.machine ? [dist] : [];
+    });
+  }
+
   processes() {
     return this.#catalog.entries.flatMap(({ manifest: { id, hub } }) => {
       if (this.#states.get(id)?.kind !== 'active') return [];
@@ -315,8 +326,11 @@ export class PluginRuntime {
   }
 
   /** Startup and subsequent deltas use the same queue as switches and restarts. */
-  change({ add = [], remove = [] }: CatalogChange, transaction?: { stage(): (failed: string) => never }) {
-    const delta = { add: [...add], remove: [...remove] };
+  change(
+    { add = [], remove = [], removedSettings, immediate = false }: CatalogChange,
+    transaction?: { stage(): (failed: string) => never },
+  ) {
+    const delta = { add: [...add], remove: [...remove], removedSettings };
     this.#changes++;
     return this.#queue.run(async () => {
       try {
@@ -325,7 +339,7 @@ export class PluginRuntime {
           this.#catalog,
           this.#pending,
           delta,
-          ({ manifest }) => needsReload(manifest) && this.#states.get(manifest.id)?.kind === 'active',
+          ({ manifest }) => !immediate && needsReload(manifest) && this.#states.get(manifest.id)?.kind === 'active',
         );
         if (effective === this.#catalog && next === this.#pending) return;
         // Both the intermediate and post-restart views must be usable.

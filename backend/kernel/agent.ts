@@ -76,9 +76,11 @@ export async function open<P extends Protocol, K extends keyof P['actions'] & st
   try {
     // Pin package admission and execution to one transport. A transparent
     // reconnect or QUIC handoff must negotiate its own inventory.
-    const session = proto.packageDigest ? m.live() : undefined;
+    const transport = m.live?.();
+    const selected = proto.packageDigest ?? transport?.packages?.serviceDigest?.(proto.id);
+    const session = selected ? transport : undefined;
     if (session) {
-      await session.packages.ready(proto.id, proto.packageDigest!, opts.signal);
+      await session.packages.ready(proto.id, selected!, opts.signal);
       if (session.retired.aborted || m.live() !== session) throw new Fail('offline', 409);
     }
     const r = await (session ?? m).open(h, { signal: opts.signal, timeoutMs: opts.timeoutMs ?? def.timeoutMs, body });

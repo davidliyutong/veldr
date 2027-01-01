@@ -1,4 +1,5 @@
 export const en = {
+  'quicklook.description': 'Preview a file and search its contents without opening a new editor tab.',
   'quicklook.binary': 'Binary file, no preview',
   'quicklook.find': 'Find in Preview',
   'quicklook.copyPath': 'Copy Path',

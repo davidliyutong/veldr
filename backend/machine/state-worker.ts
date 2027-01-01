@@ -10,6 +10,6 @@ export interface MachineWorkerData {
 
 /** Starts an embedded worker in the compiled executable or its source entry in development. */
 export function machineWorker<D extends MachineWorkerData>(data: D): Worker {
-  const path = Bun.isStandaloneExecutable ? './state-worker.ts' : '../hosts/bun/state-worker.ts';
+  const path = Bun.isStandaloneExecutable ? './state-worker.ts' : '../hosts/bun/source-machine-worker.ts';
   return new Worker(new URL(path, import.meta.url), { workerData: data });
 }

@@ -12,8 +12,8 @@
 // The file (settings.json in the namespace's data directory, which every
 // hub of the namespace shares: kernel/config/paths.ts) holds global values
 // as top-level "key": value members and a machine's own values under
-// "[machine:<id>]". Keys it does not know and values that do not validate
-// stay in it and are reported as problems; such a value counts as unset. A
+// "[machine:<id>]". Settings of absent plugins stay dormant. Unknown and
+// invalid values stay in the file and are reported as problems. A
 // file that is not JSON keeps the values read before and refuses changes
 // until it is fixed. A change applies to the file as it is then, and
 // watch reads what the other hubs change.
@@ -49,7 +49,7 @@ export type Def = Setting & { readonly key: string };
 
 export type { SettingDefinition as DefJSON, SettingState as Value, Source } from '../../../../packages/hub-contract/src/settings.ts';
 
-/** Something wrong in the settings file: a key no definition has
+/** Something wrong in the settings file: an unrecognized key
  * ("unknown"), a value that does not validate ("invalid"), a per-machine
  * value of a setting without them ("scope") or a file that is not a JSON
  * object ("parse", without a key). */
@@ -317,6 +317,7 @@ export class Settings<S extends Defs = Defs> {
   readonly #log: (line: string) => void;
   #values: Values = { global: new Map(), machines: new Map() };
   #problems: Problem[] = [];
+  #inactive: ReadonlySet<string> = new Set();
 
   /** A store of the modules' settings saved in path ("" keeps them in
    * memory). Invalid definitions throw, and so does an invalid flag's
@@ -337,11 +338,11 @@ export class Settings<S extends Defs = Defs> {
 
   /** Validate before retiring any old owner. Use the latest text at commit:
    * another client can edit values while a plugin drains. No file is written. */
-  prepareCatalog(modules: readonly Module[]) {
-    return this.#prepare(this.#catalogKey, modules);
+  prepareCatalog(modules: readonly Module[], inactive: ReadonlySet<string> = new Set()) {
+    return this.#prepare(this.#catalogKey, modules, inactive);
   }
 
-  #prepare(key: symbol, modules?: readonly Module[]) {
+  #prepare(key: symbol, modules?: readonly Module[], inactive = this.#inactive) {
     const next = new Map(this.#registered);
     if (modules) next.set(key, modules);
     else next.delete(key);
@@ -372,7 +373,9 @@ export class Settings<S extends Defs = Defs> {
         }
       }
       this.#catalog = catalog;
-      if (changed.length && !this.#broken) this.#apply(this.#text, members(parseTree(this.#text)) ?? new Map());
+      const recheck = changed.length || !isDeepStrictEqual(this.#inactive, inactive);
+      this.#inactive = inactive;
+      if (recheck && !this.#broken) this.#apply(this.#text, members(parseTree(this.#text)) ?? new Map());
       for (const owner of changed) this.#revision[owner]++;
       const changes = diff(before, this.#effective());
       const notify = changed.length || changes.length || JSON.stringify(this.#problems) !== problems;
@@ -816,7 +819,7 @@ export class Settings<S extends Defs = Defs> {
       if (id === undefined) {
         const d = this.#catalog.byKey.get(k);
         if (!d) {
-          problems.push({ key: k, code: 'unknown', token: randomUUID() });
+          if (!this.#inactive.has(k)) problems.push({ key: k, code: 'unknown', token: randomUUID() });
           continue;
         }
         const r = value(d, node);
@@ -833,7 +836,7 @@ export class Settings<S extends Defs = Defs> {
       for (const key of [...own.keys()].sort(byName)) {
         const d = this.#catalog.byKey.get(key);
         if (!d) {
-          problems.push({ key, machine: id, code: 'unknown', token: randomUUID() });
+          if (!this.#inactive.has(key)) problems.push({ key, machine: id, code: 'unknown', token: randomUUID() });
         } else if (d.scope === 'app') {
           problems.push({ key, machine: id, code: 'scope' });
         } else {

@@ -1,3 +1,4 @@
+import { agentsPlugin } from '../../../agents/hub/index.ts';
 import { defineHubPlugin } from '../../../../backend/kernel/plugins/plugin.ts';
 import { launchEnv, type LaunchEnvironment } from '../../hub/contract.ts';
 // Helpers of the terminals feature's tests, never used by the product: a
@@ -573,7 +574,7 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
   );
   const feature = terminalsPlugin({ ...o.options, timing: { ...FAST, ...o.options?.timing } });
   const tc = testHub({
-    catalog: [feature, terminalEnv({ pane: o.options?.paneEnv, workspace: o.options?.workspaceEnv })],
+    catalog: [feature, agentsPlugin(), terminalEnv({ pane: o.options?.paneEnv, workspace: o.options?.workspaceEnv })],
     machines,
     settings: o.settings ?? { 'terminal.sshEnv': true, 'plugins.agents.enabled': true },
   });

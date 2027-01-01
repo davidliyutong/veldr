@@ -3,57 +3,63 @@ import * as module0 from '../../plugin-api/schema.ts';
 import * as module1 from '../../shared/contracts/errors.ts';
 import * as module2 from '../../shared/contracts/languages.ts';
 import * as module3 from '../../shared/contracts/protocol.ts';
-import * as module4 from '../../shared/host/path.ts';
-import * as module5 from '../../shared/host/regular.ts';
-import * as module6 from '../../shared/lib/brand.ts';
-import * as module7 from '../../shared/lib/fail.ts';
-import * as module8 from '../../shared/lib/syserr.ts';
-import * as module9 from '../../shared/lib/wait.ts';
-import * as module10 from '../../shared/vendor/zod.ts';
-import * as module11 from '../../plugin-api/access.ts';
-import * as module12 from '../../plugin-api/async.ts';
-import * as module13 from '../../plugin-api/brand.ts';
-import * as module14 from '../../plugin-api/channels.ts';
-import * as module15 from '../../plugin-api/errors.ts';
-import * as module16 from '../../plugin-api/filesystem.ts';
-import * as module17 from '../../plugin-api/http.ts';
-import * as module18 from '../../plugin-api/log.ts';
-import * as module19 from '../../plugin-api/network.ts';
-import * as module20 from '../../plugin-api/plugin.ts';
-import * as module21 from '../../plugin-api/settings.ts';
-import * as module22 from '../../plugin-api/store.ts';
-import * as module23 from '../../plugin-api/userfile.ts';
-import * as module24 from '../../plugin-api/worker.ts';
-import * as module25 from '../../shared/vendor/mongodb.ts';
-import * as module26 from '../../shared/vendor/mysql.ts';
-import * as module27 from '../../shared/vendor/pg.ts';
+import * as module4 from '../../shared/host/hostid.ts';
+import * as module5 from '../../shared/host/path.ts';
+import * as module6 from '../../shared/host/regular.ts';
+import * as module7 from '../../shared/lib/brand.ts';
+import * as module8 from '../../shared/lib/fail.ts';
+import * as module9 from '../../shared/lib/syserr.ts';
+import * as module10 from '../../shared/lib/wait.ts';
+import * as module11 from '../../shared/vendor/zod.ts';
+import * as module12 from '../../plugin-api/access.ts';
+import * as module13 from '../../plugin-api/agentproto.ts';
+import * as module14 from '../../shared/proto/agentproto/index.ts';
+import * as module15 from '../../plugin-api/async.ts';
+import * as module16 from '../../plugin-api/brand.ts';
+import * as module17 from '../../plugin-api/channels.ts';
+import * as module18 from '../../plugin-api/errors.ts';
+import * as module19 from '../../plugin-api/filesystem.ts';
+import * as module20 from '../../plugin-api/http.ts';
+import * as module21 from '../../plugin-api/log.ts';
+import * as module22 from '../../plugin-api/network.ts';
+import * as module23 from '../../plugin-api/plugin.ts';
+import * as module24 from '../../plugin-api/settings.ts';
+import * as module25 from '../../plugin-api/store.ts';
+import * as module26 from '../../plugin-api/userfile.ts';
+import * as module27 from '../../plugin-api/worker.ts';
+import * as module28 from '../../shared/vendor/mongodb.ts';
+import * as module29 from '../../shared/vendor/mysql.ts';
+import * as module30 from '../../shared/vendor/pg.ts';
 export const sdk: ReadonlyMap<string, unknown> = new Map<string, unknown>([
   ['plugin-api/schema', module0],
   ['shared/contracts/errors', module1],
   ['shared/contracts/languages', module2],
   ['shared/contracts/protocol', module3],
-  ['shared/host/path', module4],
-  ['shared/host/regular', module5],
-  ['shared/lib/brand', module6],
-  ['shared/lib/fail', module7],
-  ['shared/lib/syserr', module8],
-  ['shared/lib/wait', module9],
-  ['shared/vendor/zod', module10],
-  ['plugin-api/access', module11],
-  ['plugin-api/async', module12],
-  ['plugin-api/brand', module13],
-  ['plugin-api/channels', module14],
-  ['plugin-api/errors', module15],
-  ['plugin-api/filesystem', module16],
-  ['plugin-api/http', module17],
-  ['plugin-api/log', module18],
-  ['plugin-api/network', module19],
-  ['plugin-api/plugin', module20],
-  ['plugin-api/settings', module21],
-  ['plugin-api/store', module22],
-  ['plugin-api/userfile', module23],
-  ['plugin-api/worker', module24],
-  ['shared/vendor/mongodb', module25],
-  ['shared/vendor/mysql', module26],
-  ['shared/vendor/pg', module27],
+  ['shared/host/hostid', module4],
+  ['shared/host/path', module5],
+  ['shared/host/regular', module6],
+  ['shared/lib/brand', module7],
+  ['shared/lib/fail', module8],
+  ['shared/lib/syserr', module9],
+  ['shared/lib/wait', module10],
+  ['shared/vendor/zod', module11],
+  ['plugin-api/access', module12],
+  ['plugin-api/agentproto', module13],
+  ['shared/proto/agentproto/index', module14],
+  ['plugin-api/async', module15],
+  ['plugin-api/brand', module16],
+  ['plugin-api/channels', module17],
+  ['plugin-api/errors', module18],
+  ['plugin-api/filesystem', module19],
+  ['plugin-api/http', module20],
+  ['plugin-api/log', module21],
+  ['plugin-api/network', module22],
+  ['plugin-api/plugin', module23],
+  ['plugin-api/settings', module24],
+  ['plugin-api/store', module25],
+  ['plugin-api/userfile', module26],
+  ['plugin-api/worker', module27],
+  ['shared/vendor/mongodb', module28],
+  ['shared/vendor/mysql', module29],
+  ['shared/vendor/pg', module30],
 ]);

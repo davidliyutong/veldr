@@ -62,7 +62,7 @@ pub(super) struct Descriptor {
 
 pub(super) struct Service {
     descriptor: Descriptor,
-    grant: Mutex<Option<Grant>>,
+    grant: Mutex<Option<(String, Grant)>>,
     slots: Arc<Semaphore>,
 }
 
@@ -92,23 +92,10 @@ impl Service {
         Ok(socket)
     }
 
-    async fn open(
-        &self,
-        services: &Services,
-        id: &str,
-        raw: &[u8],
-        start: bool,
-        client: &mut (impl AsyncWrite + Unpin),
-    ) -> Result<Option<UnixStream>> {
-        self.open_with(&services.run, start, client, || {
-            self.activate(services, id, raw)
-        })
-        .await
-    }
-
     async fn open_with<F, Fut>(
         &self,
         run: &Path,
+        digest: &str,
         start: bool,
         client: &mut (impl AsyncWrite + Unpin),
         activate: F,
@@ -118,7 +105,7 @@ impl Service {
         Fut: std::future::Future<Output = Result<UnixStream>>,
     {
         let mut cached = self.grant.lock().await;
-        if let Some(previous) = cached.as_ref() {
+        if let Some((_, previous)) = cached.as_ref().filter(|(key, _)| key == digest) {
             if let Ok(socket) = previous.connect(run).await {
                 client.write_all(b"{\"ok\":true,\"plugin\":{}}\n").await?;
                 return Ok(Some(socket));
@@ -140,7 +127,7 @@ impl Service {
         // An observer is not authorized to approve a later upgrade, and an
         // activator may decline caching while an older host still awaits replacement.
         if start && grant.cacheable {
-            *cached = Some(grant);
+            *cached = Some((digest.to_owned(), grant));
         }
         Ok(Some(socket))
     }
@@ -149,7 +136,9 @@ impl Service {
         &self,
         services: &Services,
         id: &str,
+        digest: &str,
         raw: &[u8],
+        envelope: &[u8],
         client: &mut (impl AsyncRead + AsyncWrite + Unpin),
     ) -> Result<()> {
         // Only the connect operation has a fixed infrastructure envelope.
@@ -162,7 +151,7 @@ impl Service {
             params_length: Option<u64>,
             params: Option<serde::de::IgnoredAny>,
         }
-        let op: Operation = serde_json::from_slice(raw)?;
+        let op: Operation = serde_json::from_slice(envelope)?;
         if op.action != self.descriptor.connect {
             if op.transfer.is_some() || op.service_start.is_some() {
                 return Err("invalid service request".into());
@@ -184,7 +173,9 @@ impl Service {
         let start = op.service_start.ok_or("missing service policy")?;
         if let Some(mut socket) = timeout(
             Duration::from_secs(90),
-            self.open(services, id, raw, start, client),
+            self.open_with(&services.run, digest, start, client, || {
+                self.activate(services, id, raw)
+            }),
         )
         .await??
         {
@@ -317,7 +308,7 @@ mod tests {
             connect: "open".into(),
         });
         let activations = Arc::new(AtomicUsize::new(0));
-        let run_open = |cacheable: Option<bool>| {
+        let run_open = |digest: &'static str, cacheable: Option<bool>| {
             let activations = activations.clone();
             let token = token.clone();
             let svc = &svc;
@@ -325,7 +316,7 @@ mod tests {
             async move {
                 let mut client = Vec::new();
                 let stream = svc
-                    .open_with(run, true, &mut client, || async move {
+                    .open_with(run, digest, true, &mut client, || async move {
                         activations.fetch_add(1, Ordering::SeqCst);
                         let (mut plugin, control) = UnixStream::pair()?;
                         let mut msg =
@@ -346,16 +337,18 @@ mod tests {
         };
 
         // cacheable: false must never populate the grant cache.
-        run_open(Some(false)).await;
-        run_open(Some(false)).await;
+        run_open("a", Some(false)).await;
+        run_open("a", Some(false)).await;
         assert_eq!(activations.load(Ordering::SeqCst), 2);
 
         // Omitted cacheable defaults to true and caches for subsequent opens.
-        run_open(None).await;
+        run_open("a", None).await;
         assert_eq!(activations.load(Ordering::SeqCst), 3);
-        run_open(None).await;
+        run_open("a", None).await;
         assert_eq!(activations.load(Ordering::SeqCst), 3);
 
+        run_open("b", None).await;
+        assert_eq!(activations.load(Ordering::SeqCst), 4);
         accept.abort();
     }
 }

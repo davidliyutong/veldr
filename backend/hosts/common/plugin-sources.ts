@@ -1,3 +1,4 @@
+import { PluginRegistry } from './plugin-registry.ts';
 import { readdir, realpath, stat, unlink } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { ensurePrivateDir, hostDir } from '#shared/host/hostdirs.ts';
@@ -148,9 +149,25 @@ export const directoryId = (directory: string) => digest(Buffer.from(directory))
 
 export class PackageSources {
   #builtin?: Index;
+  #complete = false;
+  get complete() {
+    return this.#complete;
+  }
+  #registry?: Index;
+  readonly registry: PluginRegistry;
+  readonly #onChange: () => Promise<void>;
   readonly #store;
   readonly #validate;
-  constructor(store: ReturnType<typeof installationStore>, validate: Validate) {
+  constructor(
+    store: ReturnType<typeof installationStore>,
+    validate: Validate,
+    anchor: unknown,
+    onChange: () => Promise<void>,
+    offline = false,
+    send?: import('#shared/lib/outbound.ts').OutboundFetch,
+  ) {
+    this.registry = new PluginRegistry(store, anchor, offline, send);
+    this.#onChange = onChange;
     this.#store = store;
     this.#validate = validate;
   }
@@ -163,7 +180,8 @@ export class PackageSources {
     const { source, pins, buffers } = await materialize(base, bundled);
     const { info, candidates, verified } = await index(source, this.#validate, pins, buffers);
     this.#builtin = { info, candidates };
-    if (this.#builtin.candidates.length !== pins.size) report(Error('incomplete bundled plugin source'));
+    this.#complete = this.#builtin.candidates.length === pins.size;
+    if (!this.#complete) report(Error('incomplete bundled plugin source'));
     return { defaults: this.#builtin.candidates.filter((item) => item.defaultInstall), verified };
   }
 
@@ -172,14 +190,45 @@ export class PackageSources {
   }
 
   async scan(only?: string) {
+    if (only === 'registry') {
+      await this.#refresh();
+      if (this.#registry?.info.unavailable) throw new PackageFailure('source', 'official registry unavailable');
+    }
     const sources = this.#builtin && (!only || only === 'builtin') ? [this.#builtin] : [];
+    if (this.#registry && (!only || only === 'registry')) sources.push(this.#registry);
     const dirs = this.#store.sources().filter(({ id, kind }) => (!only || only === id) && kind === 'directory');
     const scanned = await Promise.all(dirs.map(({ id, location }) => index(localSource(id, location), this.#validate)));
     for (const { info, candidates } of scanned) sources.push({ info, candidates });
     return sources;
   }
 
+  async refreshRoots(signal: AbortSignal) {
+    await this.registry.refreshRoots(this.#changed, signal);
+  }
+
+  #changed = async () => {
+    this.#registry = undefined;
+    const builtin = this.#builtin;
+    if (builtin) {
+      const available = (p: SourcePackage) => {
+        try {
+          this.registry.check(p);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      builtin.info.packages = builtin.info.packages.filter(available);
+      builtin.candidates = builtin.candidates.filter(available);
+    }
+    await this.#onChange();
+  };
+  async #refresh() {
+    this.#registry = await this.registry.refresh(this.#validate, this.#changed);
+  }
+
   async manage(request: SourceRequest) {
+    if (request.action === 'sources' && request.registry) await this.#refresh();
     if (request.action === 'addSource') {
       if (!isAbsolute(request.directory)) throw new PackageFailure('source', 'expected an absolute directory');
       const directory = await realpath(request.directory).catch(() => undefined);

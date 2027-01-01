@@ -105,6 +105,10 @@ async function buildSyntheticRelease(
     sumLines.push(`${sha256(exeBody)}  ${base}/${slug}`);
   }
 
+  if (opts.withDesktop) {
+    files['search-1.0.0.zip'] = Buffer.from('plugin-zip');
+    sumLines.push(`${sha256(files['search-1.0.0.zip'])}  search-1.0.0.zip`);
+  }
   if (opts.withAiRuntimeZip) {
     const name = `${slug}-ai-runtime-windows-amd64.zip`;
     const body = Buffer.from('ai-runtime-zip');

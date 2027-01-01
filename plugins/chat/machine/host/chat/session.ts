@@ -2,7 +2,7 @@
 // adapter event dispatch for a Chat.
 import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
-import { MANAGED_CONFIG_DIR } from '../../../../collab/protocol.ts';
+import { MANAGED_CONFIG_DIR } from '../../../../../backend/shared/contracts/managedMcp.ts';
 import { requiresFull, type ChatSpec } from '../../../../../backend/shared/agents/kinds.ts';
 import type { Logger } from '../../../../../backend/shared/lib/log.ts';
 import { Notice, noticeMethod } from '../../../../../backend/shared/proto/agentproto/index.ts';

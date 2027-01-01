@@ -2,7 +2,8 @@ import { useState } from 'react';
 import type { SourcePackage } from '@workspace/hub-contract/plugins';
 import { FolderOpen, Plus, RefreshCw } from 'lucide-react';
 import { Badge, EmptyState, IconButton, StatusBadge } from '@workspace/ui';
-import { t } from '../../i18n';
+import { locale, t } from '../../i18n';
+import { formatSize } from '../../lib/files';
 import { pluginName } from '../../plugin-host/registry';
 import { droppedItems } from '../../workbench/drop';
 import { matchesText } from './helpers';
@@ -18,7 +19,9 @@ export function PackageSources({ manager, query, remote }: { manager: PackageMan
   const groups = listing
     .map((source) => ({
       ...source,
-      packages: source.packages.filter((p) => matchesText([p.id, p.version, label(p)], query)),
+      packages: source.packages.filter((p) =>
+        matchesText([p.id, p.version, label(p), p.description?.[locale], p.category && t(`plugins.sources.category.${p.category}`)], query),
+      ),
     }))
     .sort((a, b) => Number(a.id === 'builtin') - Number(b.id === 'builtin'));
   return (
@@ -29,7 +32,7 @@ export function PackageSources({ manager, query, remote }: { manager: PackageMan
           icon={RefreshCw}
           label={t('plugins.sources.refresh')}
           disabledReason={locked ? { text: t(failed ? 'plugins.pack.loadError' : 'plugins.sources.scanning') } : undefined}
-          onPress={() => void manager.sources()}
+          onPress={() => void manager.sources({ action: 'sources', registry: listing.some((s) => s.kind === 'registry') })}
         />
       </div>
       <p className="small muted">{t(remote ? 'plugins.sources.remote' : 'plugins.sources.local')}</p>
@@ -75,7 +78,7 @@ export function PackageSources({ manager, query, remote }: { manager: PackageMan
                 <FolderOpen aria-hidden />
                 <bdi>{builtin ? t('plugins.sources.builtin') : source.location}</bdi>
               </h4>
-              {!builtin && (
+              {!builtin && source.kind !== 'registry' && (
                 <button
                   type="button"
                   className="sm"
@@ -90,7 +93,7 @@ export function PackageSources({ manager, query, remote }: { manager: PackageMan
             {builtin && <div className="muted small package-directory">{source.location}</div>}
             {source.unavailable ? (
               <p role="alert" className="error small">
-                {t('plugins.sources.unavailable')}
+                {t(source.kind === 'registry' ? 'plugins.sources.registryUnavailable' : 'plugins.sources.unavailable')}
               </p>
             ) : (
               !source.packages.length && !query && <p className="muted small">{t('plugins.sources.empty')}</p>
@@ -117,18 +120,21 @@ export function PackageSources({ manager, query, remote }: { manager: PackageMan
                         {title !== p.id && <>{p.id} · </>}
                         {p.version}
                       </span>
+                      {p.category && <Badge>{t(`plugins.sources.category.${p.category}`)}</Badge>}
+                      {p.size && <span className="muted small">{formatSize(p.size)}</span>}
                       {p.defaultInstall && <Badge>{t('plugins.sources.default')}</Badge>}
                       {!builtin && !p.signer && <StatusBadge status="attention">{t('plugins.pack.unsigned')}</StatusBadge>}
                     </>
                   }
                   description={
                     <>
+                      {p.description && <div>{p.description[locale] ?? p.description.en}</div>}
                       {requires && <div>{t('plugins.pack.requiresList', { plugins: requires })}</div>}
                       {!current && p.blocked === 'signer_changed' && <div className="error">{t('plugins.pack.error.signer_changed')}</div>}
                     </>
                   }
                   control={
-                    current || p.blocked ? (
+                    current || p.blocked || source.unavailable ? (
                       <span className="muted small">{t(current ? 'plugins.sources.installed' : 'plugins.sources.noUpdate')}</span>
                     ) : (
                       <button

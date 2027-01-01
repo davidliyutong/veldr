@@ -9,7 +9,7 @@ import test from 'node:test';
 import { extended } from './extended';
 import { hooks as userfileHooks } from '../../backend/shared/host/userfile';
 import { SLUG } from '../../backend/shared/lib/brand';
-import { MAX_WEB_APP_ICON_BYTES, MAX_WEB_APPS, MAX_WEB_PROFILES, WEB_APP_ICON_NAMES } from '../../plugins/webapps/shared/contract';
+import { MAX_WEB_APP_ICON_BYTES, MAX_WEB_APPS, MAX_WEB_PROFILES, WEB_APP_ICON_NAMES } from '@workspace/desktop-contract/contract/webApps';
 import { ProfileWhitelist } from './webApps';
 import { isWebAppIconDataUrl, parseWebAppsDoc, webAppUrl, WebAppsCatalog, type WebAppsDoc } from './webAppsCatalog';
 

@@ -14,12 +14,12 @@ import { EMBEDDED_DIGESTS_NAME } from '../shared/native/index.ts';
 import { verifyBinary } from './binary.ts';
 import { MAX_EXECUTABLE } from './hcdist.ts';
 import { ENV_PREFIX, HOLDER_BIN } from '../shared/lib/brand.ts';
-import { SDK_MARKER, CHAT_HOST_EMBED_NAME } from './chat-host-bundle.ts';
+import { SDK_MARKER } from './chat-host-bundle.ts';
 
 const magic = '\0HOST-PACK-1\n';
 
 export function machineServiceManifest() {
-  const machines = manifests(join(import.meta.dir, '../..')).filter((p) => p.machine && !p.api);
+  const machines = manifests(join(import.meta.dir, '../..')).filter((p) => p.machine && (!p.api || p.service));
   return Buffer.from(
     JSON.stringify({
       prefix: ENV_PREFIX,
@@ -28,7 +28,7 @@ export function machineServiceManifest() {
       holder: HOLDER_BIN,
       links: machines.flatMap((p) => p.machineLinks ?? []),
       sockets: [OPEN_SOCK, ...machines.flatMap((p) => p.machineSockets ?? [])],
-      linked: machines.map((p) => p.id),
+      linked: machines.filter((p) => !p.api).map((p) => p.id),
       services: Object.fromEntries(machines.filter((p) => p.machineService).map((p) => [p.id, p.machineService])),
     }),
   );
@@ -51,7 +51,7 @@ export async function verifyHost(
   target: string,
   release: boolean,
   probe?: (holder: Buffer) => Promise<void>,
-  opts?: { requireAllNative?: boolean },
+  opts?: { requireAllNative?: boolean; embeddedIds?: readonly string[] },
 ) {
   const marker = magic + '{"slug":';
   const start = image.indexOf(marker);
@@ -111,7 +111,6 @@ export async function verifyHost(
     verifyBinary(unpack('termcore.gz'), target, 'termcore');
     verifyBinary(unpack('native.node.gz'), target, 'native.node', 'addon');
     verifyBinary(unpack('herdr-core.gz'), target, 'herdr-core', 'portable-program');
-    unpack(CHAT_HOST_EMBED_NAME);
     if (target.startsWith('linux-')) {
       verifyBinary(unpack('gui-helper.gz'), target, 'gui-helper', 'portable-program');
       verifyBinary(take('gpupick.so'), target, 'gpupick', 'portable-library');
@@ -120,7 +119,7 @@ export async function verifyHost(
   }
   take('plugin-rpc.bin');
   unzip(take(iconFile));
-  for (const id of distributedIds) {
+  for (const id of opts?.embeddedIds ?? distributedIds) {
     const zip = take(shippedArchiveName(id));
     const { manifest, native, modules } = await readPackage(zip);
     if (manifest.id !== id) throw Error('wrong plugin: ' + id);

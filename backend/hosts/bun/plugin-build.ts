@@ -1,6 +1,6 @@
 import { createPrivateKey, generateKeyPairSync, type KeyObject } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { publicBytes, signatureFile, signPlugin } from '#shared/plugins/signing.ts';
+import { publicBytes, signatureFile, pluginMessage, signerOf, type PluginSigner } from '#shared/plugins/signing.ts';
 import { workbenchExports, workbenchLibraries } from './workbench-exports.ts';
 import { workbenchBuild } from './workbench-build.ts';
 import { iconSource } from './workbench-icons.ts';
@@ -21,6 +21,7 @@ export interface PackPluginOptions {
    * `SHA256SUMS`). Pass `null` to skip packing native binaries (for source
    * host builds without `--native`). */
   readonly nativeDir?: string | null;
+  readonly e2e?: boolean;
   /** Require at least one native addon to be packed when `native` is declared. */
   readonly requireNative?: boolean;
   /** Require every platform declared by `native.targets` to be present. */
@@ -71,6 +72,7 @@ export const checkModule: CheckModule = (side, source, manifest) => {
   const web = side === 'extension' || side === 'ui';
   function exportsFor() {
     if (!manifest.api) return [side === 'machine' || side === 'extension' ? 'actions' : 'activate'];
+    if (side === 'desktop') return ['desktopPlugin'];
     if (side === 'extension') return ['connect'];
     if (side !== 'ui') return ['createPlugin'];
     if (manifest.panel) return ['panelIcon', 'loadPanel'];
@@ -229,11 +231,24 @@ function readLocalizedEntry(
   return zhVal && zhVal.length <= 160 ? { en: enVal, 'zh-CN': zhVal } : { en: enVal };
 }
 
-export async function packPlugin(directory: string, signingKey?: KeyObject, packOpts?: PackPluginOptions) {
+export async function packPlugin(directory: string, signingKey?: KeyObject | PluginSigner, packOpts?: PackPluginOptions) {
   const root = realpathSync(directory);
   const data = await readRegular(join(root, 'manifest.json'), MAX_MANIFEST, { noFollow: true });
   if (!data) throw Error('missing manifest.json');
-  const source = sourceManifest.parse(JSON.parse(data.toString()));
+  const project = JSON.parse(data.toString());
+  // Repository-only ownership and build declarations do not travel in a ZIP.
+  for (const field of [
+    'exports',
+    'contracts',
+    'machineService',
+    'machineSockets',
+    'machineLinks',
+    'windowEntry',
+    'providerOrder',
+    'desktop',
+  ])
+    delete project[field];
+  const source = sourceManifest.parse(project);
   const imports = new Set<string>();
   let uiEntryPath: string | undefined;
   // Preinstallation belongs to the application's catalog, never to the downloaded ZIP.
@@ -252,14 +267,20 @@ export async function packPlugin(directory: string, signingKey?: KeyObject, pack
     const build = await Bun.build({
       root,
       entrypoints: [path],
-      target: side === 'hub' || side === 'machine' ? 'bun' : 'browser',
+      target: side === 'hub' || side === 'machine' ? 'bun' : side === 'desktop' ? 'node' : 'browser',
       format: 'esm',
       minify: { whitespace: true },
       packages: 'bundle',
       throw: false,
       ...(source.api && {
         plugins: [workbenchBuild(side, path, imports, release)],
-        define: { 'import.meta.hot': 'false', 'process.env.NODE_ENV': '"production"' },
+        define: {
+          'import.meta.hot': 'false',
+          'import.meta.env.MODE': JSON.stringify(packOpts?.e2e ? 'e2e' : 'production'),
+          'import.meta.env.PROD': 'true',
+          'import.meta.env.DEV': 'false',
+          'process.env.NODE_ENV': '"production"',
+        },
       }),
     });
     if (!build.success) throw Error(build.logs.map(String).join('\n'));
@@ -322,29 +343,33 @@ export async function packPlugin(directory: string, signingKey?: KeyObject, pack
   }
   if (imports.size) manifest.imports = [...imports].sort();
   if (source.api && uiEntryPath) {
+    const i18nDir = join(dirname(uiEntryPath), 'i18n');
+    const en = readStaticStringDict(join(i18nDir, 'en.ts'));
+    const zh = readStaticStringDict(join(i18nDir, 'zh-CN.ts'));
+    const label = (field: string) =>
+      readLocalizedEntry(en, zh, source.id + '.' + field) ?? readLocalizedEntry(en, zh, 'plugins.' + source.id + '.' + field);
+    if (!manifest.title) {
+      const title = label('title');
+      if (title) manifest.title = title;
+    }
+    const description = label('description');
+    if (description) manifest.description = description;
+
     if (source.panel) {
       manifest.manifestImports = [];
       const iconData = await extractPanelIconData(source.panel);
       if (iconData) manifest.panelIcon = iconData;
-      const i18nDir = join(dirname(uiEntryPath), 'i18n');
-      const en = readStaticStringDict(join(i18nDir, 'en.ts'));
-      const zh = readStaticStringDict(join(i18nDir, 'zh-CN.ts'));
-      if (!manifest.title) {
-        const title = readLocalizedEntry(en, zh, source.id + '.title');
-        if (title) manifest.title = title;
-      }
-      const description = readLocalizedEntry(en, zh, source.id + '.description');
-      if (description) manifest.description = description;
       const panelLabel = readLocalizedEntry(en, zh, 'command.view.panel.' + source.id);
       if (panelLabel) manifest.panelLabel = panelLabel;
     } else if (source.ui === 'lazy') {
       manifest.manifestImports = staticWorkbenchImports(root, uiEntryPath, imports);
     }
   }
-  if (signingKey) manifest.signingKey = publicBytes(signingKey).toString('base64');
+  const signer = signingKey && signerOf(signingKey);
+  if (signer) manifest.signingKey = signer.publicKey.toString('base64');
   const raw = Buffer.from(JSON.stringify(manifest, null, 2) + '\n');
   zip.addBuffer(raw, 'manifest.json', options);
-  if (signingKey) zip.addBuffer(signPlugin(raw, signingKey), signatureFile, { ...options, compress: false });
+  if (signer) zip.addBuffer(await signer.sign(pluginMessage(raw)), signatureFile, { ...options, compress: false });
   const output = buffer(zip.outputStream);
   zip.end();
   const bytes = await output;

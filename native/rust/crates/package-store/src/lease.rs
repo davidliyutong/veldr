@@ -65,8 +65,12 @@ impl Store {
     pub(super) fn prepare(&self, catalog: Catalog) -> io::Result<(Selection, Vec<Artifact>)> {
         mkdir(&self.root)?;
         let directory = self.root.join(&catalog.owner);
-        mkdir(&directory)?;
-        let owner = lease(&directory)?;
+        // A collector must not unlink the owner between mkdir and lease acquisition.
+        let owner = {
+            let _root_change = change(&self.root)?;
+            mkdir(&directory)?;
+            lease(&directory)?
+        };
         let _changes = change(&directory)?;
         let selected = {
             let mut owners = self.owners.lock().unwrap();
@@ -141,15 +145,18 @@ impl Store {
             if !named_digest(&dir) {
                 continue;
             }
-            let lock = lock_file(&dir.join(".lease"))?;
-            if lock.try_lock().is_err() {
+            let _root_change = change(&self.root)?;
+            if !dir.try_exists()? {
                 continue;
             }
             let age = now
                 .duration_since(dir.symlink_metadata()?.modified()?)
                 .unwrap_or_default();
             if age > Duration::from_secs(30 * 86400) {
-                fs::remove_dir_all(&dir)?;
+                let lock = lock_file(&dir.join(".lease"))?;
+                if lock.try_lock().is_ok() {
+                    fs::remove_dir_all(&dir)?;
+                }
             }
         }
         Ok(())
@@ -169,7 +176,7 @@ impl Selection {
         let p = self
             .entries
             .get(id)
-            .filter(|p| p.module.digest == hash)
+            .filter(|p| p.module.digest == hash && p.module.service.is_none())
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         if !p.module.actions.iter().any(|name| name == action) {
             return Err(invalid());
@@ -187,7 +194,14 @@ impl Selection {
     }
 }
 
-pub(super) fn prune(dir: &Path, selected: &Selected) -> io::Result<()> {
+// The selection is already committed. Retry cleanup on the next sync.
+pub(super) fn prune(dir: &Path, selected: &Selected) {
+    if let Err(error) = remove_obsolete(dir, selected) {
+        eprintln!("package retention: {error}");
+    }
+}
+
+fn remove_obsolete(dir: &Path, selected: &Selected) -> io::Result<()> {
     private(dir)?;
     let _changes = change(dir)?;
     let keep = selected.lock().unwrap().clone();

@@ -22,7 +22,7 @@ The node (op `detect`) attaches to agent terminals as an observer whose output o
 
 ### Only while someone follows the machine
 
-The detect stream is open only while some client follows the machine, or the hub follows it for devices that need its agents (a device with an open hublink session, a phone with lock-screen notifications on; [22](22-terminal-protocol.md#the-hubs-own-observers)). Nothing runs for machines nobody follows.
+Without the Agents service, the terminal hub waits for its registration and makes no detection requests. The detect stream is open only while some client follows the machine, or the hub follows it for devices that need its agents (a device with an open hublink session, a phone with lock-screen notifications on; [22](22-terminal-protocol.md#the-hubs-own-observers)). Nothing runs for machines nobody follows.
 
 ### Focus marks a turn seen
 

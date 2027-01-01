@@ -10,7 +10,7 @@ import { enableSetting } from '../backend/kernel/config/toggles.ts';
 import { pluginImpact } from './dev-guidance.ts';
 import { routes as catalogRoutes } from '../backend/hosts/common/catalog.ts';
 import { COLLAB_TOOLS } from '../plugins/collab/hub/mcp.ts';
-import { COLLAB_TOOL_NAMES } from '../plugins/collab/protocol.ts';
+import { COLLAB_TOOL_NAMES } from '../backend/shared/contracts/managedMcp.ts';
 import { ROUTE_OWNERSHIP, WS_EVENTS } from '../backend/kernel/ownership.ts';
 import { builtinCommands } from '../backend/kernel/config/keybindings/builtins.ts';
 import { inspectionPolicy, inspectionEvents } from '../packages/desktop-contract/src/contract/inspection.ts';

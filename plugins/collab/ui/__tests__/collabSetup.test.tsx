@@ -30,6 +30,7 @@ import { useTerms } from '../../../../renderer/src/state/terms';
 import { renameWorkspace, type Layout } from '@host/layout';
 import { FakeHub, settle } from '@test/hub';
 import { stubPlugin, withPlugins, withService } from '@test/plugins';
+import { useSettings } from '@host/settings';
 import { inPanel } from '@test/panel';
 import { tooltipText } from '@workspace/ui/testing';
 import {
@@ -117,6 +118,7 @@ async function renderPanel() {
 }
 
 beforeEach(() => {
+  useSettings.setState({ values: { 'plugins.collab.enabled': { value: true, source: 'global' } } });
   // What the panel keeps between showings (its tab, filters) starts afresh.
   localStorage.clear();
   host = document.createElement('div');

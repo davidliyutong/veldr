@@ -311,11 +311,15 @@ function watchNextDirEvent(
 // Only its authenticated private pipe can deliver a local client's identity.
 const forwarded = new WeakMap<Socket, PeerCred>();
 type Listener = { accept: (socket: Socket) => void; listening?: () => void };
-let endpoints: Map<string, Listener> | undefined;
+let endpoints: { listeners: Map<string, Listener>; registered: EventTarget } | undefined;
 export function activateSockets(run: string) {
   const listeners = new Map<string, Listener>();
-  endpoints = listeners;
+  const registered = new EventTarget();
+  endpoints = { listeners, registered };
   return {
+    close() {
+      if (endpoints?.listeners === listeners) endpoints = undefined;
+    },
     names: () =>
       [...listeners.keys()].map((path) => {
         if (posix.dirname(path) !== run) throw Error('socket outside runtime directory');
@@ -324,9 +328,13 @@ export function activateSockets(run: string) {
     published: () => {
       for (const listener of listeners.values()) listener.listening?.();
     },
-    accept(name: string, socket: Socket, peer: PeerCred) {
-      const listener = listeners.get(posix.join(run, name));
-      if (!listener || peer.uid !== process.getuid!()) throw Error('unknown local endpoint');
+    async accept(name: string, socket: Socket, peer: PeerCred, signal: AbortSignal) {
+      if (peer.uid !== process.getuid!()) throw Error('invalid local peer');
+      const path = posix.join(run, name);
+      // A session can attach before the node sends its service selection.
+      while (!listeners.has(path)) await once(registered, path, { signal });
+      signal.throwIfAborted();
+      const listener = listeners.get(path)!;
       forwarded.set(socket, peer);
       socket.write(Buffer.from([1]));
       listener.accept(socket);
@@ -351,10 +359,12 @@ export async function serveSocket(
 ): Promise<void> {
   if (endpoints) {
     if (o.signal.aborted) return;
-    if (endpoints.has(path)) throw Error('duplicate local endpoint');
-    endpoints.set(path, { accept, listening: o.listening });
+    const { listeners, registered } = endpoints;
+    if (listeners.has(path)) throw Error('duplicate local endpoint');
+    listeners.set(path, { accept, listening: o.listening });
+    registered.dispatchEvent(new Event(path));
     await new Promise<void>((resolve) => o.signal.addEventListener('abort', () => resolve(), { once: true }));
-    endpoints.delete(path);
+    listeners.delete(path);
     return;
   }
   const every = o.everyMs ?? SOCKET_WATCH_MS;

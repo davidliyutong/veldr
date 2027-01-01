@@ -5,15 +5,24 @@ export const digest = (data: Uint8Array) => createHash('sha256').update(data).di
 
 // Domain separation keeps a plugin signature distinct from other signed
 // documents. The exact manifest bytes bind every declared executable digest.
-const message = (raw: Buffer) => Buffer.concat([Buffer.from('plugin-zip-v1\0'), raw]);
+export const pluginMessage = (raw: Buffer) => Buffer.concat([Buffer.from('plugin-zip-v1\0'), raw]);
 
 export function publicBytes(privateKey: KeyObject) {
   if (privateKey.type !== 'private' || privateKey.asymmetricKeyType !== 'ed25519') throw Error('expected an Ed25519 private key');
   return createPublicKey(privateKey).export({ format: 'der', type: 'spki' });
 }
 
+export interface PluginSigner {
+  publicKey: Buffer;
+  sign(data: Buffer): Promise<Buffer>;
+}
+export function signerOf(key: KeyObject | PluginSigner): PluginSigner {
+  if ('publicKey' in key) return key;
+  return { publicKey: publicBytes(key), sign: async (data) => sign(null, data, key) };
+}
+
 export function signPlugin(raw: Buffer, privateKey: KeyObject) {
-  return sign(null, message(raw), privateKey);
+  return sign(null, pluginMessage(raw), privateKey);
 }
 
 export class InvalidPluginSignature extends Error {
@@ -33,7 +42,7 @@ export function verifyPlugin(raw: Buffer, encoded?: unknown, signature?: Buffer)
     if (
       key.asymmetricKeyType === 'ed25519' &&
       key.export({ format: 'der', type: 'spki' }).toString('base64') === encoded &&
-      verify(null, message(raw), key, signature)
+      verify(null, pluginMessage(raw), key, signature)
     )
       return digest(bytes);
   } catch {

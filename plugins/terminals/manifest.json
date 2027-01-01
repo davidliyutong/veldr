@@ -3,14 +3,12 @@
   "order": 4,
   "messageNamespaces": [
     "fda",
-    "terms"
+    "terms",
+    "history"
   ],
   "ui": "core",
   "hub": {
     "toggle": false,
-    "uses": [
-      "agents"
-    ],
     "provides": [
       "cores",
       "layouts"
@@ -29,5 +27,7 @@
     "hub": [
       "hub/contract.ts"
     ]
-  }
+  },
+  "machine": true,
+  "machineOrder": 140
 }

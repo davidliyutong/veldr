@@ -19,7 +19,7 @@ export interface HostInputs {
   readonly hubSSH?: Pick<HubSSH, 'knownHosts' | 'ready' | 'args' | 'spawnConfig'>;
   readonly verifyKey: string;
   readonly pty?: SpawnPty;
-  readonly payloads?: Pick<Payloads, 'embeddedHC' | 'encoder' | 'bridgeVSIX'>;
+  readonly payloads?: Pick<Payloads, 'embeddedHC' | 'encoder'>;
   readonly seedDirs?: readonly string[];
   readonly npmRegistry?: string;
   readonly codeServer?: {
@@ -32,6 +32,7 @@ export interface HostInputs {
   readonly desktopControl?: DesktopControlChannel;
   readonly oneShot?: { readonly scratchRoot: string; create(): Promise<SubscriptionExecutionRuntime> };
   /** Domain-scoped worker pool for built-in stores sharing hub-<host>.db. */
+  readonly worker?: typeof import('#shared/lib/hub-worker.ts').hubWorker;
   readonly stateWorkerPool?: StateWorkerPool;
 }
 

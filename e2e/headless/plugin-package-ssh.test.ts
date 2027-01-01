@@ -17,7 +17,7 @@ describe('headless SSH plugin package sync', () => {
   test.skipIf(noDocker)(
     'one Hub install synchronizes machine-only code to SSH nodes and withdraws superseded releases',
     async () => {
-      await withInstance({}, async (instance) => {
+      await withInstance({ settings: { 'plugins.databases.enabled': false } }, async (instance) => {
         await withSshd(instance, {}, async (sshd) => {
           const cliHere = cli(instance.work, { HOME: instance.home, TMPDIR: join(instance.home, 'tmp') });
           const src = join(instance.work, 'sshhello');
@@ -34,9 +34,9 @@ describe('headless SSH plugin package sync', () => {
               timeout: 60_000,
             },
           );
-          const inventory = async () => (await instance.api<PackageSnapshot>('GET', '/api/plugins/packages')).nodes;
+          const inventory = () => instance.api<PackageSnapshot>('GET', '/api/plugins/packages');
           const selection = async () =>
-            (await inventory()).map((node) => {
+            (await inventory()).nodes.map((node) => {
               if (node.status !== 'synced') return node.status;
               return node.installed.find((entry) => entry.id === 'sshhello')?.digest ?? null;
             });
@@ -65,10 +65,17 @@ describe('headless SSH plugin package sync', () => {
               .filter(Boolean)
               .map((f) => f.split('/').at(-4))
               .sort();
-          const baseline = ['latex', 'monitor', 'search', 'sshhello', 'statistics'];
+          // Compare the files with the hub's active machine contributions.
+          // Other enabled packages can change with the test build.
+          const baseline = (await inventory()).plugins
+            .filter((p) => p.state === 'active' && p.entries.includes('machine'))
+            .map((p) => p.id)
+            .sort();
+          expect(baseline).toEqual(expect.arrayContaining(['monitor', 'search', 'sshhello']));
+          expect(baseline).not.toContain('databases');
           expect(await list()).toEqual(baseline);
           await instance.api('PUT', '/api/backend/settings', { key: 'plugins.databases.enabled', value: true });
-          await pollExpect(list, (v) => expect(v).toEqual(['databases', ...baseline]), { what: 'databases plugin synced' });
+          await pollExpect(list, (v) => expect(v).toEqual(['databases', ...baseline].sort()), { what: 'databases plugin synced' });
           await instance.api('PUT', '/api/backend/settings', { key: 'plugins.databases.enabled', value: false });
           await pollExpect(list, (v) => expect(v).toEqual(baseline), { what: 'databases plugin withdrawn' });
           const api = '/api/m/' + machine.id + '/p/';

@@ -154,7 +154,7 @@ test.describe('remote program windows', () => {
   await run(app, term, right, 'printf "GPU 0  87%%  42°C  31.0 GiB\\nGPU 1  36%%  38°C  12.0 GiB\\n"', /12.0 GiB/);
   await waitFor(
     async () => {
-      const history = await instance.api<{ terminals: { terminal: string; at: number }[] }>('GET', '/api/m/local/p/history');
+      const history = await instance.api<{ terminals: { terminal: string; at: number }[] }>('GET', '/api/m/local/p/terminals/history');
       return [left, right].every((addr) => history.terminals.some((h) => h.terminal === addr && h.at > 0));
     },
     { what: 'both terminal snapshots', timeout: 45_000 },
@@ -178,7 +178,7 @@ test.describe('remote program windows', () => {
   await capture(app, remoteClient.desktop, 'terminal-history', async () => {
     await expect(app.locator('.pane-header')).toHaveCount(2);
     await expect(app.locator('.term-host')).toHaveCount(2);
-    const history = await instance.api<{ terminals: unknown[] }>('GET', '/api/m/local/p/history');
+    const history = await instance.api<{ terminals: unknown[] }>('GET', '/api/m/local/p/terminals/history');
     expect(history.terminals.length).toBeGreaterThan(0);
     for (const index of [0, 1]) {
       const pane = app.locator('.term-host').nth(index);

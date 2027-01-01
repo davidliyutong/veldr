@@ -83,6 +83,7 @@ export {
   activePlugins,
   isPluginOn,
   useActivePlugins,
+  useEnabledPlugins,
   usePluginActivation,
   usePluginOn,
   pluginSwitchesOn,

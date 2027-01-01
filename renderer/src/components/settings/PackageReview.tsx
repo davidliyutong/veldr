@@ -7,6 +7,7 @@ function ReviewBody({ review, remote, warning }: { review: Review; remote: boole
   const { pack } = review;
   const previous = review.action === 'update' && (review.previous?.nextVersion ?? review.previous?.version);
   const unsigned = needsWarning(review);
+  const official = review.action !== 'uninstall' && review.from === 'source' && review.source === 'registry';
   const localParts = pack.entries.some((s) => s === 'ui' || s === 'extension');
   return (
     <div className="package-review">
@@ -48,7 +49,7 @@ function ReviewBody({ review, remote, warning }: { review: Review; remote: boole
             <dd>{requirementText(pack)}</dd>
           </>
         )}
-        <PackageHashes signer={pack.signer} digest={pack.digest} />
+        {!official && <PackageHashes signer={pack.signer} digest={pack.digest} />}
       </dl>
       {review.action === 'uninstall' ? (
         <p>{t('plugins.pack.removal')}</p>
@@ -63,13 +64,15 @@ function ReviewBody({ review, remote, warning }: { review: Review; remote: boole
                     {item.id} · {item.version}
                   </strong>{' '}
                   · {t(item.signer ? 'plugins.pack.signed' : 'plugins.pack.unsigned')}
-                  <dl className="settings-facts">
-                    <dt>{t('plugins.sources.origin')}</dt>
-                    <dd>
-                      <bdi>{item.source === 'builtin' ? t('plugins.sources.builtin') : item.location}</bdi>
-                    </dd>
-                    <PackageHashes signer={item.signer} digest={item.digest} />
-                  </dl>
+                  {item.source !== 'registry' && (
+                    <dl className="settings-facts">
+                      <dt>{t('plugins.sources.origin')}</dt>
+                      <dd>
+                        <bdi>{item.source === 'builtin' ? t('plugins.sources.builtin') : item.location}</bdi>
+                      </dd>
+                      <PackageHashes signer={item.signer} digest={item.digest} />
+                    </dl>
+                  )}
                 </div>
               ))}
             </section>
@@ -77,10 +80,16 @@ function ReviewBody({ review, remote, warning }: { review: Review; remote: boole
           {!!review.plan.disabled.length && (
             <p className="callout warning small">{t('plugins.pack.disabledDependencies', { plugins: review.plan.disabled.join(', ') })}</p>
           )}
-          {pack.signer && (
-            <p>
-              {t((review.previous?.nextSigner ?? review.previous?.signer) === pack.signer ? 'plugins.pack.sameKey' : 'plugins.pack.trust')}
-            </p>
+          {official && pack.signer ? (
+            <p>{t('plugins.pack.official')}</p>
+          ) : (
+            pack.signer && (
+              <p>
+                {t(
+                  (review.previous?.nextSigner ?? review.previous?.signer) === pack.signer ? 'plugins.pack.sameKey' : 'plugins.pack.trust',
+                )}
+              </p>
+            )
           )}
           {remote && <p>{t(localParts ? 'plugins.pack.remoteUI' : 'plugins.pack.remoteSend')}</p>}
           {pack.entries.includes('machine') && <p>{t('plugins.pack.sync')}</p>}

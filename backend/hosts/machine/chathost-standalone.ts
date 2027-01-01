@@ -20,7 +20,7 @@ import { pinHolder } from '#shared/host/holder.ts';
 import { HUB_BIN, SLUG } from '#shared/lib/brand.ts';
 import { dropForeignRuntimeVars } from '#shared/lib/bunenv.ts';
 import { JS_RUNTIME_DIR } from '#shared/artifacts/pins/js-runtime.ts';
-import { VERSION } from '#shared/proto/agentproto/index.ts';
+import { setVersion, VERSION } from '#shared/proto/agentproto/index.ts';
 import { RunningError, detectHostRuntime, serveHost } from '../../../plugins/chat/machine/host/host.ts';
 import { serveJournal } from '../../../plugins/chat/machine/host/journal-worker.ts';
 import { LogFile, hostLogger } from '../../../plugins/chat/machine/host/log.ts';
@@ -53,17 +53,26 @@ function markRuntimeUsed(base: string): void {
 const SIGNALS = ['SIGHUP', 'SIGTERM', 'SIGINT'] as const;
 
 async function runChatHost(argv: string[]): Promise<number> {
+  let pluginVersion: string | undefined;
   let base = '';
   let run = '';
   let expected: string | undefined;
   try {
     const { values, positionals } = parseArgs({
       args: argv,
-      options: { 'holder-sha256': { type: 'string' }, base: { type: 'string', default: '' }, run: { type: 'string', default: '' } },
+      options: {
+        'host-version': { type: 'string' },
+        'holder-sha256': { type: 'string' },
+        'plugin-version': { type: 'string' },
+        base: { type: 'string', default: '' },
+        run: { type: 'string', default: '' },
+      },
       strict: true,
       allowPositionals: true,
     });
+    if (values['host-version']) setVersion(values['host-version']);
     expected = values['holder-sha256'];
+    pluginVersion = values['plugin-version'];
     base = values.base ?? '';
     run = values.run ?? '';
     if (positionals.length > 0) throw new Error('arguments after the flags');
@@ -83,6 +92,7 @@ async function runChatHost(argv: string[]): Promise<number> {
   try {
     const path = await pinHolder(posix.dirname(fileURLToPath(import.meta.url)), expected);
     await serveHost({
+      pluginVersion,
       holder: async () => {
         if ((await sha256File(path, { noFollow: true, uid: process.getuid!() })) !== expected)
           throw Error('process holder digest mismatch');

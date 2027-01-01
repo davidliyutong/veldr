@@ -1,5 +1,5 @@
 import { manifest } from '../manifest.gen.ts';
-import { observation } from './contract.ts';
+import { observation } from '../../terminals/hub/contract.ts';
 // Transcript resolution and the candidate picker share a per-machine search limit.
 import { declarations } from './declarations.ts';
 import { byId, validSessionIdFor } from '../../../backend/plugin-api/agents.ts';
@@ -67,7 +67,7 @@ export function parseTailRef(raw: string): TranscriptRef | null {
 
 export const agentsPlugin = (o: AgentsOptions = {}) =>
   defineHubPlugin(manifest, declarations, (ctx) => {
-    ctx.provide(observation, true);
+    ctx.contribute(observation, true);
     const limit = o.maxResolving ?? MAX_RESOLVING;
     const tailLimit = o.maxTailing ?? MAX_TAILING;
     const tailWaitLimit = o.maxTailWaiting ?? MAX_TAIL_WAITING;

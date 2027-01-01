@@ -708,6 +708,7 @@ describe('Agent collaboration MCP and hub routes', () => {
       { id: 'terminals', toggle: false, routes: [] },
       (ctx) => {
         ctx.provide(cores, {
+          paneEnv: () => undefined,
           shells: () => undefined,
           control: createTerminalControl((m) => (m === 'local' ? (fakeBackend as never) : undefined)),
         });

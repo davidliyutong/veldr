@@ -21,7 +21,7 @@ import { WorkerAccessLog } from '../../../plugins/vault/hub/accesslog-worker.ts'
 import { WorkerAiStore } from '../../../plugins/ai/hub/store-worker.ts';
 
 const FIXTURE_WORKER_URL = new URL('../testdata/pool-worker.ts', import.meta.url);
-const HUB_STATE_WORKER_URL = new URL('../../hosts/common/hub-state-worker.ts', import.meta.url);
+const HUB_STATE_WORKER_URL = new URL('../../hosts/common/source-state-worker.ts', import.meta.url);
 
 function fixturePool(
   opts: { domain?: string; onLog?: (msg: string) => void; closeGraceMs?: number; stopGraceMs?: number; maxPendingPerSlot?: number } = {},
@@ -748,7 +748,7 @@ describe('StateWorkerPool', () => {
     }
   });
 
-  test('hub-state-worker.ts (compiled entry point) serves kind=pool for built-in stores and rejects non-pooled kinds & dispose RPC', async () => {
+  test('the source worker serves kind=pool for shared stores and rejects non-pooled kinds & dispose RPC', async () => {
     const dir = tempDir('state-pool-hub-entry-');
     const hubDb = hubDBBeside(join(dir, 'settings-dev.json'), 'settings');
     const pool = new StateWorkerPool({

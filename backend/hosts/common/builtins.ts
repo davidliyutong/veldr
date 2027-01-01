@@ -12,31 +12,9 @@ import { manifest as manifest_transfers } from '../../../plugins/transfers/manif
 import { declarations as info_transfers } from '../../../plugins/transfers/hub/declarations.ts';
 import { manifest as manifest_gui } from '../../../plugins/gui/manifest.gen.ts';
 import { declarations as info_gui } from '../../../plugins/gui/hub/declarations.ts';
-import { manifest as manifest_vscode } from '../../../plugins/vscode/manifest.gen.ts';
-import { declarations as info_vscode } from '../../../plugins/vscode/hub/declarations.ts';
-import { manifest as manifest_browser } from '../../../plugins/browser/manifest.gen.ts';
-import { declarations as info_browser } from '../../../plugins/browser/hub/declarations.ts';
-import { manifest as manifest_files } from '../../../plugins/files/manifest.gen.ts';
-import { declarations as info_files } from '../../../plugins/files/hub/declarations.ts';
-import { manifest as manifest_git } from '../../../plugins/git/manifest.gen.ts';
-import { declarations as info_git } from '../../../plugins/git/hub/declarations.ts';
-import { manifest as manifest_pricing } from '../../../plugins/pricing/manifest.gen.ts';
-import { declarations as info_pricing } from '../../../plugins/pricing/hub/declarations.ts';
-import { manifest as manifest_usage } from '../../../plugins/usage/manifest.gen.ts';
-import { declarations as info_usage } from '../../../plugins/usage/hub/declarations.ts';
-import { manifest as manifest_vault } from '../../../plugins/vault/manifest.gen.ts';
-import { declarations as info_vault } from '../../../plugins/vault/hub/declarations.ts';
-import { manifest as manifest_agents } from '../../../plugins/agents/manifest.gen.ts';
-import { declarations as info_agents } from '../../../plugins/agents/hub/declarations.ts';
-import { manifest as manifest_chat } from '../../../plugins/chat/manifest.gen.ts';
-import { declarations as info_chat } from '../../../plugins/chat/hub/declarations.ts';
-import { manifest as manifest_history } from '../../../plugins/history/manifest.gen.ts';
-import { declarations as info_history } from '../../../plugins/history/hub/declarations.ts';
 import { manifest as manifest_ai } from '../../../plugins/ai/manifest.gen.ts';
 import { declarations as info_ai } from '../../../plugins/ai/hub/declarations.ts';
-import { manifest as manifest_collab } from '../../../plugins/collab/manifest.gen.ts';
-import { declarations as info_collab } from '../../../plugins/collab/hub/declarations.ts';
-import { state_browser, state_usage, state_vault, state_chat, state_ai, state_collab } from './machine-state.ts';
+import { state_ai } from './machine-state.ts';
 export const builtinIds: ReadonlySet<string> = new Set([
   'providers',
   'deps',
@@ -44,21 +22,8 @@ export const builtinIds: ReadonlySet<string> = new Set([
   'terminals',
   'transfers',
   'remoteaccess',
-  'inspection',
   'gui',
-  'vscode',
-  'browser',
-  'webapps',
-  'files',
-  'git',
-  'pricing',
-  'usage',
-  'vault',
-  'agents',
-  'chat',
-  'history',
   'ai',
-  'collab',
   'speech',
 ]);
 export function builtins(): CatalogEntry[] {
@@ -94,70 +59,10 @@ export function builtins(): CatalogEntry[] {
       load: async () => (await import('../../../plugins/gui/hub/index.ts')).guiPlugin().load(),
     },
     {
-      manifest: manifest_vscode,
-      declarations: () => info_vscode,
-      load: async () => (await import('../../../plugins/vscode/hub/index.ts')).vscodePlugin().load(),
-    },
-    {
-      manifest: manifest_browser,
-      declarations: () => info_browser,
-      machines: state_browser.machines,
-      load: async () => (await import('../../../plugins/browser/hub/index.ts')).browserPlugin().load(),
-    },
-    {
-      manifest: manifest_files,
-      declarations: () => info_files,
-      load: async () => (await import('../../../plugins/files/hub/index.ts')).filesPlugin().load(),
-    },
-    {
-      manifest: manifest_git,
-      declarations: () => info_git,
-      load: async () => (await import('../../../plugins/git/hub/index.ts')).gitPlugin().load(),
-    },
-    {
-      manifest: manifest_pricing,
-      declarations: () => info_pricing,
-      load: async () => (await import('../../../plugins/pricing/hub/index.ts')).pricingPlugin().load(),
-    },
-    {
-      manifest: manifest_usage,
-      declarations: () => info_usage,
-      machines: state_usage.machines,
-      load: async () => (await import('../../../plugins/usage/hub/index.ts')).usagePlugin().load(),
-    },
-    {
-      manifest: manifest_vault,
-      declarations: () => info_vault,
-      machines: state_vault.machines,
-      load: async () => (await import('../../../plugins/vault/hub/index.ts')).vaultPlugin().load(),
-    },
-    {
-      manifest: manifest_agents,
-      declarations: () => info_agents,
-      load: async () => (await import('../../../plugins/agents/hub/index.ts')).agentsPlugin().load(),
-    },
-    {
-      manifest: manifest_chat,
-      declarations: () => info_chat,
-      machines: state_chat.machines,
-      load: async () => (await import('../../../plugins/chat/hub/index.ts')).chatPlugin().load(),
-    },
-    {
-      manifest: manifest_history,
-      declarations: () => info_history,
-      load: async () => (await import('../../../plugins/history/hub/index.ts')).historyPlugin().load(),
-    },
-    {
       manifest: manifest_ai,
       declarations: () => info_ai,
       machines: state_ai.machines,
       load: async () => (await import('../../../plugins/ai/hub/index.ts')).aiPlugin().load(),
-    },
-    {
-      manifest: manifest_collab,
-      declarations: () => info_collab,
-      machines: state_collab.machines,
-      load: async () => (await import('../../../plugins/collab/hub/index.ts')).collabPlugin().load(),
     },
   ];
 }

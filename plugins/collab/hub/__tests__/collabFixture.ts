@@ -60,6 +60,7 @@ export async function collabHub(cleanups: Cleanup[], options: CollabOptions, mac
   const feature = collabPlugin({ dbPath: join(dir, 'hub.db'), configRepoDir, ...options });
   const features = withDependencies([feature]);
   const settings = new Settings('', { catalog: catalogModules(features) });
+  settings.set('plugins.collab.enabled', '', true);
   settings.set('plugins.chat.enabled', '', false);
   const audit = memoryAudit();
   const hub = createHub({

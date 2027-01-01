@@ -22,6 +22,8 @@ The hub's namespace owns the editable settings and keybindings files. A command-
 
 Preserve comments, formatting and unfamiliar settings when updating a JSONC file. Report invalid values and treat them as unset. Watch the containing directory so an editor replacing the file by rename does not break subsequent updates. Poll when watching is unavailable. A hand edit can leave the settings file temporarily incomplete. Confirm a parse failure before reverting to defaults on reload, and refuse writes to a broken file.
 
+A plugin owns the exact keys it declares and its enable switch. Sections and prefixes can be shared. Keep those keys in the file while the plugin is absent, outside the effective settings, diagnostics and unknown-entry cleanup. On installation, validate the current file against the returning definitions. The build supplies names for optional plugins so a shared file is safe even on a host that has never installed them. For other packages the hub retains the names with the removal record.
+
 Unknown entries belong to the file that reported them. A paired window reviewing the selected hub's file cannot authorize cleanup of a local file. Compare the entries themselves because a value can change without changing its key or length. Refuse edits to duplicate keys or duplicate machine blocks when the reader and the editor could select different occurrences. A renamed setting is migrated once on startup by its owner without overwriting an existing value (the migration call is removed after the next release line); a conflicting old value is parked under a review-only key (`<from> (not migrated)`, numbered on repeat conflicts) so it is never imported later.
 
 ### Concurrent edits

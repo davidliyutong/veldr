@@ -1,0 +1,59 @@
+:root {
+  color-scheme: light dark;
+  font: 16px/1.55 system-ui;
+}
+main {
+  max-width: 65rem;
+  margin: 4rem auto;
+  padding: 0 1rem;
+}
+a {
+  color: inherit;
+  text-underline-offset: 0.22em;
+}
+h1 {
+  font-size: 2.5rem;
+}
+h2 {
+  margin: 0;
+  font-size: 1.25rem;
+}
+h2 a {
+  text-decoration: none;
+}
+section {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+  gap: 1rem;
+  margin-top: 2rem;
+}
+article,
+input,
+select,
+button {
+  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+  border-radius: 0.65rem;
+  padding: 1.25rem;
+}
+input,
+select,
+button {
+  font: inherit;
+  padding: 0.55rem 0.8rem;
+}
+button {
+  cursor: pointer;
+}
+p,
+nav,
+code {
+  opacity: 0.75;
+}
+article > a {
+  margin-right: 1rem;
+}
+code {
+  display: block;
+  overflow-wrap: anywhere;
+  margin-bottom: 1rem;
+}

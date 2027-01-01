@@ -7,8 +7,7 @@
 # backend/scripts/fetch-deps.ts) and herdr-core (via
 # backend/scripts/fetch-hc.ts), builds the helpers of native/
 # (native/build.sh; SKIP_NATIVE=1 takes dist/native as it is, still checked
-# against its SHA256SUMS), builds the web UI and the VS Code bridge
-# extension, embeds each compiled Bun host and its payloads
+# against its SHA256SUMS), builds the web UI, embeds each compiled Bun host and its payloads
 # into the corresponding core (including both Linux video encoders in every hub binary), and
 # packages dist/release/<slug>-<platform>.tar.gz + dist/release/SHA256SUMS.
 #
@@ -39,7 +38,6 @@ if [[ "${WITH_WINDOWS:-}" == 1 ]]; then
   done
 fi
 TARGETS=${TARGETS:-"$DEFAULT_TARGETS"}
-PAYLOAD=dist/payload
 RELEASE_URL=${RELEASE_URL:-}
 
 # shellcheck disable=SC2086
@@ -58,18 +56,6 @@ if [[ -z "${SKIP_WEB:-}" ]]; then
   (cd renderer && pnpm install --frozen-lockfile >/dev/null && pnpm run build >/dev/null)
 fi
 
-bridge_dir=plugins/vscode/bridge
-mkdir -p "$PAYLOAD/ext"
-if [[ -z "${SKIP_EXT:-}" && -d "$bridge_dir" ]]; then
-  echo "==> vscode bridge extension"
-  # Fixed timestamps keep the VSIX (and so the hub binary) reproducible.
-  (cd "$bridge_dir" && pnpm install --frozen-lockfile >/dev/null && pnpm run build >/dev/null &&
-    find . -path ./node_modules -prune -o -type f -exec touch -h -t 198001010000 {} + &&
-    pnpm exec vsce package --no-dependencies --allow-missing-repository -o "${SLUG}-bridge.vsix" >/dev/null)
-  bun backend/scripts/zipnorm.ts "$bridge_dir/${SLUG}-bridge.vsix"
-  cp "$bridge_dir/${SLUG}-bridge.vsix" "$PAYLOAD/ext/"
-fi
-
 echo "==> herdr-core for the executables"
 # A partial build must never inherit digests from a previous staging directory.
 hc_dir=$(mktemp -d)
@@ -81,7 +67,9 @@ echo "==> ${SLUG} (${TARGETS})"
 (cd backend && pnpm install --frozen-lockfile >/dev/null)
 plugins_out=(--plugins-out dist/plugins)
 plugin_key=()
-if [[ -n "${PLUGIN_SIGNING_KEY:-}" ]]; then
+if [[ -n "${PREBUILT_PLUGINS:-}" ]]; then
+  plugins_out=(--plugins-in "$PREBUILT_PLUGINS")
+elif [[ -n "${PLUGIN_SIGNING_KEY:-}" ]]; then
   plugin_key=(--plugin-key "$PLUGIN_SIGNING_KEY")
 fi
 for p in $TARGETS; do
@@ -91,9 +79,9 @@ for p in $TARGETS; do
   out=dist/${SLUG}-$os-$arch$exe
   target=$(bun backend/scripts/targets.ts "$os-$arch")
   bun backend/scripts/build.ts --out "$out" --target "$target" --version "$VERSION" \
-    --hc "$hc_dir" --release-url "$RELEASE_URL" --ext "$PAYLOAD/ext" \
+    --hc "$hc_dir" --release-url "$RELEASE_URL" \
     --encoder dist/deps/encoder --native dist/native "${plugin_key[@]}" "${plugins_out[@]}" >/dev/null
-  plugins_out=()
+  plugins_out=(--plugins-in "${PREBUILT_PLUGINS:-dist/plugins}")
   echo "    $out $(du -h "$out" | cut -f1)"
 done
 

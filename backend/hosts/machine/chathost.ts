@@ -31,6 +31,7 @@ const SIGNALS = ['SIGHUP', 'SIGTERM', 'SIGINT'] as const;
 
 /** `chat-host …`: argv after `chat-host`; the exit status. */
 export async function chatHostCommand(argv: string[]): Promise<number> {
+  let pluginVersion: string | undefined;
   let base = '';
   let run = '';
   let host: string | undefined;
@@ -38,6 +39,7 @@ export async function chatHostCommand(argv: string[]): Promise<number> {
     const { values, positionals } = parseArgs({
       args: argv,
       options: {
+        'plugin-version': { type: 'string' },
         base: { type: 'string', default: '' },
         run: { type: 'string', default: '' },
         host: { type: 'string' },
@@ -45,6 +47,7 @@ export async function chatHostCommand(argv: string[]): Promise<number> {
       strict: true,
       allowPositionals: true,
     });
+    pluginVersion = values['plugin-version'];
     base = values.base ?? '';
     run = values.run ?? '';
     host = values.host;
@@ -64,6 +67,7 @@ export async function chatHostCommand(argv: string[]): Promise<number> {
   let code = 0;
   try {
     await serveHost({
+      pluginVersion,
       holder: async () => (await prepareHolder(resolvedHost)).path,
       runtime: detectHostRuntime(process.versions, Bun.isStandaloneExecutable),
       base,

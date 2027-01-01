@@ -3,49 +3,79 @@ import * as module0 from '../../plugin-api/schema.ts';
 import * as module1 from '../../shared/contracts/errors.ts';
 import * as module2 from '../../shared/contracts/languages.ts';
 import * as module3 from '../../shared/contracts/protocol.ts';
-import * as module4 from '../../shared/host/path.ts';
-import * as module5 from '../../shared/host/regular.ts';
-import * as module6 from '../../shared/lib/brand.ts';
-import * as module7 from '../../shared/lib/fail.ts';
-import * as module8 from '../../shared/lib/syserr.ts';
-import * as module9 from '../../shared/lib/wait.ts';
-import * as module10 from '../../shared/vendor/zod.ts';
-import * as module11 from '../../machine/feature.ts';
-import * as module12 from '../../machine/guard.ts';
-import * as module13 from '../../machine/io.ts';
-import * as module14 from '../../machine/programs.ts';
-import * as module15 from '../../machine/sys/file-identity.ts';
-import * as module16 from '../../machine/sys/file-stamp.ts';
-import * as module17 from '../../machine/sys/fs.ts';
-import * as module18 from '../../machine/sys/ignore.ts';
-import * as module19 from '../../machine/sys/proc.ts';
-import * as module20 from '../../machine/sys/project.ts';
-import * as module21 from '../../machine/taskSlots.ts';
-import * as module22 from '../../shared/vendor/execa.ts';
-import * as module23 from '../../shared/vendor/re2.ts';
+import * as module4 from '../../shared/host/hostid.ts';
+import * as module5 from '../../shared/host/path.ts';
+import * as module6 from '../../shared/host/regular.ts';
+import * as module7 from '../../shared/lib/brand.ts';
+import * as module8 from '../../shared/lib/fail.ts';
+import * as module9 from '../../shared/lib/syserr.ts';
+import * as module10 from '../../shared/lib/wait.ts';
+import * as module11 from '../../shared/vendor/zod.ts';
+import * as module12 from '../../machine/dirwatch.ts';
+import * as module13 from '../../machine/dispatch.ts';
+import * as module14 from '../../machine/env.ts';
+import * as module15 from '../../machine/feature.ts';
+import * as module16 from '../../machine/holder.ts';
+import * as module17 from '../../machine/self.ts';
+import * as module18 from '../../machine/sockets.ts';
+import * as module19 from '../../machine/state-worker.ts';
+import * as module20 from '../../machine/sys/dirnames.ts';
+import * as module21 from '../../machine/sys/libc.ts';
+import * as module22 from '../../shared/native/index.ts';
+import * as module23 from '../../shared/host/executable.ts';
+import * as module24 from '../../shared/proto/agentproto/index.ts';
+import * as module25 from '../../shared/proto/yamux.ts';
+import * as module26 from '../../shared/store/index.ts';
+import * as module27 from '../../machine/guard.ts';
+import * as module28 from '../../machine/io.ts';
+import * as module29 from '../../machine/programs.ts';
+import * as module30 from '../../machine/sys/file-identity.ts';
+import * as module31 from '../../machine/sys/file-stamp.ts';
+import * as module32 from '../../machine/sys/fs.ts';
+import * as module33 from '../../machine/sys/ignore.ts';
+import * as module34 from '../../machine/sys/proc.ts';
+import * as module35 from '../../machine/sys/project.ts';
+import * as module36 from '../../machine/taskSlots.ts';
+import * as module37 from '../../shared/vendor/execa.ts';
+import * as module38 from '../../shared/vendor/re2.ts';
 export const sdk: ReadonlyMap<string, unknown> = new Map<string, unknown>([
   ['plugin-api/schema', module0],
   ['shared/contracts/errors', module1],
   ['shared/contracts/languages', module2],
   ['shared/contracts/protocol', module3],
-  ['shared/host/path', module4],
-  ['shared/host/regular', module5],
-  ['shared/lib/brand', module6],
-  ['shared/lib/fail', module7],
-  ['shared/lib/syserr', module8],
-  ['shared/lib/wait', module9],
-  ['shared/vendor/zod', module10],
-  ['machine/feature', module11],
-  ['machine/guard', module12],
-  ['machine/io', module13],
-  ['machine/programs', module14],
-  ['machine/sys/file-identity', module15],
-  ['machine/sys/file-stamp', module16],
-  ['machine/sys/fs', module17],
-  ['machine/sys/ignore', module18],
-  ['machine/sys/proc', module19],
-  ['machine/sys/project', module20],
-  ['machine/taskSlots', module21],
-  ['shared/vendor/execa', module22],
-  ['shared/vendor/re2', module23],
+  ['shared/host/hostid', module4],
+  ['shared/host/path', module5],
+  ['shared/host/regular', module6],
+  ['shared/lib/brand', module7],
+  ['shared/lib/fail', module8],
+  ['shared/lib/syserr', module9],
+  ['shared/lib/wait', module10],
+  ['shared/vendor/zod', module11],
+  ['machine/dirwatch', module12],
+  ['machine/dispatch', module13],
+  ['machine/env', module14],
+  ['machine/feature', module15],
+  ['machine/holder', module16],
+  ['machine/self', module17],
+  ['machine/sockets', module18],
+  ['machine/state-worker', module19],
+  ['machine/sys/dirnames', module20],
+  ['machine/sys/libc', module21],
+  ['shared/native/index', module22],
+  ['shared/host/executable', module23],
+  ['shared/proto/agentproto/index', module24],
+  ['shared/proto/yamux', module25],
+  ['shared/store/index', module26],
+  ['machine/guard', module27],
+  ['machine/io', module28],
+  ['machine/programs', module29],
+  ['machine/sys/file-identity', module30],
+  ['machine/sys/file-stamp', module31],
+  ['machine/sys/fs', module32],
+  ['machine/sys/ignore', module33],
+  ['machine/sys/proc', module34],
+  ['machine/sys/project', module35],
+  ['machine/taskSlots', module36],
+  ['shared/vendor/execa', module37],
+  ['shared/vendor/re2', module38],
 ]);

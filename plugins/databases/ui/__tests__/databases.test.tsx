@@ -148,8 +148,8 @@ describe('databases plugin integration & utilities', () => {
     expect(useDatabases.getState()).toMatchObject({ connections: [], connectionsLoaded: true, lastEvent: { kind: 'reconnect' } });
   });
 
-  it('defaults to OFF in settings registry', () => {
-    expect(builtinDefaults['plugins.databases.enabled']).toBe(false);
+  it('uses the installed database defaults', () => {
+    expect(builtinDefaults['plugins.databases.enabled']).toBe(true);
     expect(builtinDefaults['databases.sessionIdle']).toBe(10);
     expect(builtinDefaults['databases.maxSessions']).toBe(16);
   });

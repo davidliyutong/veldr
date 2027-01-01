@@ -11,9 +11,14 @@ import { compatible, HOST_API, requireCompatible } from '#shared/plugins/package
 import { byPreference, dependencyProblem, resolveDependencies } from '#shared/plugins/dependencies.ts';
 import { removePluginCache } from '#shared/plugins/storage.ts';
 import { pluginId } from '#shared/plugins/manifest.ts';
-import { SerialQueue } from '#shared/lib/wait.ts';
+import roots from '../../../spec/plugin-roots.json';
+import { revoked } from '#shared/plugins/trust.ts';
+import { SerialQueue, sleep } from '#shared/lib/wait.ts';
+import { pluginSettingKeys } from '#kernel/config/modules.ts';
+import { pluginSettings } from '../../../spec/generated/registry.json';
 import type { CatalogEntry } from '#kernel/plugins/catalog.ts';
-import { packageEntry } from '#kernel/plugins/packages/entry.ts';
+import { sdk } from './workbench-sdk.ts';
+import { prepareService, packageEntry } from '#kernel/plugins/packages/entry.ts';
 import {
   PackageFailure,
   describePackage,
@@ -29,6 +34,7 @@ import {
   type PackageSpec,
   type PluginSource,
 } from '../../../packages/hub-contract/src/plugins.ts';
+import { packageIds, distributedIds } from './distributions.ts';
 import { builtinIds } from './builtins.ts';
 import { PackageSources, type BundledSource, type Candidate, type Release } from './plugin-sources.ts';
 import {
@@ -59,6 +65,7 @@ export class PluginPackages {
   readonly #base: string;
   readonly #queue = new SerialQueue();
   readonly #builtins;
+  readonly #linked: ReadonlySet<string>;
   readonly #check;
   readonly #bundled?: BundledSource;
   readonly #sources;
@@ -71,18 +78,38 @@ export class PluginPackages {
   readonly #current = new Map<string, Distribution>();
   readonly #pending = new Map<string, Distribution | null>();
 
-  constructor(base: string, builtins: readonly CatalogEntry[], check: CheckModule, bundled?: BundledSource) {
+  constructor(
+    base: string,
+    builtins: readonly CatalogEntry[],
+    check: CheckModule,
+    bundled?: BundledSource,
+    offline = false,
+    send?: import('#shared/lib/outbound.ts').OutboundFetch,
+    anchor: unknown = roots,
+  ) {
     this.#bundled = bundled;
     this.#base = base;
     this.#store = installationStore(base);
     this.#builtins = builtins;
+    this.#linked = new Set([...builtinIds, ...builtins.map((e) => e.manifest.id)]);
     this.#check = check;
-    this.#sources = new PackageSources(this.#store, (bytes) => this.#validate(bytes));
+    this.#sources = new PackageSources(
+      this.#store,
+      (bytes) => this.#validate(bytes),
+      anchor,
+      () => this.#revoke(),
+      offline,
+      send,
+    );
   }
 
   #reserved(id: string) {
-    if (builtinIds.has(id) || this.#builtins.some((e) => e.manifest.id === id))
-      throw new PackageFailure('reserved', 'built-in plugin id: ' + id);
+    if (this.#linked.has(id)) throw new PackageFailure('reserved', 'built-in plugin id: ' + id);
+  }
+
+  #removal(id: string) {
+    const installed = this.#current.get(id);
+    return { id, settingKeys: installed && pluginSettingKeys(packageEntry(installed).declarations()) };
   }
 
   #target() {
@@ -95,7 +122,17 @@ export class PluginPackages {
   }
 
   async #initialize(report: (error: unknown) => void) {
-    const { active, pending, removed } = this.#store.snapshot();
+    // A linked implementation supersedes an earlier ZIP. Never execute
+    // that ZIP or offer it as an uninstallable copy of the linked plugin.
+    const registry = this.#sources.registry;
+    await registry.initialize();
+    const snapshot = this.#store.snapshot();
+    const { removed } = snapshot;
+    const active = snapshot.active.filter((row) => !this.#linked.has(row.id));
+    const pending = snapshot.pending.filter(
+      (row) => !this.#linked.has(row.id) && !(row.digest && revoked(registry.trust, { ...row, digest: row.digest })),
+    );
+    this.#store.discardPending(snapshot.pending.filter((row) => !this.#linked.has(row.id) && !pending.includes(row)).map((row) => row.id));
     const { defaults, verified } = this.#bundled
       ? await this.#sources.initialize(this.#base, this.#bundled, report).catch((e) => {
           report(e);
@@ -116,7 +153,6 @@ export class PluginPackages {
       rows.map(async ({ staged, row }): Promise<Loaded> => {
         const { id, digest: expectedDigest, source } = row;
         try {
-          this.#reserved(id);
           if (staged && expectedDigest === null) {
             return { ok: true, staged, id, dist: null };
           }
@@ -141,6 +177,8 @@ export class PluginPackages {
               this.#check,
             );
           }
+          registry.check(dist, true);
+          await prepareService(dist, sdk);
           dist.shipped = this.#sources.shipped(id, dist.digest);
           return { ok: true, staged, id, dist };
         } catch (error) {
@@ -163,17 +201,91 @@ export class PluginPackages {
         report(outcome.error);
       }
     }
+    // An upgrade may move an application-owned ZIP to the online catalog.
+    // Only retire it after a complete scan. Preserve both sides of a pending
+    // change and the transitive dependencies of user-managed installations.
+    if (this.#sources.complete && defaults.length && loaded.every((row) => row.ok)) {
+      const bundledIds = new Set([...verified.values()].map((p) => p.manifest.id));
+      const retiring = new Set(
+        active
+          .filter(
+            (row) =>
+              row.source === 'builtin' &&
+              packageIds.includes(row.id) &&
+              !distributedIds.includes(row.id) &&
+              (!row.signer || defaults.every((p) => p.signer === row.signer)) &&
+              !bundledIds.has(row.id) &&
+              !this.#pending.has(row.id),
+          )
+          .map((row) => row.id),
+      );
+      for (const catalog of [this.#current, this.#target()]) {
+        const all = graph(this.#builtins, catalog);
+        const keep = [...all.keys()].filter((id) => !retiring.has(id));
+        for (const id of keep) for (const dep of Object.keys(all.get(id)?.dependencies ?? {})) if (retiring.delete(dep)) keep.push(dep);
+      }
+      if (retiring.size) {
+        this.#store.install([...retiring].map((id) => this.#removal(id)));
+        for (const id of retiring) {
+          this.#current.delete(id);
+          removePluginCache(this.#base, id);
+        }
+      }
+    }
     if (defaults.length) {
       const reserved = new Set(removed);
       for (const { id } of pending) reserved.add(id);
-      const changes = await selectDefaults(defaults, active, reserved, this.#target(), this.#builtins, report).catch((error) => {
-        report(error);
-        return [];
-      });
+      const changes = await selectDefaults(registry.trust, defaults, active, reserved, this.#target(), this.#builtins, report).catch(
+        (error) => {
+          report(error);
+          return [];
+        },
+      );
       this.#store.install(changes.map(writeRelease));
       for (const { dist } of changes) this.#current.set(dist.manifest.id, { ...dist, shipped: true });
     }
     for (const [id, error] of incompatible) if (!this.#current.has(id)) report(error);
+  }
+
+  // The trust decision is already durable. Withdraw unsafe activations
+  // even for reload-only packages and never import a revoked pending ZIP.
+  async #revoke() {
+    const trust = this.#sources.registry.trust;
+    const remove: string[] = [];
+    const add: CatalogEntry[] = [];
+    const discard: string[] = [];
+    for (const id of new Set([...this.#current.keys(), ...this.#pending.keys()])) {
+      const current = this.#current.get(id);
+      const next = this.#pending.get(id);
+      const unsafe = current && revoked(trust, current);
+      const cancelled = next && revoked(trust, next);
+      if (!unsafe && !cancelled) continue;
+      if (cancelled) discard.push(id);
+      if (this.#live?.distribution(id)) {
+        remove.push(id);
+        const safe = unsafe ? (cancelled ? undefined : next) : current;
+        if (safe) add.push(packageEntry(safe));
+      }
+    }
+    if (remove.length) await this.#live!.change({ remove, add, immediate: true });
+    this.#store.discardPending(discard);
+    for (const id of discard) this.#pending.delete(id);
+    // The catalog publication may already have promoted a safe replacement.
+    for (const [id, dist] of this.#current) if (revoked(trust, dist)) this.#current.delete(id);
+  }
+
+  async followTrust(signal: AbortSignal, report: (error: unknown) => void) {
+    while (!signal.aborted) {
+      try {
+        await this.#queue.run(async () => {
+          await this.#ensureReady();
+          if ([...this.#current.values(), ...this.#pending.values()].some((p) => p?.signer)) await this.#sources.refreshRoots(signal);
+        }, signal);
+      } catch (error) {
+        if (!signal.aborted) report(error);
+      }
+      await sleep(6 * 3600_000, signal);
+    }
   }
 
   idle() {
@@ -184,7 +296,7 @@ export class PluginPackages {
   // Active reload entries keep their original bytes until that moment.
   #publish = () => {
     const ready = [...this.#pending].filter(([id, next]) => this.#live?.distribution(id)?.digest === next?.digest);
-    this.#store.commit(ready.map(([id]) => id));
+    this.#store.commit(ready.map(([id, dist]) => (dist ? { id } : this.#removal(id))));
     for (const [id, dist] of ready) {
       this.#pending.delete(id);
       if (dist) this.#current.set(id, dist);
@@ -197,14 +309,24 @@ export class PluginPackages {
 
   async restore(runtime: PluginRuntime, report: (error: unknown) => void) {
     await this.#ensureReady(report);
+    // The shared settings file may already contain options for plugins
+    // this host has never installed. The build supplies names only.
+    const removedSettings = new Map([...Object.entries(pluginSettings), ...this.#store.removedSettings()]);
+    // A queued uninstall can take effect on this first catalog, before
+    // publish commits the pending row to the removal list.
+    for (const [id, next] of this.#pending) {
+      if (next) continue;
+      const { settingKeys } = this.#removal(id);
+      if (settingKeys) removedSettings.set(id, settingKeys);
+    }
     this.#live = runtime;
     runtime.onCatalogChange(this.#publish);
     const additions = [...this.#target().values()].map(packageEntry);
     try {
-      await runtime.change({ add: [...this.#builtins, ...additions] });
+      await runtime.change({ add: [...this.#builtins, ...additions], removedSettings });
     } catch (error) {
       if (!additions.length) throw error;
-      await runtime.change({ add: this.#builtins });
+      await runtime.change({ add: this.#builtins, removedSettings });
       if (additions.length === 1) report(error);
       else for (const entry of additions) await runtime.change({ add: [entry] }).catch(report);
     }
@@ -212,8 +334,8 @@ export class PluginPackages {
   }
 
   #status() {
-    const active = this.#store.list();
-    const pending = this.#store.pending();
+    const active = this.#store.list().filter((row) => !this.#linked.has(row.id));
+    const pending = this.#store.pending().filter((row) => !this.#linked.has(row.id));
     const document = this.#live?.document();
     const consumers = new Map<string, Set<string>>();
     for (const catalog of [this.#current, this.#target()]) {
@@ -236,6 +358,7 @@ export class PluginPackages {
         version: current?.version,
         digest: current?.digest,
         signer: current?.signer ?? null,
+        ...(current && revoked(this.#sources.registry.trust, current) && { revoked: true }),
         source: current?.source ?? undefined,
         dependencies: preview?.dependencies,
         requiredBy: [...(consumers.get(id) ?? [])],
@@ -260,6 +383,7 @@ export class PluginPackages {
   }
 
   async inspect(archive: Uint8Array) {
+    await this.#ensureReady();
     const dist = await this.#validate(Buffer.from(archive));
     return describePackage(dist);
   }
@@ -269,6 +393,7 @@ export class PluginPackages {
     if (!compatible(dist.manifest))
       throw new PackageFailure('incompatible', 'incompatible host API: expected ' + dist.manifest.engines.host + ', installed ' + HOST_API);
     this.#reserved(dist.manifest.id);
+    this.#sources.registry.check(dist);
     return dist;
   }
 
@@ -283,7 +408,10 @@ export class PluginPackages {
   async #manage(query: SourceRequest) {
     const sources = await this.#sources.manage(query);
     const current = this.#versions();
-    return sources.map((s) => ({ ...s, packages: s.packages.map((p) => ({ ...p, blocked: updateIssue(p, current.get(p.id)) })) }));
+    return sources.map((s) => ({
+      ...s,
+      packages: s.packages.map((p) => ({ ...p, blocked: updateIssue(this.#sources.registry.trust, p, current.get(p.id)) })),
+    }));
   }
 
   sources(query: SourceRequest) {
@@ -340,7 +468,7 @@ export class PluginPackages {
         )
         .sort(byPreference);
       const current = this.#versions().get(request.id);
-      const match = matches.find((p) => !updateIssue(p, current)) ?? matches[0];
+      const match = matches.find((p) => !updateIssue(this.#sources.registry.trust, p, current)) ?? matches[0];
       if (!match) throw new PackageFailure(request.digest ? 'changed' : 'missing', 'plugin not found in configured sources: ' + request.id);
       input = await match.open();
     } else {
@@ -355,6 +483,9 @@ export class PluginPackages {
     const releases: Release[] = [];
     for (const candidate of add) releases.push(await candidate.open());
     releases.push(input);
+    check();
+    for (const { dist } of releases) this.#sources.registry.check(dist);
+    for (const release of releases) await prepareService(release.dist, sdk);
     return this.#change(spec.id, releases, check);
   }
 
@@ -371,6 +502,7 @@ export class PluginPackages {
         this.#publish();
       } else if (request.action === 'uninstall') {
         const { id } = request;
+        this.#reserved(id);
         const check = this.#checkChange(id, request.action, undefined, review);
         for (const catalog of [this.#current, this.#target()]) {
           const index = graph(this.#builtins, catalog);
@@ -410,7 +542,7 @@ export class PluginPackages {
     if (action === 'install' && (stored || pending)) throw new PackageFailure('exists', 'plugin already installed: ' + id);
     if (action !== 'install' && !stored && !pending) throw new PackageFailure('missing', 'plugin not installed: ' + id);
     const prior = this.#versions().get(id);
-    const issue = input && updateIssue(describePackage(input.dist), prior);
+    const issue = input && updateIssue(this.#sources.registry.trust, { ...describePackage(input.dist), source: input.source }, prior);
     if (issue === 'signer_changed') throw new PackageFailure(issue, 'plugin signing key differs from the installed version: ' + id);
     if (issue === 'version') throw new PackageFailure(issue, 'plugin update requires a newer version than ' + prior?.version);
     return checkReview;
@@ -418,7 +550,7 @@ export class PluginPackages {
 
   async #change(id: string, releases: Release[], check: () => void) {
     const runtime = this.#live;
-    const writes: PackageWrite[] = releases.length ? releases.map(writeRelease) : [{ id }];
+    const writes: PackageWrite[] = releases.length ? releases.map(writeRelease) : [this.#removal(id)];
     const changes = new Map<string, Distribution | null>();
     if (!releases.length) changes.set(id, null);
     for (const { dist } of releases) {

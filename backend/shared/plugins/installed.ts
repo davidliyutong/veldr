@@ -21,6 +21,9 @@ const migrations = [
    INSERT INTO removed SELECT id FROM shipped WHERE id NOT IN (SELECT id FROM installed);
    DROP TABLE shipped;
    CREATE TABLE sources(id TEXT PRIMARY KEY, kind TEXT NOT NULL, location TEXT NOT NULL, UNIQUE(kind,location));`,
+  'ALTER TABLE removed ADD COLUMN setting_keys TEXT;',
+  `CREATE TABLE registry_trust(singleton INTEGER PRIMARY KEY CHECK(singleton=1), roots TEXT NOT NULL, raw TEXT, signature TEXT,
+    CHECK((raw IS NULL)=(signature IS NULL)));`,
 ];
 export interface Installed {
   id: string;
@@ -45,7 +48,8 @@ export interface StoreSnapshot {
   pending: PendingRecord[];
   removed: Set<string>;
 }
-export type PackageWrite = { id: string; record?: RecordBytes };
+type Selection = { id: string; settingKeys?: readonly string[] };
+export type PackageWrite = Selection & { record?: RecordBytes };
 
 export function installationStore(base: string) {
   const path = join(hostDir(base), INSTALLATIONS_DB);
@@ -91,16 +95,60 @@ export function installationStore(base: string) {
     );
     if (record) db.writeBlob('pending', 'archive', lastInsertRowid, record.archive);
   }
-  function publish(db: DB, id: string) {
-    db.run('INSERT OR IGNORE INTO removed SELECT id FROM pending WHERE id=? AND digest IS NULL', id);
+  function publish(db: DB, { id, settingKeys }: Selection) {
+    // Save names only, in the transaction that drops the approved ZIP.
+    db.run(
+      'INSERT OR IGNORE INTO removed(id,setting_keys) SELECT id,? FROM pending WHERE id=? AND digest IS NULL',
+      settingKeys?.length ? JSON.stringify(settingKeys) : null,
+      id,
+    );
     db.run('DELETE FROM removed WHERE id=? AND EXISTS (SELECT 1 FROM pending WHERE id=? AND digest IS NOT NULL)', id, id);
     db.run('DELETE FROM installed WHERE id=? AND EXISTS (SELECT 1 FROM pending WHERE id=?)', id, id);
     db.run('INSERT INTO installed SELECT * FROM pending WHERE id=? AND digest IS NOT NULL', id);
     db.run('DELETE FROM pending WHERE id=?', id);
   }
   return {
+    // Persist authenticated metadata separately from downloadable caches.
+    // A new root invalidates the old epoch even if no new index is available.
+    registryTrust() {
+      if (!exists(path)) return;
+      return use(
+        (db) =>
+          db.all<{ roots: string; raw: string | null; signature: string | null }>('SELECT roots,raw,signature FROM registry_trust')[0],
+      );
+    },
+    trustRoots(roots: string) {
+      use((db) => db.run('INSERT OR REPLACE INTO registry_trust(singleton,roots) VALUES (1,?)', roots));
+    },
+    trustIndex(raw: Buffer, signature: Buffer) {
+      use((db) =>
+        db.run('UPDATE registry_trust SET raw=?,signature=? WHERE singleton=1', raw.toString('base64'), signature.toString('base64')),
+      );
+    },
+    discardPending(ids: readonly string[]) {
+      if (ids.length)
+        use((db) =>
+          db.update(() => {
+            for (const id of ids) db.run('DELETE FROM pending WHERE id=?', id);
+          }),
+        );
+    },
     removed() {
       return new Set(exists(path) ? use((db) => db.all<{ id: string }>('SELECT id FROM removed').map((row) => row.id)) : []);
+    },
+    removedSettings() {
+      const keys = new Map<string, string[]>();
+      if (exists(path))
+        use((db) => {
+          for (const { id, setting } of db.all<{ id: string; setting: string }>(
+            "SELECT r.id, k.value AS setting FROM removed r, json_each(r.setting_keys) k WHERE k.type='text'",
+          )) {
+            const owned = keys.get(id) ?? [];
+            owned.push(setting);
+            keys.set(id, owned);
+          }
+        });
+      return keys;
     },
     sources() {
       if (!exists(path)) return [];
@@ -152,7 +200,7 @@ export function installationStore(base: string) {
           db.update(() => {
             for (const change of writes) {
               put(db, change);
-              publish(db, change.id);
+              publish(db, change);
             }
           }),
         );
@@ -182,11 +230,11 @@ export function installationStore(base: string) {
           }),
         );
     },
-    commit(ids: readonly string[]) {
-      if (ids.length)
+    commit(changes: readonly Selection[]) {
+      if (changes.length)
         use((db) =>
           db.update(() => {
-            for (const id of ids) publish(db, id);
+            for (const change of changes) publish(db, change);
           }),
         );
     },

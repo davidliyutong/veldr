@@ -11,7 +11,7 @@ export const en = {
   'browser.editApp': 'Edit Web App…',
   'browser.title': 'Browser',
   'browser.description':
-    'A browser pane: a web page in a tab, mainly a development server on a machine’s localhost, reached through a port forward. Links to localhost in terminals and documents open in it.',
+    'Open web pages in a pane. Follow localhost links from terminals and documents through a port forward to the machine’s development server.',
   'settings.section.browser': 'Browser',
   'settings.browser.openLinks': 'Open web links',
   'settings.browser.openLinks.desc':

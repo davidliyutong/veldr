@@ -10,7 +10,7 @@ A terminal's output lives in its terminal core's memory ([21](21-terminal-core.m
 
 ### Off by default, per machine
 
-Nothing is written unless the user turns `history.capture` on for a machine, since writing terminal output to disk is the user's choice. Turning it off makes the hub ask the machine to clear its snapshots until it succeeds.
+The terminal plugin owns capture, recovery and the settings page. Nothing is written unless the user turns `history.capture` on for a machine, since writing terminal output to disk is the user's choice. Turning it off makes the hub ask the machine to clear its snapshots until it succeeds.
 
 ### Snapshots on the machine
 

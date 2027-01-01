@@ -75,13 +75,7 @@ export function createHub(o: HubOptions): Hub {
   pages.declareOutbound('plugin', 'backend');
   pages.declareOutbound('plugins', 'backend');
   let modules: ReturnType<typeof followMachinePackages> | undefined;
-  const sync = () =>
-    modules?.update(
-      plugins.document().plugins.flatMap((row) => {
-        const dist = row.applied && (row.state.kind === 'active' || row.state.kind === 'activating') && plugins.distribution(row.id);
-        return dist && dist.modules.machine ? [dist] : [];
-      }),
-    );
+  const sync = () => modules?.update(plugins.machinePackages());
   const plugins = new PluginRuntime({
     hubId: o.hubId ?? '',
     extensionHost: o.extensionHost,

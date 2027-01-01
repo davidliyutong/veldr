@@ -13,7 +13,7 @@ export class WorkerStore implements UsageStore {
   private readonly log: Logger;
   private readonly lifetime?: AbortSignal;
 
-  constructor(file: string, log: Logger, pool?: StateWorkerPool, lifetime?: AbortSignal) {
+  constructor(file: string, log: Logger, pool?: StateWorkerPool, lifetime?: AbortSignal, worker = hubWorker) {
     this.lifetime = lifetime;
     this.file = file;
     this.log = log;
@@ -21,7 +21,7 @@ export class WorkerStore implements UsageStore {
       const data: UsageWorkerData = { kind: 'usage', path: file };
       this.worker = pool?.ownsDomain(file)
         ? pool.open<ReturnType<typeof operations>>(data, { name: 'usage', onLog: log })
-        : new StateWorker(() => hubWorker<UsageWorkerData>(data), log);
+        : new StateWorker(() => worker(data), log);
     }
   }
 

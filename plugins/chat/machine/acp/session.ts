@@ -10,7 +10,7 @@
 // from the turns' ends and from the session's methods. So the host has a
 // tool call's stored event before the permission request for it, and every
 // event of the session before done settles.
-import { COLLAB_MCP_SERVER_NAME, COLLAB_TOOL_NAMES } from '../../../collab/protocol.ts';
+import { COLLAB_MCP_SERVER_NAME, COLLAB_TOOL_NAMES } from '../../../../backend/shared/contracts/managedMcp.ts';
 import { patchAppliedReport } from '../../shared/harness/types.ts';
 import { Notice, noticeMethod } from '../../../../backend/shared/proto/agentproto/index.ts';
 import {

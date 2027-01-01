@@ -4,7 +4,7 @@
 export const en = {
   'settings.plugins.databases.enabled': 'Database Viewer',
   'settings.plugins.databases.enabled.desc':
-    'Inspect PostgreSQL, MySQL, MongoDB and machine SQLite databases from a Database Explorer tab (off by default).',
+    'Inspect PostgreSQL, MySQL, MongoDB and machine SQLite databases from a Database Explorer tab.',
   'databases.title': 'Databases',
   'databases.description':
     'Inspect PostgreSQL, MySQL, MongoDB and machine SQLite databases with schema browsing, filtered pagination and safe single-row editing.',

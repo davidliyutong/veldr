@@ -1,5 +1,6 @@
+import { terminalsPlugin } from '../../../terminals/hub/index.ts';
 import { defineHubPlugin } from '../../../../backend/kernel/plugins/plugin.ts';
-import { sshSecrets } from '../../../vault/hub/contract.ts';
+import { sshSecrets } from '../contract.ts';
 import { manifest as vault } from '../../../vault/manifest.gen.ts';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -9,7 +10,7 @@ import { Registry } from '../../../../backend/kernel/machines/registry.ts';
 import { loadSpecs, LOCAL_ID, type State } from '../../../../backend/kernel/machines/spec.ts';
 import { authCommand } from '../../../../backend/kernel/machines/transport/ssh.ts';
 import type { Askpass } from '../../../../backend/kernel/machines/transport/askpass.ts';
-import type { SSHSecrets } from '../../../vault/hub/contract.ts';
+import type { SSHSecrets } from '../contract.ts';
 import type { Pty, SpawnPty } from '../../../../backend/kernel/pty.ts';
 import { extended } from '../../../../backend/shared/testdata/extended.ts';
 import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
@@ -49,7 +50,7 @@ function fixture(o: Partial<MachinesOptions> = {}) {
     },
   );
   const opts: MachinesOptions = { home: () => '', controlDir: '', ...o };
-  const rw = testHub({ catalog: [machinesPlugin(opts), forgetter], machines });
+  const rw = testHub({ catalog: [machinesPlugin(opts), terminalsPlugin(), forgetter], machines });
   return {
     path,
     machines,
@@ -801,7 +802,7 @@ describe('pages', () => {
           loginTiming: { autoRetryMs: 60_000 },
         }),
         defineHubPlugin(vault, { id: 'vault', routes: [] }, (ctx) => {
-          ctx.provide(sshSecrets, fakeSecrets);
+          ctx.contribute(sshSecrets, fakeSecrets);
         }),
       ],
       machines,

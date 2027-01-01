@@ -144,8 +144,8 @@ export interface Served<P extends Protocol = Protocol, C = ActionContext> {
  * It has no extension session, terminal core or shared plugin state. */
 export type ServiceEnv = Pick<
   MachineEnv,
-  'instance' | 'home' | 'host' | 'run' | 'base' | 'logger' | 'signal' | 'environ' | 'launchService'
->;
+  'instance' | 'home' | 'host' | 'run' | 'base' | 'logger' | 'signal' | 'environ' | 'launchService' | 'loadNativeAddon'
+> & { packageVersion?: string };
 
 export interface ServiceSide<P extends Protocol = Protocol> {
   readonly protocol: P;

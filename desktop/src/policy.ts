@@ -4,7 +4,7 @@ import {
   WEB_APP_USER_AGENTS as BROWSER_USER_AGENT_MODES,
   DEFAULT_WEB_APP_USER_AGENT as DEFAULT_BROWSER_USER_AGENT_MODE,
   type WebAppUserAgent as BrowserUserAgentMode,
-} from '../../plugins/webapps/shared/contract';
+} from '@workspace/desktop-contract/contract/webApps';
 import { APP_HOST, DNS_LABEL_RE, HUB_PARTITION_PREFIX } from './origin';
 
 // Only the owned hub may be shown in native windows. External HTTP(S) links
@@ -314,7 +314,7 @@ export function allowGuestPermission(permission: string): boolean {
 }
 
 /** The user agents a browser session may have (WEB_APP_USER_AGENTS of
- * plugins/webapps/shared/contract.ts): `standard` is Chromium's without
+ * packages/desktop-contract/src/contract/webApps.ts): `standard` is Chromium's without
  * `Electron/…` and the app's name, what every partition has unless a Web App's
  * own profile asks for `embedded`, which keeps `Electron/…` (never the app's
  * name). A session has one of them for every page, frame, redirect and

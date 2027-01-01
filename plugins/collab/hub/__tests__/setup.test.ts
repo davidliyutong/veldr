@@ -100,6 +100,7 @@ async function makeHub(o: { watchConfig?: ConfigWatch; feature?: Partial<CollabO
   const machines = testMachines([sshSpec('gpu')], { dial });
   const features = withDependencies([feature]);
   const settings = new Settings('', { catalog: catalogModules(features) });
+  settings.set('plugins.collab.enabled', '', true);
   settings.set('plugins.chat.enabled', '', false);
   const hub = createHub({
     guard: new Guard({ allowedOrigins: [], logger: discard }),

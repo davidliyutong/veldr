@@ -9,6 +9,7 @@ import { useSettings } from '../../core/settings';
 import { t } from '../../i18n';
 import { useAccess } from '../../platform/access';
 import { useStore } from '../../state/store';
+import { PackageReview } from '../../components/settings/PackageReview';
 import { PluginsPage } from '../../components/settings/PluginsPage';
 import { resetPackageWork, usePackageManager, type PackageManager } from '../../components/settings/packageManager';
 
@@ -112,6 +113,32 @@ describe('packageManager workOwner persistence', () => {
     useHubPlugins.setState(initialHubPlugins, true);
     useStore.setState({ toasts: [] });
     vi.unstubAllGlobals();
+  });
+
+  it('reviews an authorized registry key change once and submits the exact approved digest', async () => {
+    const old = makePreview({ digest: 'c'.repeat(64), signer: 'd'.repeat(64), version: '0.9.0' });
+    const snapshot = makeSnapshot({ plugins: [{ ...old, source: 'registry', applied: true, shipped: false, state: 'active' }] });
+    let approval;
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url !== packageRoutes.workspace) return new Response(null, { status: 404 });
+      if (init?.method !== 'POST') return Response.json(snapshot);
+      approval = JSON.parse(new Headers(init.headers).get('X-Plugin-Review')!);
+      return Response.json({ ok: true });
+    });
+    let manager!: PackageManager;
+    function Harness() {
+      manager = usePackageManager('workspace');
+      return createElement(PackageReview, { manager, remote: true });
+    }
+    await ui.renderAsync(createElement(Harness));
+    await flush();
+    await act(async () => manager.inspect({ pack: { ...makePreview(), source: 'registry', defaultInstall: false }, location: 'registry' }));
+    const dialog = document.querySelector('[data-package-review="update"]');
+    expect(dialog?.textContent).toContain(t('plugins.pack.official'));
+    expect(dialog?.textContent).not.toContain(SIGNER);
+    await act(async () => manager.confirm());
+    expect(approval).toMatchObject({ action: 'update', source: 'registry', digest: DIGEST, approval: DIGEST, previous: old.digest });
+    expect(approval).not.toHaveProperty('unsigned');
   });
 
   it('keeps ZIP upload/install running across Settings unmount, moves task to background, and delivers completion toast', async () => {

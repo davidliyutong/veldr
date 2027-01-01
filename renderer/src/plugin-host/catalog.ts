@@ -358,20 +358,19 @@ function pluginStateKey(list: readonly PluginDef[], fn: (p: PluginDef) => boolea
   return key;
 }
 
-/** The plugins that are on, re-rendered only when the active set actually
- * changes (never on unrelated setting edits). */
-export function useActivePlugins(machine?: string): PluginDef[] {
+// Settings retains suspended entries for recovery. Both the setting and
+// the hub's later activation receipt can independently change this list.
+export function useEnabledPlugins(machine?: string): PluginDef[] {
   const list = usePluginList((s) => s.list);
   const hubKey = useHubPlugins(() => pluginStateKey(list, (p) => pluginEnabled(p, undefined, machine)));
   const settingsKey = useSettings((s) => pluginStateKey(list, (p) => pluginEnabled(p, s.values, machine)));
-  const suspendedKey = useSyncExternalStore(subscribeSuspendedPlugins, () => pluginStateKey(list, (p) => isPluginSuspended(p.id)));
-  return useMemo(() => {
-    const out: PluginDef[] = [];
-    for (let i = 0; i < list.length; i++) {
-      if (hubKey[i] === '1' && settingsKey[i] === '1' && suspendedKey[i] === '0') out.push(list[i]);
-    }
-    return out;
-  }, [list, hubKey, settingsKey, suspendedKey]);
+  return useMemo(() => list.filter((_, i) => hubKey[i] === '1' && settingsKey[i] === '1'), [list, hubKey, settingsKey]);
+}
+
+export function useActivePlugins(machine?: string): PluginDef[] {
+  const enabled = useEnabledPlugins(machine);
+  const suspendedKey = useSyncExternalStore(subscribeSuspendedPlugins, () => pluginStateKey(enabled, (p) => isPluginSuspended(p.id)));
+  return useMemo(() => enabled.filter((_, i) => suspendedKey[i] === '0'), [enabled, suspendedKey]);
 }
 
 /** A replacement can arrive between renders without an intermediate

@@ -17,6 +17,7 @@ const entry = z.strictObject({
   version,
   engines,
   api: packageManifest.shape.api,
+  service: z.literal(true).optional(),
   digest: sha256,
   integrity: sha256,
   actions: actionNames,
@@ -47,11 +48,12 @@ export function machineModule(pack: Distribution): MachineModule {
   return entry.parse({
     id: m.id,
     ...(m.api && { api: m.api }),
+    ...(m.service && { service: true }),
     version: m.version,
     engines: m.engines,
     digest: pack.digest,
     integrity: m.integrity.machine,
-    actions: m.contributes?.actions,
+    actions: m.service ? ['service.activate'] : m.contributes?.actions,
     size: pack.modules.machine?.length,
     ...(native && { native }),
   });

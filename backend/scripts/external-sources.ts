@@ -185,6 +185,12 @@ export function declaredExternalSources(slug: string): readonly DeclaredExternal
     },
     // Pinned runtime artifacts and local AI models
     {
+      file: 'site/src/plugins.ts',
+      host: 'github.com',
+      category: 'artifact-pin',
+      purpose: 'Signed plugin index and release downloads',
+    },
+    {
       file: 'backend/shared/artifacts/model-catalog.ts',
       host: 'huggingface.co',
       category: 'artifact-pin',

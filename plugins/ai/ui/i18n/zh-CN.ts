@@ -4,7 +4,7 @@ import type { en } from './en';
 
 export const zhCN: Record<keyof typeof en, string> = {
   'settings.plugins.ai.enabled': 'AI 助手',
-  'settings.plugins.ai.enabled.desc': '启用 AI 助手，用于翻译、代码补全等任务。默认关闭。',
+  'settings.plugins.ai.enabled.desc': '启用 AI 助手，用于翻译、代码补全等任务。',
   'ai.title': 'AI 助手',
   'ai.description': '提交说明、差异审查、解释与翻译、行内补全和语音听写，使用你在「设置 › AI 提供方」中选择的模型。',
   'settings.section.ai': 'AI 助手',

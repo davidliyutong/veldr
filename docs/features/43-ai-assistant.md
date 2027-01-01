@@ -1,12 +1,12 @@
 # 43 · AI Assistant
 
-The optional assistant uses the [provider registry](44-ai-providers.md) shared with chats. A choice applies to one task because permission to send selected prose to a provider need not include permission to send source code or dictation history.
+The built-in assistant uses the [provider registry](44-ai-providers.md) shared with chats. A choice applies to one task because permission to send selected prose to a provider need not include permission to send source code or dictation history.
 
 ## Trust and execution
 
 The hub owns credentials, provider calls, model workers, review storage and usage accounting. A machine supplies file and Git data through its existing protocols. This keeps credentials and model installations off remote nodes. See [provider security](44-ai-providers.md#security) and [the assistant's security boundaries](../../SECURITY.md#ai-assistant).
 
-The assistant starts disabled. A request that needs Git data depends on the Git service for that machine.
+The assistant is linked into the application so local dictation stays available independently of the selected hub. Its switch controls activation. Users cannot uninstall it. A request that needs Git data depends on the Git service for that machine.
 
 The local engine uses verified workers on the hub host. A readiness check or download plan must use one catalog revision, since an update can change a model's requirements. Unloading can overlap another install. Before deleting dependencies, check their identity and whether another model still uses them.
 

@@ -67,6 +67,11 @@ export class SessionPackages {
     };
   }
 
+  serviceDigest(id: string) {
+    const dist = this.#desired?.code.get(id);
+    return dist?.manifest.service ? dist.digest : undefined;
+  }
+
   async ready(id: string, expected: string, signal?: AbortSignal) {
     if (this.#desired?.code.get(id)?.digest !== expected) throw new Fail('plugin_unavailable', 503);
     if (this.#installed?.code.get(id)?.digest === expected) return;

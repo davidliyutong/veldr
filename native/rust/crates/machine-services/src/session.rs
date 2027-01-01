@@ -91,6 +91,7 @@ struct Session {
     binding: watch::Receiver<BindingState>,
     retiring: watch::Receiver<bool>,
     packages: package_store::Session,
+    installed: tokio::sync::Mutex<Option<(u64, Vec<Value>)>>,
     traffic: crate::transfer::Traffic,
 }
 
@@ -170,12 +171,44 @@ async fn withdraw_plugins(binding: &Binding, ids: Vec<String>) -> std::io::Resul
     match socket.read_u8().await {
         Ok(1) => Ok(()),
         Ok(_) => Err(std::io::ErrorKind::InvalidData.into()),
-        Err(err) if is_disconnected_io(&err) => Ok(()),
         Err(err) => Err(err),
     }
 }
 
 impl Session {
+    async fn select_services(&self, binding: &Binding) -> Result<()> {
+        let selection = self.packages.services().await;
+        let mut programs = selection.programs;
+        let mut last = self.installed.lock().await;
+        programs.retain(|p| {
+            !self
+                .services
+                .endpoints
+                .contains_key(p["module"]["id"].as_str().unwrap_or_default())
+        });
+        if last
+            .as_ref()
+            .is_some_and(|(id, previous)| *id == binding.session && previous == &programs)
+        {
+            return Ok(());
+        }
+        if !programs.is_empty() {
+            let mut socket = binding
+                .endpoint
+                .attach(json!({"type":"services","session":binding.session,"programs":programs}))
+                .await?;
+            match timeout(Duration::from_secs(15), socket.read_u8()).await?? {
+                1 => {}
+                // Leave successful bindings usable. The next request can
+                // retry after another session releases a conflicting socket.
+                2 => return Ok(()),
+                _ => return Err("machine services rejected".into()),
+            }
+        }
+        *last = Some((binding.session, programs));
+        Ok(())
+    }
+
     async fn extension(&self) -> Result<(Arc<Binding>, crate::activation::Lease)> {
         acquire_binding(&self.binding, &self.wake, &self.retiring).await
     }
@@ -290,6 +323,7 @@ impl Session {
                 let BindingState::Ready(binding) = self.binding.borrow().clone() else {
                     return Ok(());
                 };
+                *self.installed.lock().await = None;
                 withdraw_plugins(&binding, ids).await
             };
             if let Err(e) = timeout(
@@ -306,9 +340,13 @@ impl Session {
                 };
                 return respond(
                     stream,
-                    json!({"ok":false,"code":code,"error":"inventory rejected"}),
+                    json!({"ok":false,"code":code,"error":format!("plugin_sync_{:?}", e.kind())}),
                 )
                 .await;
+            }
+            let binding = self.binding.borrow().clone();
+            if let BindingState::Ready(binding) = binding {
+                self.select_services(&binding).await?;
             }
             return Ok(());
         }
@@ -353,13 +391,32 @@ impl Session {
         if header.op == "plugin" {
             if let Some(id) = header.plugin.as_deref() {
                 if let Some(service) = self.services.endpoints.get(id) {
-                    return service.serve(&self.services, id, &raw, stream).await;
+                    let Some(program) = self
+                        .packages
+                        .services()
+                        .await
+                        .programs
+                        .into_iter()
+                        .find(|p| p["module"]["id"] == id)
+                    else {
+                        return respond(stream,json!({"ok":false,"code":"plugin_not_installed","error":"plugin_not_installed"})).await;
+                    };
+                    let digest = program["module"]["digest"]
+                        .as_str()
+                        .ok_or("missing service digest")?;
+                    let mut private = serde_json::to_vec(&program)?;
+                    private.push(b'\n');
+                    private.extend_from_slice(&raw);
+                    return service
+                        .serve(&self.services, id, digest, &private, &raw, stream)
+                        .await;
                 }
             }
         }
         let Some((binding, _lease)) = self.acquire_extension(stream).await? else {
             return Ok(());
         };
+        self.select_services(&binding).await?;
         let transfer = match header.op.as_str() {
             "plugin" if header.transfer.is_some() => match header.transfer.as_deref() {
                 Some(kind @ ("file" | "loopback")) => Some(kind),
@@ -460,6 +517,7 @@ pub async fn relay(
     let (publish, binding) = watch::channel(initial);
     let session = Arc::new(Session {
         packages: supervisor.services.packages.session(),
+        installed: tokio::sync::Mutex::new(None),
         services: supervisor.services,
         run: supervisor.run,
         wake: supervisor.wake,
@@ -468,7 +526,13 @@ pub async fn relay(
         traffic: Default::default(),
     });
     let mut jobs = JoinSet::new();
-    let reverse = bind_extensions(mux, supervisor.endpoints, hello.clone(), publish);
+    let reverse = bind_extensions(
+        mux,
+        supervisor.endpoints,
+        hello.clone(),
+        publish,
+        Some(&session),
+    );
     tokio::pin!(reverse);
     let mut retiring = supervisor.retiring;
     let mut notified = false;
@@ -518,6 +582,7 @@ async fn bind_extensions(
     mut endpoints: watch::Receiver<EndpointState>,
     mut hello: Value,
     publish: watch::Sender<BindingState>,
+    owner: Option<&Session>,
 ) -> Result<()> {
     let mut backoff = REBIND_BACKOFF_MIN;
     loop {
@@ -565,6 +630,9 @@ async fn bind_extensions(
         let bound_at = tokio::time::Instant::now();
         let mut jobs = JoinSet::new();
         set_binding(&publish, BindingState::Ready(binding.clone()));
+        if let Some(s) = owner {
+            let _ = s.select_services(&binding).await;
+        }
         let mut rebind = false;
         loop {
             tokio::select! {
@@ -668,7 +736,8 @@ mod tests {
 
         let mux_clone = mux.clone();
         let binder = tokio::spawn(async move {
-            let _ = bind_extensions(&mux_clone, ep_rx, json!({"type":"session"}), pub_tx).await;
+            let _ =
+                bind_extensions(&mux_clone, ep_rx, json!({"type":"session"}), pub_tx, None).await;
         });
 
         let pause_task = tokio::spawn(async move {
@@ -742,7 +811,8 @@ mod tests {
 
         let mux_clone = mux.clone();
         let binder = tokio::spawn(async move {
-            let _ = bind_extensions(&mux_clone, ep_rx, json!({"type":"session"}), pub_tx).await;
+            let _ =
+                bind_extensions(&mux_clone, ep_rx, json!({"type":"session"}), pub_tx, None).await;
         });
 
         // Wait for first binding.
@@ -784,7 +854,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn withdraw_plugins_treats_disconnected_host_as_already_withdrawn() {
+    async fn withdraw_plugins_requires_ack_from_an_attached_host() {
         let dir = TempDir::new("ms-withdraw");
 
         // 1. Missing socket (crashed/exited host) -> Ok(())
@@ -798,12 +868,15 @@ mod tests {
         };
         withdraw_plugins(&missing, vec!["p1".into()]).await.unwrap();
 
-        // 2. Host accepts withdraw and closes without ack (crashed mid-withdraw / gone session) -> Ok(())
+        // 2. An attached host closing without an acknowledgement cannot authorize a new selection.
         let eof_path = dir.0.join("eof.sock");
         let eof_listener = UnixListener::bind(&eof_path).unwrap();
         let eof_server = tokio::spawn(async move {
             let (s, _) = eof_listener.accept().await.unwrap();
-            drop(s);
+            BufReader::new(s)
+                .read_line(&mut String::new())
+                .await
+                .unwrap();
         });
         let eof_binding = Binding {
             endpoint: Endpoint {
@@ -815,7 +888,7 @@ mod tests {
         };
         withdraw_plugins(&eof_binding, vec!["p1".into()])
             .await
-            .unwrap();
+            .unwrap_err();
         eof_server.await.unwrap();
 
         // 3. Live host replies [1] -> Ok(()), live host replies [0] -> InvalidData

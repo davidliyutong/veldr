@@ -2,7 +2,7 @@ import { executable } from '#shared/host/executable.ts';
 // The command line's payloads (kernel/payloads.ts): a tar archive embedded
 // in the executable at build time (`bun build --compile … payload.tar`,
 // found among Bun.embeddedFiles), laid out as payloads() reads it; the
-// development flags --agent-dir and --ext-dir come first, and `<slug> desktop`
+// development flag --agent-dir comes first, and `<slug> desktop`
 // may also pass a payload directory via its stdio start message. A
 // development run from the sources has no archive and reads what
 // scripts/build.sh staged in the repository's dist/payload.
@@ -62,7 +62,6 @@ function ownExecutable(): number {
 
 export async function openPayloads(o: {
   agentDir: string;
-  extDir: string;
   payloadDir?: string;
   offline: boolean;
   /** False in `<slug> desktop`, whose machine builds come from its Stage 1
@@ -72,13 +71,9 @@ export async function openPayloads(o: {
   logger?: (line: string) => void;
 }): Promise<Payloads> {
   const e = embedded();
-  // --ext-dir holds <bridge>.vsix itself; the archive has it under ext/.
-  const ext: Files | null = o.extDir
-    ? { get: (p) => (p.startsWith('ext/') ? dirFiles(o.extDir).get(p.slice(4)) : Promise.resolve(null)) }
-    : null;
   const override = o.payloadDir ? dirFiles(o.payloadDir) : null;
   const staged = Bun.isStandaloneExecutable ? null : dirFiles(fileURLToPath(new URL('../../../dist/payload/', import.meta.url)));
-  const files = layered(ext, override, e ?? staged);
+  const files = layered(override, e ?? staged);
   return payloads({
     files,
     agentDir: o.agentDir || undefined,

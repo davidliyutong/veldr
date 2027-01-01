@@ -62,14 +62,14 @@ export interface PackageManager {
 }
 
 const hash = z.string().regex(/^[0-9a-f]{64}$/);
-const sourceId = z.union([hash, z.literal('builtin')]);
+const sourceId = z.union([hash, z.enum(['builtin', 'registry'])]);
 const installFile = z.strictObject({ action: z.enum(['install', 'update']), unsigned: hash.optional(), approval: hash.optional() });
 export const installAction = z.union([
   installFile,
   installFile.extend({ id: pluginId, version: version.optional(), source: sourceId.optional(), digest: hash.optional() }),
 ]);
 export const sourceRequest = z.discriminatedUnion('action', [
-  z.strictObject({ action: z.literal('sources') }),
+  z.strictObject({ action: z.literal('sources'), registry: z.boolean().optional() }),
   z.strictObject({ action: z.literal('addSource'), directory: z.string().min(1).max(4096) }),
   z.strictObject({ action: z.literal('removeSource'), source: hash }),
 ]) satisfies z.ZodType<SourceRequest>;

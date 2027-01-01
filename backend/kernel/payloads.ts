@@ -1,6 +1,5 @@
 // What the hub carries for others: the record of its release, where
-// machines get their build, the video encoder it installs on machines, the
-// VS Code extension it installs into code-server. The host provides them:
+// machines get their build, the video encoder it installs on machines. The host provides them:
 // the command line from the archive embedded in its executable (or
 // development directories), the desktop app from its resources. The UI's
 // files are no payload of the hub: the desktop shell carries them.
@@ -9,14 +8,13 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import { BRIDGE_EXT, DATA_DIR_NAME } from '#shared/lib/brand.ts';
+import { DATA_DIR_NAME } from '#shared/lib/brand.ts';
 import { userHomeDir } from '#shared/host/hostdirs.ts';
 import { DeployCode, Unsupported } from './machines/transport/errors.ts';
 import { bareName, MACHINE_TARGETS, machineKey, type BuildSource, type MachineBuild } from './machines/transport/builds.ts';
 import { ownFile, ownGz, Release, type OwnExecutable } from './machines/transport/release.ts';
 
-/** Files by their path relative to a root ("machine/release.json",
- * "ext/x.vsix"). */
+/** Files by their path relative to a root ("machine/release.json"). */
 export interface Files {
   get(path: string): Promise<Uint8Array | null>;
 }
@@ -34,8 +32,6 @@ export interface Payloads {
    * gzip-compressed, and the SHA-256 of the executable, which the
    * machine's install checks. */
   encoder(os: string, arch: string, libc?: string): Promise<{ gz: Buffer; digest: string }>;
-  /** The bridge extension (VSIX); null when this build has none. */
-  bridgeVSIX(): Promise<Buffer | null>;
 }
 
 /** Files below a directory of the file system. */
@@ -89,8 +85,8 @@ export interface ReleaseInfo {
 
 /** Payloads laid out as the build writes them: machine/release.json and
  * machine/hc.json (each machine gets its platform's build from the
- * release, release.ts), encoder/encoder-<os>-<arch>[-musl].gz and
- * ext/<bridge>.vsix; agentDir (--agent-dir) holds machine builds searched first:
+ * release, release.ts), encoder/encoder-<os>-<arch>[-musl].gz.
+ * agentDir (--agent-dir) holds machine builds searched first:
  * the release's archives or executables with their SHA256SUMS (offline
  * sites, development). own is the running executable
  * (the command line's, compiled). Results are cached. */
@@ -171,10 +167,6 @@ export function payloads(o: {
     encoder: (os, arch, libc) => {
       const plat = `${os}-${arch}${libc === 'musl' ? '-musl' : ''}`;
       return gzEntry(`encoder/encoder-${plat}.gz`, `video encoder for ${plat}`);
-    },
-    async bridgeVSIX() {
-      const b = await o.files.get(`ext/${BRIDGE_EXT}.vsix`);
-      return b ? Buffer.from(b) : null;
     },
   };
 }

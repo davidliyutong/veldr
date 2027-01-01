@@ -290,10 +290,6 @@ while IFS= read -r entry; do
     if [[ "$f" =~ ^plugins/([^/]+)/ui/ && "$target" =~ ^plugins/${BASH_REMATCH[1]}/desktop/contract(\.ts)?$ ]]; then
       continue
     fi
-    # The shell shares only the import-free Web App catalog contract.
-    if [[ "$f" == desktop/* && "$target" =~ ^plugins/webapps/shared/contract(\.ts)?$ ]]; then
-      continue
-    fi
     if [[ "$target" =~ ^plugins/[^/]+/ui(/|$) && "$f" != plugins/*/ui/* ]]; then
       echo "$f:$line: only the renderer plugin host and the owning plugin may import '$spec'"
       xref_bad=1

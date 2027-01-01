@@ -33,6 +33,8 @@ pub(super) struct Module {
     pub integrity: String,
     pub size: usize,
     pub actions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub native: BTreeMap<String, Addon>,
 }
@@ -90,6 +92,10 @@ impl Catalog {
                 || !digest(&entry.integrity)
                 || !(1..=8 << 20).contains(&entry.size)
                 || entry.api.as_ref().is_some_and(|api| api != "workbench")
+                || (entry.service.is_some()
+                    && (entry.service != Some(true)
+                        || entry.api.is_none()
+                        || entry.actions != ["service.activate"]))
                 || !(1..=128).contains(&entry.actions.len())
                 || !entry.actions.iter().all(|s| action(s))
                 || entry.version.len() > 128

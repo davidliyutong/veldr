@@ -44,9 +44,11 @@ const descriptor = pluginManifest.extend({
   ...projectManifest
     .pick({
       api: true,
+      service: true,
       dependencies: true,
       defaultInstall: true,
       title: true,
+      category: true,
       libraries: true,
       version: true,
       engines: true,
@@ -110,12 +112,13 @@ export function ordered(inputs: unknown[], side?: 'hub' | 'machine'): Builtin[] 
   const entries = inputs.map((v) => descriptor.parse(v)).sort((a, b) => rank(a) - rank(b) || (a.id < b.id ? -1 : 1));
   const byId = new Map(entries.map((e) => [e.id, e]));
   if (byId.size !== entries.length) throw new Error('duplicate builtin id');
-  activationOrder(entries.map((m) => (m.api ? { ...m, hub: packageHost(m, !!m.entrypoints?.hub) } : m)));
+  activationOrder(entries.map((m) => (m.api && !m.service ? { ...m, hub: packageHost(m, !!m.entrypoints?.hub) } : m)));
   validateDistribution(entries);
   const namespaces = new Set(byId.keys());
   const commandLinks = new Set<string>();
   const localSockets = new Set(['hc.sock', 'node.sock', 'env.sock', 'open.sock']);
   for (const e of entries) {
+    if (e.api && !!e.desktop !== !!e.entrypoints?.desktop) throw Error('desktop entry mismatch: ' + e.id);
     if (!!e.api !== !!(e.version && e.engines && e.entrypoints)) throw Error('incomplete package description: ' + e.id);
     for (const target of ['hub', 'machine'] as const) {
       for (const id of e.contracts?.[target] ?? []) {
@@ -134,15 +137,17 @@ export function ordered(inputs: unknown[], side?: 'hub' | 'machine'): Builtin[] 
     const { id } = e;
     if (e.machineService) {
       const { socket } = e.machineService;
-      if (e.machine !== true || e.api || e.machineSockets?.length || localSockets.has(socket)) throw Error('invalid service: ' + id);
+      if (e.machine !== true || (e.api && !e.service) || e.machineSockets?.length || localSockets.has(socket))
+        throw Error('invalid service: ' + id);
       localSockets.add(socket);
     }
     for (const name of e.machineLinks ?? []) {
-      if (e.machine !== true || e.api || commandLinks.has(name)) throw Error('invalid command link for ' + id + ': ' + name);
+      if (e.machine !== true || (e.api && !e.service) || commandLinks.has(name))
+        throw Error('invalid command link for ' + id + ': ' + name);
       commandLinks.add(name);
     }
     for (const name of e.machineSockets ?? []) {
-      if (e.machine !== true || e.api || localSockets.has(name)) throw Error('invalid socket for ' + id + ': ' + name);
+      if (e.machine !== true || (e.api && !e.service) || localSockets.has(name)) throw Error('invalid socket for ' + id + ': ' + name);
       localSockets.add(name);
     }
     if (!!e.hub !== !!e.operation || (e.machineOrder !== undefined && !e.machine)) throw Error('missing host declaration: ' + id);
@@ -465,16 +470,33 @@ function checkFeatureLocations(root: string) {
   if (lstatSync(join(root, 'backend/features'), { throwIfNoEntry: false })) walk('backend/features', false);
 }
 
+export const distributionPath = 'spec/plugin-distribution.json';
+
+export function distribution(root: string) {
+  const ids = z.array(pluginManifest.shape.id);
+  const selection = z.strictObject({ linked: ids, bundled: ids }).parse(JSON.parse(read(root, distributionPath)));
+  const all = [...selection.linked, ...selection.bundled];
+  if (new Set(all).size !== all.length) throw Error('duplicate plugin in distribution');
+  return selection;
+}
+
 export function manifests(root: string) {
-  return ordered(
-    readdirSync(join(root, 'plugins'), { withFileTypes: true })
-      .filter((e) => e.isDirectory() || e.isSymbolicLink())
-      .map(({ name: id }) => {
-        const item = descriptor.parse(JSON.parse(read(root, 'plugins/' + id + '/manifest.json')));
-        if (item.id !== id) throw new Error('directory and id differ: ' + id);
-        return item;
-      }),
-  );
+  const { linked, bundled } = distribution(root);
+  const expected = new Set([...linked, ...bundled]);
+  const entries = readdirSync(join(root, 'plugins'), { withFileTypes: true })
+    .filter((e) => e.isDirectory() || e.isSymbolicLink())
+    .map(({ name: id }) => {
+      const item = descriptor.parse(JSON.parse(read(root, 'plugins/' + id + '/manifest.json')));
+      if (item.id !== id) throw new Error('directory and id differ: ' + id);
+      if (item.defaultInstall !== undefined) throw Error('select preinstalled plugins in ' + distributionPath);
+      if (item.api && linked.includes(id)) throw Error('linked plugin cannot be a ZIP: ' + id);
+      if (!item.api && bundled.includes(id)) throw Error('bundled plugin must be a ZIP: ' + id);
+      if (!item.api && !linked.includes(id)) throw Error('missing linked plugin in distribution: ' + id);
+      expected.delete(id);
+      return bundled.includes(id) ? { ...item, defaultInstall: true } : item;
+    });
+  if (expected.size) throw Error('unknown plugin in distribution: ' + [...expected].join(', '));
+  return ordered(entries);
 }
 
 export function discover(root: string) {
@@ -632,6 +654,11 @@ function discoverProject(root: string) {
     if (contribution.hub?.stateWorker) read(root, worker);
     else if (lstatSync(join(root, worker), { throwIfNoEntry: false })) throw Error('undeclared hub state worker: ' + id);
     if (machine) read(root, 'plugins/' + id + '/machine/index.ts');
+    const machineWorker = 'plugins/' + id + '/machine/state-worker.ts';
+    if (lstatSync(join(root, machineWorker), { throwIfNoEntry: false })) {
+      if (!machine || !contribution.service) throw Error('machine state worker requires a packaged service: ' + id);
+      read(root, machineWorker);
+    }
     if (contribution.native) {
       const nativeBase = 'plugins/' + id + '/' + contribution.native.rust;
       read(root, nativeBase + '/Cargo.toml');
@@ -801,7 +828,15 @@ export async function generate(root: string, check: boolean) {
     ].join('\n');
   }
   const distributed = entries.filter((e) => e.api);
-  const deps = new Set(['react', 'react/jsx-runtime', 'react-dom', 'react-dom/client', 'zustand', 'zustand/vanilla']);
+  const deps = new Set([
+    'react',
+    'react/jsx-runtime',
+    'react-dom',
+    'react-dom/client',
+    'zustand',
+    'zustand/vanilla',
+    'zustand/react/shallow',
+  ]);
   outputs['renderer/src/plugin-host/libraries.gen.ts'] = [
     ...vendors.map((key) => "export * from '../lib/vendor/" + key + "/assets';"),
     'export const libraries={',
@@ -813,7 +848,7 @@ export async function generate(root: string, check: boolean) {
   const workspace = workspaceExports(root);
   for (const [key, file] of workspace) {
     if (key.startsWith('@host/')) {
-      if (!key.startsWith('@host/owned/')) deps.add(key);
+      if (!key.startsWith('@host/owned/') || key === '@host/owned/agents') deps.add(key);
     } else if (dependencies.has(key.split('/').slice(0, 2).join('/')) && packageRuntime(file) && /\.tsx?$/.test(file)) deps.add(key);
   }
   outputs['backend/hosts/bun/workbench-exports.ts'] =
@@ -832,10 +867,10 @@ export async function generate(root: string, check: boolean) {
       ');',
   ].join('\n');
   outputs['backend/hosts/common/distributions.ts'] = [
-    'export const distributedIds: readonly string[] = ' + JSON.stringify(distributed.map((e) => e.id)) + ';',
-    'export const defaultIds: ReadonlySet<string> = new Set<string>(' +
+    'export const packageIds: readonly string[] = ' + JSON.stringify(distributed.map((e) => e.id)) + ';',
+    'export const distributedIds: readonly string[] = ' +
       JSON.stringify(distributed.filter((e) => e.defaultInstall).map((e) => e.id)) +
-      ');',
+      ';',
   ].join('\n');
   const nativeEntries = entries
     .filter((e) => e.native)
@@ -854,7 +889,7 @@ export async function generate(root: string, check: boolean) {
     '}',
     'export const nativePlugins: readonly NativePluginContribution[] = ' + JSON.stringify(nativeEntries) + ';',
   ].join('\n');
-  const owners = hubs.filter((e) => e.hub!.machineState && !e.api);
+  const owners = hubs.filter((e) => e.hub!.machineState && (!e.api || e.service));
   const nodes = ordered(entries, 'machine').filter((e) => e.machine && !e.api);
   // Registry readers and the maintenance worker never load plugin implementations.
   outputs['backend/hosts/common/declarations.ts'] = [
@@ -923,15 +958,6 @@ export async function generate(root: string, check: boolean) {
     'const linked=core();',
     'return [' + hubs.map((e) => (e.api ? entry(e) : 'linked[' + linked.indexOf(e) + ']!')).join(',') + '];}',
   ].join('\n');
-  const services = nodes.filter((e) => e.machineService);
-  outputs['backend/hosts/machine/services.ts'] = [
-    "import type { ServiceSide } from '#machine/feature.ts';",
-    'export async function service(id:string): Promise<ServiceSide> {',
-    'switch(id) {',
-    ...services.map(({ id }) => `case '${id}':return (await import('../../../plugins/${id}/machine/index.ts')).${id}Machine();`),
-    "default: throw Error('undeclared machine service');",
-    '}}',
-  ].join('\n');
   const args = nodes.filter((e) => e.machine === 'options').map(({ id }) => `${id}: NonNullable<Parameters<typeof ${id}Machine>[0]>`);
   outputs['backend/hosts/machine/builtins.ts'] = [
     ...(nodes.some((e) => e.machine === 'lazy') ? ["import { onDemand } from '#machine/feature.ts';"] : []),
@@ -959,10 +985,34 @@ export async function generate(root: string, check: boolean) {
   // Direct source tests can start their worker without a ZIP. A standalone
   // executable only includes the linked stores and the verified ZIP loader.
   const sourceWorkers = source.filter((e) => e.hub?.stateWorker);
+  const machineWorkers = source.filter(({ id }) =>
+    lstatSync(join(root, 'plugins', id, 'machine/state-worker.ts'), { throwIfNoEntry: false }),
+  );
+  outputs['backend/hosts/bun/source-machine-worker.ts'] = [
+    ...(machineWorkers.length
+      ? [
+          "import {workerData} from 'node:worker_threads';",
+          "import {serveStateWorker} from '#shared/lib/state-worker.ts';",
+          'switch(workerData.kind){',
+          ...machineWorkers.map(
+            ({ id }) =>
+              `case '${id}':serveStateWorker((await import('../../../plugins/${id}/machine/state-worker.ts')).operations(workerData));break;`,
+          ),
+          "default:await import('./state-worker.ts');}",
+        ]
+      : ["await import('./state-worker.ts');"]),
+  ].join('\n');
   outputs['backend/hosts/common/source-state-worker.ts'] = [
     "import {workerData} from 'node:worker_threads';",
     ...(sourceWorkers.length ? ["import {serveStateWorker} from '#shared/lib/state-worker.ts';"] : []),
+    "import {serveHubPool} from './hub-state-pool.ts';",
+    "import type {Operations} from '#shared/lib/state-worker.ts';",
     'switch(workerData.kind){',
+    "case 'pool':serveHubPool(new Map<string,(config:never)=>Operations>([",
+    ...sourceWorkers
+      .filter((e) => e.service)
+      .map(({ id }) => `['${id}', (await import('../../../plugins/${id}/hub/state-worker.ts')).operations],`),
+    ']));break;',
     ...sourceWorkers.map(
       ({ id }) =>
         `case '${id}':serveStateWorker((await import('../../../plugins/${id}/hub/state-worker.ts')).operations(workerData));break;`,
@@ -1002,12 +1052,15 @@ export async function generate(root: string, check: boolean) {
         contractPlugins.map(({ id }) => `${id}: endpoints_${id}`).join(',') +
         '};',
     ].join('\n');
+    const linkedShell = shellPlugins.filter((e) => !e.api);
+    const packagedShell = shellPlugins.filter((e) => e.api);
     outputs['desktop/src/plugins.ts'] = [
+      'export const packagedShellIds:readonly string[]=' + JSON.stringify(packagedShell.map((e) => e.id)) + ';',
       "import type { DesktopPlugin } from './pluginHost';",
-      ...shellPlugins.map(({ id }) => `import { desktopPlugin as desktop_${id} } from '../../plugins/${id}/desktop/index';`),
+      ...linkedShell.map(({ id }) => `import { desktopPlugin as desktop_${id} } from '../../plugins/${id}/desktop/index';`),
       "export { builtinDesktopPluginEndpoints } from './pluginEndpoints';",
       'export const localExtensionIds: readonly string[] = ' + JSON.stringify(localExtensions.map((e) => e.id)) + ';',
-      'export const builtinDesktopPlugins: readonly DesktopPlugin[] = [' + shellPlugins.map(({ id }) => 'desktop_' + id).join(',') + '];',
+      'export const builtinDesktopPlugins: readonly DesktopPlugin[] = [' + linkedShell.map(({ id }) => 'desktop_' + id).join(',') + '];',
     ].join('\n');
   }
   const shortcuts = commandContributions(desktop);
@@ -1055,7 +1108,7 @@ export async function generate(root: string, check: boolean) {
     'export const sourceResidents:ReadonlyMap<string,ResidentInstaller>=new Map(import.meta.env.PROD?[]:[' +
       residents
         .filter((e) => e.api)
-        .map(({ id }) => `['${id}',(await import('../../../plugins/${id}/ui/index')).install]`)
+        .map(({ id, windowEntry }) => `['${id}',(await import('../../../plugins/${id}/ui/${windowEntry ? 'window' : 'index'}')).install]`)
         .join(',') +
       ']);',
     'export const builtinResidents=[' +
@@ -1064,7 +1117,7 @@ export async function generate(root: string, check: boolean) {
         .map(({ id }) => 'install_' + id)
         .join(',') +
       '];',
-    ...providers.map(({ id }) => `import {panels as panels_${id}} from '../../../plugins/${id}/ui/providerPanels';`),
+    ...providers.filter((e) => !e.api).map(({ id }) => `import {panels as panels_${id}} from '../../../plugins/${id}/ui/providerPanels';`),
     ...(simple.length
       ? ["import {lazyPlugin,manifestBase,type LazyPluginStub} from './lazy';", "import {updateBuiltin} from './registry';"]
       : ui.some((e) => e.ui === 'lazy')
@@ -1077,7 +1130,9 @@ export async function generate(root: string, check: boolean) {
           ]
         : [],
     ),
-    ...local.map(([key, id]) => 'import {' + key + "Manifest} from '../../../plugins/" + id + "/ui/manifest';"),
+    ...local
+      .filter(([, id]) => !entries.find((e) => e.id === id)?.api)
+      .map(([key, id]) => 'import {' + key + "Manifest} from '../../../plugins/" + id + "/ui/manifest';"),
     ...simple.map(({ id, panel }) => `import {${panel ?? 'Command'} as icon_${id}} from 'lucide-react';`),
     ...simple.map(({ id, panel, commands, operation, editorExtensions }) => {
       const extra = editorExtensions ? `editorExtensions:${JSON.stringify(editorExtensions)},` : '';
@@ -1090,14 +1145,22 @@ export async function generate(root: string, check: boolean) {
       } as const satisfies LazyPluginStub;`;
     }),
     'export const builtinProviderPanels=[' +
-      providers.map(({ id }) => `...panels_${id}.map(panel=>({...panel,owner:'${id}'}))`).join(',') +
+      providers
+        .map(({ id, api }) =>
+          api
+            ? `...(import.meta.env.PROD?[]:(await import('../../../plugins/${id}/ui/providerPanels')).panels.map(panel=>({...panel,owner:'${id}'})))`
+            : `...panels_${id}.map(panel=>({...panel,owner:'${id}'}))`,
+        )
+        .join(',') +
       '];',
     'export const sourcePackageIds:ReadonlySet<string>=new Set(import.meta.env.PROD?[]:' +
-      JSON.stringify(distributed.map((e) => e.id)) +
+      JSON.stringify(distributed.flatMap(({ id }) => [id, ...local.filter(([, owner]) => owner === id).map(([key]) => key)])) +
       ');',
     'export const builtins:PluginDef[]=[',
-    ...local.map(
-      ([key, id]) => 'lazyPlugin(' + key + "Manifest,()=>import('../../../plugins/" + id + "/ui').then(m=>m." + key + 'Plugin)),',
+    ...local.map(([key, id]) =>
+      entries.find((e) => e.id === id)?.api
+        ? `...(import.meta.env.PROD?[]:[lazyPlugin((await import('../../../plugins/${id}/ui/manifest')).${key}Manifest,()=>import('../../../plugins/${id}/ui').then(m=>m.${key}Plugin))]),`
+        : 'lazyPlugin(' + key + "Manifest,()=>import('../../../plugins/" + id + "/ui').then(m=>m." + key + 'Plugin)),',
     ),
     ...ui.map(({ id, ui, panel, commands, api }) => {
       const shipped = (code: string) => (api ? '...(import.meta.env.PROD?[]:[' + code + ']),' : code + ',');

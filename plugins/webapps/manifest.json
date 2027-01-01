@@ -1,5 +1,14 @@
 {
   "id": "webapps",
   "order": 21,
-  "ui": "startup"
+  "ui": "startup",
+  "version": "1.0.0",
+  "engines": {
+    "host": "^1.0.0"
+  },
+  "api": "workbench",
+  "category": "development",
+  "entrypoints": {
+    "ui": "ui/index.ts"
+  }
 }

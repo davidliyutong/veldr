@@ -5,6 +5,7 @@ export const manifest = {
   version: '1.0.1',
   engines: { host: '^1.0.0' },
   api: 'workbench',
+  category: 'documents',
   entrypoints: { ui: 'ui/index.ts' },
   order: 9,
   ui: 'resident',

@@ -11,7 +11,7 @@ import { requireNativeAddon } from '#machine/sys/libc.ts';
 import { Agent } from '#machine/agent.ts';
 import { peerCred, socketFd } from '#machine/sys/proc.ts';
 import { activateSockets, inode, listenUnix } from '#machine/sockets.ts';
-import { raceTimeout } from '#shared/lib/process-lifecycle.ts';
+import { waitForResult } from '#shared/lib/wait.ts';
 import { Reader, write } from '#shared/lib/streamio.ts';
 import { stderrLogger } from '#shared/lib/log.ts';
 import { buildDigest } from '#shared/host/executable.ts';
@@ -20,6 +20,7 @@ import { bootstrapDirs } from '../bun/bootstrap.ts';
 import { preloadNativeAddon } from '#shared/native/index.ts';
 import { readLine, type NodeInfo } from '#shared/proto/agentproto/index.ts';
 import { pairDuplex } from '#shared/proto/yamux.ts';
+import { installedProgram, packagedNativeLoader, type InstalledProgram } from './installed.ts';
 import { MachineSession } from './session.ts';
 import { machineFeatures } from './features.ts';
 
@@ -64,6 +65,7 @@ export async function serveMachineHost(instance: string, parent: number, supplie
         { session: number } & (
           | { type: 'local'; name: string; pid: number; uid: number }
           | { type: 'session'; transport: 'yamux' | 'quic'; client?: string; ssh_connection?: string }
+          | { type: 'services'; programs: InstalledProgram[] }
           | { type: 'withdraw'; ids: string[] }
           | {
               type: 'stream';
@@ -78,16 +80,44 @@ export async function serveMachineHost(instance: string, parent: number, supplie
         if (rest !== socket) throw Error('early local payload');
         // Wake and mux reattachment are concurrent. A local CLI request
         // needs the hub binding before it can open a reverse stream.
-        if (!sessions.size) await raceTimeout(bound.promise, 1500);
-        sockets.accept(hello.name, socket, { uid: hello.uid, pid: hello.pid });
+        const signal = AbortSignal.any([agent.signal, AbortSignal.timeout(4500)]);
+        await waitForResult(bound.promise, signal);
+        await sockets.accept(hello.name, socket, { uid: hello.uid, pid: hello.pid }, signal);
         handed = true;
+        return;
+      }
+      if (hello.type === 'services') {
+        const session = sessions.get(hello.session);
+        if (!session) return;
+        let complete = true;
+        for (const program of hello.programs) {
+          const { id, digest } = program.module;
+          if (session.programs.services.get(id)?.digest === digest) continue;
+          try {
+            const side = await installedProgram<import('#machine/feature.ts').MachineSide>(program);
+            if (session.closed) return;
+            await agent.programs.use(session.programs, side, digest, {
+              ...agent.env(id),
+              loadNativeAddon: packagedNativeLoader(program.module, program.directory),
+            });
+          } catch (error) {
+            complete = false;
+            log('machine service ' + id + ': ' + (error as Error).message);
+          }
+        }
+        await write(socket, Buffer.from([complete ? 1 : 2]));
         return;
       }
       if (hello.type === 'withdraw') {
         const session = sessions.get(hello.session);
         if (!session) return;
-        await session.programs.withdraw(hello.ids);
-        await write(socket, Buffer.from([1]));
+        const results = await Promise.allSettled([
+          agent.programs.release(session.programs, hello.ids),
+          session.programs.withdraw(hello.ids),
+        ]);
+        const failed = results.filter((result) => result.status === 'rejected');
+        for (const error of failed) log('withdraw: ' + String(error.reason));
+        await write(socket, Buffer.from([failed.length ? 0 : 1]));
         return;
       }
       if (hello.type === 'stream') {
@@ -132,6 +162,7 @@ export async function serveMachineHost(instance: string, parent: number, supplie
       } finally {
         sessions.delete(hello.session);
         mux.close();
+        await agent.programs.release(mux.programs);
       }
     } finally {
       if (!handed) socket.destroy();
@@ -162,6 +193,7 @@ export async function serveMachineHost(instance: string, parent: number, supplie
     server.close();
     if (inode(path) === ino) rmSync(path, { force: true });
     await agent.close();
+    sockets.close();
     control.close();
   }
 }

@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync
 import { join } from 'node:path';
 import { SLUG } from '../../../../../backend/shared/lib/brand.ts';
 import { tempDir } from '../../../../../backend/shared/testdata/tempdir.ts';
-import { COLLAB_MCP_SERVER_NAME } from '../../../../collab/protocol.ts';
+import { COLLAB_MCP_SERVER_NAME } from '../../../../../backend/shared/contracts/managedMcp.ts';
 import {
   compileCodexCliFlags,
   compileHarnessPlan,

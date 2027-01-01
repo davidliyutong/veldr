@@ -51,7 +51,6 @@ async function startDesktopHub(s: HubStart, logger: Logger, desktopControl?: Des
   const hubSSH = hubSSHFor(s.nodeInstance, controlDir, logger);
   const payloads = await openPayloads({
     agentDir: s.agentDir ?? '',
-    extDir: '',
     payloadDir: s.payload,
     ownDigest: false,
     offline: false,

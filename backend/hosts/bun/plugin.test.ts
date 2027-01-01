@@ -4,8 +4,9 @@ import { buffer } from 'node:stream/consumers';
 import { join } from 'node:path';
 import { existsSync, readdirSync, renameSync, statSync, readFileSync, writeFileSync } from 'node:fs';
 import { Database } from 'bun:sqlite';
-import { generateKeyPairSync, type KeyObject } from 'node:crypto';
+import { generateKeyPairSync, sign, type KeyObject } from 'node:crypto';
 import { hostDir } from '#shared/host/hostdirs.ts';
+import { registryMessage, rootMessage, type RootChain } from '#shared/plugins/trust.ts';
 import { publicBytes, signPlugin, signatureFile } from '#shared/plugins/signing.ts';
 import { ZipFile } from 'yazl';
 import { runDir } from '#shared/host/hostdirs.ts';
@@ -18,6 +19,7 @@ import { running, testHub, testPeer, TEST_HOST, TEST_ORIGIN } from '#kernel/test
 import { testExtensionHost } from '#kernel/plugins/extensions/testing.ts';
 import { PackageFailure } from '#kernel/plugins/packages/management.ts';
 import { restartRequest, packageRoutes, type PackageChange, type PackageSnapshot } from '../../../packages/hub-contract/src/plugins.ts';
+import { builtins } from '../common/source-fixtures.ts';
 import { PluginPackages } from '../common/plugin-packages.ts';
 import { requestPackages, servePackages } from '../common/plugin-control.ts';
 import { pluginPaths } from '#shared/plugins/storage.ts';
@@ -78,8 +80,7 @@ const archive = (
 };
 
 const manager = (base: string) => new PluginPackages(base, [], checkModule);
-async function live(base: string, headless = false) {
-  const packages = manager(base);
+async function live(base: string, headless = false, packages = manager(base)) {
   const fixture = testHub({
     packages: { manager: packages, headless },
     catalog: [],
@@ -213,7 +214,7 @@ test('a paired session cannot approve desktop code, and a stale review cannot re
 
 test('offline admission rejects unsupported hosts, reserved claims and route conflicts before writing', async () => {
   const offline = manager(tempDir('pkg-admission-'));
-  await rejects(offline.run({ action: 'install' }, await archive('1.0.0', { id: 'chat' })), { issue: 'reserved' });
+  await rejects(offline.run({ action: 'install' }, await archive('1.0.0', { id: 'terminals' })), { issue: 'reserved' });
   await rejects(offline.run({ action: 'install' }, await archive('1.0.0', { host: '>=2' })), { issue: 'incompatible' });
   await rejects(offline.run({ action: 'install' }, await archive('1.0.0', { routes: ['/:a', '/:b'] })), /takes the requests/);
   const reserved = await archive('1.0.0', { id: 'pairing', capabilities: ['pairing.request'] });
@@ -281,6 +282,47 @@ test('a new build upgrades its defaults, keeps replacements and respects deliber
   ]);
 });
 
+test('cleanup keeps absent plugin settings in shared sections and machine overrides, but still removes typos', async () => {
+  const base = tempDir('pkg-settings-');
+  const path = join(base, 'settings.json');
+  const saved = {
+    'plugins.vscode.enabled': false,
+    'ai.commit.language': 'zh-CN',
+    'purpose.ai.commit': 'custom',
+    'purpose.chat.codex': 'local',
+    'usage.providers.codex': false,
+    'monitor.refreshSeconds': 5,
+    'codeServer.path': '/opt/code-server',
+    '[machine:box]': { 'codeServer.path': '/bin/code-server', 'chat.maxLive': 3 },
+  };
+  writeFileSync(
+    path,
+    JSON.stringify({
+      ...saved,
+      'purpose.ai.comit': 'typo',
+      '[machine:box]': { ...saved['[machine:box]'], 'chat.maxLve': 2 },
+    }),
+    { mode: 0o600 },
+  );
+  const { settings, hub, close } = await live(base);
+  try {
+    const { problems, values } = settings.state('backend');
+    expect(problems.map((p) => p.key).sort()).toEqual(['chat.maxLve', 'purpose.ai.comit']);
+    expect(values['plugins.vscode.enabled']).toBeUndefined();
+    expect(() => settings.set('codeServer.path', 'box', '/new')).toThrow(/unknown setting/);
+    expect(settings.removeUnknown(problems.flatMap((p) => (p.code === 'unknown' ? [p.token] : [])))).toBe(2);
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual(saved);
+
+    await hub.plugins.change({ add: [builtins().find((p) => p.manifest.id === 'vscode')!] });
+    expect(settings.bool('plugins.vscode.enabled')).toBe(false);
+    expect(settings.string('codeServer.path')).toBe('/opt/code-server');
+    expect(settings.string('codeServer.path', 'box')).toBe('/bin/code-server');
+    expect(settings.state().problems).toEqual([]);
+  } finally {
+    await close();
+  }
+});
+
 test('reload keeps the approved ZIP until the matching restart and retains explicit removals through a cold start', async () => {
   const base = tempDir('pkg-reload-');
   const first = await archive('1.0.0', { reload: true });
@@ -311,11 +353,29 @@ test('reload keeps the approved ZIP until the matching restart and retains expli
     expect(cold.warnings).toEqual([]);
     expect(await cold.read()).toMatchObject({ error: 'not_found' });
     expect(store.list()).toEqual([]);
-    await cold.packages.run({ action: 'install' }, first);
-    expect(await cold.read()).toEqual({ version: '1.0.0', setting: false });
+    expect(cold.settings.state().problems).toEqual([]);
+    expect(cold.settings.lookup('sample.enabled')).toBeUndefined();
   } finally {
     await cold.close();
   }
+  const reopened = await live(base);
+  try {
+    expect(reopened.settings.state().problems).toEqual([]);
+    await reopened.packages.run({ action: 'install' }, first);
+    expect(await reopened.read()).toEqual({ version: '1.0.0', setting: false });
+  } finally {
+    await reopened.close();
+  }
+});
+
+test('an implementation linked in this build cannot be shadowed or uninstalled via an earlier ZIP', async () => {
+  const base = tempDir('pkg-linked-');
+  const bytes = await archive('1.0.0', { id: 'ai' });
+  installationStore(base).install([{ id: 'ai', record: { id: 'ai', version: '1.0.0', archive: bytes, digest: digest(bytes) } }]);
+  const packages = manager(base);
+  expect(await packages.run({ action: 'list' })).toMatchObject({ plugins: [] });
+  await rejects(packages.run({ action: 'install' }, bytes), { issue: 'reserved' });
+  await rejects(packages.run({ action: 'uninstall', id: 'ai' }), { issue: 'reserved' });
 });
 
 test('startup isolates a damaged approved ZIP and leaves it removable', async () => {
@@ -983,4 +1043,229 @@ test('startup reuses verified bundled distributions once per digest and rejects 
   expect(res.warnings).toBeDefined();
   expect(res.warnings!.some((w) => w.includes('damaged installed plugin: alpha'))).toBe(true);
   expect(res.warnings!.some((w) => w.includes('inconsistent installed plugin: beta'))).toBe(true);
+});
+
+function directory(base: string) {
+  const root = generateKeyPairSync('ed25519').privateKey;
+  const key = publicBytes(root).toString('base64');
+  const chain: RootChain = [];
+  let raw = Buffer.alloc(0) as Buffer;
+  let sig = Buffer.alloc(64) as Buffer;
+  let payload = Buffer.alloc(0) as Buffer;
+  let downloads = 0;
+  function delegate(release: KeyObject, revokedKeys: string[] = [], revokedDigests: string[] = []) {
+    const signed = {
+      type: 'plugin-root' as const,
+      version: chain.length + 1,
+      expires: '2099-01-01T00:00:00Z',
+      keys: [key],
+      threshold: 1,
+      release: publicBytes(release).toString('base64'),
+      revokedKeys,
+      revokedDigests,
+    };
+    chain.push({ signed, signatures: [{ key, signature: sign(null, rootMessage(signed), root).toString('base64') }] });
+  }
+  delegate(publisher);
+  const anchor = chain.slice();
+  const url = 'https://github.com/test/project/releases/download/v1/sample.zip';
+  const open = (offline = false) =>
+    new PluginPackages(
+      base,
+      [],
+      checkModule,
+      undefined,
+      offline,
+      async (input) => {
+        if (input === url) {
+          downloads++;
+          return new Response(payload);
+        }
+        if (String(input).endsWith('roots.json')) return new Response(JSON.stringify(chain));
+        return new Response(String(input).endsWith('.sig') ? sig : raw);
+      },
+      anchor,
+    );
+  const publish = async (bytes: Buffer, version: number, signer = publisher, offset = 0) => {
+    const { describePackage } = await import('#kernel/plugins/packages/management.ts');
+    payload = bytes;
+    const dist = await readPackage(bytes);
+    const issued = Math.floor(Date.now() / 1000) + offset;
+    raw = Buffer.from(
+      JSON.stringify({
+        schemaVersion: 2,
+        version,
+        rootVersion: chain.length,
+        issued,
+        expires: issued + 3600,
+        plugins: [{ ...describePackage(dist), engines: dist.manifest.engines, size: bytes.length, url }],
+      }),
+    );
+    sig = sign(null, registryMessage(raw), signer);
+  };
+  return {
+    open,
+    delegate,
+    publish,
+    chain,
+    downloads: () => downloads,
+    tamper: (bytes: Buffer) => {
+      payload = bytes;
+    },
+  };
+}
+
+test('registry discovery pins the reviewed ZIP and persists the last trusted sequence across cold starts', async () => {
+  const base = tempDir('registry-install-');
+  const d = directory(base);
+  const manager = d.open();
+  const list = async (hub = manager) => (await hub.sources({ action: 'sources', registry: true })).find((p) => p.kind === 'registry')!;
+  const zip = await archive('1.2.0');
+  await d.publish(zip, 1, generateKeyPairSync('ed25519').privateKey);
+  expect((await list()).unavailable).toBe(true);
+  expect(d.downloads()).toBe(0);
+  await d.publish(zip, 2);
+  const latest = (await list()).packages[0]!;
+  expect(await list(d.open(true))).toMatchObject({ unavailable: true, packages: [{ id: 'sample' }] });
+  const request = { action: 'install', source: 'registry', id: latest.id, digest: latest.digest } as const;
+  const changed = await archive('1.3.0');
+  d.tamper(changed);
+  await rejects(manager.run(request), { issue: 'changed' });
+  expect(installationStore(base).read('sample')).toBeUndefined();
+  d.tamper(zip);
+  expect((await manager.run(request)).plugins[0]).toMatchObject({ source: 'registry', digest: latest.digest });
+  const update = { action: 'update', id: 'sample', source: 'registry' } as const;
+  for (const version of [1, 2]) {
+    await d.publish(changed, version);
+    await rejects(d.open().run(update), { issue: 'source' });
+  }
+  await d.publish(changed, 3, publisher, -7200);
+  await rejects(d.open().run(update), { issue: 'source' });
+  await d.publish(changed, 3);
+  await rejects(manager.run({ ...update, digest: latest.digest }), { issue: 'changed' });
+  expect(installationStore(base).read('sample')?.digest).toBe(latest.digest);
+  await manager.run(update);
+  expect(installationStore(base).read('sample')?.digest).toBe(digest(changed));
+});
+
+test('a key rotation preserves installed code and authorizes updates only through a verified source', async () => {
+  const base = tempDir('registry-rotate-');
+  const d = directory(base);
+  const old = await archive('1.0.0');
+  await d.publish(old, 40);
+  const p = d.open();
+  await p.run({ action: 'install', source: 'registry', id: 'sample' });
+  const next = generateKeyPairSync('ed25519').privateKey;
+  d.delegate(next);
+  const newer = await archive('1.1.0', { key: next });
+  await d.publish(newer, 1, next);
+  const status = await p.sources({ action: 'sources', registry: true });
+  expect(status[0]!.packages[0]!.blocked).toBeUndefined();
+  await rejects(p.run({ action: 'update' }, newer), { issue: 'signer_changed' });
+  await rejects(p.run({ action: 'update' }, await archive('1.2.0')), { issue: 'signer_changed' });
+  const h = await live(base, false, d.open());
+  try {
+    expect(await h.read()).toMatchObject({ version: '1.0.0' });
+    await h.packages.run({ action: 'update', source: 'registry', id: 'sample' });
+    expect(await h.read()).toMatchObject({ version: '1.1.0' });
+  } finally {
+    await h.close();
+  }
+});
+
+test('a newer offline build rotates its signed defaults and an older build cannot restore the retired key', async () => {
+  const base = tempDir('registry-build-');
+  const d = directory(base);
+  const old = d.chain.slice();
+  const open = (anchor: RootChain, key: KeyObject, version: string) =>
+    new PluginPackages(
+      base,
+      [],
+      checkModule,
+      async () => [{ id: 'sample', bytes: await archive(version, { key }), defaultInstall: true }],
+      true,
+      undefined,
+      anchor,
+    );
+  const list = async (hub: PluginPackages) => (await hub.run({ action: 'list' })).plugins[0];
+  expect(await list(open(old, publisher, '1.0.0'))).toMatchObject({ version: '1.0.0', shipped: true });
+  const next = generateKeyPairSync('ed25519').privateKey;
+  d.delegate(next);
+  expect(await list(open(d.chain, next, '1.1.0'))).toMatchObject({ version: '1.1.0', shipped: true, signer: digest(publicBytes(next)) });
+  expect(await list(open(old, publisher, '1.2.0'))).toMatchObject({ version: '1.1.0', signer: digest(publicBytes(next)) });
+});
+
+test('a revoked pending ZIP cannot replace its healthy predecessor on restart', async () => {
+  const base = tempDir('registry-pending-');
+  const d = directory(base);
+  const h = await live(base, false, d.open());
+  try {
+    const old = await archive('1.0.0', { reload: true });
+    const staged = await archive('1.1.0', { reload: true });
+    await h.packages.run({ action: 'install' }, old);
+    await h.packages.run({ action: 'update' }, staged);
+    expect(installationStore(base).pending()).toHaveLength(1);
+    d.delegate(publisher, [], [digest(staged)]);
+    await h.packages.sources({ action: 'sources', registry: true });
+    expect(installationStore(base).pending()).toHaveLength(0);
+    await h.packages.run({ action: 'restart' });
+    expect(await h.read()).toMatchObject({ version: '1.0.0' });
+    await rejects(h.packages.inspect(staged), { issue: 'revoked' });
+  } finally {
+    await h.close();
+  }
+});
+
+test('a root revocation withdraws live and pending code even if the index is unavailable and prevents offline reuse', async () => {
+  const base = tempDir('registry-revoke-');
+  const d = directory(base);
+  const h = await live(base, false, d.open());
+  const old = await archive('1.0.0', { reload: true });
+  const next = generateKeyPairSync('ed25519').privateKey;
+  try {
+    await h.packages.run({ action: 'install' }, old);
+    await h.setSetting('sample.enabled', false);
+    await h.packages.run({ action: 'update' }, await archive('1.1.0', { reload: true }));
+    expect(installationStore(base).pending()).toHaveLength(1);
+    d.delegate(next, [digest(publicBytes(publisher))]);
+    expect((await h.packages.sources({ action: 'sources', registry: true }))[0]?.unavailable).toBe(true);
+    expect(installationStore(base).pending()).toHaveLength(0);
+    expect(await h.read()).toMatchObject({ error: 'not_found' });
+    expect(h.packages.installed()[0]?.revoked).toBe(true);
+    await rejects(h.packages.inspect(old), { issue: 'revoked' });
+  } finally {
+    await h.close();
+  }
+  const revoked = d.chain.pop()!;
+  const cold = await live(base, false, d.open(true));
+  try {
+    expect(await cold.read()).toMatchObject({ error: 'not_found' });
+    await rejects(cold.packages.run({ action: 'update' }, await archive('1.2.0')), { issue: 'revoked' });
+  } finally {
+    await cold.close();
+  }
+  await rejects(d.open().run({ action: 'update', source: 'registry', id: 'sample' }), { issue: 'source' });
+  d.chain.push(revoked);
+  const replacement = await archive('1.2.0', { key: next });
+  await d.publish(replacement, 1, next);
+  const repaired = await live(base, false, d.open());
+  try {
+    await repaired.packages.run({ action: 'update', source: 'registry', id: 'sample' });
+    expect(await repaired.read()).toEqual({ version: '1.2.0', setting: false });
+  } finally {
+    await repaired.close();
+  }
+});
+
+test('moving defaults online retires only application-owned ZIPs without remaining consumers', async () => {
+  const base = tempDir('pkg-retire-');
+  const build = (ids: string[]) =>
+    new PluginPackages(base, [], checkModule, async () =>
+      Promise.all(ids.map(async (id) => ({ id, defaultInstall: true, bytes: await archive('1.0.0', { id }) }))),
+    );
+  const first = build(['stay', 'monitor', 'basket', 'pdf']);
+  await first.run({ action: 'update' }, await archive('1.1.0', { id: 'basket', dependencies: { pdf: '*' } }));
+  const next = await build(['stay']).run({ action: 'list' });
+  expect(next.plugins.map((p) => p.id)).toEqual(['basket', 'pdf', 'stay']);
+  expect(installationStore(base).read('monitor')).toBeUndefined();
 });

@@ -2,10 +2,12 @@
 export const manifest = {
   id: 'terminals',
   order: 4,
-  messageNamespaces: ['fda', 'terms'],
+  messageNamespaces: ['fda', 'terms', 'history'],
   ui: 'core',
-  hub: { toggle: false, uses: ['agents'], provides: ['cores', 'layouts'] },
+  hub: { toggle: false, provides: ['cores', 'layouts'] },
   operation: 'terminal',
   shortcuts: [{ id: 'app.fullDiskAccess', section: 'app', before: 'app.undo', order: 2 }],
   exports: { hub: ['hub/contract.ts'] },
+  machine: true,
+  machineOrder: 140,
 } as const;

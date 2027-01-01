@@ -9,7 +9,6 @@ import { iconFile } from '../hosts/bun/workbench-icons.ts';
 import { digest, shippedArchiveName } from '../shared/plugins/archive.ts';
 import { EMBEDDED_DIGESTS_NAME } from '../shared/native/index.ts';
 import { HOLDER_BIN } from '../shared/lib/brand.ts';
-import { CHAT_HOST_EMBED_NAME } from './chat-host-bundle.ts';
 import { machineServiceManifest, packHost } from './host-package.ts';
 
 function executable(key: string, name: string) {
@@ -73,7 +72,7 @@ async function testPlugin(id: string) {
 }
 const plugins = Promise.all(distributedIds.map(testPlugin));
 
-export async function syntheticCore(slug: string, key: string, options: { holder?: string; omit?: string; chat?: string } = {}) {
+export async function syntheticCore(slug: string, key: string, options: { holder?: string; omit?: string; icons?: string } = {}) {
   const assets: Record<string, Buffer> = Object.fromEntries(await plugins);
   const sums: Record<string, string> = {};
   const embed = (name: string, data: Buffer) => {
@@ -89,11 +88,10 @@ export async function syntheticCore(slug: string, key: string, options: { holder
       embed('gui-helper.gz', executable(key, 'gui-helper'));
       assets['gpupick.so'] = executable(key, 'gpupick.so');
     }
-    embed(CHAT_HOST_EMBED_NAME, Buffer.from(options.chat ?? 'export const chat=true'));
     assets[EMBEDDED_DIGESTS_NAME] = Buffer.from(JSON.stringify(sums));
     assets['machine-services.bin'] = machineServiceManifest();
   }
-  assets[iconFile] = gzipSync('icons');
+  assets[iconFile] = gzipSync(options.icons ?? 'icons');
   assets['plugin-rpc.bin'] = Buffer.from('export const rpc=true');
   assets['payload.tar'] = Buffer.from(
     await new Bun.Archive({

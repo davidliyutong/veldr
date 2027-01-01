@@ -4,6 +4,7 @@ export const manifest = {
   version: '1.0.2',
   engines: { host: '^1.0.0' },
   api: 'workbench',
+  category: 'documents',
   dependencies: { files: '*', pdf: '^1.0.0' },
   entrypoints: { hub: 'hub/index.ts', machine: 'machine/index.ts', ui: 'ui/package.ts' },
   order: 90,

@@ -5,6 +5,7 @@ export const manifest = {
   version: '1.0.0',
   engines: { host: '^1.0.0' },
   api: 'workbench',
+  category: 'monitoring',
   entrypoints: { ui: 'ui/index.ts' },
   order: 6,
   messageNamespaces: ['perf'],

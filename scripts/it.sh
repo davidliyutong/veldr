@@ -75,7 +75,8 @@ fi
   work=$(mktemp -d)
   trap 'rm -rf "$work"' EXIT
   hub_bin="$work/host-internal"
-  bun backend/scripts/build.ts --out "$hub_bin" --version it --native dist/native --no-require-all-native
+  bash scripts/plugin-assets.sh
+  bun backend/scripts/build.ts --all-plugins --out "$hub_bin" --version it --native dist/native --no-require-all-native
   (cd backend && AGENT_TEST_BIN="$hub_bin" IT_CORE=internal bun test hosts/bun/integration.test.ts)
   echo "==> headless Hub integration tests (pairing-code, mobile WSS, usage)"
   IT_HUB_BIN="$hub_bin" bun test e2e/it/hub-headless.test.ts
@@ -92,7 +93,7 @@ echo "==> packaged SSH deployment and herdr-core integration tests"
   EXTENDED_TESTS=1 bun test kernel/machines/transport/deploy.test.ts -t 'the packaged machine host'
   AGENT_TEST_BIN="$DEPLOY_TEST_BIN" bun test hosts/bun/integration.test.ts
 )
-(cd backend && bun test ../plugins/history/tests/integration/integration.test.ts)
+(cd backend && bun test ../plugins/terminals/tests/integration/integration.test.ts)
 (cd backend && bun test ../plugins/agents/tests/integration/integration.test.ts)
 (cd backend && IT_HOLDER_BIN="$PWD/../dist/native/$holder-$HOST_PLATFORM" IT_TERMCORE_BIN="$PWD/../dist/native/termcore-$HOST_PLATFORM" bun test machine/integration.test.ts)
 

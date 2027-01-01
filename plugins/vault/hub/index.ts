@@ -12,7 +12,7 @@ import type { VaultGate } from './routes/common.ts';
 import { dataRoutes } from './routes/data.ts';
 import { transferRoutes } from './routes/transfer.ts';
 import { manifest } from '../manifest.gen.ts';
-import { sshSecrets, type SSHSecrets } from './contract.ts';
+import { sshSecrets, type SSHSecrets } from '../../machines/hub/contract.ts';
 import { launchEnv as chatLaunch } from '../../chat/hub/contract.ts';
 import { launchEnv as terminalLaunch } from '../../terminals/hub/contract.ts';
 import { MODE_PASSPHRASE } from './store.ts';
@@ -38,7 +38,7 @@ export function vaultPlugin(options: VaultOptions = {}): VaultPlugin {
       await v.stop();
       instance = undefined;
     });
-    ctx.provide(sshSecrets, v.sshSecrets());
+    ctx.contribute(sshSecrets, v.sshSecrets());
     ctx.contribute(chatLaunch, { workspace: (id, ws) => v.workspaceEnv(id, ws, 'chat') });
     ctx.contribute(terminalLaunch, { workspace: (machine, ws) => v.workspaceEnv(machine.id, ws, 'terminal') });
     const { api } = ctx.http;

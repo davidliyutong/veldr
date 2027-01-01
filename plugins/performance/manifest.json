@@ -9,7 +9,7 @@
     "host": "^1.0.0"
   },
   "api": "workbench",
-  "defaultInstall": true,
+  "category": "monitoring",
   "entrypoints": {
     "ui": "ui/index.ts"
   },

@@ -248,6 +248,128 @@ describe('what features see of the sessions', () => {
   });
 });
 
+test('a service shares resources only with admitted sessions and drains after its last withdrawal', async () => {
+  r = await rig({ client: 'first' });
+  const second = r.connect('second');
+  const [a, b] = r.agent.liveSessions();
+  const seen: string[][] = [];
+  let closed = 0;
+  const service = defineMachine(defineProtocol('agents', {}), (env) => ({
+    actions: {},
+    ops: {
+      [Op.Detect]: async (conn, _h, ctx) => {
+        seen.push(
+          env.sessions().map((s) => s.client),
+          ctx.sessions().map((s) => s.client),
+        );
+        await writeLine(conn.stream, { ok: true });
+      },
+    },
+    close() {
+      closed++;
+    },
+  }));
+  const { programs } = r.agent;
+  const start = (s: AgentSession, digest = 'one') => programs.use(s.packages, service, digest, r!.agent.env('agents'));
+  await start(a!);
+  await r.session.request({ op: Op.Detect });
+  expect((await refusalOf(second.request({ op: Op.Detect }))).code).toBe('unknown_plugin');
+  await expect(start(b!, 'two')).rejects.toThrow('conflicting machine service');
+  await start(b!);
+  await second.request({ op: Op.Detect });
+  await programs.release(a!.packages, ['agents']);
+  expect(closed).toBe(0);
+  await second.request({ op: Op.Detect });
+  await programs.release(b!.packages);
+  expect(closed).toBe(1);
+  expect(seen).toEqual([['first'], ['first'], ['first', 'second'], ['first', 'second'], ['second'], ['second']]);
+});
+
+test('withdraw revokes the whole batch before closing and reports every failure', async () => {
+  r = await rig();
+  const { programs } = r.agent;
+  const owner = r.agent.liveSessions()[0]!.packages;
+  const closed: string[] = [];
+  const remaining: string[][] = [];
+  for (const id of ['first', 'second']) {
+    const side = defineMachine(defineProtocol(id, {}), () => ({
+      actions: {},
+      async close() {
+        remaining.push([...owner.services.keys()]);
+        closed.push(id);
+        if (id === 'first') throw Error('failed');
+      },
+    }));
+    await programs.use(owner, side, 'old', r.agent.env(id));
+  }
+  await expect(programs.release(owner)).rejects.toThrow('first: Error: failed');
+  expect(remaining).toEqual([[], []]);
+  expect(closed).toEqual(['first', 'second']);
+  await programs.use(
+    owner,
+    defineMachine(defineProtocol('second', {}), () => ({ actions: {} })),
+    'new',
+    r.agent.env('second'),
+  );
+  expect(owner.services.get('second')?.digest).toBe('new');
+});
+
+test('agent shutdown waits for an in-flight final service cleanup', async () => {
+  r = await rig();
+  const agent = r.agent;
+  const owner = agent.liveSessions()[0]!.packages;
+  const closing = Promise.withResolvers<void>();
+  const done = Promise.withResolvers<void>();
+  const order: string[] = [];
+  await agent.programs.use(
+    owner,
+    defineMachine(defineProtocol('delayed', {}), () => ({
+      actions: {},
+      async close() {
+        closing.resolve();
+        await done.promise;
+        order.push('service');
+      },
+    })),
+    'one',
+    agent.env('delayed'),
+  );
+  const release = agent.programs.release(owner);
+  await closing.promise;
+  const stop = agent.close().then(() => order.push('host'));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  done.resolve();
+  await Promise.all([release, stop]);
+  expect(order).toEqual(['service', 'host']);
+});
+
+extended('log rotation includes services added after startup', async () => {
+  const h = tempHome();
+  const dirs = dirsOf(join(h.home, DATA_DIR_NAME));
+  makeDirs(dirs);
+  const agent = new Agent({ instance: 'dev', dirs, logger: () => {}, features: [], logCheckMs: 25 });
+  const [a, b] = duplexPair();
+  const running = agent.serve(a, 'hub', '');
+  const file = join(dirs.host, 'dynamic.log');
+  try {
+    const owner = agent.liveSessions()[0]!.packages;
+    await agent.programs.use(
+      owner,
+      defineMachine(defineProtocol('dynamic', {}), () => ({ actions: {}, logs: [file] })),
+      'one',
+      agent.env('dynamic'),
+    );
+    writeFileSync(file, Buffer.alloc((1 << 20) + 1));
+    await until(() => statSync(file).size === 0, 'dynamic log rotated');
+    expect(statSync(join(dirs.host, 'dynamic.old.log')).size).toBe(1 << 20);
+  } finally {
+    b.destroy();
+    await agent.close();
+    await running;
+    h.remove();
+  }
+});
+
 describe('ops this build does not serve', () => {
   test('are refused as an unknown plugin is; an unknown op fails', async () => {
     r = await rig();

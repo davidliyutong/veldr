@@ -345,6 +345,11 @@ function Catalog({ target, remote, onOpen }: { target: Target; remote: boolean; 
             {t(manager.listing ? 'plugins.sources.back' : 'plugins.sources.title')}
           </button>
         )}
+        {snapshot?.canChange && !manager.listing && (
+          <button type="button" disabled={busy || failed} onClick={() => void manager.sources({ action: 'sources', registry: true })}>
+            {t('plugins.sources.registry')}
+          </button>
+        )}
         {snapshot?.canChange && (
           <button type="button" className="primary" data-plugin-install="" disabled={busy || failed} onClick={() => manager.pick()}>
             <FileUp aria-hidden />

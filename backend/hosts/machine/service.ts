@@ -13,7 +13,7 @@ import { preloadNativeAddon } from '#shared/native/index.ts';
 import { Op, readLine, type Header } from '#shared/proto/agentproto/index.ts';
 import type { MuxStream } from '#shared/proto/mux.ts';
 import { pairDuplex } from '#shared/proto/yamux.ts';
-import { service } from './services.ts';
+import { installedProgram, packagedNativeLoader, type InstalledProgram } from './installed.ts';
 
 export async function activateService(instance: string, id: string, parent: number, suppliedDirs?: Dirs) {
   console.log = console.info = console.warn = console.error;
@@ -21,7 +21,11 @@ export async function activateService(instance: string, id: string, parent: numb
   const dirs = suppliedDirs ?? bootstrapDirs ?? dirsFor(instance);
   makeDirs(dirs);
   await preloadNativeAddon({ hostDir: dirs.host, instance });
-  const side = await service(id);
+  const stream: MuxStream = pairDuplex(process.stdin, process.stdout);
+  stream.on('error', () => {});
+  const reader = new Reader(stream);
+  const program = await readLine<InstalledProgram>(reader);
+  const side = await installedProgram<import('#machine/feature.ts').ServiceSide>(program);
   if (side.protocol.id !== id || process.ppid !== parent) throw Error('invalid machine service owner');
   const owner = new AbortController();
   // A deferred upgrade may outlive the request that authorized it. Keep it
@@ -33,14 +37,13 @@ export async function activateService(instance: string, id: string, parent: numb
     instance,
     ...dirs,
     logger,
+    packageVersion: program.module.version,
+    loadNativeAddon: packagedNativeLoader(program.module, program.directory),
     signal: owner.signal,
     environ: () => cleanEnv(),
     launchService: (argv, signal) => launchService(argv, dirs.home, cleanEnv(), signal),
   };
   const served = side.start(env);
-  const stream: MuxStream = pairDuplex(process.stdin, process.stdout);
-  stream.on('error', () => {});
-  const reader = new Reader(stream);
   try {
     const header = await readLine<Header>(reader);
     if (header.op !== Op.Plugin || header.plugin !== id || header.digest !== undefined) throw Error('invalid service operation');

@@ -4,6 +4,7 @@ export const manifest = {
   version: '1.0.2',
   engines: { host: '^1.0.0' },
   api: 'workbench',
+  category: 'monitoring',
   entrypoints: { hub: 'hub/index.ts', machine: 'machine/index.ts', ui: 'ui/package.ts' },
   order: 36,
   ui: 'lazy',

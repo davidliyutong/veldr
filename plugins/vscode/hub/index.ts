@@ -1,5 +1,5 @@
 // VS Code (code-server, docs/features/05-vscode-panes.md) on the hub's
-// side. The feature is off by default (plugins.vscode.enabled). In the desktop
+// side. The package can be switched off (plugins.vscode.enabled). In the desktop
 // app, each (hub, machine) VS Code pane renders in an isolated-origin
 // WebContentsView (`desktop/src/vscodeHost.ts`). While it is off, its routes
 // answer plugin_disabled, its work ends (work.ts), and bridge messages stop.
@@ -77,7 +77,6 @@ export function vscodePlugin(options: VSCodeOptions = {}) {
       ...ctx.host.codeServer,
       seedDirs: ctx.host.seedDirs,
       offline: ctx.host.offline,
-      bridgeVSIX: ctx.host.payloads?.bridgeVSIX,
       ...options,
     };
     const deps = ctx.required(resolver);

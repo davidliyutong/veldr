@@ -1,4 +1,5 @@
 export const zhCN = {
+  'quicklook.description': '预览文件并查找内容，无需新开编辑器标签页。',
   'quicklook.binary': '二进制文件，无法预览',
   'quicklook.find': '在预览中查找',
   'quicklook.copyPath': '复制路径',

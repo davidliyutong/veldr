@@ -129,7 +129,7 @@ interface SectionExtension {
   };
   header?: ComponentType;
   overview?: ComponentType<{ m: import('../lib/machine').MachineState; onReplaced: (id: string) => void }>;
-  footer?: ComponentType;
+  footer?: ComponentType<{ machine?: string }>;
   items?: readonly SettingsItem[];
   refreshOnSave?: (key: string) => boolean;
 }

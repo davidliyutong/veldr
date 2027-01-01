@@ -1,5 +1,5 @@
 import { switchHot } from '../../../e2e/harness/settings.ts';
-// Hub AI Assistant (docs/features/43-ai-assistant.md): default-off plugin
+// Hub AI Assistant (docs/features/43-ai-assistant.md): plugin
 // gating, Settings › Plugins enablement and AI Settings UI, offline API
 // validation and same-origin AudioWorklet CSP, Git panel
 // CommitButton integration, and a diff's hunk review in the real editor
@@ -69,11 +69,8 @@ test('model picker invalidates cached lists on same-hint key rotation and only r
   }
 });
 
-test('AI Assistant is off by default, enables in Settings, validates API inputs, and serves AudioWorklet same-origin', async ({
-  app,
-  instance,
-}) => {
-  // Default-off: every /api/p/ai/* route refuses with 404 plugin_disabled.
+test('AI Assistant switches on in Settings, validates API inputs, and serves AudioWorklet same-origin', async ({ app, instance }) => {
+  await switchHot(instance, 'ai', false);
   for (const [method, path, body] of [
     ['GET', '/api/p/ai/status', undefined],
     ['GET', '/api/p/ai/usage', undefined],

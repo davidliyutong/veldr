@@ -9,6 +9,7 @@
 //   bun backend/scripts/release-verify.ts --release-dir dist/release [--expect-desktop]
 //   bun backend/scripts/release-verify.ts --macos-target path/to/App.app [--require-developer-id] [--require-notarized]
 //   bun backend/scripts/release-verify.ts ... [--json]
+import { packageIds } from '../hosts/common/distributions.ts';
 import { spawnSync } from 'node:child_process';
 import { createHash, type Hash } from 'node:crypto';
 import { createReadStream, existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
@@ -472,7 +473,11 @@ async function hashTarGzMembers(
 }
 
 function isDesktopInstaller(name: string, slug: string): boolean {
-  if (name.startsWith(`${slug}-ai-runtime-`)) return false;
+  if (
+    name.startsWith(`${slug}-ai-runtime-`) ||
+    (packageIds.includes(name.split('-')[0]!) && /^[a-z][a-z0-9]*-\d+\.\d+\.\d+(?:[-+][\w.+-]+)?\.zip$/.test(name))
+  )
+    return false;
   return name.endsWith('.dmg') || name.endsWith('.exe') || name.endsWith('.deb') || name.endsWith('.AppImage') || name.endsWith('.zip');
 }
 

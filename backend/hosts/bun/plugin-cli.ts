@@ -168,7 +168,7 @@ async function command(argv: string[]) {
     };
   }
   function selectSource(value: string) {
-    if (value === 'builtin' || /^[0-9a-f]{64}$/.test(value)) return value;
+    if (value === 'builtin' || value === 'registry' || /^[0-9a-f]{64}$/.test(value)) return value;
     try {
       return directoryId(realpathSync(value));
     } catch {
@@ -189,7 +189,9 @@ async function command(argv: string[]) {
               approval: values.approve,
               ...(selection && { id: selection[1], version: selection[2], source: values.source && selectSource(values.source) }),
             }
-          : { action },
+          : action === 'sources'
+            ? { action, registry: true }
+            : { action },
   );
   const instance = values.instance ?? '';
   if (!validInstance(instance)) throw Error('invalid instance');

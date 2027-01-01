@@ -10,8 +10,8 @@ export class CacheWorker {
   private readonly life: AbortSignal;
   private nextLoad = 0;
 
-  constructor(base: string, life: AbortSignal) {
-    this.worker = new StateWorker(() => machineWorker<CacheWorkerData>({ kind: 'usage', base }));
+  constructor(base: string, life: AbortSignal, worker = machineWorker) {
+    this.worker = new StateWorker(() => worker<CacheWorkerData>({ kind: 'usage', base }));
     this.life = life;
   }
 

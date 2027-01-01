@@ -7,7 +7,7 @@ export const en = {
   'command.view.panel.basket': 'Show Context Basket',
   'basket.title': 'Context Basket',
   'basket.description':
-    'Hand files, folders, terminal output, Git changes, commits and processes to a coding agent as context, from their menus or collected in a basket first. What is handed waits in the agent’s composer for you to send.',
+    'Collect files, folders, terminal output, Git changes and processes, then review the context in the coding agent’s composer before sending.',
   'command.basket.add': 'Add to Basket',
   'command.basket.handTo': 'Hand Basket to Agent',
   'command.basket.clear': 'Clear Basket',

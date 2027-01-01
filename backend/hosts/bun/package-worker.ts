@@ -10,31 +10,8 @@ import { Fail } from '#shared/lib/fail.ts';
 import { preloadNativeAddon } from '#shared/native/index.ts';
 import { readRegular } from '#shared/host/regular.ts';
 import { importModule } from '#shared/plugins/loader.ts';
-import {
-  createPluginNativeLoader,
-  currentNativePlatform,
-  isMachineNativePlatform,
-  pluginNativeExtractedFilename,
-} from '#shared/plugins/native.ts';
+import { packagedNativeLoader } from '../machine/installed.ts';
 import type { PackageActions, PackageWorkerData } from '#machine/package-action.ts';
-
-function packagedNativeLoader(m: PackageWorkerData['module'], directory: string): <T = Record<string, unknown>>() => T {
-  const plat = currentNativePlatform();
-  const spec = plat && isMachineNativePlatform(plat) ? m.native?.[plat] : undefined;
-  if (spec) {
-    return createPluginNativeLoader({
-      pluginId: m.id,
-      installed: {
-        path: path.join(directory, 'native', pluginNativeExtractedFilename(m.id, spec.integrity)),
-        integrity: spec.integrity,
-        size: spec.size,
-      },
-    });
-  }
-  return <T = Record<string, unknown>>(): T => {
-    throw new Error(`Native addon for plugin "${m.id}" is not available for platform ${plat ?? `${process.platform}-${process.arch}`}`);
-  };
-}
 
 // Only the session's verified cache can supply code. Recheck after opening
 // the file on the worker and import those exact bytes, never a filesystem URL.

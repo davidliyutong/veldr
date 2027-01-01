@@ -30,6 +30,7 @@ export interface WorkerAiStoreOptions {
   worker?: Worker;
   /** Shared hub-db state worker pool. */
   pool?: StateWorkerPool;
+  openWorker?: typeof hubWorker;
 }
 
 const DEFAULT_WORKER_TIMEOUT_MS = 15_000;
@@ -52,7 +53,7 @@ export class WorkerAiStore implements AiPersistence {
       const data: AiWorkerData = { kind: 'ai', path: file, readOnly };
       this.worker = opts.pool?.ownsDomain(file)
         ? opts.pool.open<ReturnType<typeof operations>>(data, { name: 'ai', onLog: log })
-        : new StateWorker(() => hubWorker<AiWorkerData>(data), log);
+        : new StateWorker(() => (opts.openWorker ?? hubWorker)(data), log);
     } else this.fallback = new MemoryAiStore({ readOnly });
   }
 

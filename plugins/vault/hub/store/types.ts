@@ -99,7 +99,7 @@ export interface Entry {
 }
 
 export { SECRET_KINDS as SSH_SECRET_KINDS } from '../../../machines/shared/contract.ts';
-export type { SSHSecret, SSHInfo, SSHSecretKind } from '../contract.ts';
+export type { SSHSecret, SSHInfo, SSHSecretKind } from '../../../machines/hub/contract.ts';
 
 /** A machine's saved ssh sign-in secret in the file: the machine, the
  * target it was saved for and its kind in the clear, the secret and the

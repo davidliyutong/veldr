@@ -410,7 +410,8 @@ export function usePackageManager(target: Target) {
         const { id, version, digest, dependencies } = pack;
         const previous = selection.snapshot.plugins.find((p) => p.id === id);
         const signer = previous?.nextSigner ?? previous?.signer;
-        if (signer && signer !== pack.signer) throw new PackageWorkError('signer_changed');
+        if (signer && signer !== pack.signer && !(fromSource && (source.pack.source === 'registry' || source.pack.source === 'builtin')))
+          throw new PackageWorkError('signer_changed');
         if (version === (previous?.nextVersion ?? previous?.version)) throw new PackageWorkError('version');
         // Only the version constraints go to a remote resolver before approval.
         let plan: PackagePlan = { add: [], approval: digest, disabled: [] };

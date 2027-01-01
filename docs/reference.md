@@ -25,7 +25,7 @@ The hub's executable is also the machine build of its platform ([42](features/42
 - `veldr node stop [--instance NAME] [--terminal-core]` stops the instance's nodes. `--terminal-core` also ends its terminals. Neither stops the [independent chat host](features/37-agent-chats.md#the-chat-host).
 - `veldr open [-g] PATH[:LINE[:COL]]...`, or `veldr PATH...`: in a terminal the product started, shows files in an editor and opens folders as workspaces in the window that shows the terminal ([49](features/49-terminal-command.md)).
 - `veldr mcp [--instance NAME] [--socket PATH]`: the variable vault's MCP server on stdio for coding agents ([30](features/30-variable-vault.md)).
-- `veldr chat-host`, `veldr collab-mcp`, `veldr term-env`, `veldr ssh-askpass` are internal commands started by the machine service launcher, the chat host, the terminal core and SSH respectively.
+- `veldr chat-host [--plugin-version VERSION]`, `veldr collab-mcp`, `veldr term-env`, `veldr ssh-askpass` are internal commands started by the machine service launcher, the chat host, the terminal core and SSH respectively.
 - `veldr-gui gui-wm`, `gui-probe`, `gui-keep`, `gui-wl`: the GUI helper of program windows on Linux machines, started by the node ([14](features/14-gui-windows.md)).
 
 The terminals the product starts find `~/.veldr[-<instance>]/bin` first in `PATH`, with `veldr` and `veldr-mcp`; add that directory to `PATH` to have them in other shells.
@@ -42,7 +42,7 @@ Use the executable or `bun scripts/dev.ts plugin` from a checkout. See the [stan
 | `veldr plugin pack DIR [--key FILE.pem] [--native DIR] [--out FILE.zip]` | Compile and bundle each entry point (plus verified per-platform native addons when `manifest.json` declares `native`). Supply a private key to sign the package. The default output is `ID-VERSION.zip` in the working directory. |
 | `veldr plugin export ID [--out FILE.zip]` | Copy a bundled ZIP from this build, even if it was replaced or uninstalled. |
 | `veldr plugin inspect FILE.zip` | Validate the archive and any signature. Print its manifest, ZIP SHA-256, signer fingerprint (`null` for an unsigned package), this host’s plugin API version and whether it satisfies `engines.host`. |
-| `veldr plugin sources [--instance NAME]` | Rescan the built-in and additional directories. List the source IDs, ZIPs, versions, signatures and rejected files. |
+| `veldr plugin sources [--instance NAME]` | Refresh the signed online catalog and rescan the built-in and additional directories. List the source IDs, ZIPs, versions, signatures and rejected files. |
 | `veldr plugin source add DIR [--instance NAME]` | Add the directory to this host’s sources. Resolves the path on the CLI host. |
 | `veldr plugin source remove DIR [--instance NAME]` | Forget a directory. A source ID also works if the folder is offline. The built-in source stays registered. |
 | `veldr plugin install PACKAGE [--source SOURCE] [--approve SHA256] [--allow-unsigned SHA256] [--instance NAME]` | Install a trusted package on the hub and synchronize enabled machine entries. Existing and linked IDs are reserved. |
@@ -51,19 +51,22 @@ Use the executable or `bun scripts/dev.ts plugin` from a checkout. See the [stan
 | `veldr plugin list [--instance NAME]` | Read installed distributions, runtime state and pending changes. |
 | `veldr plugin restart [--instance NAME]` | Apply the running hub’s complete pending selection using its [restart transaction](#hub-plugins). |
 
-`PACKAGE` accepts a ZIP path, `ID` or `ID@VERSION`. Use `--source builtin`, a directory path or a source ID to select the requested release from a specific source. Dependencies are resolved across the configured sources. Installed versions stay fixed. Review the list of additional packages and repeat with the printed `--approve SHA256`. The approval binds the root ZIP and the chosen sources and digests of all additions.
+`PACKAGE` accepts a ZIP path, `ID` or `ID@VERSION`. Use `--source registry` to refresh and select from the signed online catalog, `--source builtin`, a directory path or a source ID to select the requested release from a specific source. Dependencies are resolved across the configured sources. Installed versions stay fixed. Review the list of additional packages and repeat with the printed `--approve SHA256`. The approval binds the root ZIP and the chosen sources and digests of all additions.
 
-For an unsigned install or update, pass the reviewed ZIP’s lowercase SHA-256 as `--allow-unsigned`. If additional packages are included, pass the approval hash from the plan instead. A bad signature is always an error. A signed installation or pending update requires the same signing key for later updates. Set `PLUGIN_SIGNING_KEY` to a private key path when running `make build` to sign the bundled ZIPs.
+For an unsigned install or update, pass the reviewed ZIP’s lowercase SHA-256 as `--allow-unsigned`. If additional packages are included, pass the approval hash from the plan instead. A bad signature is always an error. Updates must increase the plugin version and retain the accepted signing key. An authorized successor key is accepted from the official catalog or embedded source. Set `PLUGIN_SIGNING_KEY` to a private key path when running `make build` to sign the bundled ZIPs.
+
+The site serves the plugin directory at `/plugins`, details at `/plugins/ID` and a GitHub release redirect at `/plugins/ID/download/VERSION`. The Hub reads the signed root history from `/plugins/roots.json` and the catalog and detached signature from `/plugins/registry.json` and `/plugins/registry.sig`.
 
 The root `manifest.json` uses the [plugin manifest schema](../backend/shared/plugins/package.ts). Provide a lowercase alphanumeric `id` beginning with a letter, a SemVer `version`, an `engines.host` SemVer range and a map of relative source paths in `entrypoints`. The `1.0.0` plugin API is independent of the hub wire version. The packer writes ZIP format 1 with the manifest, one `dist/<side>.mjs` per entry and its SHA-256 under `integrity` (plus optional `native/<id>-<platform>.node` entries and their digests under `nativeArtifacts` when `native` is declared). A signed archive includes the base64 DER SubjectPublicKeyInfo in `signingKey`. The `signature.ed25519` entry contains the 64 raw signature bytes over the ASCII string `plugin-zip-v1`, one zero byte and the exact `manifest.json` bytes. The signer fingerprint is the lowercase SHA-256 of the DER bytes. The ZIP limit is 32 MiB, expanded total 64 MiB, native addon 16 MiB, module 8 MiB and manifest 64 KiB.
 
-The optional `dependencies` map specifies required plugin IDs and SemVer ranges, for example `{"files":"*","pdf":"^1.0.0"}`. Linked services accept `"*"`. `hub.requires` declares an unversioned service requirement. Use one declaration per provider. `uiRequires` orders UI contributions without requesting installation. The repository build reads `defaultInstall: true` from the project manifest only.
+The optional `dependencies` map specifies required plugin IDs and SemVer ranges, for example `{"files":"*","pdf":"^1.0.0"}`. Linked services accept `"*"`. `hub.requires` declares an unversioned service requirement. Use one declaration per provider. `uiRequires` orders UI contributions without requesting installation. The product build selects preinstalled packages in `spec/plugin-distribution.json`. Browse `/plugins` or `/plugins/<id>` on the site. The signed catalog is served at `/plugins/registry.json` with its detached signature at `/plugins/registry.sig`. The route `/plugins/<id>/download/<version>` redirects to the matching GitHub release asset.
 
 | Entry | Exports and execution |
 | --- | --- |
 | `hub` | `activate(ctx)` in the workspace Extension Host. Set `hub.host` to `"extension"`. Declare HTTP routes relative to `/api/p/<id>`, or `/api/m/:id/p/<id>` for `machine: true`. Register matching handlers on `ctx.http.api` or `ctx.http.machine`. |
 | `ui` | `activate(ctx)` in the workbench. Register the declared commands and use `ctx.call` for local extension actions and `ctx.request` for workspace routes. |
 | `extension` | An `actions` object in the local utility process or web worker. Without a UI entry, command IDs directly name actions. |
+| `desktop` | `desktopPlugin` in the local desktop shell, restricted to the IPC contract compiled into the app. |
 | `machine` | An `actions` object on the target machine. Declare the action names in `contributes.actions`. A workspace machine route can invoke them with `ctx.callMachine`. |
 
 Declare `routes`, `settings`, `wsEvents`, `capabilities`, `commands` and `actions` under `contributes`. Prefix setting keys, event names, capabilities and command IDs with the plugin ID and a dot. Use distinct route parameter names. Machine routes already bind `:id`. Settings take a Boolean, number or string as the initial value. Titles use `en` and optional `zh-CN` text. The generated `api.d.ts` describes the [host APIs](../packages/services/src/plugin.ts).
@@ -71,6 +74,8 @@ Declare `routes`, `settings`, `wsEvents`, `capabilities`, `commands` and `action
 A workspace activation has `ctx.state` for JSON values in its own SQLite database, `ctx.storagePath` for retained files and `ctx.cachePath` for disposable files. A machine action gets a separate `ctx.cachePath` for its hub and release. Local actions running in the desktop UtilityProcess have `ctx.storage` with the same state and directory APIs in the window’s private partition. Browser workers have no filesystem.
 
 Packages using `api: "workbench"` use the same ZIP and lifecycle. Their workspace and machine entries export `createPlugin`. A UI module exports `plugin` at startup, `manifest` and `loadPlugin` for lazy activation, `loadPanel` for a simple panel or `install` for a resident contribution. For a simple panel, set `panel` to a Lucide export name. The packer adds the required `panelIcon` export to the compiled UI module. A local Extension Host module can export `connect` for a typed MessagePort protocol. Use `order` for the initial display order. List other installed plugins under `uiRequires` to place their views first. List host-provided lazy library imports in `libraries`. Resolve them through `@host/libraries`. The compiler checks the public workbench exports and available libraries before installation. See [developing a shipped plugin](../CONTRIBUTING.md#developing-a-shipped-plugin).
+
+A workbench package with `service: true` supplies its own declarations and typed service implementation via `createPlugin` in the trusted hub. A machine service receives its worker factory when the node activates the approved module. An optional `desktop` entry accompanies a UI entry and exports `desktopPlugin` for the shell’s registered IPC contract.
 
 ## `serve` flags
 
@@ -89,7 +94,6 @@ A setting's flag (the Flag column of [settings](#settings)) fixes the setting fo
 - `--offline` takes artifacts from `--seed-dir` or the cache. Machine builds use `--agent-dir`, the verified cache or the hub’s own matching executable. This disables release downloads on both hosts, including forwarded manifest lookups. It also disables online metadata checks, subscription polling and public service status requests. Cost reports can still use machine logs.
 - `--npm-registry`: the npm registry or mirror the Agent SDK of Claude Code's chats is downloaded from.
 - `--agent-dir`: a directory of machine builds with the release's `SHA256SUMS`, searched first ([deployment](deployment.md#air-gapped-networks)).
-- `--ext-dir`: a directory with `veldr-bridge.vsix`, used instead of the embedded one.
 - `--parent-stdio`: for launchers and tests: prints a JSON `ready` line on stdout once listening, and exits when stdin closes.
 
 Machines see the download URLs on their command lines, so `--code-server-url` and `--npm-registry` carry no credentials; a mirror that needs them goes through `--seed-dir`.
@@ -254,7 +258,7 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | `collab.managedConfig.default` | `true`, `false` | `false` | – | – | `backend` |
 | `collab.approvalTimeout` | integer, 10–600 | `60` | – | – | `backend` |
 | `collab.waitTimeout` | integer, 1–120 | `30` | – | – | `backend` |
-| `plugins.vscode.enabled` | `true`, `false` | `false` | – | – | `backend` |
+| `plugins.vscode.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.browser.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.files.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.search.enabled` | `true`, `false` | `true` | – | – | `backend` |
@@ -265,10 +269,9 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | `plugins.vault.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.agents.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.chat.enabled` | `true`, `false` | `true` | – | – | `backend` |
-| `plugins.history.enabled` | `true`, `false` | `true` | – | – | `backend` |
-| `plugins.ai.enabled` | `true`, `false` | `false` | – | – | `backend` |
+| `plugins.ai.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.whiteboard.enabled` | `true`, `false` | `true` | – | – | `backend` |
-| `plugins.databases.enabled` | `true`, `false` | `false` | – | – | `backend` |
+| `plugins.databases.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.collab.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.latex.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.statistics.enabled` | `true`, `false` | `true` | – | – | `backend` |
@@ -293,8 +296,8 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | `search.respectIgnoreFiles` | `true`, `false` | `true` | – | – | `ui` |
 | `browser.openLinks` | `loopback`, `all`, `external` | `"loopback"` | – | – | `ui` |
 | `browser.forwardIdle` | integer, 0–1440 | `30` | – | – | `backend` |
-| `codeServer.install` | `push`, `download`, `existing` | `"push"` | `--code-server-install` | per machine | `backend` |
-| `codeServer.path` | string | `""` | `--code-server-path` | per machine | `backend` |
+| `codeServer.install` | `push`, `download`, `existing` | `"push"` | – | per machine | `backend` |
+| `codeServer.path` | string | `""` | – | per machine | `backend` |
 | `gui.enabled` | `true`, `false` | `true` | `--gui` | per remote machine | `backend` |
 | `gui.display` | `auto`, `xvfb` | `"auto"` | `--gui-display` | per remote machine | `backend` |
 | `gui.gpu` | `vglrun`, `all` | `"vglrun"` | `--gui-gpu` | per remote machine | `backend` |
@@ -561,7 +564,7 @@ Read each owner’s settings when its connection opens. For every settings PUT o
 | `GET /api/v1/term` | [Terminal WebSocket](features/22-terminal-protocol.md) for calls, subscriptions, checkpoint recovery and ordered output. |
 | `GET /api/config`, `GET /api/backend/config`, `GET /api/ui/config` | Application and hub versions, session identity and connection features. |
 | `GET /api/ui/capabilities` | Read-only availability of local services such as dictation. Follow `ui.capabilities` on `/api/ui/ws`. |
-| `PUT /api/backend/settings/unknown` | Remove the unknown entries shown in the Hub settings. Send `entries` with the distinct `token` strings of all unknown problems. Refresh and review again after a conflict. Success includes the backend settings snapshot and `applied.removed`. |
+| `PUT /api/backend/settings/unknown` | Remove the unknown entries shown in the Hub settings. Settings of absent plugins with known declarations are excluded. Send `entries` with the distinct `token` strings of all unknown problems. Refresh and review again after a conflict. Success includes the backend settings snapshot and `applied.removed`. |
 | `PUT /api/backend/settings/global` and `PUT /api/ui/settings/global` | Compare the key’s global `source` and `expected` value with its owner before setting `value`. Null restores the default. A setting with machine scope also requires `overrides`, the full map of machine IDs to explicit values, even when empty. A conflict returns 409. Success includes the owner’s snapshot and `applied` with the key and scope `global`. Never retry against an unconditional endpoint. |
 | `PUT /api/backend/settings/machine` | Conditional machine setting change. Send `key`, `machine`, `expected` and `value`. Null means no stored override. For an edit based on an inherited value, send that value as `inherited` with `expected: null`. When removing an override, `inherited` can also guard the fallback that will take effect. Optional `destination` with `kind` and `target` checks that the machine still points to the same host. A copy includes `from` and requires its current override to equal `value`. For a removed machine, include `orphan: true`. A conflict returns 409. Success includes `applied` with the key and machine and a backend settings snapshot. |
 | `GET /api/backend/settings`, `PUT /api/backend/settings`, `DELETE /api/backend/settings` | Backend definitions and values, including per-machine overrides. To clear an existing override for a removed machine use `DELETE` with `key`, `machine` and `orphan=1`. |
@@ -716,7 +719,7 @@ The standard [plugin](features/27-plugins.md) prefixes are `/api/p/<plugin>/` an
 | `GET /api/m/{id}/p/agents/resolve` | Whether a session's transcript exists ([33](features/33-workspace-restore.md)). |
 | `GET /api/m/{id}/p/agents/tail` | Pages of sessions' transcripts ([35](features/35-agent-native-view.md)). |
 | `GET /api/m/{id}/p/agents/candidates`, `POST /api/m/{id}/p/agents/choose` | List by `terminal` for a live agent or by `kind` and `cwd` for a restored shell. For a live choice send `terminal`, the returned `generation` and an offered `session` (empty to decline). |
-| `GET /api/m/{id}/p/history`, `GET /api/m/{id}/p/history/read`, `DELETE /api/m/{id}/p/history`, `POST /api/m/{id}/p/history/adopt` | Terminal output snapshots ([36](features/36-terminal-history.md)): list, read, remove, hand to the terminal that replaced theirs. |
+| `GET /api/m/{id}/p/terminals/history`, `GET /api/m/{id}/p/terminals/history/read`, `DELETE /api/m/{id}/p/terminals/history`, `POST /api/m/{id}/p/terminals/history/adopt` | Terminal output snapshots ([36](features/36-terminal-history.md)): list, read, remove, hand to the terminal that replaced theirs. |
 | `GET /api/p/providers`, `POST /api/p/providers`, `PATCH /api/p/providers/{pid}`, `DELETE /api/p/providers/{pid}` | AI provider entries ([44](features/44-ai-providers.md)). For edits, deletion, key changes, model refreshes and endpoint tests, send the entry’s `editRevision` as `expectedRevision` in the query. A missing or stale value returns 409 (`provider_changed`). On API entries `modelRevision` is an independent opaque identifier for invalidating cached model lists within a hub process. |
 | `PUT /api/p/providers/{pid}/key`, `DELETE /api/p/providers/{pid}/key` | An entry's API key. |
 | `GET /api/p/providers/{pid}/models`, `POST /api/p/providers/{pid}/models`, `POST /api/p/providers/{pid}/test` | Read cached models, refresh them or test the endpoint. When returned, `discoveredCount` is the length of the discovered prefix in `models`, before configured additions. A superseded API refresh or test returns 409 with `model_unavailable`. |

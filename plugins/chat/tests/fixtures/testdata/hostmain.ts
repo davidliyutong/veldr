@@ -117,6 +117,7 @@ if (process.env.TEST_HOST_SILENT) {
     };
   }
   await serveHost({
+    pluginVersion: args.includes('--plugin-version') ? flag('--plugin-version') : undefined,
     base,
     run,
     logger: (l) => process.stderr.write(`host ${process.pid}: ${l}\n`),
