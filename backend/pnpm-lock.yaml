@@ -166,8 +166,8 @@ importers:
   .:
     dependencies:
       '@agentclientprotocol/sdk':
-        specifier: 2.15.0
-        version: 2.15.0(@modelcontextprotocol/server@2.6.0)(zod@4.6.7)
+        specifier: 2.16.1
+        version: 2.16.1(@modelcontextprotocol/server@2.6.0)(zod@4.6.7)
       '@modelcontextprotocol/server':
         specifier: 2.6.0
         version: 2.6.0
@@ -181,8 +181,8 @@ importers:
         specifier: 10.2.1
         version: 10.2.1
       hono:
-        specifier: 5.0.3
-        version: 5.0.3
+        specifier: 5.0.6
+        version: 5.0.6
       jsonc-parser:
         specifier: 3.3.1
         version: 3.3.1
@@ -196,8 +196,8 @@ importers:
         specifier: 8.23.1
         version: 8.23.1
       re2js:
-        specifier: 2.11.0
-        version: 2.11.0
+        specifier: 2.13.1
+        version: 2.13.1
       reflect-metadata:
         specifier: 0.2.2
         version: 0.2.2
@@ -205,11 +205,11 @@ importers:
         specifier: 7.8.6
         version: 7.8.6
       ssh-config:
-        specifier: 5.3.2
-        version: 5.3.2
+        specifier: 5.3.3
+        version: 5.3.3
       tar:
-        specifier: 8.1.10
-        version: 8.1.10
+        specifier: 8.2.3
+        version: 8.2.3
       ws:
         specifier: 8.23.4
         version: 8.23.4
@@ -224,8 +224,8 @@ importers:
         version: 4.6.7
     devDependencies:
       '@anthropic-ai/claude-agent-sdk':
-        specifier: 0.3.353
-        version: 0.3.353(zod@4.6.7)
+        specifier: 0.3.358
+        version: 0.3.358(zod@4.6.7)
       '@babel/parser':
         specifier: 8.1.9
         version: 8.1.9
@@ -260,8 +260,8 @@ importers:
         specifier: 3.3.1
         version: 3.3.1
       lucide-react:
-        specifier: 1.94.0
-        version: 1.94.0(react@19.3.1)
+        specifier: 1.96.0
+        version: 1.96.0(react@19.3.1)
       prettier:
         specifier: 3.10.3
         version: 3.10.3
@@ -277,8 +277,8 @@ importers:
 
 packages:
 
-  '@agentclientprotocol/sdk@2.15.0':
-    resolution: {integrity: sha512-mB6TH8bRutv8sIO6/nfUzPbTGU+8wYgrK/YCl77CZppBw+LJngYIWVqho5W5ZdkUc7gApjw973HrRIAwfu6Cbg==}
+  '@agentclientprotocol/sdk@2.16.1':
+    resolution: {integrity: sha512-3+rJtBJ5DIKW6pqMV1Ny1rLi3SNlnOrvOZleS5TzFHpj/kvzqhrqIjW6duuroxxy0Wluiykw6uOM487Qda78QA==}
     peerDependencies:
       '@modelcontextprotocol/server': ^2.4.0
       zod: ^3.25.76 || ^4.0.0
@@ -286,8 +286,8 @@ packages:
       '@modelcontextprotocol/server':
         optional: true
 
-  '@anthropic-ai/claude-agent-sdk@0.3.353':
-    resolution: {integrity: sha512-hdFaGUX33nWSO+jr3wkwv48JOYfmWsyetA6u6HB5P9ig925ImL1qh613YZDW0Ut/dF5Qi1MX9kyrYA5s/fJ6qw==}
+  '@anthropic-ai/claude-agent-sdk@0.3.358':
+    resolution: {integrity: sha512-rvQrBEsWvsh0fBhu0v9gUTtub2UPiw6cJxkrclM8MZrSc9Xzh+7yd9aI1+330vPDDdxZpk65GYoGyCnWIMnKJQ==}
     engines: {node: '>=18.14.0'}
     peerDependencies:
       '@anthropic-ai/sdk': '>=0.93.0'
@@ -654,8 +654,8 @@ packages:
     resolution: {integrity: sha512-kVCxPF3vQM/N0B1PmoqVUqgHP+EeVjmZSQn+1oCRPxd2P21P2F19lIgbR3HBosbB1PUhOAoctJnfEn2GbN2eZA==}
     engines: {node: '>=18'}
 
-  hono@5.0.3:
-    resolution: {integrity: sha512-2xMH6gh8+aX9cAOtx+IflNZIwEHP5tvs7ENACWW07kyAIAdSqKl3XkfcTvZLfIgmAuPvhOSVcCW6toMOMpHANw==}
+  hono@5.0.6:
+    resolution: {integrity: sha512-1mYlei4WmYX7vg/+hN1Ok4MLmC2U6quQBOG4xBfwVIuAzmfWMckdF8N7oNqRNZrsGLF7iuhMvvxt660gf/C5SQ==}
     engines: {node: '>=22.12.0'}
 
   human-signals@8.0.1:
@@ -699,8 +699,8 @@ packages:
     resolution: {integrity: sha512-5J9ysMYUpYIg9RF2vJpy9SinEmSviFSe0GyPpCQ4L5QSkLAgeLXlTAOu2ZwWUU5m+0SBl6gUU1R1ZQB3aKypfA==}
     engines: {bun: '>=1.0.0', deno: '>=1.30.0', node: '>=8.0.0'}
 
-  lucide-react@1.94.0:
-    resolution: {integrity: sha512-24k8ZpNKUwjFWDVjNwywaE6Do7tWZNidqAk2oRWxvRd8u6xVOnmrcqUHpnwAJey76Kv3HHGZb0F/doLvuunJSQ==}
+  lucide-react@1.96.0:
+    resolution: {integrity: sha512-ctA7nWIg+xWPGZZDZbvoQuwelmaE0jFLu4NDujKRCLvIH49gV7K/IC0ed+B45YeKo3Gxkd7cEnbups/9k07hhw==}
     peerDependencies:
       '@types/react': '*'
       react: ^16.5.1 || ^17.0.0 || ^18.0.0 || ^19.0.0
@@ -840,8 +840,8 @@ packages:
     resolution: {integrity: sha512-BbubeCEyTuQjVMakvJQ/Sxbc93F2pwmbsxONT/ZRrwU7Ua38d8unYTwXpTVLAKJ4BDuH9IGztCjQcd/N/39Dvg==}
     engines: {node: '>=16.0.0'}
 
-  re2js@2.11.0:
-    resolution: {integrity: sha512-AUEYOZh80ndDTsO4lge/I158J/3DPdBMyl1Al7v01bRbLfbrmTAYY+QzJaNNhNosEyyl0JsPw6aXL/TOCrru0Q==}
+  re2js@2.13.1:
+    resolution: {integrity: sha512-fNHfWn57KsnPeIoILk3krO9vp+ss+F4m75yrX6YjvnFfaDGFmwge3Sup78oFDNZxAL/w7BDdKuEQavwm/A3VwQ==}
     engines: {node: '>=20.0.0'}
 
   react@19.3.1:
@@ -874,8 +874,8 @@ packages:
     resolution: {integrity: sha512-VUdatKvOeFF4AWButQ2W0PhQ0qM2Umd30K4FojOsl/7NpW0Wu0NhRbzIQGoP+/4tjgjuXeGei+WZ6mvCTajcvw==}
     engines: {bun: '>=1.0.0', deno: '>=2.0.0', node: '>=12.0.0'}
 
-  ssh-config@5.3.2:
-    resolution: {integrity: sha512-yChZWSPB4rD4RkOLZ1MKCEv7+q25+PlnqvowTonARAdoCQKH2aMi8wt5QteXHorsqQWpqFWXpV0Y245PjULnzg==}
+  ssh-config@5.3.3:
+    resolution: {integrity: sha512-wvrNjUzm972ycXCZzt20RxRgrjcvC7qnITEkmsY5vt0+45Nx9jzL+NROLKcWt6uxziHAwIGLmIgIpmvkGoOUFw==}
     engines: {node: '>= 14.18.0'}
 
   ssh2@2.0.0:
@@ -886,8 +886,8 @@ packages:
     resolution: {integrity: sha512-aulFJcD6YK8V1G7iRB5tigAP4TsHBZZrOV8pjV++zdUwmeV8uzbY7yn6h9MswN62adStNZFuCIx4haBnRuMDaw==}
     engines: {node: '>=18'}
 
-  tar@8.1.10:
-    resolution: {integrity: sha512-2IlAw0dLp0+kNuJYBrd8mqvIWu7TBJUY3+C0iJW2FvjIKGlzxwVVGN37xrdjvMzCmwxBgDSSYUjJa5LvAvw5Cg==}
+  tar@8.2.3:
+    resolution: {integrity: sha512-we+Kl9CewW7UKfWyucbG0RaTM19pAroyV7nb1+/nW39rv04rj3Re08IAdsSACxGDbQLWbwTDuToWT0nWVJHBeQ==}
     engines: {node: '>=22'}
 
   tr46@6.0.0:
@@ -973,13 +973,13 @@ ignoredOptionalDependencies:
 
 snapshots:
 
-  '@agentclientprotocol/sdk@2.15.0(@modelcontextprotocol/server@2.6.0)(zod@4.6.7)':
+  '@agentclientprotocol/sdk@2.16.1(@modelcontextprotocol/server@2.6.0)(zod@4.6.7)':
     dependencies:
       zod: 4.6.7
     optionalDependencies:
       '@modelcontextprotocol/server': 2.6.0
 
-  '@anthropic-ai/claude-agent-sdk@0.3.353(zod@4.6.7)':
+  '@anthropic-ai/claude-agent-sdk@0.3.358(zod@4.6.7)':
     dependencies:
       zod: 4.6.7
 
@@ -1366,7 +1366,7 @@ snapshots:
       '@sec-ant/readable-stream': 0.4.1
       is-stream: 4.0.1
 
-  hono@5.0.3: {}
+  hono@5.0.6: {}
 
   human-signals@8.0.1: {}
 
@@ -1392,7 +1392,7 @@ snapshots:
 
   lru.min@1.1.5: {}
 
-  lucide-react@1.94.0(react@19.3.1):
+  lucide-react@1.96.0(react@19.3.1):
     dependencies:
       react: 19.3.1
 
@@ -1494,7 +1494,7 @@ snapshots:
 
   pvutils@1.2.0: {}
 
-  re2js@2.11.0: {}
+  re2js@2.13.1: {}
 
   react@19.3.1: {}
 
@@ -1514,7 +1514,7 @@ snapshots:
 
   sql-escaper@1.10.0: {}
 
-  ssh-config@5.3.2: {}
+  ssh-config@5.3.3: {}
 
   ssh2@2.0.0:
     dependencies:
@@ -1526,7 +1526,7 @@ snapshots:
 
   strip-final-newline@4.0.0: {}
 
-  tar@8.1.10: {}
+  tar@8.2.3: {}
 
   tr46@6.0.0:
     dependencies:
