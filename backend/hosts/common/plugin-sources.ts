@@ -1,6 +1,6 @@
 import { PluginRegistry } from './plugin-registry.ts';
 import { readdir, realpath, stat, unlink } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { ensurePrivateDir, hostDir } from '#shared/host/hostdirs.ts';
 import { readRegular } from '#shared/host/regular.ts';
 import { write } from '#shared/host/userfile.ts';
@@ -151,7 +151,18 @@ async function index(
   return { info, candidates, verified };
 }
 
-export const directoryId = (directory: string) => digest(Buffer.from(directory));
+// Use the same realpath implementation at registration and at CLI lookup.
+// On Windows a short path and its expanded spelling hash differently.
+async function directorySource(path: string) {
+  const absolute = resolve(path);
+  const location = await realpath(absolute).catch(() => undefined);
+  return { location, id: digest(Buffer.from(location ?? absolute)) };
+}
+
+export async function selectSource(value: string) {
+  if (value === 'builtin' || value === 'registry' || /^[0-9a-f]{64}$/.test(value)) return value;
+  return (await directorySource(value)).id;
+}
 
 export class PackageSources {
   #builtin?: Index;
@@ -237,10 +248,10 @@ export class PackageSources {
     if (request.action === 'sources' && request.registry) await this.#refresh();
     if (request.action === 'addSource') {
       if (!isAbsolute(request.directory)) throw new PackageFailure('source', 'expected an absolute directory');
-      const directory = await realpath(request.directory).catch(() => undefined);
+      const { id, location: directory } = await directorySource(request.directory);
       if (!directory || directory === this.#builtin?.info.location || !(await stat(directory).catch(() => undefined))?.isDirectory())
         throw new PackageFailure('source', 'unavailable plugin directory');
-      this.#store.addSource(directoryId(directory), 'directory', directory);
+      this.#store.addSource(id, 'directory', directory);
     } else if (request.action === 'removeSource') {
       if (!this.#store.sources().some((s) => s.id === request.source)) throw new PackageFailure('source', 'unknown plugin directory');
       this.#store.removeSource(request.source);

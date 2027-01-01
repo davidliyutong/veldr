@@ -21,6 +21,7 @@ import { PackageFailure } from '#kernel/plugins/packages/management.ts';
 import { restartRequest, packageRoutes, type PackageChange, type PackageSnapshot } from '../../../packages/hub-contract/src/plugins.ts';
 import { builtins } from '../common/source-fixtures.ts';
 import { PluginPackages } from '../common/plugin-packages.ts';
+import { selectSource } from '../common/plugin-sources.ts';
 import { requestPackages, servePackages } from '../common/plugin-control.ts';
 import { pluginPaths } from '#shared/plugins/storage.ts';
 import { currentNativePlatform, pluginNativeExtractedFilename, pluginNativeFile, pluginNativeZipPath } from '#shared/plugins/native.ts';
@@ -824,7 +825,7 @@ test('directory sources discover independently, bind every ZIP to the review and
     expect(sources).toHaveLength(2);
     expect(sources[1]?.rejected).toEqual([{ file: 'broken.zip', issue: 'signature' }]);
     const spec = await packages.inspect(app);
-    const select = { action: 'install', id: spec.id, source: sources[0]!.id, digest: spec.digest } as const;
+    const select = { action: 'install', id: spec.id, source: await selectSource(a), digest: spec.digest } as const;
     await rejects(packages.run(select), /helper@1\.0\.0[\s\S]*shared@1\.1\.0[\s\S]*--allow-unsigned/);
     const plan = await packages.plan(spec);
     expect(plan.add.map((p) => p.id).sort()).toEqual(['format', 'helper', 'shared']);
@@ -854,7 +855,7 @@ test('directory sources discover independently, bind every ZIP to the review and
     await setSetting('plugins.sample.enabled', true);
     expect(hub.plugins.document().plugins.find((p) => p.id === 'sample')?.state).toEqual({ kind: 'blocked', by: { plugin: 'helper' } });
     await setSetting('plugins.helper.enabled', true);
-    const src = await packages.sources({ action: 'removeSource', source: sources[0]!.id });
+    const src = await packages.sources({ action: 'removeSource', source: await selectSource(a) });
     expect(src.map((s) => s.id)).toEqual([sources[1]!.id]);
     expect(existsSync(join(a, 'app.zip'))).toBe(true);
     renameSync(join(b, 'format.zip'), join(b, 'format.hidden'));
