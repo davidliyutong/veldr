@@ -4,7 +4,7 @@
 //
 // Zero Node APIs: uses TextEncoder / TextDecoder so browser bundles (Mobile
 // PWA) import it directly.
-import { requestStreams } from './bridge/transfer';
+import { requestStreams, type BodyTransfer } from './bridge/transfer';
 import { CancelCode, type StreamKind } from './frame';
 import type { MuxStream } from './mux';
 import {
@@ -63,6 +63,7 @@ export class HublinkStreamPort implements RawPort {
   private readonly stream: MuxStream;
   private readonly limit: number;
   private state: PortState = { kind: 'waiting' };
+  private reservedBody?: BodyTransfer;
 
   constructor(role: 'client' | 'server', stream: MuxStream, maxMessage: number = MAX_MESSAGE, maxFrame: number = Infinity) {
     this.id = stream.id;
@@ -80,7 +81,9 @@ export class HublinkStreamPort implements RawPort {
   }
 
   reserveBody() {
-    return this.stream.reserveBody?.();
+    const body = this.stream.reserveBody?.();
+    if (body) this.reservedBody = body;
+    return body;
   }
 
   get closeReason(): string {
@@ -196,6 +199,16 @@ export class HublinkStreamPort implements RawPort {
       this.stream.end();
       if (source === 'local') {
         // A paused reader can leave the peer's FIN behind abandoned data.
+        // Detach unattached native streams with discard so Rust does not pump dropped chunks over IPC.
+        if (this.reservedBody) {
+          this.reservedBody.workspace(true);
+        } else if (state.kind === 'waiting' && this.stream.reserveBody) {
+          try {
+            this.stream.reserveBody().workspace(true);
+          } catch {
+            // Reader already selected externally.
+          }
+        }
         this.stream.onMessage(() => {});
         this.stream.resume();
       }

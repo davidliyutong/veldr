@@ -11,8 +11,9 @@ import type { Machines } from '../../machines/manager.ts';
 import type { PluginRuntime } from '../runtime.ts';
 import {
   packageRoutes,
+  maxPackageSelection,
+  type PackagePick,
   type PackagePreview,
-  type PackageApproval,
   type PackageChange,
   type PackageIssue,
   type DependencyProblem,
@@ -24,7 +25,7 @@ import {
   type InstalledPackage,
   type PluginNode,
 } from '../../../../packages/hub-contract/src/plugins.ts';
-export type { PackageApproval };
+export type { PackageChange };
 
 export class PackageFailure extends Error {
   readonly issue: PackageIssue;
@@ -52,24 +53,30 @@ export function describePackage({ manifest, digest, signer }: Distribution): Pac
 export interface PackageManager {
   installed(): InstalledPackage[];
   inspect(bytes: Uint8Array): Promise<PackagePreview>;
-  plan(spec: PackageSpec): Promise<PackagePlan>;
+  plan(spec: PackageSpec, also?: PackagePick[]): Promise<PackagePlan>;
   sources(query: SourceRequest): Promise<PluginSource[]>;
   run(
     request: { action: 'uninstall'; id: string } | z.output<typeof installAction>,
     bytes: Uint8Array | undefined,
-    review: PackageApproval,
+    review: PackageChange,
   ): Promise<unknown>;
 }
 
 const hash = z.string().regex(/^[0-9a-f]{64}$/);
-const sourceId = z.union([hash, z.literal('builtin')]);
+const sourceId = z.union([hash, z.enum(['builtin', 'registry'])]);
+const picks = z
+  .array(z.strictObject({ source: sourceId, digest: hash }))
+  .min(1)
+  .max(maxPackageSelection - 1);
 const installFile = z.strictObject({ action: z.enum(['install', 'update']), unsigned: hash.optional(), approval: hash.optional() });
 export const installAction = z.union([
   installFile,
-  installFile.extend({ id: pluginId, version: version.optional(), source: sourceId.optional(), digest: hash.optional() }),
+  installFile
+    .extend({ id: pluginId, version: version.optional(), source: sourceId.optional(), digest: hash.optional(), also: picks.optional() })
+    .refine((r) => !r.also || (r.action === 'install' && r.source && r.digest && r.approval)),
 ]);
 export const sourceRequest = z.discriminatedUnion('action', [
-  z.strictObject({ action: z.literal('sources') }),
+  z.strictObject({ action: z.literal('sources'), registry: z.boolean().optional() }),
   z.strictObject({ action: z.literal('addSource'), directory: z.string().min(1).max(4096) }),
   z.strictObject({ action: z.literal('removeSource'), source: hash }),
 ]) satisfies z.ZodType<SourceRequest>;
@@ -81,29 +88,47 @@ const query = z.strictObject({
     sourceRequest,
     z.strictObject({
       action: z.literal('plan'),
+      also: picks.optional(),
       spec: z.strictObject({ id: pluginId, version, digest: hash, dependencies: dependencies.optional() }),
     }),
   ]),
+});
+const installedSelection = z.strictObject({
+  id: pluginId,
+  previous: hash.nullable(),
+  pending: z.union([hash, z.literal('remove'), z.null()]),
 });
 const target = {
   hubId: z.string().min(1).max(256),
   bootId: z.string().min(1).max(128),
   catalogRevision: z.int().nonnegative(),
-  id: pluginId,
-  previous: hash.nullable(),
-  pending: z.union([hash, z.literal('remove'), z.null()]),
+  ...installedSelection.shape,
 };
-const change = z.discriminatedUnion('action', [
-  z.strictObject({
-    ...target,
-    action: z.enum(['install', 'update']),
-    digest: hash,
-    unsigned: hash.optional(),
-    source: sourceId.optional(),
-    approval: hash.optional(),
-  }),
-  z.strictObject({ ...target, action: z.literal('uninstall'), digest: z.null() }),
-]) satisfies z.ZodType<PackageChange>;
+const change = z
+  .discriminatedUnion('action', [
+    z.strictObject({
+      ...target,
+      action: z.enum(['install', 'update']),
+      digest: hash,
+      unsigned: hash.optional(),
+      source: sourceId.optional(),
+      also: picks.optional(),
+      approval: hash.optional(),
+    }),
+    z.strictObject({
+      ...target,
+      action: z.literal('uninstall'),
+      digest: z.null(),
+      also: z
+        .array(installedSelection)
+        .min(1)
+        .max(maxPackageSelection - 1)
+        .optional(),
+    }),
+  ])
+  .refine(
+    (r) => r.action === 'uninstall' || !r.also || (r.action === 'install' && !!r.source && !!r.approval),
+  ) satisfies z.ZodType<PackageChange>;
 
 function nodes(machines: Machines): PluginNode[] {
   return machines.list().map((machine): PluginNode => {
@@ -172,7 +197,7 @@ export function servePackageManagement(
           throw new PackageFailure('changed');
         const { request } = input;
         c.var.audit.action = request.action;
-        if (request.action === 'plan') return c.json(await manager.plan(request.spec));
+        if (request.action === 'plan') return c.json(await manager.plan(request.spec, request.also));
         c.header('Cache-Control', 'no-store');
         return c.json(await manager.sources(request));
       } catch (error) {
@@ -198,7 +223,7 @@ export function servePackageManagement(
                 action: review.action,
                 unsigned: review.unsigned,
                 approval: review.approval,
-                ...(review.source && { id: review.id, digest: review.digest, source: review.source }),
+                ...(review.source && { id: review.id, digest: review.digest, source: review.source, also: review.also }),
               };
         await manager.run(request, bytes, review);
         return c.json({ ok: true });

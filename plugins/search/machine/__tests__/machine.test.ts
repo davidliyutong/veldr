@@ -9,6 +9,7 @@ import { call } from '../../../../backend/kernel/agent.ts';
 import { machineOf } from '../../../../backend/machine/testing.ts';
 import {
   currentNativePlatform,
+  isMachineNativePlatform,
   loadPluginNativeAddon,
   extractPluginNativeAddon,
   type MachineNativePlatform,
@@ -110,11 +111,47 @@ describe('search', () => {
         [14, 20],
       ],
     });
-    // The limit stops the search and says so.
+    // The limit stops the page, says so, and returns a cursor to resume from.
     res = await run({ query: 'needle', maxResults: 2 });
     expect(res.matchCount).toBe(2);
     expect(res.truncated).toBe(true);
     expect(res.reason).toBe('max_results');
+    expect(res.nextCursor).toEqual({ path: 'docs/c.md', line: 1 });
+    // Resuming with nextCursor returns the remaining matches in exact order without duplicates.
+    const rest = await run({ query: 'needle', maxResults: 10, cursor: res.nextCursor });
+    expect(summary(rest)).toEqual(['src/a.go:3:6', 'src/a.go:4:4', 'src/lib/b.go:1:6']);
+    expect(rest.nextCursor).toBeUndefined();
+    expect(rest.truncated).toBeUndefined();
+  });
+
+  test('cursor pagination loads past 2000 matches across multiple pages with zero duplicates or gaps', async () => {
+    const rr = await start();
+    const dir = join(rr.home, 'many');
+    const files: Record<string, string> = {};
+    // 25 files * 100 matching lines = 2500 matches (> old 2000 hard limit).
+    for (let i = 0; i < 25; i++) {
+      files[`f_${String(i).padStart(2, '0')}.txt`] = Array.from({ length: 100 }, (_, n) => `needle line ${n + 1}`).join('\n') + '\n';
+    }
+    tree(dir, files);
+
+    const seen: string[] = [];
+    let totalMatches = 0;
+    let cursor: SearchParams['cursor'];
+    let pages = 0;
+    do {
+      pages++;
+      const page = await search({ dir, query: 'needle', cursor });
+      totalMatches += page.matchCount;
+      seen.push(...summary(page));
+      cursor = page.nextCursor;
+    } while (cursor);
+
+    expect(pages).toBeGreaterThanOrEqual(5);
+    expect(totalMatches).toBe(2500);
+    expect(seen).toHaveLength(2500);
+    expect(new Set(seen).size).toBe(2500);
+    expect(seen[0]).toBe('f_00.txt:1:1');
+    expect(seen[2499]).toBe('f_24.txt:100:1');
   });
 
   test('Unicode whole-word, symbol, CRLF, and regex+wholeWord parity matrix', async () => {
@@ -452,6 +489,9 @@ describe('search', () => {
       [{ query: 'a\0' }, 'bad_params'],
       [{ dir: '', query: 'a' }, 'bad_params'],
       [{ query: 'a', include: 'x'.repeat(MAX_GLOBS + 1) }, 'bad_params'],
+      [{ query: 'a', cursor: { path: '/abs.txt', line: 0 } }, 'bad_params'],
+      [{ query: 'a', cursor: { path: '../escape.txt', line: 0 } }, 'bad_params'],
+      [{ query: 'a', cursor: { path: 'a\nb.txt', line: 0 } }, 'bad_params'],
       [{ dir: '~/nope', query: 'a' }, 'not_found'],
       [{ dir: '~/f.txt', query: 'a' }, 'not_dir'],
     ];
@@ -521,7 +561,7 @@ describe('search', () => {
 
   extended('packaged search.zip runs via the granted native addon and rejects tampering at worker start', async () => {
     const plat = currentNativePlatform();
-    if (!plat || plat === 'windows-amd64') return;
+    if (!plat || !isMachineNativePlatform(plat)) return;
     const nativeDir = join(REPO_ROOT, 'dist', 'native');
     const packed = await packPlugin(join(REPO_ROOT, 'plugins', 'search'), undefined, {
       nativeDir,

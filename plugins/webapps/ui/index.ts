@@ -78,3 +78,5 @@ export const webappsPlugin: PluginDef = {
           }))
       : [],
 };
+
+export { webappsPlugin as plugin };

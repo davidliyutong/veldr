@@ -88,6 +88,8 @@ interface ProjectWalk<T> {
   ignore: boolean;
   maxEntries: number;
   maxFiles?: number;
+  /** The most folders that may wait for their turn. */
+  maxWaiting?: number;
   opendir?: (p: string, follow: boolean) => Promise<TypedFolder>;
   initial: T;
   canonical?: boolean;
@@ -171,7 +173,9 @@ export async function walkProject<T>(o: ProjectWalk<T>): Promise<'rules' | 'limi
             }
             if (!entry.directory && ++files > (o.maxFiles ?? Infinity)) return 'limit';
             if (!(await o.visit(entry, state))) return 'done';
-            if (entry.directory) (o.defer?.(name) ? deferred : queue).push({ abs, rel, rules, state });
+            if (!entry.directory) continue;
+            if (queue.length - first + deferred.length - second >= (o.maxWaiting ?? Infinity)) return 'limit';
+            (o.defer?.(name) ? deferred : queue).push({ abs, rel, rules, state });
           }
         }
       } finally {

@@ -11,9 +11,6 @@ export const SDK_MARKER = 'CLAUDE_SDK_CAN_USE_TOOL' + '_SHADOWED';
 /** Staged filename inside `<hostDir>/` on machines. */
 export const CHAT_HOST_BUNDLE_NAME = 'chat-host.mjs';
 
-/** Embedded gzipped asset name inside compiled POSIX executables. */
-export const CHAT_HOST_EMBED_NAME = 'chat-host.mjs.gz';
-
 const DEFAULT_REPO_ROOT = resolve(dirname(import.meta.path), '../..');
 
 function makeNodeShimPlugin(repoRoot: string): BunPlugin {
@@ -117,4 +114,8 @@ export async function buildChatHostBundle(opts: { readonly version?: string; rea
   const bytes = Buffer.from(await output.arrayBuffer());
   verifyChatHostBundle(bytes);
   return bytes;
+}
+
+if (import.meta.main) {
+  await Bun.write(join(DEFAULT_REPO_ROOT, 'plugins/chat/machine/chat-host.bin'), await buildChatHostBundle());
 }

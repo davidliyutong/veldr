@@ -1,3 +1,4 @@
+import { cores } from '../../terminals/hub/contract.ts';
 import type { manifest } from '../manifest.gen.ts';
 type Context = PluginContext<typeof manifest>;
 // Machine chat routes talk to the host on demand. GETs never start a host.
@@ -147,6 +148,7 @@ export function routes(
     if (owner && !value) throw new Fail('collab_mcp_disabled', 409);
     return value;
   };
+  const terminalCores = ctx.optional(cores);
   const environment = ctx.contributions(launchEnv);
   const workspaceFor = (c: Ctx, machine: string, chat: string, workspace: string) =>
     workspace || board.workspaceOf(machine, chat) || collabChats(c)?.workspaceOf?.(machine, chat) || '';
@@ -243,6 +245,8 @@ export function routes(
         };
       }
     }
+    const extra = terminalCores.current()?.paneEnv(c.var.machine);
+    if (extra && Object.keys(extra).length) env = { ...extra, ...env };
     for (const binding of bindings) {
       if (!binding.current()?.pane) continue;
       const extra = await binding.call((api) => api.pane!(c.var.machine.id, workspace));

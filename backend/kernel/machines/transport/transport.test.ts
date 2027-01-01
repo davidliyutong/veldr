@@ -54,6 +54,38 @@ describe('session', () => {
     expect(lost).toBe(1);
   });
 
+  test('finish closes mux immediately before awaiting an async before hook', async () => {
+    let muxClosed = false;
+    let sawMuxClosedInBefore = false;
+    const gate = Promise.withResolvers<void>();
+    const mux: StreamMux = {
+      kind: 'yamux',
+      get closed() {
+        return muxClosed;
+      },
+      open: () => Promise.reject(new Error('closed')),
+      accept: () => new Promise<MuxStream>(() => {}),
+      close: () => {
+        muxClosed = true;
+      },
+      onClose: () => {},
+    };
+    let closerCalled = false;
+    const s = new Session(mux, () => {
+      closerCalled = true;
+    });
+    const finishing = s.finish(new Error('probe failed'), async () => {
+      sawMuxClosedInBefore = muxClosed;
+      await gate.promise;
+    });
+    expect(muxClosed).toBe(true);
+    expect(sawMuxClosedInBefore).toBe(true);
+    expect(closerCalled).toBe(false);
+    gate.resolve();
+    await finishing;
+    expect(closerCalled).toBe(true);
+  });
+
   afterEach(() => setReplyTimeout(60_000));
 
   // A reply waits replyTimeoutMs without a timeout of the caller's, and the

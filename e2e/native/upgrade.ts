@@ -25,19 +25,22 @@ async function prepare(root: string, suffix: string) {
   mkdirSync(origin, { mode: 0o700 });
   copyFileSync(join(dir, 'SHA256SUMS'), join(origin, 'SHA256SUMS'));
   const exe = join(out, 'hub' + suffix);
-  for (const key of new Set([local, remote, remote + '-musl'])) {
+  for (const key of new Set([local, remote + '-musl'])) {
     const archive = archiveName(key);
     assert.equal(await sha256File(join(dir, archive)), entries.get(archive), archive);
-    const member = archiveMember(key);
-    const target = key === local ? exe : join(origin, bareName(key));
-    const fd = openSync(target, 'wx', 0o700);
-    try {
-      execFileSync('tar', ['-xOzf', join(dir, archive), member], { stdio: ['ignore', fd, 'inherit'] });
-    } finally {
-      closeSync(fd);
+    if (key === local) {
+      const member = archiveMember(key);
+      const fd = openSync(exe, 'wx', 0o700);
+      try {
+        execFileSync('tar', ['-xOzf', join(dir, archive), member], { stdio: ['ignore', fd, 'inherit'] });
+      } finally {
+        closeSync(fd);
+      }
+      assert.equal(await sha256File(exe), entries.get(member));
+      copyFileSync(exe, join(origin, bareName(key)));
+    } else {
+      copyFileSync(join(dir, archive), join(origin, archive));
     }
-    assert.equal(await sha256File(target), entries.get(member));
-    if (key === local) copyFileSync(exe, join(origin, bareName(key)));
   }
   const digest = await sha256File(exe);
   const version = execFileSync(exe, ['version'], { cwd: out, env: { HOME: out, PATH: '/usr/bin:/bin' }, encoding: 'utf8', timeout: 20_000 })
@@ -56,29 +59,27 @@ try {
   const initial = await prepare(from, '');
   const newer = await prepare(to, '-newer');
   assert.ok(olderVersion(initial, newer), 'candidate version must be newer than the baseline');
-  const result = spawnSync(
+  const env = {
+    ...process.env,
+    E2E_DIR: out,
+    E2E_INITIAL_VERSION: initial,
+    E2E_NEWER_VERSION: newer,
+    SKIP_BUILD: '1',
+    E2E_REQUIRE_DOCKER: '1',
+    E2E_REQUIRE_DESKTOP: '1',
+  };
+  const uiResult = spawnSync(
     'scripts/e2e.sh',
-    [
-      '--workers=1',
-      'plugins/machines/tests/ssh.spec.ts',
-      'plugins/machines/tests/nodes.spec.ts',
-      '-g',
-      'node upgrade (keeps a live PTY|leaves an explicitly stopped terminal core)',
-    ],
-    {
-      stdio: 'inherit',
-      env: {
-        ...process.env,
-        E2E_DIR: out,
-        E2E_INITIAL_VERSION: initial,
-        E2E_NEWER_VERSION: newer,
-        SKIP_BUILD: '1',
-        E2E_REQUIRE_DOCKER: '1',
-        E2E_REQUIRE_DESKTOP: '1',
-      },
-    },
+    ['--workers=1', 'plugins/machines/tests/ssh.spec.ts', '-g', 'node upgrade keeps a live PTY'],
+    { stdio: 'inherit', env },
   );
-  assert.equal(result.status, 0);
+  assert.equal(uiResult.status, 0);
+  const headlessResult = spawnSync(
+    'scripts/e2e.sh',
+    ['--headless', 'e2e/headless/nodes.test.ts', '-t', 'node upgrade leaves an explicitly stopped terminal core'],
+    { stdio: 'inherit', env },
+  );
+  assert.equal(headlessResult.status, 0);
 } finally {
   rmSync(out, { recursive: true, force: true });
 }

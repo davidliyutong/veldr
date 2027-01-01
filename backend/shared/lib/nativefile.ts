@@ -18,7 +18,6 @@ export function nativeDevFile(
   const a = ARCH[arch];
   if (!os || !a) return '';
   if (helper === 'native') {
-    if (os === 'windows' && a !== 'amd64') return '';
     const suffix = os === 'linux' && musl ? '-musl' : '';
     return `native-${os}-${a}${suffix}.node`;
   }

@@ -50,7 +50,6 @@ export const OPTIONS = {
   'node-instance': { type: 'string' },
   'code-server-idle': { type: 'string', default: '20m' },
   'agent-dir': { type: 'string', default: '' },
-  'ext-dir': { type: 'string', default: '' },
   machine: { type: 'string', multiple: true, default: [] as string[] },
   ssh: { type: 'string', multiple: true, default: [] as string[] },
   'code-server-version': { type: 'string' },
@@ -145,7 +144,7 @@ export async function serve(
 
   const controlDir = process.platform === 'win32' ? '' : makeControlDir(instance);
   const hubSSH = hubSSHFor(nodeInstance, controlDir, logger);
-  const payloads = await openPayloads({ agentDir: f['agent-dir'], extDir: f['ext-dir'], offline: f.offline, logger });
+  const payloads = await openPayloads({ agentDir: f['agent-dir'], offline: f.offline, logger });
   let codeServerIdle: number;
   try {
     codeServerIdle = parseDuration(f['code-server-idle']);

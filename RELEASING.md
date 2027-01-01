@@ -32,7 +32,7 @@ Run `bun backend/scripts/release-verify.ts` (see `--help` for checks and flags) 
 
 Finalize the embedded host and helpers before signing the outer executable. Compute machine checksums over the final archive and its executable. The macOS desktop signature can change the app’s local core digest. Keep the original machine archives intact. Verify the signed helper’s embedded runtime against the staged runtime.
 
-Build installers on each target OS. The packaging step opens each final installer, checks the installed bytes against the packaged app, exercises the private desktop connection and tests both holder modes on the matching POSIX platform. Keep the generated `evidence/*.json` with the matching installers until `--expect-desktop` checks all nine against the six machine archives. A rebuilt installer needs fresh evidence. Never upload the evidence as a user download.
+Build installers on each target OS. The packaging step opens each final installer, checks the installed bytes against the packaged app, exercises the private desktop connection and tests both holder modes on the matching POSIX platform. Keep the generated `evidence/*.json` with the matching installers until `--expect-desktop` checks all ten against the six machine archives. A rebuilt installer needs fresh evidence. Never upload the evidence as a user download.
 
 Run the [isolated upgrade and performance checks](e2e/native/README.md) with both the previous release and the recorded baseline. On a signed, notarized Mac install, verify the stable holder path under **Settings › Terminal › Permissions**. Check denied access, grant it in System Settings, and check a fresh terminal after relaunch. Keep an existing terminal alive across the update.
 
@@ -55,3 +55,28 @@ Cut the post-transition removal release only after the transition release is pub
 
 - **Remove then:** legacy bundling/distribution, install, start and selection entry points.
 - **Keep:** socket adoption of a running `herdr-core`, the stop path while its existing binary remains on disk, cleanup exemptions for `hc/herdr-core` and `~/.local/state/herdr-core/`, and operator guidance to drain skipped machines through the published transition release.
+
+## Plugin registry
+
+Keep the root key (`veldr-root`) outside CI. Only the release key (`veldr-release`) belongs in `PLUGIN_SIGNING_KEY` in the protected GitHub `release` environment. Restrict the environment to approved release tags and reviewers. The secret contains an Ed25519 PKCS#8 PEM or unencrypted OpenSSH private key. The workflow checks the key against the [signed public roots](spec/plugin-roots.json) before signing. The site and application ship the same public history.
+
+Run `bash scripts/plugin-assets.sh` after staging native helpers. For a local release with the 1Password SSH agent, set `SSH_AUTH_SOCK` to its socket and `RELEASE_URL` to the GitHub release download prefix. Run `bun backend/scripts/plugin-registry.ts --agent dist/previous` with the preceding `roots.json`, `registry.json` and `registry.sig` in that directory. Omit the directory only for the first publication. No private key export is needed locally.
+
+Publish a fresh catalog before its expiry (at most 90 days). Retain old public assets referenced by the index. Bump each changed ZIP's SemVer, including every package re-signed on key rotation. Verify the catalog and installation on an isolated instance after publication.
+
+### Rotation and revocation
+
+Run `bun backend/scripts/plugin-root.ts status` to verify the chain and check its expiry and key IDs. Renew before expiry. Identify new agent keys independently with `ssh-add -l`. Use `public` to obtain the base64 public key and its hexadecimal key ID.
+
+```sh
+bun backend/scripts/plugin-root.ts public "$SSH_FINGERPRINT"
+bun backend/scripts/plugin-root.ts draft next.json --expires "$EXPIRY_DATE" --release "$NEW_PUBLIC_KEY"
+bun backend/scripts/plugin-root.ts sign next.json
+bun backend/scripts/plugin-root.ts apply next.json
+```
+
+Use a UTC date (`YYYY-MM-DD`). Omit `--release` for renewal. To rotate roots, supply the complete set of `--root PUBLIC_KEY` values and `--threshold N`. Review the draft independently before signing. Collect signatures on that same proposal with `sign next.json --key SSH_FINGERPRINT` until both the previous and proposed thresholds are met. Keep each signed version permanently. Commit the updated chain, update the release secret if it changed, and deploy the site and release from that history.
+
+For a compromised release key, replace it and include `--revoke-key OLD_HEX_KEY_ID` in the same draft. The prior catalog signed by that key is discarded. For a bad build use `--revoke-version ID@VERSION` to block all copies or `--revoke-zip HEX_DIGEST` for exact bytes. Revocations are permanent. Deploy the updated site immediately so clients can withdraw affected installations even before a replacement release is available.
+
+The initial root has one custodian. Loss or compromise of a root quorum requires a new application trust anchor distributed through an independently authenticated channel. Move to a threshold across independent custodians before relying on recovery from the loss of any single root key.

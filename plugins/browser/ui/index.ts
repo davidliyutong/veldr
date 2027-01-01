@@ -6,6 +6,7 @@ import { bindForwardReads, openBrowserTab } from './api';
 import { BrowserLayer, destroyLiveFrames } from './BrowserLayer';
 import { BrowserPane } from './BrowserPane';
 import { ForwardsPanel } from './ForwardsPanel';
+import { bindForwardsWork } from './forwardsWork';
 import { focusBrowserAddress, frameKey, reloadPage, useFrames } from './frames';
 import { browserManifest, focusedBrowser } from './manifest';
 import { browserPaneMenu } from './paneMenu';
@@ -16,6 +17,7 @@ export const browserPlugin: PluginDef = {
   overlays: [{ ...browserManifest.overlays[0], component: BrowserLayer }],
   activate(ctx) {
     ctx.onDeactivate(bindForwardReads(ctx.signal));
+    bindForwardsWork(ctx.signal);
     ctx.services.provide(BrowserFramesService, { title: (m, id) => useFrames.getState().nav[frameKey(m, id)]?.title });
     ctx.onDeactivate(destroyLiveFrames);
   },

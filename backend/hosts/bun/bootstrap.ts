@@ -6,7 +6,37 @@ import { bindStore } from '#shared/store/service.ts';
 import { closeSync, readSync, writeSync } from 'node:fs';
 import { basename, isAbsolute } from 'node:path';
 import { bindExecutable } from '#shared/host/executable.ts';
+import type { Dirs } from '#shared/host/hostdirs.ts';
+import { bindHostID, validKey } from '#shared/host/hostid.ts';
 import { SLUG } from '#shared/lib/brand.ts';
+
+export function parseMachineBootstrap(context: { dirs?: unknown; hostId?: unknown }): { dirs?: Dirs; hostId?: string } {
+  let dirs: Dirs | undefined;
+  if (context.dirs !== undefined) {
+    if (!context.dirs || typeof context.dirs !== 'object') throw new Error('invalid machine host dirs');
+    const raw = context.dirs as Record<string, unknown>;
+    const { home, base, host, run } = raw;
+    if (
+      typeof home !== 'string' ||
+      typeof base !== 'string' ||
+      typeof host !== 'string' ||
+      typeof run !== 'string' ||
+      !isAbsolute(home) ||
+      !isAbsolute(base) ||
+      !isAbsolute(host) ||
+      !isAbsolute(run)
+    ) {
+      throw new Error('invalid machine host dirs');
+    }
+    dirs = Object.freeze({ home, base, host, run });
+  }
+  let hostId: string | undefined;
+  if (context.hostId !== undefined) {
+    if (typeof context.hostId !== 'string' || !validKey(context.hostId)) throw new Error('invalid machine host id');
+    hostId = context.hostId;
+  }
+  return { dirs, hostId };
+}
 
 declare const BUILD_VERSION: string;
 declare const BUILD_PLATFORM: string;
@@ -48,6 +78,10 @@ function bootstrap() {
     if (!['machine-host', 'machine-service'].includes(role) || windows || context.parent !== process.ppid)
       throw Error('invalid machine host owner');
     machineOwner = context.parent;
+    const parsed = parseMachineBootstrap(context);
+    bootstrapDirs = parsed.dirs;
+    bootstrapHostId = parsed.hostId;
+    if (bootstrapHostId) bindHostID(bootstrapHostId);
   }
   const supervised = ['serve', 'desktop', 'plugin'].includes(role);
   if ((context.supervised ?? false) !== supervised || (supervised && context.parent !== process.ppid)) throw Error('invalid service owner');
@@ -84,4 +118,6 @@ function bootstrap() {
 export let replacement = false;
 export let supervisor: Supervisor | undefined;
 export let machineOwner: number | undefined;
+export let bootstrapDirs: Dirs | undefined;
+export let bootstrapHostId: string | undefined;
 if (Bun.isStandaloneExecutable) bootstrap();

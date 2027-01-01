@@ -20,7 +20,8 @@ import { withPlugins } from '@test/plugins';
 import { inPanel } from '@test/panel';
 import { VaultPanel } from '../VaultPanel';
 import { VaultDialogs } from '../Transfer';
-import { loadVault, unlockVault, useVault, vaultApi } from '../api';
+import { loadVault, unlockVault, useVault, vaultApi, VaultError } from '../api';
+import { vaultWork } from '../work';
 import { openVaultExport, openVaultImport, vaultPlugin } from '..';
 import { VaultSettingsExtra } from '../SettingsExtra';
 import { useVaultDialog } from '../dialogs';
@@ -437,5 +438,78 @@ describe('vault files and choices', () => {
     await act(async () => loadVault());
     expect(off('import')).toBe(true);
     expect(ui.host.querySelector('[data-vault-files] [data-note]')?.textContent).toBe(t('vault.settings.setup'));
+  });
+
+  it('cancelling ExportDialog mid-encryption prevents late download and never closes a newly opened dialog', async () => {
+    await unlockVault(PASS);
+    await ui.renderAsync(createElement(VaultDialogs));
+    await act(async () => openVaultExport(['A']));
+    await flush();
+    let resolveExport!: (text: string) => void;
+    const exportSpy = vi.spyOn(vaultApi, 'exportFile').mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveExport = resolve;
+        }),
+    );
+    await act(async () => {
+      type(field(t('vault.export.filePassphrase')), FILE_PASS);
+      type(field(t('vault.passphraseRepeat')), FILE_PASS);
+    });
+    await act(async () => submit().click());
+    await flush();
+    expect(vaultWork.isRunning('transfer:export')).toBe(true);
+
+    // User cancels during KDF/encryption and opens a new ImportDialog.
+    const cancelBtn = [...document.querySelectorAll<HTMLButtonElement>('.vault-transfer .dialog-actions button')].find(
+      (b) => b.textContent === t('dialog.cancel'),
+    )!;
+    await act(async () => cancelBtn.click());
+    expect(useVaultDialog.getState().dialog).toBeUndefined();
+    await act(async () => openVaultImport());
+    const replacement = useVaultDialog.getState().dialog;
+    expect(replacement?.kind).toBe('import');
+
+    // Stale export finishes -> must NOT download and must NOT close the new dialog.
+    await act(async () => resolveExport(FILE));
+    await flush();
+    expect(saved).toHaveLength(0);
+    expect(useVaultDialog.getState().dialog).toBe(replacement);
+    expect(vaultWork.getState()).toEqual({});
+    exportSpy.mockRestore();
+  });
+
+  it('surfaces ImportDialog.commit failures via global toast when the dialog closes mid-flight', async () => {
+    useStore.setState({ toasts: [] });
+    await unlockVault(PASS);
+    await ui.renderAsync(createElement(VaultDialogs));
+    await act(async () => openVaultImport());
+    await flush();
+    const input = document.querySelector<HTMLInputElement>('[data-field="file"] input[type="file"]')!;
+    const file = new File([FILE], 'vault.json', { type: 'application/json' });
+    Object.defineProperty(input, 'files', { configurable: true, value: [file] });
+    await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })));
+    await act(async () => type(field(t('vault.import.filePassphrase')), FILE_PASS));
+    await act(async () => submit().click());
+    await flush();
+
+    let rejectImport!: (err: unknown) => void;
+    const importSpy = vi.spyOn(vaultApi, 'importFile').mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectImport = reject;
+        }),
+    );
+    await act(async () => submit().click());
+    await flush();
+    expect(vaultWork.isRunning('transfer:import')).toBe(true);
+
+    // Close dialog before import finishes.
+    await act(async () => useVaultDialog.setState({ dialog: undefined }));
+    await act(async () => rejectImport(new VaultError('failed')));
+    await flush();
+    expect(useStore.getState().toasts).toContainEqual(expect.objectContaining({ msg: t('vault.error.failed'), kind: 'error' }));
+    expect(vaultWork.getState()).toEqual({});
+    importSpy.mockRestore();
   });
 });

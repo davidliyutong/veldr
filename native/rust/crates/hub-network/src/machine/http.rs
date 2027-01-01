@@ -214,6 +214,10 @@ impl Network {
                 .map_err(closed)?;
             Ok(json!(sent).into())
         };
-        tokio::select! {biased;result=listen=>result,result=pump=>result}
+        let result = tokio::select! {biased;result=listen=>result,result=pump=>result};
+        if result.is_ok() {
+            body.completed = true;
+        }
+        result
     }
 }

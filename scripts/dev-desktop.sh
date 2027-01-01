@@ -134,11 +134,7 @@ if [[ -z "${!ai_runtime_var:-}" ]]; then
   done
 fi
 if [[ -z "${!native_addon_var:-}" ]]; then
-  native_os=$(uname -s | tr '[:upper:]' '[:lower:]')
-  case "$native_os" in mingw* | msys* | cygwin*) native_os=windows ;; esac
-  native_arch=$(uname -m)
-  case "$native_arch" in x86_64) native_arch=amd64 ;; aarch64) native_arch=arm64 ;; esac
-  native_candidate="$PWD/dist/native/native-${native_os}-${native_arch}.node"
+  native_candidate="$PWD/dist/native/native-${host_plat}.node"
   if [[ -f "$native_candidate" ]]; then
     export "${native_addon_var}=$native_candidate"
   fi

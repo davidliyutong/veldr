@@ -19,7 +19,9 @@ export function PackageBadges({ pack }: { pack: InstalledPackage }) {
   return (
     <>
       {pack.version && <span className="muted small package-version">{pack.version}</span>}
-      {pack.state === 'unavailable' ? (
+      {pack.revoked ? (
+        <StatusBadge status="error">{t('plugins.pack.revoked')}</StatusBadge>
+      ) : pack.state === 'unavailable' ? (
         <StatusBadge status="error">{t('plugins.pack.unavailable')}</StatusBadge>
       ) : pack.signer ? (
         <Badge>
@@ -198,7 +200,15 @@ export function PackageDetails({ pack, manager }: { pack: InstalledPackage; mana
         {pack.source && (
           <>
             <dt>{t('plugins.sources.origin')}</dt>
-            <dd>{t(pack.source === 'builtin' ? 'plugins.sources.builtin' : 'plugins.sources.directorySource')}</dd>
+            <dd>
+              {t(
+                pack.source === 'builtin'
+                  ? 'plugins.sources.builtin'
+                  : pack.source === 'registry'
+                    ? 'plugins.pack.directory'
+                    : 'plugins.sources.directorySource',
+              )}
+            </dd>
           </>
         )}
         <Processes pack={pack} inventory={data} />

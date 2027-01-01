@@ -14,15 +14,17 @@ The [same binary](../../native/veldr-holder/README.md) also supervises chat agen
 
 Each detached `veldr-holder` owns the PTY, its process group and the authoritative Ghostty terminal state. Programs can enter an alternate screen or enable mouse tracking once, long before they go quiet. A byte suffix cannot establish those modes, the cursor, or the state of a split control sequence. The holder consumes every write and answers queries exactly once, including while `termcore` is absent.
 
+Identify the built-in terminal's VT engine with `TERM_PROGRAM=ghostty` so programs such as Codex can opt into live color changes. Keep `TERM=xterm-256color` for machines without Ghostty terminfo. Only the holder sends color scheme reports, since multiple viewers can observe the same change and an unsolicited report can become shell input.
+
 Record ownership before spawning. If the database is full, refuse the launch. A live terminal can tolerate failed title or size updates. An unrecorded holder could be mistaken for an orphan on the next adoption. Give every terminal's program the core's socket and its own terminal id in its environment (`TERMINAL_VARS`): the shell integration and the product's command find their terminal through them, and nothing fails visibly at spawn when they are missing.
 
 ### Whichever core answers is adopted
 
-Always adopt the core answering on `hc.sock`. A connection with an inconclusive handshake still indicates a possible owner. Never publish a replacement over an occupied socket. Serialize takeover through the instance's core lock (`termcore.lock`, handed off atomically to `termcore` via `--lock-fd`).
+Always adopt the core answering on `hc.sock`. A connection with an inconclusive handshake still indicates a possible owner; a connect `ENOENT` re-checks `hc.sock` so a removed socket is treated as absent while a replaced one still blocks takeover. Never publish a replacement over an occupied socket. Serialize takeover and delegated legacy mutating operations through the instance's core lock (`termcore.lock`, handed off atomically to `termcore` via `--lock-fd`).
 
 Three generations interoperate without losing user terminals:
 - A live `herdr-core` on `hc.sock` is always adopted and never displaced.
-- A Generation-2 in-node TS server can release `node.lock` before it finishes detaching `hc.sock` on takeover. The successor waits for `termcore.lock` and checks again for holders before accepting clients. With holders left, standalone `termcore` adopts their `protocol.h` v1 sockets and `termcore-<hostid>.db` v1. A concurrent stop that removed the last holder stays in effect.
+- A Generation-2 in-node TS server can release `node.lock` before it finishes detaching `hc.sock` on takeover. An in-flight installation retains the lock through publication even when the requesting node retires. The successor waits for `termcore.lock` and checks again for holders before accepting clients. With holders left, standalone `termcore` adopts their `protocol.h` v1 sockets and `termcore-<hostid>.db` v1. A concurrent stop that removed the last holder stays in effect.
 - A standalone `termcore` matching the node’s version and executable digests is reused without disconnecting viewers. The retiring node releases its owner connection. The successor checks the live socket, daemon metadata and process identity again before detaching a different build. It waits for the core lock and reconnects surviving holders. An inconclusive identity blocks replacement.
 
 A retiring node never starts another core. A hub can still request one from the old node before it learns of the handover.

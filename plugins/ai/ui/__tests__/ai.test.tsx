@@ -10,6 +10,7 @@ import { t } from '@host/i18n';
 import { setToastSink } from '@workspace/ui/toast';
 import { defaultTargetLanguage } from '../api';
 import { CommitButton } from '../CommitButton';
+import { bindRepoTasks } from '../repoTasks';
 import { useDictation } from '../dictation';
 import { DiffToolbarReview } from '../DiffReview';
 import { computeRawLineChanges, extractReviewHunks } from '../hunks';
@@ -41,7 +42,9 @@ import { aiStatus, flush, host, mountRoot, notConfigured, root, unmountRoot } fr
 
 const okStatus = aiStatus(['commit', 'explain', 'translate']);
 
+let endTasks: () => void;
 beforeEach(() => {
+  endTasks = bindRepoTasks();
   useAi.setState({ status: okStatus, statusLoading: false, statusError: undefined, overlay: undefined });
   mountRoot();
 });
@@ -49,6 +52,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => useDictation.getState().cancel());
   await unmountRoot();
+  endTasks();
   vi.restoreAllMocks();
 });
 
@@ -371,6 +375,44 @@ describe('CommitButton', () => {
     expect(seenSignal?.aborted).toBe(true);
     expect(btn.classList.contains('is-loading')).toBe(false);
     expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('goes on while the commit box is away and places the message when it is back', async () => {
+    const answer = (text: string) =>
+      new Response(JSON.stringify({ task: 'commit', provider: 'openai', model: 'gpt-4.1-mini', text, durationMs: 40 }), { status: 200 });
+    for (const [back, taken] of [
+      [{}, true],
+      [{ draft: 'my manual edit' }, false],
+    ] as const) {
+      const apply = vi.fn();
+      let signal: AbortSignal | undefined;
+      let resolveFetch!: (res: Response) => void;
+      vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+        signal = init?.signal ?? undefined;
+        return new Promise<Response>((r) => (resolveFetch = r));
+      });
+      await act(async () => renderCommit({ onApplyDraft: apply }));
+      await act(async () => (host.querySelector('.ai-commit-btn') as HTMLButtonElement).click());
+      // The sidebar is hidden, and shown again while the message is written.
+      await act(async () => root.render(null));
+      expect(signal!.aborted).toBe(false);
+      await act(async () => renderCommit({ onApplyDraft: apply }));
+      expect(host.querySelector('.ai-commit-btn')!.classList.contains('is-loading')).toBe(true);
+      // Another repository's box neither shows nor stops it.
+      await act(async () => renderCommit({ repo: '/other', onApplyDraft: apply }));
+      expect(host.querySelector('.ai-commit-btn')!.classList.contains('is-loading')).toBe(false);
+      await act(async () => root.render(null));
+      await act(async () => resolveFetch(answer('feat: written meanwhile')));
+      await flush();
+      expect(apply).not.toHaveBeenCalled();
+
+      await act(async () => renderCommit({ ...back, onApplyDraft: apply }));
+      if (taken) expect(apply.mock.calls).toEqual([['feat: written meanwhile']]);
+      else {
+        expect(apply).not.toHaveBeenCalled();
+        expect(host.querySelector('.ai-commit-stale')!.textContent).toContain('feat: written meanwhile');
+      }
+    }
   });
 
   it('renders stale card with Replace Draft when draft, stagedFingerprint, or amend changes mid-flight', async () => {

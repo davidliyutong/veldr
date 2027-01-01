@@ -118,6 +118,10 @@ interface Held {
   timer?: ReturnType<typeof setTimeout>;
   /** When no pane held it any more. */
   idleSince: number;
+  /** KEEP_MS elapsed while pending commands were still in flight; drop on drain. */
+  expired: boolean;
+  /** Unsubscribes from source.onCommandsIdle while in the idle pool. */
+  offIdle?: () => void;
 }
 
 const held = new Map<string, Held>();
@@ -145,22 +149,71 @@ function drop(k: string, keepCache = true) {
   const h = held.get(k);
   if (!h) return;
   clearTimeout(h.timer);
+  h.timer = undefined;
+  h.offIdle?.();
+  h.offIdle = undefined;
   held.delete(k);
   if (keepCache) detachedCache.save(k, h.source.snapshotForCache());
   h.source.stop();
   syncMachineWatch();
 }
 
+function armIdleTimer(k: string, h: Held, delayMs: number) {
+  clearTimeout(h.timer);
+  h.timer = setTimeout(
+    () => {
+      h.timer = undefined;
+      if (held.get(k) !== h || h.refs > 0) return;
+      if (h.source.hasPendingCommands) {
+        h.expired = true;
+        return;
+      }
+      drop(k);
+    },
+    Math.max(0, delayMs),
+  );
+}
+
+/** Evicts excess idle sources past KEEP_IDLE: only unreferenced sources with
+ * no pending commands are eligible (inactive first, oldest first). */
+function reapIdle() {
+  let totalIdle = 0;
+  const evictable: Array<[string, Held]> = [];
+  for (const [k, x] of held.entries()) {
+    if (x.refs !== 0) continue;
+    totalIdle++;
+    if (!x.source.hasPendingCommands) evictable.push([k, x]);
+  }
+  const excess = totalIdle - KEEP_IDLE;
+  if (excess <= 0 || evictable.length === 0) return;
+  evictable.sort((a, b) => Number(a[1].source.active) - Number(b[1].source.active) || a[1].idleSince - b[1].idleSince);
+  for (const [key] of evictable.slice(0, excess)) drop(key);
+}
+
+function onIdleCommandsDrained(k: string, h: Held) {
+  if (held.get(k) !== h || h.refs > 0 || h.source.hasPendingCommands) return;
+  const elapsed = Date.now() - h.idleSince;
+  if (h.expired || elapsed >= KEEP_MS) {
+    drop(k);
+    return;
+  }
+  reapIdle();
+  if (held.get(k) === h && h.refs === 0 && h.timer === undefined) {
+    armIdleTimer(k, h, KEEP_MS - elapsed);
+  }
+}
+
 /** Lets go of h: kept KEEP_MS, the sources kept longest going first past
- * KEEP_IDLE. Idle (non-working) unreferenced sources are always evicted
- * before actively working ones so an active agent's subscription is protected. */
+ * KEEP_IDLE. Sources with pending commands are protected until their commands
+ * settle, then reaped immediately if expired or over capacity; among evictable
+ * idle sources, non-working ones go before actively working ones. */
 function idle(k: string, h: Held) {
   h.idleSince = Date.now();
-  h.timer = setTimeout(() => drop(k), KEEP_MS);
-  const idleOnes = [...held.entries()]
-    .filter(([, x]) => x.refs === 0)
-    .sort((a, b) => Number(a[1].source.active) - Number(b[1].source.active) || a[1].idleSince - b[1].idleSince);
-  for (const [key] of idleOnes.slice(0, Math.max(0, idleOnes.length - KEEP_IDLE))) drop(key);
+  h.expired = false;
+  h.offIdle?.();
+  h.offIdle = h.source.onCommandsIdle(() => onIdleCommandsDrained(k, h));
+  armIdleTimer(k, h, KEEP_MS);
+  reapIdle();
 }
 
 /** Stored user turns of a currently held chat source (empty when not attached). */
@@ -177,9 +230,12 @@ export function holdSource(m: string, chat: string) {
     h.refs++;
     clearTimeout(h.timer);
     h.timer = undefined;
+    h.expired = false;
+    h.offIdle?.();
+    h.offIdle = undefined;
     h.source.wake();
   } else {
-    h = { source: new ChatSourceImpl(m, chat, chatConnection(), detachedCache.take(k)), refs: 1, idleSince: 0 };
+    h = { source: new ChatSourceImpl(m, chat, chatConnection(), detachedCache.take(k)), refs: 1, idleSince: 0, expired: false };
     held.set(k, h);
     syncMachineWatch();
   }

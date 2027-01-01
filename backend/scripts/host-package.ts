@@ -14,12 +14,12 @@ import { EMBEDDED_DIGESTS_NAME } from '../shared/native/index.ts';
 import { verifyBinary } from './binary.ts';
 import { MAX_EXECUTABLE } from './hcdist.ts';
 import { ENV_PREFIX, HOLDER_BIN } from '../shared/lib/brand.ts';
-import { SDK_MARKER, CHAT_HOST_EMBED_NAME } from './chat-host-bundle.ts';
+import { SDK_MARKER } from './chat-host-bundle.ts';
 
 const magic = '\0HOST-PACK-1\n';
 
 export function machineServiceManifest() {
-  const machines = manifests(join(import.meta.dir, '../..')).filter((p) => p.machine && !p.api);
+  const machines = manifests(join(import.meta.dir, '../..')).filter((p) => p.machine && (!p.api || p.service));
   return Buffer.from(
     JSON.stringify({
       prefix: ENV_PREFIX,
@@ -28,7 +28,7 @@ export function machineServiceManifest() {
       holder: HOLDER_BIN,
       links: machines.flatMap((p) => p.machineLinks ?? []),
       sockets: [OPEN_SOCK, ...machines.flatMap((p) => p.machineSockets ?? [])],
-      linked: machines.map((p) => p.id),
+      linked: machines.filter((p) => !p.api).map((p) => p.id),
       services: Object.fromEntries(machines.filter((p) => p.machineService).map((p) => [p.id, p.machineService])),
     }),
   );
@@ -45,7 +45,14 @@ export function packHost(host: Buffer, slug: string, target: string, version: st
   return Buffer.concat([Buffer.from(magic + JSON.stringify(record) + '\n'), host]);
 }
 
-export async function verifyHost(image: Buffer, slug: string, target: string, release: boolean, probe?: (holder: Buffer) => Promise<void>) {
+export async function verifyHost(
+  image: Buffer,
+  slug: string,
+  target: string,
+  release: boolean,
+  probe?: (holder: Buffer) => Promise<void>,
+  opts?: { requireAllNative?: boolean; embeddedIds?: readonly string[] },
+) {
   const marker = magic + '{"slug":';
   const start = image.indexOf(marker);
   if (start < 0 || image.indexOf(marker, start + 1) !== -1) throw new Error('missing or duplicate embedded host');
@@ -90,7 +97,7 @@ export async function verifyHost(image: Buffer, slug: string, target: string, re
     return result;
   };
   let holder: Buffer | undefined;
-  if (target !== 'windows-amd64') {
+  if (!target.startsWith('windows-')) {
     if (!take('machine-services.bin').equals(machineServiceManifest())) throw Error('wrong machine service manifest');
     const checksums = JSON.parse(take(EMBEDDED_DIGESTS_NAME).toString());
     const unpack = (name: string) => {
@@ -104,7 +111,6 @@ export async function verifyHost(image: Buffer, slug: string, target: string, re
     verifyBinary(unpack('termcore.gz'), target, 'termcore');
     verifyBinary(unpack('native.node.gz'), target, 'native.node', 'addon');
     verifyBinary(unpack('herdr-core.gz'), target, 'herdr-core', 'portable-program');
-    unpack(CHAT_HOST_EMBED_NAME);
     if (target.startsWith('linux-')) {
       verifyBinary(unpack('gui-helper.gz'), target, 'gui-helper', 'portable-program');
       verifyBinary(take('gpupick.so'), target, 'gpupick', 'portable-library');
@@ -113,7 +119,7 @@ export async function verifyHost(image: Buffer, slug: string, target: string, re
   }
   take('plugin-rpc.bin');
   unzip(take(iconFile));
-  for (const id of distributedIds) {
+  for (const id of opts?.embeddedIds ?? distributedIds) {
     const zip = take(shippedArchiveName(id));
     const { manifest, native, modules } = await readPackage(zip);
     if (manifest.id !== id) throw Error('wrong plugin: ' + id);
@@ -121,13 +127,16 @@ export async function verifyHost(image: Buffer, slug: string, target: string, re
     if (manifest.native)
       for (const platform of nativePlatformsFor(manifest.native.targets)) {
         const addon = native?.[platform];
-        if (!addon) throw Error(`missing native plugin: ${id} (${platform})`);
+        if (!addon) {
+          if (opts?.requireAllNative === false && platform !== target) continue;
+          throw Error(`missing native plugin: ${id} (${platform})`);
+        }
         verifyBinary(Buffer.from(addon), platform, id, 'addon');
       }
   }
   const payload = await new Bun.Archive(take('payload.tar')).files();
   const info = await payload.get('machine/release.json')?.json();
-  if (info?.version !== record.version || info?.key !== (target === 'windows-amd64' ? '' : target))
+  if (info?.version !== record.version || info?.key !== (target.startsWith('windows-') ? '' : target))
     throw Error('payload release identity mismatch');
   if (!payload.has('machine/hc.json')) throw Error('missing core inventory');
   for (const [path, asset] of payload) {

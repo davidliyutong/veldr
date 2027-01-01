@@ -387,7 +387,7 @@ if (bin)
     'Pi connects the private MCP extension on demand and drops the tool on a non-collaborating restart',
     async () => {
       const { localModel } = await import('./testdata/model.ts');
-      const { COLLAB_MCP_SERVER_NAME: name } = await import('../../../../collab/protocol.ts');
+      const { COLLAB_MCP_SERVER_NAME: name } = await import('../../../../../backend/shared/contracts/managedMcp.ts');
       const { p, adapter, sink } = fixture();
       const model = localModel(p.env.PI_CODING_AGENT_DIR!);
       const script = join(p.env.HOME!, 'server.ts');

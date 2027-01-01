@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ChatSourceCore,
+  CommandError,
   MAX_LIVE_BYTES,
   MAX_STORED_BYTES,
   MIN_STORED_TAIL,
@@ -15,12 +16,19 @@ import type { ChatEvent, SourceEvent } from '@workspace/conversation/model';
 interface Harness {
   source: ChatSourceCore;
   attach: { handler: SubHandler; sub: Subscription };
+  conn: ChatConn;
+  host: ChatSourceHost;
   eventsMock: ReturnType<typeof vi.fn>;
   emitAttach(chat: Record<string, unknown>, first?: number, again?: boolean, win?: AttachedWindow): void;
   emitEvent(ev: Event): void;
 }
 
-function createHarness(opts: { events?: (q: { before?: number; after?: number; limit?: number }) => Promise<EventsPage> } = {}): Harness {
+function createHarness(
+  opts: {
+    events?: (q: { before?: number; after?: number; limit?: number }) => Promise<EventsPage>;
+    command?: ChatConn['command'];
+  } = {},
+): Harness {
   let latestHandler!: SubHandler;
   const sub: Subscription = { id: 'sub-1', detach: vi.fn() };
   const conn: ChatConn = {
@@ -28,7 +36,7 @@ function createHarness(opts: { events?: (q: { before?: number; after?: number; l
       latestHandler = handler;
       return sub;
     },
-    command: vi.fn(async () => {}),
+    command: opts.command ?? vi.fn(async () => {}),
   };
   const eventsMock = vi.fn(async (_m: string, _chat: string, q: { before?: number; after?: number; limit?: number }) =>
     opts.events ? opts.events(q) : { events: [], first: 1, last: 0, hasEarlier: false, hasLater: false },
@@ -46,6 +54,8 @@ function createHarness(opts: { events?: (q: { before?: number; after?: number; l
     get attach() {
       return { handler: latestHandler, sub };
     },
+    conn,
+    host,
     eventsMock,
     emitAttach(chat, first, again = false, win) {
       latestHandler.attached(chat, first, again, win);
@@ -276,5 +286,123 @@ describe('ChatSourceCore byte caps, live coalescing, and resync', () => {
     for (let seq = 8; seq <= 20; seq++) h.emitEvent(bigEvent(seq, 10));
     const seqs = received.filter((e): e is ChatEvent => e.t === 'update' && typeof e.seq === 'number').map((e) => e.seq);
     expect(seqs).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
+  });
+
+  function deferred<T = void>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  it('tracks hasPendingCommands and fires onCommandsIdle only when pending count drops from >0 to 0', async () => {
+    const d1 = deferred();
+    const d2 = deferred();
+    const queue = [d1.promise, d2.promise];
+    const h = createHarness({ command: vi.fn(() => queue.shift()!) });
+    sources.push(h.source);
+    const idleFired = vi.fn();
+    const offIdle = h.source.onCommandsIdle(idleFired);
+
+    expect(h.source.hasPendingCommands).toBe(false);
+    // Start cmd1 before attach (waiting on ready) and cmd2 after attach.
+    const c1 = h.source.send([{ type: 'text', text: 'first' }], 'k1');
+    expect(h.source.hasPendingCommands).toBe(true);
+    h.emitAttach({ id: 'c1', state: 'idle' }, 1);
+    const c2 = h.source.cancel();
+    await Promise.resolve();
+    expect(h.source.hasPendingCommands).toBe(true);
+    expect(idleFired).not.toHaveBeenCalled();
+
+    // Settling the first command leaves cmd2 pending -> still hasPendingCommands, no idle callback yet.
+    d1.resolve();
+    await c1;
+    expect(h.source.hasPendingCommands).toBe(true);
+    expect(idleFired).not.toHaveBeenCalled();
+
+    // Settling the last command (even via rejection) flips to idle and notifies once.
+    d2.reject(new CommandError('busy'));
+    await expect(c2).rejects.toMatchObject({ code: 'busy' });
+    expect(h.source.hasPendingCommands).toBe(false);
+    expect(idleFired).toHaveBeenCalledTimes(1);
+
+    // Unsubscribed listener does not fire on subsequent cycles.
+    offIdle();
+    queue.push(Promise.resolve());
+    await h.source.cancel();
+    expect(idleFired).toHaveBeenCalledTimes(1);
+  });
+
+  it('detachView stops view listeners without failing in-flight or pre-dispatch commands with ended', async () => {
+    const cmdDeferred = deferred();
+    const cmdSpy = vi.fn(() => cmdDeferred.promise);
+    const h = createHarness({ command: cmdSpy });
+    sources.push(h.source);
+    h.emitAttach({ id: 'c1', state: 'idle' }, 1);
+
+    const received: SourceEvent[] = [];
+    h.source.subscribe((ev) => received.push(ev));
+    received.length = 0;
+
+    // Issue send and call detachView synchronously on the same tick (before await ready() microtask completes).
+    const sending = h.source.send([{ type: 'text', text: 'hello' }], 'k1');
+    h.source.detachView();
+
+    // View listeners and live patch are cleared immediately; new commands are rejected as ended.
+    expect(h.host.setLive).toHaveBeenLastCalledWith('m1', 'c1', undefined);
+    h.emitEvent(bigEvent(1, 5));
+    expect(received).toEqual([]);
+    await expect(h.source.cancel()).rejects.toMatchObject({ code: 'ended' });
+
+    // Microtask runs: send dispatches to conn.command (no CommandError('ended')) and then detaches the view sub.
+    await Promise.resolve();
+    expect(cmdSpy).toHaveBeenCalledTimes(1);
+    expect(h.attach.sub.detach).toHaveBeenCalledTimes(1);
+    expect(h.source.hasPendingCommands).toBe(true);
+
+    const idleSpy = vi.fn();
+    h.source.onCommandsIdle(idleSpy);
+    cmdDeferred.resolve();
+    await expect(sending).resolves.toBeUndefined();
+    expect(h.source.hasPendingCommands).toBe(false);
+    expect(idleSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves zero pending replay timers when detachView precedes a cold attach with replayTo > 0', async () => {
+    vi.useFakeTimers();
+    try {
+      const cmdDeferred = deferred();
+      const cmdSpy = vi.fn(() => cmdDeferred.promise);
+      const h = createHarness({ command: cmdSpy });
+      sources.push(h.source);
+
+      // Start command BEFORE attach, then detachView immediately while waiting for cold attach.
+      const sending = h.source.send([{ type: 'text', text: 'before attach' }], 'k-cold');
+      h.source.detachView();
+
+      // Cold attach arrives with replayTo > 0 and an immediate stored event before command microtask detaches sub.
+      h.emitAttach({ id: 'c1', state: 'idle', seq: 20 }, 1, false, { replayFrom: 1, replayTo: 20 });
+      h.emitEvent(bigEvent(1, 5));
+
+      // No REPLAY_PROGRESS_MS timer should have been armed while detaching.
+      expect(vi.getTimerCount()).toBe(0);
+
+      await Promise.resolve();
+      expect(cmdSpy).toHaveBeenCalledTimes(1);
+      expect(h.attach.sub.detach).toHaveBeenCalledTimes(1);
+
+      const idleSpy = vi.fn();
+      h.source.onCommandsIdle(idleSpy);
+      cmdDeferred.resolve();
+      await expect(sending).resolves.toBeUndefined();
+      expect(h.source.hasPendingCommands).toBe(false);
+      expect(idleSpy).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

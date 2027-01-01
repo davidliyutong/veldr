@@ -1042,6 +1042,11 @@ pub const Server = struct {
         }.keep);
     }
 
+    fn setTerminalDefaults(self: *Server, env: *std.StringArrayHashMapUnmanaged([]const u8)) !void {
+        try env.put(self.alloc, "TERM", "xterm-256color");
+        try env.put(self.alloc, "TERM_PROGRAM", "ghostty");
+    }
+
     fn respawnKeptSync(self: *Server, row: *const store_mod.PersistedTerminal) !*ManagedTerminal {
         var sock_buf: [sys.PATH_MAX]u8 = undefined;
         const sock_path = try std.fmt.bufPrint(&sock_buf, "{s}/{s}.sock", .{ self.cfg.pty_dir, row.address });
@@ -1067,7 +1072,7 @@ pub const Server = struct {
 
         var env_ov: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
         defer env_ov.deinit(self.alloc);
-        try env_ov.put(self.alloc, "TERM", "xterm-256color");
+        try self.setTerminalDefaults(&env_ov);
         try env_ov.put(self.alloc, "HC_TERMINAL_SOCKET", self.cfg.sock_path);
         try env_ov.put(self.alloc, "HC_TERMINAL_ID", row.address);
 
@@ -2894,7 +2899,7 @@ pub const Server = struct {
 
         var env_ov: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
         defer env_ov.deinit(self.alloc);
-        env_ov.put(self.alloc, "TERM", "xterm-256color") catch return;
+        self.setTerminalDefaults(&env_ov) catch return;
         if (p.get("env")) |ev| {
             if (ev != .null) {
                 if (!wire.isStringMap(ev)) {

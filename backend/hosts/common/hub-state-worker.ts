@@ -6,14 +6,12 @@ import { importModule } from '#shared/plugins/loader.ts';
 import { bindStore } from '#shared/store/service.ts';
 import { workerData } from 'node:worker_threads';
 import { serveStateWorker, stateLog, type Operations } from '#shared/lib/state-worker.ts';
-import { serveStateWorkerPool } from '#shared/lib/state-worker-pool.ts';
+import { WORKER_POOL_IDLE_MS, serveHubPool } from './hub-state-pool.ts';
 import { tidyHubDBs } from '#shared/store/hubdb.ts';
 import { configureSharedPoolRetention, type SharedPoolRetention } from '#shared/store/shared.ts';
 import { forgetStored } from '#kernel/plugins/machines.ts';
 import { machineEntries } from './machine-state.ts';
 import { pluginOperations, type PluginWorkerData } from './state-workers.ts';
-
-const WORKER_POOL_IDLE_MS = 30_000;
 
 function withRetentionRelease<T extends Operations>(ops: T, retention: SharedPoolRetention): T {
   const dispose = ops.dispose;
@@ -51,10 +49,7 @@ const data = workerData as
   | { kind: 'maintenance' }
   | { kind: 'package'; bytes: Uint8Array; integrity: string; config: unknown };
 if (data.kind === 'pool') {
-  const retention = configureSharedPoolRetention({ idleMs: WORKER_POOL_IDLE_MS });
-  serveStateWorkerPool((slotData) => pluginOperations(slotData as PluginWorkerData), {
-    onEmpty: () => retention.release(),
-  });
+  serveHubPool();
 } else if (data.kind === 'package') {
   void importModule(data.bytes, data.integrity, sdk).then(({ operations }) => {
     const ops = operations(data.config);

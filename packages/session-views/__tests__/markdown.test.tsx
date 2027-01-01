@@ -155,10 +155,14 @@ describe('resolveMarkdownFileHref', () => {
       '/abs/path%00.ts',
       '/abs/path\nfoo',
       '/',
+      '../../../../',
+      '../..',
+      '~/../../../',
       '',
     ]) {
       expect(resolveMarkdownFileHref(bad, { dir: '/proj', home: '/home/u' }), bad).toBeUndefined();
     }
+    expect(resolveMarkdownFileHref('.', { dir: '/' })).toBeUndefined();
     expect(resolveMarkdownFileHref('/abs/path.ts', { dir: '/proj', allowAbsolute: false })).toBeUndefined();
     expect(resolveMarkdownFileHref('file:///abs/path.ts', { dir: '/proj', allowAbsolute: false })).toBeUndefined();
     expect(resolveMarkdownFileHref('~/rel/path.ts', { dir: '/proj', home: '/home/u', allowAbsolute: false })).toBeUndefined();

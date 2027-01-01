@@ -14,7 +14,7 @@ herdr's manifests are embedded exactly as herdr ships them ([licenses/herdr-dete
 
 ### A program's own report first
 
-A program's OSC 7501 report takes precedence over screen-derived status. Identifying a conversation can still require the visible screen.
+The terminal and detection streams can arrive in either order. Once the detector identifies the agent, the hub follows the terminal core's ordered OSC 7501 reports for its activity until the program clears its report. A delayed detection can still update the session binding. It cannot roll back activity, since a program may report the start of a long turn only once.
 
 ### Detection runs next to the terminal core
 
@@ -22,7 +22,7 @@ The node (op `detect`) attaches to agent terminals as an observer whose output o
 
 ### Only while someone follows the machine
 
-The detect stream is open only while some client follows the machine, or the hub follows it for devices that need its agents (a device with an open hublink session, a phone with lock-screen notifications on; [22](22-terminal-protocol.md#the-hubs-own-observers)). Nothing runs for machines nobody follows.
+Without the Agents service, the terminal hub waits for its registration and makes no detection requests. The detect stream is open only while some client follows the machine, or the hub follows it for devices that need its agents (a device with an open hublink session, a phone with lock-screen notifications on; [22](22-terminal-protocol.md#the-hubs-own-observers)). Nothing runs for machines nobody follows.
 
 ### Focus marks a turn seen
 
@@ -30,7 +30,7 @@ A client's focus on the terminal turns `done` into `idle`, as herdr does. Markin
 
 ### The end of detection is not news
 
-When detection ends, the hub clears the session binding immediately. It keeps the last activity status until detection resumes or the grace period expires. An agent is gone, and clients told so with `agent_left`, only once the next detection does not report it within a short grace, or the hub could not observe the machine for a minute. Observation ends whenever nobody follows the machine, so clients must not take its end for agents gone.
+When detection ends, the hub clears the session binding immediately. A new program report still updates activity during the grace period but cannot confirm identity or restore a session. An agent is gone, and clients told so with `agent_left`, only once the next detection does not report it within a short grace, or the hub could not observe the machine for a minute. Observation ends whenever nobody follows the machine, so clients must not take its end for agents gone.
 
 ### When a status began is the hub's clock
 

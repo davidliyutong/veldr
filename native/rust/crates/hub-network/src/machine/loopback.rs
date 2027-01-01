@@ -59,11 +59,16 @@ impl Network {
                 let net = self.clone();
                 let peer = self.peer.current();
                 tokio::spawn(async move {
-                    let result = match peer {
-                        Ok(peer) => net.bind_local(peer, binding, port, limit).await,
-                        Err(e) => Err(e),
-                    };
-                    request.answer(result);
+                    match peer {
+                        Ok(peer) => match net.bind_local(peer, binding, port, limit).await {
+                            Ok((reply, listener)) => {
+                                request.answer(Ok(reply));
+                                tokio::spawn(listener.run(net));
+                            }
+                            Err(e) => request.answer(Err(e)),
+                        },
+                        Err(e) => request.answer(Err(e)),
+                    }
                 });
                 return;
             }
@@ -93,7 +98,7 @@ impl Network {
         binding: Binding,
         port: u16,
         limit: NonZeroU16,
-    ) -> Result<Reply> {
+    ) -> Result<(Reply, Listener)> {
         let serial = {
             let state = self.state.lock().unwrap();
             if !state.sessions.contains_key(&0)
@@ -110,7 +115,7 @@ impl Network {
         })?;
         let port = socket.port;
         let socket = Arc::new(socket);
-        let id = {
+        let (id, listener) = {
             let mut state = self.state.lock().unwrap();
             if !state.sessions.contains_key(&0)
                 || state.desktop_closed
@@ -136,16 +141,15 @@ impl Network {
                     socket,
                 },
             );
-            tokio::spawn(listener.run(self.clone()));
-            id
+            (id, listener)
         };
-        Ok(json!({"listener":id,"port":port}).into())
+        Ok((json!({"listener":id,"port":port}).into(), listener))
     }
 
     fn route_local(&self, id: Id, ticket: Id, channel: Option<Id>) -> Result<Reply> {
-        // Consume the dial result even after the listener or its request
-        // retired. A late result must never be available for another accept.
-        let channel = channel.map(|key| self.take_channel(key)).transpose()?;
+        // Remove the pending TCP accept before taking the machine channel so a
+        // failed channel lookup closes the accepted socket immediately instead
+        // of leaving carry() waiting out its 30s timeout.
         let pending = self
             .state
             .lock()
@@ -154,6 +158,7 @@ impl Network {
             .loopbacks
             .get_mut(&id)
             .and_then(|l| l.pending.remove(&ticket));
+        let channel = channel.map(|key| self.take_channel(key)).transpose()?;
         if let (Some(pending), Some(target)) = (pending, channel) {
             let _ = pending.send(target);
         }
@@ -251,4 +256,87 @@ async fn carry(client: TcpStream, rx: oneshot::Receiver<Channel>, activity: Acti
     )
     .await;
     report.metrics.a_to_b_bytes + report.metrics.b_to_a_bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{Binding, Command as CatalogCommand, Endpoint};
+    use net_hublink::{
+        memory_transport_pair, open_l1_only_session, MuxOptions, Role, HUBLINK_API_VERSION,
+        HUBLINK_PROTO_VERSION,
+    };
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn route_local_drops_pending_ticket_before_failed_take_channel() {
+        let (a, b) = memory_transport_pair(Default::default());
+        let link = |io, role| {
+            open_l1_only_session(
+                io,
+                MuxOptions::new(role, false),
+                HUBLINK_PROTO_VERSION,
+                HUBLINK_API_VERSION,
+                vec![],
+            )
+            .unwrap()
+        };
+        let _client = link(a, Role::Initiator);
+        let net = Network::new("desktop", || {});
+        net.register(
+            &mut net.state.lock().unwrap(),
+            0,
+            link(b, Role::Responder),
+            None,
+        );
+        let (p_a, p_b) = tokio::io::duplex(8192);
+        let (peer, _inbox) = host_rpc::Peer::connect(p_a);
+        let (_ws, mut calls) = host_rpc::Peer::connect(p_b);
+        net.bind(peer.clone(), 1);
+        net.restored();
+
+        let binding = || Binding::test("browser", 1, 1);
+        net.state
+            .lock()
+            .unwrap()
+            .catalog(CatalogCommand::Register {
+                binding: binding(),
+                endpoints: vec![Endpoint::Forward],
+            })
+            .unwrap();
+
+        let (reply, listener) = net
+            .bind_local(peer, binding(), 0, NonZeroU16::new(4).unwrap())
+            .await
+            .unwrap();
+        let listener_id = reply.value["listener"].as_u64().unwrap() as Id;
+        let port = reply.value["port"].as_u64().unwrap() as u16;
+        tokio::spawn(listener.run(net.clone()));
+
+        let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let accepted = time::timeout(Duration::from_secs(2), calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted.value["op"], "loopback");
+        let ticket = accepted.value["ticket"].as_u64().unwrap() as Id;
+
+        // Resolving with a non-existent channel ID must fail with stream_closed AND
+        // immediately drop the pending oneshot so the TCP client closes right away
+        // instead of hanging 30 seconds.
+        let err = net
+            .route_local(listener_id, ticket, Some(99_999))
+            .err()
+            .unwrap();
+        assert_eq!(err.code, "stream_closed");
+
+        let mut buf = [0u8; 16];
+        let n = time::timeout(Duration::from_millis(500), tcp.read(&mut buf))
+            .await
+            .expect("accepted TCP client should close immediately, not hang 30s")
+            .unwrap();
+        assert_eq!(n, 0);
+
+        net.shutdown();
+    }
 }

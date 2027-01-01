@@ -12,6 +12,7 @@ import { withTestRoot } from '@test/teardown';
 import { useDialog } from '@workspace/ui/dialogState';
 import { t } from '@host/i18n';
 import { stubPlugin, withPlugins } from '@test/plugins';
+import { useSettings } from '@host/settings';
 import { collabMessage, useCollab, type CollabSession } from '../api';
 import { BrowserAgentNotice, DRIVE_MS } from '../BrowserNotice';
 
@@ -52,6 +53,7 @@ const act_ = (tool: string, ok = true, view = VIEW) =>
   );
 
 beforeEach(() => {
+  useSettings.setState({ values: { 'plugins.collab.enabled': { value: true, source: 'global' } } });
   calls.length = 0;
   vi.stubGlobal(
     'fetch',

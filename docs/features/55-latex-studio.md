@@ -8,7 +8,7 @@ Project files may contain untrusted macros. Editing, navigating a section and in
 
 The file editor can pair with LaTeX Studio automatically or through Open With. The panel does not start a build when opened. Structural hints track its current text, including unsaved changes. The outline recognizes simple commands without expanding macros, so it cannot establish whether a document would compile. The preview typesets the selection or a formula on the cursor line using the [pane formula renderer](19-formulas-in-panes.md).
 
-When the panel covers the editor, choose **Show source** to focus the editor and **Show LaTeX Studio** to return. The reader keeps its zoom. Editing still invalidates navigation, even after undo. Closing the panel ends the preview.
+When the panel covers the editor, choose **Show source** to focus the editor and **Show LaTeX Studio** to return. The reader keeps its zoom. Editing still invalidates navigation, even after undo. Hiding or switching the right sidebar keeps active compilations, tool checks and reference lookups running (moving an active build to status bar background tasks) and retains the preview, log and results across reopen; only explicit cancellation, **Close PDF preview**, source changes or plugin, machine or access loss end them.
 
 ### Building and navigating
 

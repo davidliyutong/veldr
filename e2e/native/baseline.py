@@ -94,7 +94,7 @@ def build(base, target, version):
         instrument(root)
         subprocess.run(['bun', 'backend/scripts/fetch-hc.ts', '--out', 'helpers', 'linux/amd64'], cwd=root, check=True)
         subprocess.run(['bun', 'backend/scripts/build.ts', '--out', str(target), '--target', 'bun-linux-x64-baseline',
-                        '--version', version, '--hc', 'helpers', '--ext', 'dist/payload/ext',
+                        '--version', version, '--hc', 'helpers',
                         '--encoder', 'dist/deps/encoder', '--native', 'dist/native'], cwd=root, check=True)
 
 

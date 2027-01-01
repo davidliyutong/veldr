@@ -1,5 +1,5 @@
 import api from '../../../packages/services/src/plugin.ts' with { type: 'text' };
-import { mkdirSync, realpathSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { HUB_BIN, validInstance } from '#shared/lib/brand.ts';
@@ -14,7 +14,7 @@ import { settingsPath } from '#kernel/config/paths.ts';
 import { distributions, shippedArchive } from './distributions.ts';
 import { builtins } from '../common/builtins.ts';
 import { PluginPackages, packageAction } from '../common/plugin-packages.ts';
-import { directoryId } from '../common/plugin-sources.ts';
+import { selectSource } from '../common/plugin-sources.ts';
 import { requestPackages } from '../common/plugin-control.ts';
 import { packPlugin, checkModule, generateSigningKey, openSigningKey } from './plugin-build.ts';
 
@@ -167,19 +167,11 @@ async function command(argv: string[]) {
       compatible: compatible(pack.manifest),
     };
   }
-  function selectSource(value: string) {
-    if (value === 'builtin' || /^[0-9a-f]{64}$/.test(value)) return value;
-    try {
-      return directoryId(realpathSync(value));
-    } catch {
-      return directoryId(resolve(value));
-    }
-  }
   const request = packageAction.parse(
     action === 'source'
       ? arg === 'add'
         ? { action: 'addSource', directory: resolve(path) }
-        : { action: 'removeSource', source: selectSource(path) }
+        : { action: 'removeSource', source: await selectSource(path) }
       : action === 'uninstall'
         ? { action, id: arg }
         : installing
@@ -187,9 +179,11 @@ async function command(argv: string[]) {
               action,
               unsigned: values['allow-unsigned'],
               approval: values.approve,
-              ...(selection && { id: selection[1], version: selection[2], source: values.source && selectSource(values.source) }),
+              ...(selection && { id: selection[1], version: selection[2], source: values.source && (await selectSource(values.source)) }),
             }
-          : { action },
+          : action === 'sources'
+            ? { action, registry: true }
+            : { action },
   );
   const instance = values.instance ?? '';
   if (!validInstance(instance)) throw Error('invalid instance');

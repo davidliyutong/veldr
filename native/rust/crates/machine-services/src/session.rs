@@ -28,6 +28,13 @@ pub struct Endpoint {
     pub activity: crate::activation::Activity,
 }
 
+#[derive(Clone)]
+pub enum EndpointState {
+    Absent,
+    Ready(Endpoint),
+    Paused,
+}
+
 impl Endpoint {
     pub(super) async fn attach(&self, metadata: Value) -> Result<UnixStream> {
         let mut socket = UnixStream::connect(&self.path).await?;
@@ -62,21 +69,29 @@ struct Binding {
 }
 
 #[derive(Clone)]
+enum BindingState {
+    Absent,
+    Ready(Arc<Binding>),
+    Paused,
+}
+
+#[derive(Clone)]
 pub struct Supervisor {
     pub services: Arc<crate::Services>,
     pub run: PathBuf,
     pub wake: mpsc::Sender<()>,
     pub retiring: watch::Receiver<bool>,
-    pub endpoints: watch::Receiver<Option<Endpoint>>,
+    pub endpoints: watch::Receiver<EndpointState>,
 }
 
 struct Session {
     services: Arc<crate::Services>,
     run: PathBuf,
     wake: mpsc::Sender<()>,
-    binding: watch::Receiver<Option<Arc<Binding>>>,
+    binding: watch::Receiver<BindingState>,
     retiring: watch::Receiver<bool>,
     packages: package_store::Session,
+    installed: tokio::sync::Mutex<Option<(u64, Vec<Value>)>>,
     traffic: crate::transfer::Traffic,
 }
 
@@ -90,26 +105,129 @@ impl Binding {
     }
 }
 
-impl Session {
-    async fn extension(&self) -> Result<(Arc<Binding>, crate::activation::Lease)> {
-        let mut current = self.binding.clone();
-        let mut retiring = self.retiring.clone();
-        timeout(Duration::from_secs(15), async {
-            loop {
-                let binding = current.borrow_and_update().clone();
-                if let Some(binding) = binding {
+async fn acquire_binding(
+    binding: &watch::Receiver<BindingState>,
+    wake: &mpsc::Sender<()>,
+    retiring: &watch::Receiver<bool>,
+) -> Result<(Arc<Binding>, crate::activation::Lease)> {
+    let mut current = binding.clone();
+    let mut retiring = retiring.clone();
+    timeout(Duration::from_secs(15), async {
+        loop {
+            if *retiring.borrow() {
+                return Err("node retired".into());
+            }
+            match current.borrow_and_update().clone() {
+                BindingState::Ready(binding) => {
                     if let Some(lease) = binding.endpoint.activity.acquire() {
                         return Ok((binding, lease));
                     }
                 }
-                let _ = self.wake.try_send(());
-                tokio::select! {
-                    _=retiring.wait_for(|state|*state)=>return Err("node retired".into()),
-                    result=current.changed()=>result?,
-                }
+                BindingState::Paused => return Err("extension_paused".into()),
+                BindingState::Absent => (),
             }
-        })
-        .await?
+            let _ = wake.try_send(());
+            tokio::select! {
+                _ = retiring.wait_for(|state| *state) => return Err("node retired".into()),
+                result = current.changed() => result?,
+            }
+        }
+    })
+    .await?
+}
+
+fn is_disconnected_io(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::NotConnected
+    )
+}
+
+fn is_host_disconnected(err: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    err.downcast_ref::<std::io::Error>()
+        .is_some_and(is_disconnected_io)
+        || err.to_string() == "machine host changed"
+}
+
+async fn withdraw_plugins(binding: &Binding, ids: Vec<String>) -> std::io::Result<()> {
+    let Some(_lease) = binding.endpoint.activity.acquire() else {
+        return Ok(());
+    };
+    let mut socket = match binding
+        .endpoint
+        .attach(json!({"type":"withdraw","session":binding.session,"ids":ids}))
+        .await
+    {
+        Ok(socket) => socket,
+        Err(err) if is_host_disconnected(err.as_ref()) => return Ok(()),
+        Err(_) => return Err(std::io::ErrorKind::ConnectionReset.into()),
+    };
+    match socket.read_u8().await {
+        Ok(1) => Ok(()),
+        Ok(_) => Err(std::io::ErrorKind::InvalidData.into()),
+        Err(err) => Err(err),
+    }
+}
+
+impl Session {
+    async fn select_services(&self, binding: &Binding) -> Result<()> {
+        let selection = self.packages.services().await;
+        let mut programs = selection.programs;
+        let mut last = self.installed.lock().await;
+        programs.retain(|p| {
+            !self
+                .services
+                .endpoints
+                .contains_key(p["module"]["id"].as_str().unwrap_or_default())
+        });
+        if last
+            .as_ref()
+            .is_some_and(|(id, previous)| *id == binding.session && previous == &programs)
+        {
+            return Ok(());
+        }
+        if !programs.is_empty() {
+            let mut socket = binding
+                .endpoint
+                .attach(json!({"type":"services","session":binding.session,"programs":programs}))
+                .await?;
+            match timeout(Duration::from_secs(15), socket.read_u8()).await?? {
+                1 => {}
+                // Leave successful bindings usable. The next request can
+                // retry after another session releases a conflicting socket.
+                2 => return Ok(()),
+                _ => return Err("machine services rejected".into()),
+            }
+        }
+        *last = Some((binding.session, programs));
+        Ok(())
+    }
+
+    async fn extension(&self) -> Result<(Arc<Binding>, crate::activation::Lease)> {
+        acquire_binding(&self.binding, &self.wake, &self.retiring).await
+    }
+    async fn acquire_extension(
+        &self,
+        stream: &mut Stream,
+    ) -> Result<Option<(Arc<Binding>, crate::activation::Lease)>> {
+        match self.extension().await {
+            Ok(bound) => Ok(Some(bound)),
+            Err(err) if err.to_string() == "extension_paused" => {
+                respond(
+                    stream,
+                    json!({"ok":false,"code":"extension_paused","error":"extension_paused"}),
+                )
+                .await?;
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
     }
     async fn dispatch(
         &self,
@@ -202,21 +320,11 @@ impl Session {
         }
         if header.op == "plugin.sync" {
             let retire = |ids: Vec<String>| async move {
-                let Some(binding) = self.binding.borrow().clone() else {
+                let BindingState::Ready(binding) = self.binding.borrow().clone() else {
                     return Ok(());
                 };
-                let Some(_lease) = binding.endpoint.activity.acquire() else {
-                    return Ok(());
-                };
-                let mut socket = binding
-                    .endpoint
-                    .attach(json!({"type":"withdraw","session":binding.session,"ids":ids}))
-                    .await
-                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::ConnectionReset))?;
-                if socket.read_u8().await? != 1 {
-                    return Err(std::io::ErrorKind::InvalidData.into());
-                }
-                Ok(())
+                *self.installed.lock().await = None;
+                withdraw_plugins(&binding, ids).await
             };
             if let Err(e) = timeout(
                 Duration::from_secs(90),
@@ -232,9 +340,13 @@ impl Session {
                 };
                 return respond(
                     stream,
-                    json!({"ok":false,"code":code,"error":"inventory rejected"}),
+                    json!({"ok":false,"code":code,"error":format!("plugin_sync_{:?}", e.kind())}),
                 )
                 .await;
+            }
+            let binding = self.binding.borrow().clone();
+            if let BindingState::Ready(binding) = binding {
+                self.select_services(&binding).await?;
             }
             return Ok(());
         }
@@ -261,7 +373,9 @@ impl Session {
                     return respond(stream, json!({"ok":false,"code":code,"error":code})).await;
                 }
             };
-            let (binding, _lease) = self.extension().await?;
+            let Some((binding, _lease)) = self.acquire_extension(stream).await? else {
+                return Ok(());
+            };
             let mut socket = binding
                 .endpoint
                 .attach(json!({"type":"stream","session":binding.session,"program":grant.program}))
@@ -277,11 +391,32 @@ impl Session {
         if header.op == "plugin" {
             if let Some(id) = header.plugin.as_deref() {
                 if let Some(service) = self.services.endpoints.get(id) {
-                    return service.serve(&self.services, id, &raw, stream).await;
+                    let Some(program) = self
+                        .packages
+                        .services()
+                        .await
+                        .programs
+                        .into_iter()
+                        .find(|p| p["module"]["id"] == id)
+                    else {
+                        return respond(stream,json!({"ok":false,"code":"plugin_not_installed","error":"plugin_not_installed"})).await;
+                    };
+                    let digest = program["module"]["digest"]
+                        .as_str()
+                        .ok_or("missing service digest")?;
+                    let mut private = serde_json::to_vec(&program)?;
+                    private.push(b'\n');
+                    private.extend_from_slice(&raw);
+                    return service
+                        .serve(&self.services, id, digest, &private, &raw, stream)
+                        .await;
                 }
             }
         }
-        let (binding, _lease) = self.extension().await?;
+        let Some((binding, _lease)) = self.acquire_extension(stream).await? else {
+            return Ok(());
+        };
+        self.select_services(&binding).await?;
         let transfer = match header.op.as_str() {
             "plugin" if header.transfer.is_some() => match header.transfer.as_deref() {
                 Some(kind @ ("file" | "loopback")) => Some(kind),
@@ -375,9 +510,14 @@ pub async fn relay(
         "yamux"
     }
     .into();
-    let (publish, binding) = watch::channel(None);
+    let initial = match *supervisor.endpoints.borrow() {
+        EndpointState::Paused => BindingState::Paused,
+        _ => BindingState::Absent,
+    };
+    let (publish, binding) = watch::channel(initial);
     let session = Arc::new(Session {
         packages: supervisor.services.packages.session(),
+        installed: tokio::sync::Mutex::new(None),
         services: supervisor.services,
         run: supervisor.run,
         wake: supervisor.wake,
@@ -386,7 +526,13 @@ pub async fn relay(
         traffic: Default::default(),
     });
     let mut jobs = JoinSet::new();
-    let reverse = bind_extensions(mux, supervisor.endpoints, hello.clone(), publish);
+    let reverse = bind_extensions(
+        mux,
+        supervisor.endpoints,
+        hello.clone(),
+        publish,
+        Some(&session),
+    );
     tokio::pin!(reverse);
     let mut retiring = supervisor.retiring;
     let mut notified = false;
@@ -417,54 +563,123 @@ pub async fn relay(
     }
 }
 
+const REBIND_BACKOFF_MIN: Duration = Duration::from_millis(100);
+const REBIND_BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+fn set_binding(publish: &watch::Sender<BindingState>, next: BindingState) {
+    publish.send_if_modified(|current| match (&*current, &next) {
+        (BindingState::Absent, BindingState::Absent)
+        | (BindingState::Paused, BindingState::Paused) => false,
+        _ => {
+            *current = next;
+            true
+        }
+    });
+}
+
 async fn bind_extensions(
     mux: &Mux,
-    mut endpoints: watch::Receiver<Option<Endpoint>>,
+    mut endpoints: watch::Receiver<EndpointState>,
     mut hello: Value,
-    publish: watch::Sender<Option<Arc<Binding>>>,
+    publish: watch::Sender<BindingState>,
+    owner: Option<&Session>,
 ) -> Result<()> {
+    let mut backoff = REBIND_BACKOFF_MIN;
     loop {
-        publish.send_replace(None);
         let current = endpoints.borrow_and_update().clone();
-        let Some(endpoint) = current else {
-            endpoints.changed().await?;
-            continue;
+        let endpoint = match current {
+            EndpointState::Ready(endpoint) => {
+                set_binding(&publish, BindingState::Absent);
+                endpoint
+            }
+            EndpointState::Paused => {
+                backoff = REBIND_BACKOFF_MIN;
+                set_binding(&publish, BindingState::Paused);
+                endpoints.changed().await?;
+                continue;
+            }
+            EndpointState::Absent => {
+                backoff = REBIND_BACKOFF_MIN;
+                set_binding(&publish, BindingState::Absent);
+                endpoints.changed().await?;
+                continue;
+            }
         };
         // Losing an extension while it is binding is a control-plane
         // failure. Do not close independent streams on the same transport.
-        let Ok(Ok((binding, mut control))) =
-            timeout(Duration::from_secs(10), bind(endpoint, &mut hello)).await
-        else {
+        let bound = tokio::select! {
+            changed = endpoints.changed() => {
+                changed?;
+                backoff = REBIND_BACKOFF_MIN;
+                continue;
+            }
+            result = timeout(Duration::from_secs(10), bind(endpoint, &mut hello)) => result,
+        };
+        let Ok(Ok((binding, mut control))) = bound else {
             tokio::select! {
-                result=endpoints.changed()=>result?,
-                _=tokio::time::sleep(Duration::from_secs(1))=>{}
+                result = endpoints.changed() => {
+                    result?;
+                    backoff = REBIND_BACKOFF_MIN;
+                }
+                _ = tokio::time::sleep(backoff) => {
+                    backoff = backoff.saturating_mul(2).min(REBIND_BACKOFF_MAX);
+                }
             }
             continue;
         };
+        let bound_at = tokio::time::Instant::now();
         let mut jobs = JoinSet::new();
-        publish.send_replace(Some(binding.clone()));
+        set_binding(&publish, BindingState::Ready(binding.clone()));
+        if let Some(s) = owner {
+            let _ = s.select_services(&binding).await;
+        }
+        let mut rebind = false;
         loop {
             tokio::select! {
-                changed = endpoints.changed() => { changed?; break; },
-                Some(_) = jobs.join_next(), if !jobs.is_empty() => {},
+                changed = endpoints.changed() => {
+                    changed?;
+                    backoff = REBIND_BACKOFF_MIN;
+                    break;
+                }
+                Some(_) = jobs.join_next(), if !jobs.is_empty() => {}
                 result = control.next_line(), if jobs.len() < MAX_JOBS => {
                     let Ok(Some(request)) = result else {
-                        publish.send_replace(None);
-                        endpoints.changed().await?;
+                        set_binding(&publish, BindingState::Absent);
+                        rebind = true;
                         break;
                     };
-                    let Ok(request) = request.parse::<u64>()else{break;};
+                    let Ok(request) = request.parse::<u64>() else {
+                        set_binding(&publish, BindingState::Absent);
+                        rebind = true;
+                        break;
+                    };
                     let source = mux.clone();
                     let host = binding.clone();
-                    let Some(lease)=host.endpoint.activity.acquire() else {continue;};
+                    let Some(lease) = host.endpoint.activity.acquire() else { continue; };
                     jobs.spawn(async move {
-                        let _lease=lease;
-                        let Ok(mut stream) = source.open_stream().await else {return};
+                        let _lease = lease;
+                        let Ok(mut stream) = source.open_stream().await else { return };
                         match host.stream(Some(request)).await {
-                            Ok(mut socket) => { let _ = copy_bidirectional(&mut stream,&mut socket).await; }
-                            Err(_) => stream.abort()
+                            Ok(mut socket) => { let _ = copy_bidirectional(&mut stream, &mut socket).await; }
+                            Err(_) => stream.abort(),
                         }
                     });
+                }
+            }
+        }
+        drop(control);
+        drop(jobs);
+        if rebind {
+            if bound_at.elapsed() >= Duration::from_secs(1) {
+                backoff = REBIND_BACKOFF_MIN;
+            }
+            tokio::select! {
+                result = endpoints.changed() => {
+                    result?;
+                    backoff = REBIND_BACKOFF_MIN;
+                }
+                _ = tokio::time::sleep(backoff) => {
+                    backoff = backoff.saturating_mul(2).min(REBIND_BACKOFF_MAX);
                 }
             }
         }
@@ -483,4 +698,228 @@ pub async fn serve(
     let result = relay(&mux, offers, supervisor, hello).await;
     mux.close();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::{net::UnixListener, sync::Notify, time::Instant};
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "{prefix}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn extension_fails_fast_when_paused() {
+        let (_a, b) = tokio::io::duplex(1024);
+        let mux = Mux::Ssh(YamuxSession::server(b, Config::default()).unwrap());
+        let (ep_tx, ep_rx) = watch::channel(EndpointState::Absent);
+        let (pub_tx, pub_rx) = watch::channel(BindingState::Absent);
+        let (wake, mut demand) = mpsc::channel(1);
+        let (_retire_tx, retire_rx) = watch::channel(false);
+
+        let mux_clone = mux.clone();
+        let binder = tokio::spawn(async move {
+            let _ =
+                bind_extensions(&mux_clone, ep_rx, json!({"type":"session"}), pub_tx, None).await;
+        });
+
+        let pause_task = tokio::spawn(async move {
+            demand.recv().await.unwrap();
+            ep_tx.send_replace(EndpointState::Paused);
+        });
+
+        let start = Instant::now();
+        let err = acquire_binding(&pub_rx, &wake, &retire_rx)
+            .await
+            .err()
+            .expect("must fail when paused");
+        pause_task.await.unwrap();
+        assert_eq!(err.to_string(), "extension_paused");
+        assert!(start.elapsed() < Duration::from_secs(1));
+
+        // Subsequent calls fail immediately without waiting or waking.
+        let start = Instant::now();
+        let err = acquire_binding(&pub_rx, &wake, &retire_rx)
+            .await
+            .err()
+            .expect("must fail immediately when already paused");
+        assert_eq!(err.to_string(), "extension_paused");
+        assert!(start.elapsed() < Duration::from_millis(100));
+
+        binder.abort();
+        mux.close();
+    }
+
+    #[tokio::test]
+    async fn bind_extensions_recovers_after_control_eof_while_host_stays_live() {
+        let dir = TempDir::new("ms-rebind");
+        let sock_path = dir.0.join("m.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let close_first = Arc::new(Notify::new());
+        let close_first_server = close_first.clone();
+        let second_bound = Arc::new(Notify::new());
+        let second_bound_server = second_bound.clone();
+
+        let host_task = tokio::spawn(async move {
+            // Connection 1: complete handshake, then drop control socket when signaled.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut r1 = BufReader::new(&mut s1);
+            let mut line = String::new();
+            r1.read_line(&mut line).await.unwrap();
+            s1.write_all(b"ready\n").await.unwrap();
+            close_first_server.notified().await;
+            drop(s1);
+
+            // Connection 2: host is still live on the same socket and accepts rebind.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let mut r2 = BufReader::new(&mut s2);
+            line.clear();
+            r2.read_line(&mut line).await.unwrap();
+            s2.write_all(b"ready\n").await.unwrap();
+            second_bound_server.notify_one();
+            // Keep connection 2 open until test aborts host_task.
+            let mut buf = [0u8; 16];
+            let _ = s2.read(&mut buf).await;
+        });
+
+        let (_a, b) = tokio::io::duplex(1024);
+        let mux = Mux::Ssh(YamuxSession::server(b, Config::default()).unwrap());
+        let endpoint = Endpoint {
+            path: sock_path,
+            pid: std::process::id(),
+            activity: crate::activation::Activity::default(),
+        };
+        let (_ep_tx, ep_rx) = watch::channel(EndpointState::Ready(endpoint));
+        let (pub_tx, mut pub_rx) = watch::channel(BindingState::Absent);
+
+        let mux_clone = mux.clone();
+        let binder = tokio::spawn(async move {
+            let _ =
+                bind_extensions(&mux_clone, ep_rx, json!({"type":"session"}), pub_tx, None).await;
+        });
+
+        // Wait for first binding.
+        let first_session = timeout(Duration::from_secs(2), async {
+            loop {
+                if let BindingState::Ready(b) = pub_rx.borrow_and_update().clone() {
+                    return b.session;
+                }
+                pub_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        // Trigger control EOF without changing `_ep_tx` (host stays live!).
+        close_first.notify_one();
+
+        // Must automatically rebind with a new session id.
+        let second_session = timeout(Duration::from_secs(2), async {
+            loop {
+                pub_rx.changed().await.unwrap();
+                if let BindingState::Ready(b) = pub_rx.borrow_and_update().clone() {
+                    if b.session != first_session {
+                        return b.session;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_ne!(first_session, second_session);
+        timeout(Duration::from_secs(1), second_bound.notified())
+            .await
+            .unwrap();
+
+        binder.abort();
+        host_task.abort();
+        mux.close();
+    }
+
+    #[tokio::test]
+    async fn withdraw_plugins_requires_ack_from_an_attached_host() {
+        let dir = TempDir::new("ms-withdraw");
+
+        // 1. Missing socket (crashed/exited host) -> Ok(())
+        let missing = Binding {
+            endpoint: Endpoint {
+                path: dir.0.join("gone.sock"),
+                pid: std::process::id(),
+                activity: crate::activation::Activity::default(),
+            },
+            session: 1,
+        };
+        withdraw_plugins(&missing, vec!["p1".into()]).await.unwrap();
+
+        // 2. An attached host closing without an acknowledgement cannot authorize a new selection.
+        let eof_path = dir.0.join("eof.sock");
+        let eof_listener = UnixListener::bind(&eof_path).unwrap();
+        let eof_server = tokio::spawn(async move {
+            let (s, _) = eof_listener.accept().await.unwrap();
+            BufReader::new(s)
+                .read_line(&mut String::new())
+                .await
+                .unwrap();
+        });
+        let eof_binding = Binding {
+            endpoint: Endpoint {
+                path: eof_path,
+                pid: std::process::id(),
+                activity: crate::activation::Activity::default(),
+            },
+            session: 2,
+        };
+        withdraw_plugins(&eof_binding, vec!["p1".into()])
+            .await
+            .unwrap_err();
+        eof_server.await.unwrap();
+
+        // 3. Live host replies [1] -> Ok(()), live host replies [0] -> InvalidData
+        let live_path = dir.0.join("live.sock");
+        let live_listener = UnixListener::bind(&live_path).unwrap();
+        let live_server = tokio::spawn(async move {
+            let (mut s1, _) = live_listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut s1).read_line(&mut line).await.unwrap();
+            s1.write_all(&[1]).await.unwrap();
+
+            let (mut s2, _) = live_listener.accept().await.unwrap();
+            line.clear();
+            BufReader::new(&mut s2).read_line(&mut line).await.unwrap();
+            s2.write_all(&[0]).await.unwrap();
+        });
+        let live_binding = Binding {
+            endpoint: Endpoint {
+                path: live_path,
+                pid: std::process::id(),
+                activity: crate::activation::Activity::default(),
+            },
+            session: 3,
+        };
+        withdraw_plugins(&live_binding, vec!["p1".into()])
+            .await
+            .unwrap();
+        let err = withdraw_plugins(&live_binding, vec!["p2".into()])
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        live_server.await.unwrap();
+    }
 }

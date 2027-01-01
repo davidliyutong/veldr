@@ -31,7 +31,7 @@ export const NATIVE_PLATFORMS: Readonly<Record<CoreHelper, readonly string[]>> =
   [HOLDER_BIN]: [...DARWIN_LINUX, 'linux-amd64-musl', 'linux-arm64-musl'],
   termcore: [...DARWIN_LINUX, 'linux-amd64-musl', 'linux-arm64-musl'],
   vt: ['wasm32-freestanding'],
-  native: [...DARWIN_LINUX, 'linux-amd64-musl', 'linux-arm64-musl', 'windows-amd64'],
+  native: [...DARWIN_LINUX, 'linux-amd64-musl', 'linux-arm64-musl', 'windows-amd64', 'windows-arm64'],
   'gui-helper': LINUX,
   gpupick: LINUX,
 };
@@ -117,7 +117,7 @@ export function verified(dir: string, file: string, sums: Map<string, string> = 
 export function toolchainPins(root = REPO): Record<string, string> {
   const out: Record<string, string> = {};
   for (const line of readFileSync(join(root, 'native', 'scripts', 'toolchains.env'), 'utf8').split('\n')) {
-    const m = /^([A-Z0-9_]+)=(.*)$/.exec(line.trim());
+    const m = /^([A-Za-z0-9_]+)=(.*)$/.exec(line.trim());
     if (m) out[m[1]!] = m[2]!;
   }
   return out;

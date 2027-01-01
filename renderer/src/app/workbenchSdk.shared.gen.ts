@@ -2,8 +2,11 @@
 export * as '@workspace/client-core/cloudRequest' from '@workspace/client-core/cloudRequest';
 export * as '@workspace/client-core/domFind' from '@workspace/client-core/domFind';
 export * as '@workspace/client-core/textFind' from '@workspace/client-core/textFind';
+export * as '@workspace/client-core/viewHistory' from '@workspace/client-core/viewHistory';
 export * as '@workspace/desktop-contract/contract/shell' from '@workspace/desktop-contract/contract/shell';
+export * as '@workspace/desktop-contract/contract/webApps' from '@workspace/desktop-contract/contract/webApps';
 export * as '@workspace/desktop-contract/shell' from '@workspace/desktop-contract/shell';
+export * as '@workspace/hub-contract/chatPage' from '@workspace/hub-contract/chatPage';
 export * as '@workspace/hub-contract/gui' from '@workspace/hub-contract/gui';
 export * as '@workspace/hub-contract/pairing' from '@workspace/hub-contract/pairing';
 export * as '@workspace/services/extension' from '@workspace/services/extension';
@@ -11,4 +14,3 @@ export * as '@workspace/services/plugin' from '@workspace/services/plugin';
 export * as '@workspace/text/diff' from '@workspace/text/diff';
 export * as '@workspace/text/fileLanguage' from '@workspace/text/fileLanguage';
 export * as '@workspace/text/markdown' from '@workspace/text/markdown';
-export * as '@workspace/ui' from '@workspace/ui';

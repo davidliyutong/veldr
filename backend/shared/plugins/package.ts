@@ -1,3 +1,4 @@
+import { localized, releaseFields } from './registry.ts';
 import { pluginEntryPoints } from '../../../packages/hub-contract/src/plugins.ts';
 import { z } from 'zod';
 import semver from 'semver';
@@ -13,18 +14,7 @@ export const sides = pluginEntryPoints;
 export type Side = (typeof sides)[number];
 export const modulePath = (side: Side) => 'dist/' + side + '.mjs';
 
-export const version = z
-  .string()
-  .min(1)
-  .max(128)
-  .refine((v) => !!semver.valid(v) && /^\d/.test(v) && v.trim() === v, 'invalid plugin version');
-const range = z
-  .string()
-  .trim()
-  .min(1)
-  .max(256)
-  .refine((v) => !!semver.validRange(v), 'invalid version range');
-export const dependencies = z.record(pluginId, range).refine((d) => Object.keys(d).length <= 128, 'too many dependencies');
+export { version, dependencies } from './registry.ts';
 const side = z.enum(sides);
 const entrypoints = z.partialRecord(
   side,
@@ -34,8 +24,6 @@ const entrypoints = z.partialRecord(
     .max(256)
     .regex(/^(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.(?:[cm]?[jt]s|[jt]sx)$/),
 );
-const label = z.string().trim().min(1).max(160);
-const localized = z.strictObject({ en: label, 'zh-CN': label.optional() });
 const name = z
   .string()
   .max(112)
@@ -89,11 +77,8 @@ const contributes = z.strictObject({
 });
 
 export const projectManifest = pluginManifest.partial({ order: true }).extend({
-  version,
-  dependencies: dependencies.optional(),
+  ...releaseFields,
   defaultInstall: z.boolean().optional(),
-  engines: z.strictObject({ host: range }),
-  title: localized.optional(),
   shortcutSection: z
     .strictObject({
       id: z
@@ -131,6 +116,7 @@ export const projectManifest = pluginManifest.partial({ order: true }).extend({
     .regex(/^[A-Z][A-Za-z0-9]*$/)
     .optional(),
   api: z.literal('workbench').optional(),
+  service: z.literal(true).optional(),
   libraries: z
     .array(
       z
@@ -156,13 +142,14 @@ function check(m: Source, ctx: z.RefinementCtx) {
   const { hub, entrypoints: files, contributes: c = {} } = m;
   const reject = (message: string) => ctx.addIssue({ code: 'custom', message });
   for (const id of Object.keys(m.dependencies ?? {})) {
-    if (id === m.id || hub?.requires?.includes(id) || hub?.uses?.includes(id)) reject('invalid plugin dependency: ' + id);
+    if (id === m.id || hub?.requires?.includes(id) || (!m.service && hub?.uses?.includes(id))) reject('invalid plugin dependency: ' + id);
   }
   if (hub?.requires?.includes(m.id) || m.uiRequires?.includes(m.id)) reject('plugin cannot depend on itself');
   if (!files.hub && !files.extension && !files.ui) reject('missing plugin entry');
   if ((hub || c.routes || c.settings || c.wsEvents || c.capabilities || m.operation) && !files.hub) reject('missing hub entry');
   if (
     hub &&
+    !m.service &&
     (hub.host !== 'extension' ||
       hub.owner ||
       (!m.api && (hub.stateWorker || hub.machineState)) ||
@@ -171,6 +158,7 @@ function check(m: Source, ctx: z.RefinementCtx) {
       hub.uiCapabilities)
   )
     reject('unsupported workspace host contribution');
+  if (files.desktop && (!files.ui || !m.api)) reject('desktop entry requires workbench UI');
   if (m.extension && !files.extension) reject('missing extension entry');
   if (
     !m.api &&
@@ -187,7 +175,9 @@ function check(m: Source, ctx: z.RefinementCtx) {
   if (m.libraries && (!m.api || !files.ui)) reject('libraries require a workbench entry');
   if ((m.panel || m.shortcuts || m.ui) && !files.ui) reject('missing ui entry');
   if (m.machine && !files.machine) reject('missing machine entry');
-  if (!!files.machine !== !!c.actions || (files.machine && !files.hub)) reject('machine actions require hub and machine entries');
+  if (m.service && (!m.api || !files.hub || !hub || hub.host || hub.owner || m.contributes)) reject('invalid service entry');
+  if ((!m.service && !!files.machine !== !!c.actions) || (files.machine && !files.hub))
+    reject('machine actions require hub and machine entries');
   if (m.native?.targets.includes('machine') && !files.machine) reject('native machine target requires machine entry');
   if (m.native?.targets.includes('hub') && !files.hub) reject('native hub target requires hub entry');
   if (files.extension && !files.ui && !c.commands) reject('local extension requires commands or a ui entry');

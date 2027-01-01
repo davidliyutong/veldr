@@ -96,7 +96,8 @@ test('one connection follows catalog commits, late page attachment, replacement 
     await runtime.change({ remove: ['demo'] });
     expect(await read(path)).toMatchObject({ error: 'not_found' });
     expect(settings.lookup('demo.setting')).toBeUndefined();
-    expect(settings.state().problems).toContainEqual(expect.objectContaining({ code: 'unknown', key: 'demo.setting' }));
+    expect(settings.state().problems).toEqual([]);
+    expect(settings.state().values['demo.setting']).toBeUndefined();
     expect(runtime.capabilities).not.toContain('demo.two');
     expect(hub.pages.declaredEvents('/ws').some((e) => ['hello', 'world'].includes(e.type))).toBe(false);
     expect(messages.filter((m) => m.t === 'plugins').at(-1)?.document?.plugins).toEqual([]);

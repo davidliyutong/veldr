@@ -3,7 +3,8 @@ import { digest, type Distribution } from '#shared/plugins/archive.ts';
 import { encodeCatalog } from '#shared/plugins/machine.ts';
 import { writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import { closeStream } from './transport/session.ts';
-import { fakeAgent } from '../testing.ts';
+import { defineHubPlugin } from '../plugins/plugin.ts';
+import { fakeAgent, running, testHub } from '../testing.ts';
 import { SessionPackages } from './package-sync.ts';
 
 function release(version: string) {
@@ -24,6 +25,35 @@ function release(version: string) {
   };
   return { body: encodeCatalog('c'.repeat(64), [entry]), code: new Map([[entry.manifest.id, entry]]) };
 }
+
+test('turning a plugin off keeps its machine release selected until disposal finishes', async () => {
+  const distribution = release('1.0.0').code.get('sample')!;
+  const draining = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const plugin = defineHubPlugin({ id: 'sample', order: 1, hub: { reload: false } }, { id: 'sample', routes: [] }, (ctx) => {
+    ctx.dispose(async () => {
+      draining.resolve();
+      await finish.promise;
+    });
+  });
+  const { hub, settings } = testHub({ catalog: [{ ...plugin, distribution }] });
+  const close = running(hub);
+  try {
+    await hub.ready;
+    settings.set('plugins.sample.enabled', '', false);
+    await draining.promise;
+    expect(hub.plugins.machinePackages()).toEqual([distribution]);
+    finish.resolve();
+    await hub.plugins.idle();
+    expect(hub.plugins.machinePackages()).toEqual([]);
+    settings.set('plugins.sample.enabled', '', true);
+    await hub.plugins.idle();
+    expect(hub.plugins.machinePackages()).toEqual([distribution]);
+  } finally {
+    finish.resolve();
+    await close();
+  }
+});
 
 test('a Node keeps its acknowledged release during a retry and a request can finish the sync before backoff expires', async () => {
   const node = { id: 'local', label: 'Desktop', pid: 12 };

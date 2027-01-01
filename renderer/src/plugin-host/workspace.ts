@@ -13,6 +13,7 @@ export {
   paneTitle,
   placeOpen,
   terminalPlace,
+  usePaneNavHistory,
   type AttentionItem,
   workspaceTitle,
 } from '../actions';

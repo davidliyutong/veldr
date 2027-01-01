@@ -291,7 +291,7 @@ describe('a native browser view lifecycle', () => {
     expect(desktop!.browserFocuses.at(-1)).toBe('a|p1');
   });
 
-  it('deduplicates keepalive per (m, port) across multiple frames and pauses completely while hidden', async () => {
+  it('deduplicates keepalive per (m, port) across multiple frames, keeps refreshing while hidden, and stops on window close', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     const origHidden = Object.getOwnPropertyDescriptor(document, 'hidden');
     const origVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
@@ -343,22 +343,23 @@ describe('a native browser view lifecycle', () => {
       expect(useFrames.getState().pages['a|p1']?.src).toBe('http://localhost:41000/');
       expect(useFrames.getState().pages['a|p2']?.src).toBe('http://localhost:41000/two');
 
-      // While hidden, zero keepalive requests fire across multiple windows.
+      // While hidden (live window), keepalive continues refreshing once per KEEPALIVE_MS window.
       hidden = true;
       act(() => {
         document.dispatchEvent(new Event('visibilitychange'));
       });
       await act(async () => void (await vi.advanceTimersByTimeAsync(KEEPALIVE_MS * 3)));
-      expect(posts()).toBe(initialPosts + 1);
+      await flush();
+      expect(posts()).toBe(initialPosts + 4);
 
-      // Showing the window again fires one immediate deduplicated keepalive check.
+      // Showing the window again fires one immediate deduplicated wake sync.
       hidden = false;
       await act(async () => {
         document.dispatchEvent(new Event('visibilitychange'));
         await vi.advanceTimersByTimeAsync(0);
       });
       await flush();
-      expect(posts()).toBe(initialPosts + 2);
+      expect(posts()).toBe(initialPosts + 5);
 
       // Closing p2 still keeps keepalive running for p1.
       await act(async () => {
@@ -372,7 +373,14 @@ describe('a native browser view lifecycle', () => {
       await flush();
       await act(async () => void (await vi.advanceTimersByTimeAsync(KEEPALIVE_MS + 50)));
       await flush();
-      expect(posts()).toBe(initialPosts + 3);
+      expect(posts()).toBe(initialPosts + 6);
+
+      // Destroying the window stops keepalive so idle auto forwards can be reaped.
+      h!.unmount();
+      h = undefined;
+      await act(async () => void (await vi.advanceTimersByTimeAsync(KEEPALIVE_MS * 2)));
+      await flush();
+      expect(posts()).toBe(initialPosts + 6);
     } finally {
       if (origHidden) Object.defineProperty(document, 'hidden', origHidden);
       else delete (document as { hidden?: unknown }).hidden;

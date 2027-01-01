@@ -103,7 +103,7 @@ detect_platform() {
     Linux | linux) os="linux" ;;
     Darwin | darwin) os="darwin" ;;
     MINGW* | MSYS* | CYGWIN* | Windows_NT)
-      err "Windows runs ${SLUG} via the desktop installer (${SLUG}-<version>-win-x64.exe on https://veldr.app)"
+      err "Windows runs ${SLUG} via the desktop installer (${SLUG}-<version>-win-x64.exe or ${SLUG}-<version>-win-arm64.exe on https://veldr.app)"
       ;;
     *) err "unsupported operating system: $raw_os" ;;
   esac

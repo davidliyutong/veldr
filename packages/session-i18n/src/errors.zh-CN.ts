@@ -195,6 +195,7 @@ export const errorsZhCN: Record<keyof typeof errorsEn, string> = {
   'error.off': '已关闭。',
   'error.offline': '机器未连接。',
   'error.offset_mismatch': '续传偏移量与机器上的暂存文件不一致，请从最新偏移量重试。',
+  'error.op_gone': '此操作已结束。',
   'error.opt_in_required': '请在「设置 › AI 提供方」中该智能体的页面上开启需手动授权的智能体订阅后再使用它。',
   'error.origin_not_allowed': '请求来源不被允许。',
   'error.outdated': '机器上的节点比应用旧，暂时无法执行此操作；请重新连接该机器。',

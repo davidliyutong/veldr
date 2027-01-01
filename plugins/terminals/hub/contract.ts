@@ -48,6 +48,7 @@ export interface Shells {
 }
 
 export interface Cores {
+  paneEnv(machine: Machine, options?: { gpu?: string }): Record<string, string> | undefined;
   /** The shells of a machine's terminals, while its backend is connected. */
   shells(machine: string): Shells | undefined;
   /** Programmatic terminal operations enforcing hidden-terminal exclusion and
@@ -83,3 +84,6 @@ export interface LaunchEnvironment {
 export const cores = service<Cores>()(manifest, 'cores');
 export const layouts = service<Layouts>()(manifest, 'layouts');
 export const launchEnv = contribution<LaunchEnvironment>()(manifest, 'launchEnv');
+
+// The terminal core keeps one observer while any session detector is registered.
+export const observation = contribution<true>()(manifest, 'observation');

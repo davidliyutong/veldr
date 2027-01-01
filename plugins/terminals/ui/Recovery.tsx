@@ -1,15 +1,20 @@
+// @state terminal-recovery-work | Fresh session launch after clearing recovery metadata | terminal restart or access change | deliver startup command even if TerminalView unmounts during layout commit | attach briefly over terminal connection or toast if unavailable | Terminal layout and session
+// @state-input write-context | Window access changes retire pending recovery launches
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { terms, useTerms } from '@host/terminals';
 import * as L from '@host/layout';
 import { t } from '@host/i18n';
 import { answer, request, errorText } from '@host/http';
+import { workOwner } from '@host/workOwner';
 import { agentKind, freshArgv, isSessionIdFor } from '@workspace/client-core/agents';
-import { capturePane } from '@workspace/terminal/panes';
-import { runningProgram } from '@workspace/terminal/protocol';
+import { capturePane, paneHandle } from '@workspace/terminal/panes';
+import { runningProgram, TermError } from '@workspace/terminal/protocol';
 import { shortSessionId, type CandidatesAnswer } from '@workspace/session-views/terminalPreview/sessionChoice';
 import { NoticeBar, type NoticeAction } from '@workspace/ui/NoticeBar';
 import { openMenuAt } from '@workspace/ui/contextMenu';
 import { showToast } from '@workspace/ui/toast';
+
+const recoveryWork = workOwner<string, void, string>({ maxSettled: 0 });
 
 export const RecoveryNotice = memo(function RecoveryNotice({ m, terminal }: { m: string; terminal: string }) {
   const [dismissed, dismiss] = useState<string>();
@@ -107,21 +112,58 @@ export const RecoveryNotice = memo(function RecoveryNotice({ m, terminal }: { m:
     const pane = capturePane(m, terminal);
     const current = terms.guardProgram(m, terminal);
     if (!argv || !pane()?.canSend?.()) return;
-    const claim = await terms.mutateReported(
-      m,
-      (l) =>
-        L.mapTerminals(l, (x) => {
-          if (x.terminal !== terminal || x.recover !== kind) return x;
-          const { recover, session, ...rest } = x;
-          return rest;
-        }),
-      (l) => {
-        const next = L.findLeaf(l, terminal);
-        return !!next && L.isTerminalLeaf(next) && next.recover === undefined && next.resume === undefined;
+    await recoveryWork.run(
+      `${m}\0${terminal}`,
+      async () => {
+        const claim = await terms.mutateReported(
+          m,
+          (l) =>
+            L.mapTerminals(l, (x) => {
+              if (x.terminal !== terminal || x.recover !== kind) return x;
+              const { recover, session, ...rest } = x;
+              return rest;
+            }),
+          (l) => {
+            const next = L.findLeaf(l, terminal);
+            return !!next && L.isTerminalLeaf(next) && next.recover === undefined && next.resume === undefined;
+          },
+        );
+        if (claim !== 'committed') return;
+        const command = argv.join(' ') + '\r';
+        if (!current() || cwd !== terms.directory(m, terminal)) {
+          showToast(t('terminals.attachFailed', { error: errorText(new TermError('unavailable')) }), 'error');
+          return;
+        }
+        const live = pane()?.canSend?.() ? pane() : paneHandle(m, terminal);
+        if (live?.canSend?.()) {
+          live.type(command);
+          return;
+        }
+        // TerminalView unmounted during mutateReported after recover/session were
+        // already cleared: deliver the startup command directly over the terminal
+        // connection (or surface an error toast if the terminal is unavailable).
+        const rec = terms.terminal(m, terminal);
+        const cols = typeof rec?.cols === 'number' && rec.cols > 0 ? rec.cols : 80;
+        const rows = typeof rec?.rows === 'number' && rec.rows > 0 ? rec.rows : 24;
+        let stream: number | undefined;
+        try {
+          stream = await terms.connection.attach(
+            { machine: m, terminal, cols, rows, history: 0, observe: false },
+            { output() {}, closed() {} },
+          );
+          if (current() && cwd === terms.directory(m, terminal)) {
+            terms.connection.write(stream, new TextEncoder().encode(command));
+          } else {
+            showToast(t('terminals.attachFailed', { error: errorText(new TermError('unavailable')) }), 'error');
+          }
+        } catch (e) {
+          showToast(t('terminals.attachFailed', { error: errorText(e) }), 'error');
+        } finally {
+          if (stream !== undefined) terms.connection.detach(stream);
+        }
       },
+      { retain: 'none' },
     );
-    if (claim === 'committed' && current() && cwd === terms.directory(m, terminal) && pane()?.canSend?.())
-      pane()?.type(argv.join(' ') + '\r');
   };
   const actions: NoticeAction[] = [];
   const id = parsed.session;

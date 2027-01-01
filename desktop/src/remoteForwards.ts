@@ -81,6 +81,8 @@ export interface RemoteForwardsOptions {
   readonly store?: RemoteForwardStore;
   /** `REMOTE_RETRY_DELAYS_MS`. */
   readonly retryDelaysMs?: readonly number[];
+  /** Optional activity lease hook acquired once per hub while it has active forward entries. */
+  readonly acquireActivity?: (hubId: string) => () => void;
   readonly logger?: (line: string) => void;
 }
 
@@ -88,6 +90,7 @@ export interface RemoteForwardsOptions {
 export class RemoteForwardsManager {
   private readonly entries = new Map<string, RemoteForwardEntry>();
   private readonly inFlight = new Map<string, ForwardQueue>();
+  private readonly retiring = new Map<string, Promise<void>>();
   private readonly revByHub = new Map<string, number>();
   private readonly now: () => number;
   private readonly maxForwards: number;
@@ -97,6 +100,8 @@ export class RemoteForwardsManager {
   private readonly saved = new Map<string, SavedRemoteForward>();
   /** Those of them that are neither made nor disabled. */
   private readonly waiting = new Map<string, Waiting>();
+  /** One session activity lease per hubId while active entries exist for that hub. */
+  private readonly activityLeases = new Map<string, () => void>();
 
   constructor(private readonly opts: RemoteForwardsOptions) {
     this.now = opts.now ?? Date.now;
@@ -294,6 +299,32 @@ export class RemoteForwardsManager {
     this.transition({ phase: 'armed', timer, dueAt });
   }
 
+  private hasEntriesForHub(hubId: string): boolean {
+    for (const entry of this.entries.values()) {
+      if (entry.hubId === hubId) return true;
+    }
+    return false;
+  }
+
+  private syncActivity(hubId: string): void {
+    if (this.lifecycle.phase === 'closed') return;
+    const active = this.hasEntriesForHub(hubId);
+    const held = this.activityLeases.get(hubId);
+    if (active && !held) {
+      const release = this.opts.acquireActivity?.(hubId);
+      if (release) this.activityLeases.set(hubId, release);
+    } else if (!active && held) {
+      this.activityLeases.delete(hubId);
+      held();
+    }
+  }
+
+  private releaseAllActivities(): void {
+    const releases = [...this.activityLeases.values()];
+    this.activityLeases.clear();
+    for (const release of releases) release();
+  }
+
   private emitChanged(hubId: string, stopped?: Array<{ m: string; port: number }>): void {
     if (this.lifecycle.phase === 'closed') return;
     const rev = (this.revByHub.get(hubId) ?? 0) + 1;
@@ -337,6 +368,20 @@ export class RemoteForwardsManager {
     return this.mutate(hubId, args.m, args.port, { ...args, defaultMode: 'manual' });
   }
 
+  private retireQueue(k: string, queue: ForwardQueue | undefined): void {
+    if (!queue?.tail) return;
+    const prev = this.retiring.get(k);
+    const settled = queue.tail.then(
+      () => undefined,
+      () => undefined,
+    );
+    const combined = prev ? prev.then(() => settled) : settled;
+    this.retiring.set(k, combined);
+    void combined.finally(() => {
+      if (this.retiring.get(k) === combined) this.retiring.delete(k);
+    });
+  }
+
   private async mutate(hubId: string, m: string, port: number, opts: MutateOpts, deviceId?: string): Promise<RemoteForwardResult> {
     if (this.lifecycle.phase === 'closed') return { ok: false, error: 'unavailable', message: 'forwards manager closed' };
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -356,10 +401,12 @@ export class RemoteForwardsManager {
       const count = new Set([...this.entries.keys(), ...this.saved.keys(), ...this.inFlight.keys()]).size;
       if (count >= this.maxForwards) return { ok: false, error: 'too_many', message: `at most ${this.maxForwards} forwards allowed` };
     }
+    if (prior && prior.session !== check.session) this.retireQueue(k, prior);
     const queue: ForwardQueue = prior?.session === check.session ? prior : { ...target, session: check.session };
     this.inFlight.set(k, queue);
     const execute = () => this.doMutate(k, queue, opts);
-    const run = (queue.tail ?? Promise.resolve()).then(execute, execute);
+    const wait = queue.tail ?? this.retiring.get(k);
+    const run = (wait ?? Promise.resolve()).then(execute, execute);
     queue.tail = run;
     try {
       const res = await run;
@@ -424,6 +471,7 @@ export class RemoteForwardsManager {
     have?.end('rebound');
     this.keep(k, entry);
     this.scheduleReap();
+    this.syncActivity(entry.hubId);
     this.emitChanged(entry.hubId);
     return { ok: true, forward: entry.public() };
   }
@@ -460,11 +508,14 @@ export class RemoteForwardsManager {
       void accept().catch(() => {
         if (this.entries.get(k) !== entry) return;
         this.entries.delete(k);
+        const prior = this.inFlight.get(k);
         this.inFlight.delete(k);
+        this.retireQueue(k, prior);
         entry.end('listener_error');
         this.scheduleReap();
         if (this.saved.has(k)) this.retry(k, 'listen', 1);
         this.emitChanged(entry.hubId);
+        this.syncActivity(entry.hubId);
       });
     }
   }
@@ -503,7 +554,9 @@ export class RemoteForwardsManager {
     const k = forwardKey({ hubId, deviceId, m, port });
     const entry = this.entries.get(k);
     const kept = this.saved.delete(k);
+    const prior = this.inFlight.get(k);
     const pending = this.inFlight.delete(k);
+    this.retireQueue(k, prior);
     this.setWaiting(k);
     if (kept) this.persist();
     if (!entry && !kept && !pending) return false;
@@ -513,6 +566,7 @@ export class RemoteForwardsManager {
       this.scheduleReap();
     }
     this.emitChanged(hubId, [{ m, port }]);
+    if (entry) this.syncActivity(hubId);
     return true;
   }
 
@@ -526,7 +580,9 @@ export class RemoteForwardsManager {
     const rec = entry ? this.record(entry) : this.saved.get(k);
     if (!rec) return false;
     // Retires a pending bind (an enable too) and the tries.
+    const prior = this.inFlight.get(k);
     this.inFlight.delete(k);
+    this.retireQueue(k, prior);
     this.setWaiting(k);
     if (entry) {
       this.entries.delete(k);
@@ -536,6 +592,7 @@ export class RemoteForwardsManager {
     this.saved.set(k, { ...rec, disabled: true });
     this.persist();
     this.emitChanged(hubId, [{ m, port }]);
+    if (entry) this.syncActivity(hubId);
     return true;
   }
 
@@ -543,6 +600,7 @@ export class RemoteForwardsManager {
     for (const [k, q] of this.inFlight) {
       if (q.hubId !== hubId || (keep && q.deviceId === keep.deviceId && q.session === keep.session)) continue;
       this.inFlight.delete(k);
+      this.retireQueue(k, q);
       const pending = this.waiting.get(k);
       if (pending?.phase === 'binding') this.setWaiting(k, { phase: 'idle', error: 'disconnected', attempts: pending.attempts });
     }
@@ -590,6 +648,7 @@ export class RemoteForwardsManager {
       this.scheduleReap();
       this.emitChanged(hubId);
     }
+    if (closedWrongDevice > 0) this.syncActivity(hubId);
     for (const k of this.waiting.keys()) {
       if (this.saved.get(k)?.hubId === hubId) void this.attempt(k, true);
     }
@@ -623,6 +682,7 @@ export class RemoteForwardsManager {
       this.scheduleReap();
       this.emitChanged(hubId, stopped);
     }
+    this.syncActivity(hubId);
     return stopped.length;
   }
 
@@ -637,7 +697,9 @@ export class RemoteForwardsManager {
       entry.refresh(t);
       if (t - entry.used > idleMs) {
         this.entries.delete(k);
+        const prior = this.inFlight.get(k);
         this.inFlight.delete(k);
+        this.retireQueue(k, prior);
         entry.end('idle');
         touchedHubs.add(entry.hubId);
         reaped++;
@@ -645,6 +707,7 @@ export class RemoteForwardsManager {
     }
     if (reaped > 0) this.scheduleReap();
     for (const hubId of touchedHubs) this.emitChanged(hubId);
+    for (const hubId of touchedHubs) this.syncActivity(hubId);
     return reaped;
   }
 
@@ -653,6 +716,7 @@ export class RemoteForwardsManager {
     if (this.lifecycle.phase === 'closed') return;
     this.transition({ phase: 'closed' });
     this.inFlight.clear();
+    this.retiring.clear();
     this.revByHub.clear();
     for (const k of this.waiting.keys()) this.setWaiting(k);
     // App exit leaves the saved file alone, including during synchronous
@@ -661,5 +725,6 @@ export class RemoteForwardsManager {
     const listeners = [...this.entries.values()];
     this.entries.clear();
     for (const entry of listeners) entry.end('app_quit');
+    this.releaseAllActivities();
   }
 }

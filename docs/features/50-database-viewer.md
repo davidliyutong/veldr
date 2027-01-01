@@ -46,4 +46,4 @@ Use a transaction for SQL batches and one snapshot transaction on MongoDB replic
 
 ## Security
 
-Keep cell values out of audit events. Protect both the encrypted credentials and the local key when backing up hub data. Bound and sanitize engine errors before display. See [database security](../../SECURITY.md#database-viewer-pluginsdatabasesenabled-default-off) for credential protection and recovery after interrupted writes.
+Keep cell values out of audit events. Protect both the encrypted credentials and the local key when backing up hub data. Bound and sanitize engine errors before display. See [database security](../../SECURITY.md#database-viewer-optional-plugin) for credential protection and recovery after interrupted writes.

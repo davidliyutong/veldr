@@ -6,10 +6,33 @@ import { discard } from '#shared/lib/log.ts';
 import { dialNodeSocket } from '#shared/host/nodedial.ts';
 import { NodeOp } from '#shared/proto/agentproto/index.ts';
 import { Reader, writeLine } from '#shared/lib/streamio.ts';
-import { activeDirWatcherCount, dialUnix, servePeerSocket, serveSocket, socketWatchHooks } from './sockets.ts';
+import { duplexPair } from 'node:stream';
+import type { Socket } from 'node:net';
+import { activateSockets, activeDirWatcherCount, dialUnix, servePeerSocket, serveSocket, socketWatchHooks } from './sockets.ts';
 import { until } from './testing.ts';
 
 describe('serveSocket', () => {
+  test('the waking connection waits for its own endpoint after a session attaches', async () => {
+    const run = tmpdir();
+    const registry = activateSockets(run);
+    const life = new AbortController();
+    const [local, client] = duplexPair();
+    const options = { signal: life.signal, logger: discard };
+    const received: string[] = [];
+    const pending = registry.accept('late.sock', local as Socket, { pid: process.pid, uid: process.getuid!() }, life.signal);
+    const other = serveSocket('other', join(run, 'other.sock'), () => received.push('other'), options);
+    const late = serveSocket('late', join(run, 'late.sock'), () => received.push('late'), options);
+    try {
+      await pending;
+      expect(received).toEqual(['late']);
+    } finally {
+      life.abort();
+      local.destroy();
+      client.destroy();
+      await Promise.all([other, late]);
+      registry.close();
+    }
+  });
   test('shares one directory watcher per run dir, closes on abort, and falls back when fs.watch throws', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'sock-watch-'));
     try {

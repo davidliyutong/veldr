@@ -26,7 +26,7 @@ import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { copyFileSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { TestHome } from './home';
+import { BASE_SETTINGS, TestHome } from './home';
 import {
   generateX25519KeyPair,
   HublinkClient,
@@ -92,6 +92,11 @@ export class Instance {
   private readonly only: readonly string[];
   /** More flags of `serve` (`--wss-listen …`). */
   private readonly args: readonly string[];
+  /** Explicit `--agent-dir` override (`''` omits `--agent-dir` so hub uses its own executable). */
+  private readonly agentDir?: string;
+  /** Whether to eagerly start the local terminal core during `Instance.start()`. */
+  private readonly startTerminalCore: boolean;
+  private startingTc?: Promise<void>;
 
   private constructor(
     of?: Instance,
@@ -101,12 +106,19 @@ export class Instance {
       home?: TestHome;
       only?: readonly string[];
       args?: readonly string[];
+      terminalCore?: boolean;
+      preseed?: boolean;
+      executable?: string;
+      agentDir?: string;
     } = {},
   ) {
     this.shares = !!of;
     this.only = options.only ?? [];
     this.args = options.args ?? [];
-    this.h = options.home ?? of?.h ?? new TestHome(options.settings);
+    this.agentDir = options.agentDir ?? of?.agentDir;
+    this.startTerminalCore = options.terminalCore ?? false;
+    this.h =
+      options.home ?? of?.h ?? new TestHome(options.settings, undefined, { preseed: options.preseed, executable: options.executable });
     this.codeServerSeed = options.codeServerSeed ?? of?.codeServerSeed;
     this.name = this.h.name;
     this.instance = this.h.instance;
@@ -121,7 +133,7 @@ export class Instance {
    * with this hub. exe is the hub's executable (a newer build's). Its
    * stop() stops it and removes its home. */
   async peer(exe = paths.hub, settings?: Record<string, unknown>): Promise<Instance> {
-    const home = new TestHome({ ...this.h.settings, ...settings }, this.name);
+    const home = new TestHome({ ...this.h.settings, ...settings }, this.name, { executable: exe });
     const data = (h: string) => join(h, `.${paths.slug}-${this.name}`);
     const stored = JSON.parse(readFileSync(join(data(this.home), 'machines.json'), 'utf8')) as { machines: { id: string; kind: string }[] };
     copyFileSync(join(data(this.home), 'machines.json'), join(data(home.dir), 'machines.json'));
@@ -162,7 +174,9 @@ export class Instance {
     return inst;
   }
 
-  /** Starts a headless hub on a new instance and waits until its terminal core runs. */
+  /** Starts a headless hub on a new instance and waits until the local
+   * machine is ready (starting the local terminal core lazily on demand unless
+   * `terminalCore: true` is passed). */
   static async start(
     options: {
       settings?: Record<string, unknown>;
@@ -170,6 +184,9 @@ export class Instance {
       args?: readonly string[];
       prepare?: (instance: Instance) => void;
       executable?: string;
+      terminalCore?: boolean;
+      preseed?: boolean;
+      agentDir?: string;
     } = {},
   ): Promise<Instance> {
     const inst = new Instance(undefined, options);
@@ -188,7 +205,9 @@ export class Instance {
     // Headless Hub listens strictly on `client.sock` (no TCP listener, no
     // `--listen`, no `--local-only`). `--agent-dir` holds the Linux machine
     // builds that SSH machines receive (scripts/e2e.sh).
-    const args = ['--instance', this.h.instance, '--node-instance', this.name, '--parent-stdio', '--agent-dir', paths.agentsOf(exe)];
+    const args = ['--instance', this.h.instance, '--node-instance', this.name, '--parent-stdio'];
+    const agentDir = this.agentDir !== undefined ? this.agentDir : paths.agentsOf(exe);
+    if (agentDir) args.push('--agent-dir', agentDir);
     if (this.codeServerSeed) args.push('--seed-dir', this.codeServerSeed);
     for (const id of this.only) args.push('--machine', id);
     args.push(...this.args);
@@ -250,16 +269,37 @@ export class Instance {
       ['ui', 'backend'].map((owner) => this.api<{ values: Record<string, { value?: unknown }> }>('GET', '/api/' + owner + '/settings')),
     );
 
+    let plugins: PluginsDocument | undefined;
     for (const [k, v] of Object.entries(this.h.settings)) {
-      const got = owners.find(({ values }) => Object.hasOwn(values, k))?.values[k]?.value;
+      const owner = owners.find(({ values }) => Object.hasOwn(values, k));
+      if (!owner && Object.hasOwn(BASE_SETTINGS, k)) {
+        // A release build can omit Usage. Still require the keychain safeguards
+        // whenever that plugin is installed.
+        plugins ??= await this.api<PluginsDocument>('GET', '/api/plugins');
+        if (!plugins.plugins.some((p) => p.id === 'usage')) continue;
+      }
+      const got = owner?.values[k]?.value;
       if (!isDeepStrictEqual(got, v)) throw new Error(`setting ${k} is ${JSON.stringify(got)}, not ${JSON.stringify(v)}`);
     }
     await waitFor(async () => (await this.machine()).status === 'ready', { what: 'the local machine to connect', timeout: 20_000 });
-    await this.api('POST', '/api/m/local/hc/start');
-    await waitFor(async () => (await this.api<{ running: boolean }>('GET', '/api/m/local/hc')).running, {
-      what: 'the terminal core to run',
-      timeout: 30_000,
+    if (this.startTerminalCore) {
+      await this.ensureTerminalCore();
+    }
+  }
+
+  /** Idempotently starts the local terminal core and waits until it is running. */
+  async ensureTerminalCore(): Promise<void> {
+    if ((await this.api<{ running: boolean }>('GET', '/api/m/local/hc')).running) return;
+    this.startingTc ??= (async () => {
+      await this.api('POST', '/api/m/local/hc/start');
+      await waitFor(async () => (await this.api<{ running: boolean }>('GET', '/api/m/local/hc')).running, {
+        what: 'the terminal core to run',
+        timeout: 30_000,
+      });
+    })().finally(() => {
+      this.startingTc = undefined;
     });
+    await this.startingTc;
   }
 
   logs(): string {

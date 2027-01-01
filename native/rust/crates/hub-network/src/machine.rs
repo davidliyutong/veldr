@@ -32,13 +32,45 @@ struct Channel {
 struct Connected {
     identity: String,
     adopted: bool,
+    draining: bool,
     mux: Mux,
     stop: CancellationToken,
 }
 enum Dial {
     Ready(Connected),
     Negotiating(QuicIdentity),
-    Connecting(CancellationToken),
+    Connecting(Arc<CancellationToken>),
+}
+
+struct DialGuard {
+    net: Network,
+    machine: Id,
+    stop: Arc<CancellationToken>,
+    armed: bool,
+}
+
+impl DialGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DialGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let _ = self.net.machines(|m| {
+            if matches!(
+                m.dials.get(&self.machine),
+                Some(Dial::Connecting(s)) if Arc::ptr_eq(s, &self.stop)
+            ) {
+                m.dials.remove(&self.machine);
+            }
+            Ok(())
+        });
+        self.stop.cancel();
+    }
 }
 
 #[derive(Default)]
@@ -49,6 +81,7 @@ pub(super) struct Machines {
     streams: HashMap<Id, Arc<Channel>>,
     viewers: viewer::Registry,
     loopbacks: HashMap<Id, loopback::Grant>,
+    expire_cancel: CancellationToken,
 }
 
 #[derive(Deserialize)]
@@ -59,9 +92,11 @@ pub(super) struct Machines {
     deny_unknown_fields
 )]
 pub(super) enum Command {
-    Adopt {
-        machine: Id,
+    TryAdopt {
         identity: String,
+    },
+    Drain {
+        machine: Id,
     },
     Start {
         identity: String,
@@ -155,11 +190,17 @@ impl Machines {
         self.loopbacks.retain(|_, g| g.serial != serial);
     }
     pub(super) fn shutdown(&mut self) {
+        self.expire_cancel.cancel();
         self.loopbacks.clear();
+        self.viewers.retire();
         for (_, dial) in self.dials.drain() {
-            if let Dial::Ready(c) = dial {
-                c.stop.cancel();
-                c.mux.close();
+            match dial {
+                Dial::Ready(c) => {
+                    c.stop.cancel();
+                    c.mux.close();
+                }
+                Dial::Connecting(stop) => stop.cancel(),
+                Dial::Negotiating(_) => (),
             }
         }
     }
@@ -223,51 +264,89 @@ impl Network {
     }
 
     pub(super) fn suspend_machines(&self) {
-        let _ = self.machines(|m| {
-            m.dials.retain(|_, dial| match dial {
-                Dial::Ready(current) => {
-                    current.adopted = false;
-                    true
-                }
-                Dial::Connecting(stop) => {
-                    stop.cancel();
-                    false
-                }
-                Dial::Negotiating(_) => false,
-            });
-            // Retire business channels, not the underlying machine sessions.
-            // A granted transfer owns the halves it already took.
-            m.loopbacks.clear();
-            m.streams.clear();
-            m.viewers.retire();
-            Ok(())
-        });
+        self.suspend_machines_with_expiry(Duration::from_secs(60));
+    }
+
+    fn suspend_machines_with_expiry(&self, delay: Duration) {
+        let scheduled = self
+            .machines(|m| {
+                m.dials.retain(|_, dial| match dial {
+                    Dial::Ready(current) => {
+                        current.adopted = false;
+                        true
+                    }
+                    Dial::Connecting(stop) => {
+                        stop.cancel();
+                        false
+                    }
+                    Dial::Negotiating(_) => false,
+                });
+                // Retire business channels, not the underlying machine sessions.
+                // A granted transfer owns the halves it already took.
+                m.loopbacks.clear();
+                m.streams.clear();
+                m.viewers.retire();
+                m.expire_cancel.cancel();
+                m.expire_cancel = CancellationToken::new();
+                let detached = m
+                    .dials
+                    .iter()
+                    .filter_map(|(id, d)| matches!(d, Dial::Ready(c) if !c.adopted).then_some(*id))
+                    .collect::<Vec<_>>();
+                Ok((detached, m.expire_cancel.clone()))
+            })
+            .ok();
+        if let Some((detached, cancel)) = scheduled {
+            self.spawn_unclaimed_expiry(detached, cancel, delay);
+        }
     }
 
     pub(crate) fn expire_unclaimed(&self) {
-        let detached = self
-            .state
-            .lock()
-            .unwrap()
-            .machines
-            .dials
-            .iter()
-            .filter_map(|(id, d)| matches!(d,Dial::Ready(c) if !c.adopted).then_some(*id))
-            .collect::<Vec<_>>();
+        self.expire_unclaimed_after(Duration::from_secs(60));
+    }
+
+    fn expire_unclaimed_after(&self, delay: Duration) {
+        let scheduled = self
+            .machines(|m| {
+                m.expire_cancel.cancel();
+                m.expire_cancel = CancellationToken::new();
+                let detached = m
+                    .dials
+                    .iter()
+                    .filter_map(|(id, d)| matches!(d, Dial::Ready(c) if !c.adopted).then_some(*id))
+                    .collect::<Vec<_>>();
+                Ok((detached, m.expire_cancel.clone()))
+            })
+            .ok();
+        if let Some((detached, cancel)) = scheduled {
+            self.spawn_unclaimed_expiry(detached, cancel, delay);
+        }
+    }
+
+    fn spawn_unclaimed_expiry(
+        &self,
+        detached: Vec<Id>,
+        cancel: CancellationToken,
+        delay: Duration,
+    ) {
         if detached.is_empty() {
             return;
         }
-        let net = self.clone();
-        let Ok(peer) = self.peer.current() else {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            if !net.peer.is_current(&peer) {
-                return;
+        let net = self.clone();
+        handle.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(delay) => {}
             }
             for machine in detached {
-                let remove = matches!(net.state.lock().unwrap().machines.dials.get(&machine),Some(Dial::Ready(c)) if !c.adopted);
+                let remove = matches!(
+                    net.state.lock().unwrap().machines.dials.get(&machine),
+                    Some(Dial::Ready(c)) if !c.adopted
+                );
                 if remove {
                     net.retire_machine(machine);
                 }
@@ -277,31 +356,259 @@ impl Network {
 
     pub fn saved_machines(&self) -> Value {
         let state = self.state.lock().unwrap();
-        let machines=state.machines.dials.iter().filter_map(|(id,d)|match d{
-            Dial::Ready(s) if !s.adopted=>Some(json!({"machine":id,"identity":s.identity,"kind":match s.mux{Mux::Ssh(_)=>"yamux",Mux::Quic(_)=>"quic"}})),
-            _=>None,
-        }).collect::<Vec<_>>();
-        json!({"highest":state.machines.highest,"machines":machines})
+        json!({"highest": state.machines.highest})
     }
 
-    pub(super) fn machine(&self, mut request: Request, command: Command, bytes: Vec<u8>) {
-        if let Command::Start { machine, .. } | Command::Identity { machine } = command {
-            let mut state = self.state.lock().unwrap();
-            state.machines.highest = state.machines.highest.max(machine);
+    fn try_adopt(&self, identity: &str) -> Result<Reply> {
+        if identity.is_empty() {
+            return Ok(json!({"status": "none"}).into());
         }
-        let net = self.clone();
-        tokio::spawn(async move {
-            let detached = matches!(
-                command,
-                Command::Download { .. } | Command::Upload { leased: true, .. }
-            );
-            let result = tokio::select! {
-                biased;
-                _=async {if detached{request.cancelled_explicitly().await}else{request.cancelled().await}}=>Err("cancelled".into()),
-                result=net.machine_command(command,bytes)=>result,
+        self.machines(|m| {
+            let mut matched = None;
+            for (&id, dial) in &m.dials {
+                if let Dial::Ready(c) = dial {
+                    if !c.adopted && !c.draining && c.identity == identity {
+                        if matched.is_some() {
+                            return Ok(json!({"status": "ambiguous"}).into());
+                        }
+                        matched = Some(id);
+                    }
+                }
+            }
+            let Some(id) = matched else {
+                return Ok(json!({"status": "none"}).into());
             };
-            request.answer(result);
-        });
+            let Some(Dial::Ready(current)) = m.dials.get_mut(&id) else {
+                unreachable!()
+            };
+            current.adopted = true;
+            let kind = match current.mux {
+                Mux::Ssh(_) => "yamux",
+                Mux::Quic(_) => "quic",
+            };
+            Ok(json!({"status": "adopted", "machine": id, "kind": kind}).into())
+        })
+    }
+
+    fn drain_machine(&self, machine: Id) -> Result<Reply> {
+        self.machines(|m| {
+            if let Some(Dial::Ready(current)) = m.dials.get_mut(&machine) {
+                if current.adopted {
+                    current.draining = true;
+                }
+            }
+            Ok(empty())
+        })
+    }
+
+    fn begin_connecting(
+        &self,
+        machine: Id,
+    ) -> Result<(host_rpc::Peer, Arc<CancellationToken>, DialGuard)> {
+        let owner = self.peer.current()?;
+        let stop = Arc::new(CancellationToken::new());
+        self.machines(|m| {
+            m.highest = m.highest.max(machine);
+            if !self.peer.is_current(&owner) {
+                return Err("cancelled".into());
+            }
+            if m.dials.contains_key(&machine) {
+                return Err("duplicate_machine".into());
+            }
+            m.dials.insert(machine, Dial::Connecting(stop.clone()));
+            Ok(())
+        })?;
+        let guard = DialGuard {
+            net: self.clone(),
+            machine,
+            stop: stop.clone(),
+            armed: true,
+        };
+        Ok((owner, stop, guard))
+    }
+
+    fn begin_quic_dial(
+        &self,
+        machine: Id,
+    ) -> Result<(
+        host_rpc::Peer,
+        Arc<CancellationToken>,
+        QuicIdentity,
+        DialGuard,
+    )> {
+        let owner = self.peer.current()?;
+        let stop = Arc::new(CancellationToken::new());
+        let key = self.machines(|m| {
+            if !self.peer.is_current(&owner) {
+                return Err("cancelled".into());
+            }
+            if !matches!(m.dials.get(&machine), Some(Dial::Negotiating(_))) {
+                return Err("connection_closed".into());
+            }
+            let Some(Dial::Negotiating(key)) =
+                m.dials.insert(machine, Dial::Connecting(stop.clone()))
+            else {
+                unreachable!()
+            };
+            Ok(key)
+        })?;
+        let guard = DialGuard {
+            net: self.clone(),
+            machine,
+            stop: stop.clone(),
+            armed: true,
+        };
+        Ok((owner, stop, key, guard))
+    }
+
+    // Apply nonblocking machine control operations in RPC arrival order so
+    // viewer lifecycle and dial/close transitions cannot overtake each other.
+    pub(super) fn machine(&self, mut request: Request, command: Command, bytes: Vec<u8>) {
+        use Command::*;
+        match command {
+            TryAdopt { identity } => request.answer(self.try_adopt(&identity)),
+            Drain { machine } => request.answer(self.drain_machine(machine)),
+            Close { machine } => {
+                self.retire_machine(machine);
+                request.answer(Ok(empty()));
+            }
+            Reset { channel } => {
+                let reply = self.machines(|m| {
+                    if let Some(s) = m.streams.remove(&channel) {
+                        s.stop.cancel();
+                    }
+                    Ok(empty())
+                });
+                request.answer(reply);
+            }
+            AttachView {
+                session,
+                stream,
+                channel,
+                viewer,
+                grant,
+            } => request.answer(self.attach_view(session, stream, channel, viewer, grant)),
+            ControlView { view, action } => {
+                request.answer(self.view_action(view, action, bytes::Bytes::from(bytes)));
+            }
+            Start {
+                identity,
+                machine,
+                executable,
+                args,
+                env,
+                cwd,
+            } => {
+                let (owner, stop, mut guard) = match self.begin_connecting(machine) {
+                    Ok(started) => started,
+                    Err(err) => {
+                        request.answer(Err(err));
+                        return;
+                    }
+                };
+                let net = self.clone();
+                tokio::spawn(async move {
+                    let result = tokio::select! {
+                        biased;
+                        _ = request.cancelled() => Err("cancelled".into()),
+                        result = net.start_machine(
+                            &owner,
+                            &stop,
+                            machine,
+                            identity,
+                            executable,
+                            args,
+                            env,
+                            cwd,
+                        ) => result,
+                    };
+                    if result.is_ok() {
+                        guard.disarm();
+                    }
+                    request.answer(result);
+                });
+            }
+            Identity { machine } => {
+                let (owner, stop, mut guard) = match self.begin_connecting(machine) {
+                    Ok(started) => started,
+                    Err(err) => {
+                        request.answer(Err(err));
+                        return;
+                    }
+                };
+                let net = self.clone();
+                tokio::spawn(async move {
+                    let result = tokio::select! {
+                        biased;
+                        _ = request.cancelled() => Err("cancelled".into()),
+                        result = net.prepare_identity(&owner, &stop, machine) => result,
+                    };
+                    if result.is_ok() {
+                        guard.disarm();
+                    }
+                    request.answer(result);
+                });
+            }
+            Dial {
+                identity,
+                machine,
+                addr,
+                peer_spki_sha256,
+                token,
+                timeout_ms,
+            } => {
+                let (owner, stop, key, mut guard) = match self.begin_quic_dial(machine) {
+                    Ok(started) => started,
+                    Err(err) => {
+                        request.answer(Err(err));
+                        return;
+                    }
+                };
+                let net = self.clone();
+                tokio::spawn(async move {
+                    let result = tokio::select! {
+                        biased;
+                        _ = request.cancelled() => Err("cancelled".into()),
+                        result = net.dial_quic(
+                            &owner,
+                            &stop,
+                            machine,
+                            key,
+                            identity,
+                            addr,
+                            peer_spki_sha256,
+                            token,
+                            timeout_ms,
+                        ) => result,
+                    };
+                    if result.is_ok() {
+                        guard.disarm();
+                    }
+                    request.answer(result);
+                });
+            }
+            other => {
+                let net = self.clone();
+                tokio::spawn(async move {
+                    let detached = matches!(
+                        other,
+                        Command::Download { .. } | Command::Upload { leased: true, .. }
+                    );
+                    let result = tokio::select! {
+                        biased;
+                        _ = async {
+                            if detached {
+                                request.cancelled_explicitly().await
+                            } else {
+                                request.cancelled().await
+                            }
+                        } => Err("cancelled".into()),
+                        result = net.machine_command(other, bytes) => result,
+                    };
+                    request.answer(result);
+                });
+            }
+        }
     }
 
     fn machines<T>(&self, f: impl FnOnce(&mut Machines) -> Result<T>) -> Result<T> {
@@ -332,15 +639,23 @@ impl Network {
 
     fn connected(
         &self,
+        owner: &host_rpc::Peer,
+        expected: &Arc<CancellationToken>,
         machine: Id,
         mux: Mux,
         process: Option<net_process::Running>,
         identity: String,
     ) -> Result<Reply> {
         let stop = CancellationToken::new();
-        self.machines(|m| {
-            if matches!(m.dials.get(&machine), Some(Dial::Ready(_))) {
-                return Err("duplicate_machine".into());
+        let inserted = self.machines(|m| {
+            let valid = self.peer.is_current(owner)
+                && !expected.is_cancelled()
+                && matches!(
+                    m.dials.get(&machine),
+                    Some(Dial::Connecting(s)) if Arc::ptr_eq(s, expected)
+                );
+            if !valid {
+                return Err("cancelled".into());
             }
             m.dials.insert(
                 machine,
@@ -348,11 +663,19 @@ impl Network {
                     mux: mux.clone(),
                     identity,
                     adopted: true,
+                    draining: false,
                     stop,
                 }),
             );
             Ok(())
-        })?;
+        });
+        if let Err(err) = inserted {
+            mux.close();
+            if let Some(child) = process {
+                child.stop();
+            }
+            return Err(err);
+        }
         let net = self.clone();
         tokio::spawn(async move {
             let (status, tail) = if let Some(child) = process {
@@ -368,13 +691,9 @@ impl Network {
                 };
                 let diagnostics = async {
                     while let Some(text) = child.diagnostic().await {
-                        if net
+                        let _ = net
                             .peer
-                            .notify(json!({"op":"diagnostic","machine":machine,"text":text}))
-                            .is_err()
-                        {
-                            break;
-                        }
+                            .notify(json!({"op":"diagnostic","machine":machine,"text":text}));
                     }
                 };
                 tokio::join!(exited, diagnostics).0
@@ -388,6 +707,96 @@ impl Network {
             );
         });
         Ok(empty())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_machine(
+        &self,
+        owner: &host_rpc::Peer,
+        stop: &Arc<CancellationToken>,
+        machine: Id,
+        identity: String,
+        executable: String,
+        args: Vec<String>,
+        env: HashMap<String, String>,
+        cwd: Option<String>,
+    ) -> Result<Reply> {
+        if stop.is_cancelled() || !self.peer.is_current(owner) {
+            return Err("cancelled".into());
+        }
+        let options = net_process::Options {
+            executable,
+            args,
+            cwd,
+            env: Some(env),
+            grace: Duration::from_secs(3),
+        };
+        let (pipes, process) = net_process::spawn(options).map_err(super::listen_error)?;
+        let mux = YamuxSession::client(io::join(pipes.input, pipes.output), Default::default())
+            .map_err(closed)?;
+        self.connected(owner, stop, machine, Mux::Ssh(mux), Some(process), identity)
+    }
+
+    async fn prepare_identity(
+        &self,
+        owner: &host_rpc::Peer,
+        stop: &Arc<CancellationToken>,
+        machine: Id,
+    ) -> Result<Reply> {
+        if stop.is_cancelled() || !self.peer.is_current(owner) {
+            return Err("cancelled".into());
+        }
+        let identity = QuicIdentity::generate().map_err(closed)?;
+        let pin = identity.spki_sha256_hex().to_string();
+        self.machines(|m| {
+            let valid = self.peer.is_current(owner)
+                && !stop.is_cancelled()
+                && matches!(
+                    m.dials.get(&machine),
+                    Some(Dial::Connecting(s)) if Arc::ptr_eq(s, stop)
+                );
+            if !valid {
+                return Err("cancelled".into());
+            }
+            m.dials.insert(machine, Dial::Negotiating(identity));
+            Ok(json!(pin).into())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dial_quic(
+        &self,
+        owner: &host_rpc::Peer,
+        stop: &Arc<CancellationToken>,
+        machine: Id,
+        key: QuicIdentity,
+        identity: String,
+        addr: String,
+        peer_spki_sha256: String,
+        token: String,
+        timeout_ms: u64,
+    ) -> Result<Reply> {
+        if stop.is_cancelled() || !self.peer.is_current(owner) {
+            return Err("cancelled".into());
+        }
+        let pin = parse_spki_sha256(&peer_spki_sha256).map_err(bad_params)?;
+        let dial = async {
+            let address = tokio::net::lookup_host(addr)
+                .await
+                .map_err(closed)?
+                .next()
+                .ok_or("invalid_address")?;
+            let mut cfg = DialConfig::new(address, key, pin, token.into_bytes());
+            cfg.timeout = Duration::from_millis(timeout_ms);
+            QuicSession::dial(cfg).await.map_err(closed)
+        };
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => Err("cancelled".into()),
+            result = timeout(Duration::from_millis(timeout_ms), dial) => {
+                self.connected(owner, stop, machine, Mux::Quic(result.map_err(closed)??), None, identity)
+            }
+        }
     }
 
     async fn open_channel(&self, machine: Id, incoming: bool) -> Result<Reply> {
@@ -429,9 +838,16 @@ impl Network {
         })
     }
 
-    async fn take_stream(&self, session: Id, stream: Id) -> Result<net_hublink::MuxStream> {
+    pub(super) async fn take_stream(
+        &self,
+        session: Id,
+        stream: Id,
+    ) -> Result<net_hublink::MuxStream> {
         let (send, recv) = oneshot::channel();
         self.stream(session, stream, |s| {
+            if !s.lease.is_granted() {
+                return Err("invalid_grant".into());
+            }
             s.reader.attach(streams::Reader::Native(send))
         })?;
         recv.await.map_err(closed)
@@ -543,93 +959,15 @@ impl Network {
     async fn machine_command(&self, op: Command, data: Vec<u8>) -> Result<Reply> {
         use Command::*;
         match op {
-            Adopt { machine, identity } => self.machines(|m| {
-                let Some(crate::machine::Dial::Ready(current)) = m.dials.get_mut(&machine) else {
-                    return Err("connection_closed".into());
-                };
-                if current.adopted || current.identity != identity {
-                    return Err("different_connection".into());
-                }
-                current.adopted = true;
-                Ok(empty())
-            }),
-            Start {
-                identity,
-                machine,
-                executable,
-                args,
-                env,
-                cwd,
-            } => {
-                let options = net_process::Options {
-                    executable,
-                    args,
-                    cwd,
-                    env: Some(env),
-                    grace: Duration::from_secs(3),
-                };
-                let (pipes, process) = net_process::spawn(options).map_err(super::listen_error)?;
-                let mux =
-                    YamuxSession::client(io::join(pipes.input, pipes.output), Default::default())
-                        .map_err(closed)?;
-                self.connected(machine, Mux::Ssh(mux), Some(process), identity)
-            }
-            Identity { machine } => {
-                let identity = QuicIdentity::generate().map_err(closed)?;
-                let pin = identity.spki_sha256_hex().to_string();
-                self.machines(|m| {
-                    if m.dials.contains_key(&machine) {
-                        return Err("duplicate_machine".into());
-                    }
-                    m.dials
-                        .insert(machine, crate::machine::Dial::Negotiating(identity));
-                    Ok(json!(pin).into())
-                })
-            }
-            Dial {
-                identity,
-                machine,
-                addr,
-                peer_spki_sha256,
-                token,
-                timeout_ms,
-            } => {
-                let stop = CancellationToken::new();
-                let key = self.machines(|m| {
-                    use crate::machine::Dial;
-                    if !matches!(m.dials.get(&machine), Some(Dial::Negotiating(_))) {
-                        return Err("connection_closed".into());
-                    }
-                    let Some(Dial::Negotiating(key)) =
-                        m.dials.insert(machine, Dial::Connecting(stop.clone()))
-                    else {
-                        unreachable!()
-                    };
-                    Ok(key)
-                })?;
-                let pin = parse_spki_sha256(&peer_spki_sha256).map_err(bad_params)?;
-                let dial = async {
-                    let address = tokio::net::lookup_host(addr)
-                        .await
-                        .map_err(closed)?
-                        .next()
-                        .ok_or("invalid_address")?;
-                    let mut cfg = DialConfig::new(address, key, pin, token.into_bytes());
-                    cfg.timeout = Duration::from_millis(timeout_ms);
-                    QuicSession::dial(cfg).await.map_err(closed)
-                };
-                tokio::select! {
-                    biased;
-                    _=stop.cancelled()=>Err("cancelled".into()),
-                    result=timeout(Duration::from_millis(timeout_ms),dial)=>{
-                        self.connected(machine,Mux::Quic(result.map_err(closed)??),None,identity)
-                    }
-                }
-            }
-            Close { machine } => {
-                self.retire_machine(machine);
-                Ok(empty())
-            }
+            TryAdopt { .. }
+            | Drain { .. }
+            | Start { .. }
+            | Identity { .. }
+            | Dial { .. }
+            | Close { .. }
+            | Reset { .. }
+            | AttachView { .. }
+            | ControlView { .. } => unreachable!(),
             Open { machine } => self.open_channel(machine, false).await,
             Accept { machine } => self.open_channel(machine, true).await,
             Ping {
@@ -693,22 +1031,6 @@ impl Network {
                 };
                 tokio::select! {biased;_=s.stop.cancelled()=>Err("stream_closed".into()),result=write=>result}
             }
-            Reset { channel } => self.machines(|m| {
-                if let Some(s) = m.streams.remove(&channel) {
-                    s.stop.cancel();
-                }
-                Ok(empty())
-            }),
-            AttachView {
-                session,
-                stream,
-                channel,
-                viewer,
-                grant,
-            } => self.attach_view(session, stream, channel, viewer, grant),
-            ControlView { view, action } => {
-                self.view_action(view, action, bytes::Bytes::from(data))
-            }
             Upload {
                 session,
                 stream,
@@ -738,5 +1060,154 @@ impl Network {
                 channel,
             } => self.forward(session, stream, channel).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_network() -> (Network, host_rpc::Peer, host_rpc::Inbox) {
+        let net = Network::new("desktop", || {});
+        let (a, b) = tokio::io::duplex(8192);
+        let (peer, _inbox) = host_rpc::Peer::connect(a);
+        let (ws, calls) = host_rpc::Peer::connect(b);
+        net.bind(peer, 1);
+        net.restored();
+        (net, ws, calls)
+    }
+
+    fn yamux_pair() -> (Mux, YamuxSession) {
+        let (a, b) = tokio::io::duplex(65536);
+        let client = YamuxSession::client(a, Default::default()).unwrap();
+        let server = YamuxSession::server(b, Default::default()).unwrap();
+        (Mux::Ssh(client), server)
+    }
+
+    fn attach_ready(net: &Network, id: Id, identity: &str) -> YamuxSession {
+        let (owner, stop, mut guard) = net.begin_connecting(id).unwrap();
+        let (mux, server) = yamux_pair();
+        net.connected(&owner, &stop, id, mux, None, identity.to_string())
+            .unwrap();
+        guard.disarm();
+        server
+    }
+
+    #[tokio::test]
+    async fn try_adopt_handles_unique_draining_ambiguous_and_saved_machines() {
+        let (net, _ws, _calls) = test_network();
+        let _s1 = attach_ready(&net, 1, "ssh:alpha");
+        let _s2 = attach_ready(&net, 2, "ssh:alpha");
+        let _s3 = attach_ready(&net, 3, "ssh:beta");
+        let _s4 = attach_ready(&net, 4, "ssh:beta");
+
+        assert_eq!(net.saved_machines(), json!({"highest": 4}));
+
+        // Mark machine 1 draining; leave 3 & 4 both non-draining with same identity.
+        net.drain_machine(1).unwrap();
+        // Live adopted machines cannot be adopted until suspended.
+        assert_eq!(
+            net.try_adopt("ssh:alpha").unwrap().value,
+            json!({"status": "none"})
+        );
+        assert_eq!(net.try_adopt("").unwrap().value, json!({"status": "none"}));
+
+        net.suspend_machines_with_expiry(Duration::from_secs(60));
+        // Machine 1 is draining so only machine 2 matches "ssh:alpha".
+        assert_eq!(
+            net.try_adopt("ssh:alpha").unwrap().value,
+            json!({"status": "adopted", "machine": 2, "kind": "yamux"})
+        );
+        // Second tryAdopt on the same identity returns none (machine 2 is already adopted).
+        assert_eq!(
+            net.try_adopt("ssh:alpha").unwrap().value,
+            json!({"status": "none"})
+        );
+        // Two non-draining connections share "ssh:beta" -> ambiguous, neither adopted.
+        assert_eq!(
+            net.try_adopt("ssh:beta").unwrap().value,
+            json!({"status": "ambiguous"})
+        );
+        {
+            let state = net.state.lock().unwrap();
+            assert!(matches!(
+                state.machines.dials.get(&3),
+                Some(Dial::Ready(c)) if !c.adopted
+            ));
+            assert!(matches!(
+                state.machines.dials.get(&4),
+                Some(Dial::Ready(c)) if !c.adopted
+            ));
+        }
+
+        net.shutdown();
+    }
+
+    #[tokio::test]
+    async fn dial_guard_and_connected_enforce_owner_and_cancellation() {
+        let (net, _ws, _calls) = test_network();
+
+        // 1. Dropping an armed DialGuard cleans up Dial::Connecting and cancels stop.
+        let stop_copy = {
+            let (_owner, stop, _guard) = net.begin_connecting(10).unwrap();
+            assert!(net.state.lock().unwrap().machines.dials.contains_key(&10));
+            stop
+        };
+        assert!(stop_copy.is_cancelled());
+        assert!(!net.state.lock().unwrap().machines.dials.contains_key(&10));
+
+        // 2. connected() rejects a stale workspace owner and closes the mux.
+        let (old_owner, stop, guard) = net.begin_connecting(11).unwrap();
+        net.peer.retire();
+        let (a, b) = tokio::io::duplex(8192);
+        let (new_peer, _inbox) = host_rpc::Peer::connect(a);
+        let (_new_ws, _new_calls) = host_rpc::Peer::connect(b);
+        net.bind(new_peer, 2);
+        let (mux, server) = yamux_pair();
+        let err = net
+            .connected(&old_owner, &stop, 11, mux, None, "id".to_string())
+            .err()
+            .unwrap();
+        assert_eq!(err.code, "cancelled");
+        drop(guard);
+        assert!(!net.state.lock().unwrap().machines.dials.contains_key(&11));
+        timeout(Duration::from_secs(1), server.closed())
+            .await
+            .unwrap();
+
+        // 3. shutdown() cancels active Dial::Connecting tokens.
+        let (_owner, stop, guard) = net.begin_connecting(12).unwrap();
+        net.shutdown();
+        assert!(stop.is_cancelled());
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn suspend_machines_expires_unclaimed_without_restored() {
+        let (net, _ws, _calls) = test_network();
+        let server_unclaimed = attach_ready(&net, 20, "unclaimed");
+        let server_adopted = attach_ready(&net, 21, "adopted");
+
+        // Simulate workspace crash that never reaches restored() (e.g. Paused).
+        net.peer.retire();
+        net.suspend_machines_with_expiry(Duration::from_millis(40));
+
+        // Adopt machine 21 before expiry; leave machine 20 unclaimed.
+        assert_eq!(
+            net.try_adopt("adopted").unwrap().value,
+            json!({"status": "adopted", "machine": 21, "kind": "yamux"})
+        );
+
+        timeout(Duration::from_secs(1), server_unclaimed.closed())
+            .await
+            .unwrap();
+        assert!(!net.state.lock().unwrap().machines.dials.contains_key(&20));
+        assert!(matches!(
+            net.state.lock().unwrap().machines.dials.get(&21),
+            Some(Dial::Ready(c)) if c.adopted
+        ));
+        assert!(!server_adopted.is_closed());
+
+        net.shutdown();
     }
 }

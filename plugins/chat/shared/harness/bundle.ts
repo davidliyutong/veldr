@@ -4,7 +4,11 @@
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import { dirname, join, posix, resolve } from 'node:path';
-import { MANAGED_CONFIG_VERSION_RE, parseManagedMcpJson, type ManagedMcpServerDef } from '../../../collab/protocol.ts';
+import {
+  MANAGED_CONFIG_VERSION_RE,
+  parseManagedMcpJson,
+  type ManagedMcpServerDef,
+} from '../../../../backend/shared/contracts/managedMcp.ts';
 import type { CoreHarnessConfig, ManagedHarnessState } from './types.ts';
 
 const MAX_FILES = 256;

@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { unlinkSync, linkSync, existsSync, readdirSync, symlinkSync } from 'node:fs';
 import { createBuiltin } from './create-builtin.ts';
-import { ordered, discover, generate, validateLanguages, commandContributions } from './contributions.ts';
+import { ordered, manifests, discover, generate, validateLanguages, commandContributions } from './contributions.ts';
 import { createTestRepo, type RepoFiles } from './test-repo.ts';
 
 function dictionary(locale: string, body: string) {
@@ -9,7 +9,13 @@ function dictionary(locale: string, body: string) {
 }
 
 function makeHostRepo(prefix: string, files: RepoFiles = {}, options?: { dirs?: readonly string[]; withBuiltinScaffold?: boolean }) {
+  const linked = Object.entries(files).flatMap(([name, raw]) => {
+    if (!/^plugins\/[^/]+\/manifest\.json$/.test(name)) return [];
+    const item = JSON.parse(String(raw));
+    return item.api ? [] : [item.id];
+  });
   const scaffold: RepoFiles = {
+    'spec/plugin-distribution.json': JSON.stringify({ linked, bundled: [] }),
     'backend/hosts/bun/main.ts': '',
     'backend/hosts/common/compose.ts': '',
     'backend/hosts/machine/features.ts': '',
@@ -87,6 +93,30 @@ test('bundling a ZIP does not opt it into startup and every default must work wi
   expect(() => ordered([client, { ...project, dependencies: { sample: '*' } }])).toThrow('cyclic');
   expect(() => ordered([client, { ...project, uiRequires: ['sample'] }])).toThrow('cyclic UI');
   expect(ordered([installed, { ...project, defaultInstall: true }]).filter((m) => m.defaultInstall)).toHaveLength(2);
+});
+
+test('distribution accounts for each linked plugin and names only real ZIPs for installation', () => {
+  const repo = makeHostRepo('plugin-selection-', {
+    'plugins/sample/manifest.json': JSON.stringify(panel),
+    'plugins/extra/manifest.json': JSON.stringify({
+      id: 'extra',
+      order: 9,
+      api: 'workbench',
+      version: '1.0.0',
+      engines: { host: '^1' },
+      ui: 'startup',
+      entrypoints: { ui: 'ui/index.ts' },
+    }),
+  });
+  const check = (linked: string[], bundled: string[]) => {
+    repo.write('spec/plugin-distribution.json', JSON.stringify({ linked, bundled }));
+    return manifests(repo.root);
+  };
+  expect(() => check([], [])).toThrow('missing linked');
+  expect(() => check(['sample', 'extra'], [])).toThrow('cannot be a ZIP');
+  expect(() => check([], ['sample'])).toThrow('must be a ZIP');
+  expect(() => check(['sample'], ['missing'])).toThrow('unknown plugin');
+  expect(check(['sample'], ['extra']).find((e) => e.id === 'extra')?.defaultInstall).toBe(true);
 });
 
 test('UI dependencies cannot reorder backend hosts', () => {
@@ -244,6 +274,7 @@ test('command-only plugins stay lazy alongside always-on package handlers', asyn
   expect(repo.read('backend/hosts/machine/builtins.ts')).not.toContain('sample');
   expect(repo.read('renderer/src/plugin-host/coreCommands.ts')).not.toContain('sample');
   repo.writeFiles({
+    'spec/plugin-distribution.json': JSON.stringify({ linked: ['sample', 'resident'], bundled: [] }),
     'plugins/resident/manifest.json': JSON.stringify({
       id: 'resident',
       build: true,
@@ -285,6 +316,7 @@ test('command-only plugins stay lazy alongside always-on package handlers', asyn
   expect(handlers).not.toContain('sample');
   expect(repo.read('renderer/src/plugin-host/builtins.ts')).toContain("'app.example': 'resident'");
   repo.writeFiles({
+    'spec/plugin-distribution.json': JSON.stringify({ linked: ['sample', 'resident', 'mixed'], bundled: [] }),
     'plugins/mixed/manifest.json': JSON.stringify({ id: 'mixed', order: 3, ui: 'startup', windowEntry: true }),
     'plugins/mixed/ui/index.ts': 'export const mixedPlugin = {};',
     'plugins/mixed/ui/i18n/en.ts': dictionary('en', "'mixed.title':'Mixed'"),

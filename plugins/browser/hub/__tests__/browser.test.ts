@@ -1209,3 +1209,42 @@ test('reap timer is armed only while auto forwards exist and disarmed when empty
   expect((await t.request('DELETE', `/api/m/x/p/browser/forwards/${portA}`)).status).toBe(200);
   expect(t.hasReapTimer()).toBe(false);
 });
+
+test('Forwards rejects an early listenerFailed replayed on attach without saving or clobbering an existing forward', async () => {
+  let failOnAttach = true;
+  let closedCount = 0;
+  let nextPort = 24000;
+  const forwards = new Forwards({
+    logger: () => {},
+    dial: async () => {
+      throw new Error('unused');
+    },
+    bindLocal: async (port) => {
+      const local = port || ++nextPort;
+      const failNow = failOnAttach;
+      return {
+        local,
+        attach(handlers) {
+          if (failNow) handlers.failed(new Error('accept failed'));
+        },
+        close() {
+          closedCount++;
+        },
+      };
+    },
+  });
+  cleanups.push(() => forwards.close());
+
+  // 1. New forward failing before attach rejects and leaves no dead entry.
+  await expect(forwards.set('x', 3000)).rejects.toThrow('accept failed');
+  expect(forwards.list()).toEqual([]);
+  expect(closedCount).toBe(1);
+
+  // 2. Live forward stays intact when rebind's replacement fails early on attach.
+  failOnAttach = false;
+  const live = await forwards.set('x', 3000, { local: 24100 });
+  expect(live.local).toBe(24100);
+  failOnAttach = true;
+  await expect(forwards.set('x', 3000, { local: 24200 })).rejects.toThrow('accept failed');
+  expect(forwards.list().map((f) => [f.port, f.local])).toEqual([[3000, 24100]]);
+});

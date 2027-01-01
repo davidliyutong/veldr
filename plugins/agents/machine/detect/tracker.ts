@@ -2,7 +2,8 @@
 // blocked, idle, done (a turn that ended: working or blocked became idle)
 // or unknown (just started, or a screen the manifest knows nothing
 // about). Timing and states as herdr's (src/pane/agent_detection.rs).
-import { evaluate, State, type Input, type Manifest } from './manifest.ts';
+import { nextAgentStatus, State, type AgentStatus } from '../../../../backend/shared/agents/status.ts';
+import { evaluate, type Input, type Manifest } from './manifest.ts';
 
 export interface TrackerTiming {
   /** After an agent appears its screen is still the shell's or its
@@ -32,10 +33,7 @@ export type Change = [status: string, changed: boolean];
 export class Tracker {
   private readonly manifest: Manifest | undefined;
   private readonly timing: TrackerTiming;
-  /** The last state accepted (idle, working, blocked, unknown). */
-  private state: string = State.Unknown;
-  /** What was reported. */
-  private reportedStatus: string = State.Unknown;
+  private reportedStatus: AgentStatus = State.Unknown;
   private readonly graceUntil: number;
   /** When a working → idle change was first seen; null for none. */
   private pendingSince: number | null = null;
@@ -75,11 +73,7 @@ export class Tracker {
   }
 
   private accept(state: string): Change {
-    const prev = this.state;
-    this.state = state;
-    let status = state;
-    if (state === State.Idle && (prev === State.Working || prev === State.Blocked)) status = State.Done;
-    else if (state === State.Idle && this.reportedStatus === State.Done) status = State.Done; // still the turn that ended
+    const status = nextAgentStatus(this.reportedStatus, state);
     if (status === this.reportedStatus) return [status, false];
     this.reportedStatus = status;
     return [status, true];
@@ -92,27 +86,8 @@ export class Tracker {
   report(state: string): Change {
     this.pendingSince = null;
     this.confirmed = 0;
-    switch (state) {
-      case '':
-        this.reported = false;
-        return [this.reportedStatus, false];
-      case State.Done:
-        this.reported = true;
-        if (this.state === State.Idle && this.reportedStatus === State.Done) return [this.reportedStatus, false];
-        // The program says its turn ended.
-        this.state = State.Working;
-        return this.accept(State.Idle);
-      case 'error':
-        this.reported = true;
-        return this.accept(State.Blocked);
-      case State.Idle:
-      case State.Working:
-      case State.Blocked:
-        this.reported = true;
-        return this.accept(state);
-    }
-    this.reported = true;
-    return this.accept(State.Unknown);
+    this.reported = state !== '';
+    return this.reported ? this.accept(state) : [this.reportedStatus, false];
   }
 
   /** Evaluates a read of the screen at now (ms). */
@@ -124,7 +99,7 @@ export class Tracker {
       this.confirmed = 0;
       return [this.reportedStatus, false];
     }
-    if (this.state === State.Working && r.state === State.Idle && !r.visibleIdle && !r.visibleBlocker) {
+    if (this.reportedStatus === State.Working && r.state === State.Idle && !r.visibleIdle && !r.visibleBlocker) {
       if (this.pendingSince === null) {
         this.pendingSince = now;
         this.confirmed = 0;
@@ -141,7 +116,7 @@ export class Tracker {
   /** What to report when the agent leaves the terminal's foreground: a
    * turn it was in the middle of ended (done), else nothing. */
   exit(): Change {
-    if (this.state === State.Working || this.state === State.Blocked) return this.accept(State.Idle);
+    if (this.reportedStatus === State.Working || this.reportedStatus === State.Blocked) return this.accept(State.Idle);
     return [this.reportedStatus, false];
   }
 }

@@ -5,6 +5,7 @@ node_modules/
 renderer/dist/
 plugins/vscode/bridge/dist/
 plugins/vscode/bridge/*.vsix
+plugins/chat/machine/chat-host.bin
 .DS_Store
 /bundle/
 coverage/

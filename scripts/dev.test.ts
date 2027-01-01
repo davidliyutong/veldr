@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { extended } from '../backend/shared/testdata/extended.ts';
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { gzipSync } from 'node:zlib';
@@ -53,9 +53,11 @@ test('changes to the layout transports select discovered desktop plugin exercise
       );
     }
   }
-  const emptyRoot = mkdtempSync(join(tmpdir(), 'no-inspection-'));
+  const emptyRoot = realpathSync(mkdtempSync(join(tmpdir(), 'no-inspection-')));
   try {
-    mkdirSync(join(emptyRoot, 'plugins'), { recursive: true });
+    mkdirSync(join(emptyRoot, 'plugins'));
+    mkdirSync(join(emptyRoot, 'spec'));
+    writeFileSync(join(emptyRoot, 'spec', 'plugin-distribution.json'), JSON.stringify({ linked: [], bundled: [] }));
     expect(guidance(['desktop/src/pluginHost.ts'], emptyRoot).some((c) => c.command.includes('plugins/inspection'))).toBe(false);
     const { operationsInventory } = await import('./dev-inventory.ts');
     const withoutInspection = operationsInventory(emptyRoot, {});

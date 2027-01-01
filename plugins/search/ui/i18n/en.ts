@@ -30,8 +30,12 @@ export const en = {
   'search.expandAll': 'Expand All',
   'search.results': 'Search results',
   'search.searching': 'Searching…',
+  'search.loadingMore': 'Loading more…',
+  'search.loadMore': 'Load more results',
   'search.summary': '{matches} results in {files} files',
   'search.summary.one': '1 result in 1 file',
+  'search.summary.more': '{matches}+ results in {files} files',
+  'search.summary.more.oneFile': '{matches}+ results in 1 file',
   'search.noResults': 'No results found.',
   'search.hint': 'Type to search the files below the folder. Folders such as .git and node_modules are skipped.',
   'search.hint.noIgnore':

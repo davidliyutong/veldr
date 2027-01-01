@@ -16,12 +16,16 @@ import { isPageVisible, onVisibilityChange } from '@workspace/ui/scheduler';
 import { within } from '@host/paths';
 import { createDiscovery, MAX_IDLE_REPOS, repoKey } from './discovery';
 export { repoKey } from './discovery';
+import * as L from '@host/layout';
+import { t } from '@host/i18n';
 import { useStore } from '@host/windowState';
-import { useTerms } from '@host/terminals';
+import { actions } from '@host/workspace';
+import { terms, useTerms } from '@host/terminals';
 import { directoryOf, type TerminalRecord } from '@workspace/terminal/protocol';
 
 import { FileDecorationsService, serviceRegistry, type PluginContext } from '@host/services';
 import { errorText, gitApi, GitError, limitGitRead, type RepoInfo, type Status, type StatusFile, type Watch } from './api';
+import { isRemoteGitAction, runRemoteWithAuth } from './auth';
 
 const refreshDecorations = () => serviceRegistry.peek(FileDecorationsService)?.refresh();
 
@@ -839,16 +843,35 @@ export async function runGit(m: string, root: string, action: string, params: Re
   try {
     if (!valid()) return false;
     if (!inline) patch(m, root, () => ({ busy: action }));
-    await gitApi.run(m, root, action, params);
+    if (isRemoteGitAction(action, params)) {
+      await runRemoteWithAuth(m, root, action, params);
+    } else {
+      await gitApi.run(m, root, action, params);
+    }
     return true;
   } catch (e) {
     if (!valid()) return false;
     const code = e instanceof GitError ? e.code : '';
+    if (code === 'cancelled') return false;
+    const toastAction =
+      code === 'auth_required'
+        ? {
+            label: t('git.auth.openTerminal'),
+            run: () => {
+              void terms
+                .run(m, { cwd: root }, (l, a) => L.openTerminal(l, a))
+                .then((address) => {
+                  if (address) actions.focusPane(m, address);
+                })
+                .catch(() => {});
+            },
+          }
+        : undefined;
     useStore
       .getState()
       .toast(
         errorText(e),
-        undefined,
+        toastAction,
         code === 'auth_required' || code === 'conflicts' || code === 'git_failed' || code === 'diverged' ? 12000 : undefined,
         'error',
       );

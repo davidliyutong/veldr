@@ -1,11 +1,64 @@
 // Navigation, focus, workspace/tab switching, history traversal, and window chrome actions.
 
+import { useCallback, useSyncExternalStore } from 'react';
 import * as L from '../core/layout';
 import { detachedRecordForPane, focusDetachedRecord, isDetachedWindow, shownTabs } from '../workbench/detachedWindow';
-import { terms } from '../state/terms';
+import { terms, useTerms } from '../state/terms';
 import { useStore } from '../state/store';
-import { go, isSettingsSpot, isWorkspaceSpot } from '../core/paneHistory';
-import { current, focusDom, moveTo, paneDirectory, placeOpen, showLayoutTab, tabName, whenLoaded } from './context';
+import { documentGuard, documentOf, getUnsaved, onUnsavedChange } from '../state/panes';
+import {
+  canGoForPane,
+  go,
+  goForPane,
+  isSettingsSpot,
+  isWorkspaceSpot,
+  replaceFocus,
+  subscribeHistory,
+  type Spot,
+} from '../core/paneHistory';
+import {
+  current,
+  duringHistoryMove,
+  existingOpenLeaf,
+  focusDom,
+  hasPathHistory,
+  moveTo,
+  paneDirectory,
+  placeOpen,
+  pluginSpot,
+  showLayoutTab,
+  tabName,
+  whenLoaded,
+} from './context';
+
+/** Reactive Back/Forward availability for a path-navigable preview pane on the
+ * single authoritative pane history stack. Returns a primitive bitmask snapshot
+ * so unrelated layout or draft updates never re-render panes whose availability
+ * did not change. */
+export function usePaneNavHistory(m: string, pane: string, currentPath: string): { canBack: boolean; canForward: boolean } {
+  const subscribe = useCallback(
+    (notify: () => void) => {
+      const offHistory = subscribeHistory(notify);
+      const offUnsaved = onUnsavedChange(notify);
+      const offTerms = useTerms.subscribe((st, prev) => {
+        if (st.machines[m]?.layout !== prev.machines[m]?.layout) notify();
+      });
+      return () => {
+        offHistory();
+        offUnsaved();
+        offTerms();
+      };
+    },
+    [m],
+  );
+  const snapshot = () =>
+    (canGoForPane(m, pane, currentPath, -1, placeOpen) ? 1 : 0) | (canGoForPane(m, pane, currentPath, 1, placeOpen) ? 2 : 0);
+  const mask = useSyncExternalStore(subscribe, snapshot, snapshot);
+  return {
+    canBack: (mask & 1) !== 0,
+    canForward: (mask & 2) !== 0,
+  };
+}
 
 export interface NavigationActionDeps {
   selectWorkspace(m: string, ws: string): void;
@@ -14,6 +67,82 @@ export interface NavigationActionDeps {
 }
 
 export function createNavigationActions(self: NavigationActionDeps) {
+  /** Restores a history spot for a pane, reusing an already-open leaf for the
+   * same document in the same workspace and protecting drafts on both current
+   * and target documents. */
+  function restoreSpot(p: Spot) {
+    const layout = terms.presented(p.m) ?? useTerms.getState().machines[p.m]?.layout;
+    const leaf = layout ? L.findLeaf(layout, p.pane) : null;
+    if (!leaf || p.path === undefined) {
+      duringHistoryMove(() => self.focusPane(p.m, p.pane));
+      return;
+    }
+    if (L.isPreviewLeaf(leaf)) {
+      duringHistoryMove(() => {
+        if (leaf.preview.path === p.path) {
+          self.focusPane(p.m, p.pane);
+          return;
+        }
+        const detached = !isDetachedWindow() && detachedRecordForPane(p.m, p.pane);
+        if (detached) {
+          terms.mutate(p.m, (l) =>
+            L.samePane(leaf, L.findLeaf(l, p.pane)) ? L.focusPane(L.setPreviewPath(l, p.pane, p.path!), p.pane, false) : l,
+          );
+          void focusDetachedRecord(detached);
+          return;
+        }
+        useStore.getState().selectMachine(p.m);
+        terms.subscribe(p.m);
+        terms.mutate(p.m, (l) => (L.samePane(leaf, L.findLeaf(l, p.pane)) ? L.focusPane(L.setPreviewPath(l, p.pane, p.path!), p.pane) : l));
+        focusDom(p.m, p.pane);
+      });
+      return;
+    }
+    if (!L.isPluginLeaf(leaf) || !hasPathHistory(p.m, leaf.view) || leaf.view.path === p.path) {
+      duringHistoryMove(() => self.focusPane(p.m, p.pane));
+      return;
+    }
+    // Never overwrite a pinned pane or a pane holding an unsaved draft (pane- or doc-level).
+    if (leaf.view.preview !== true || getUnsaved(p.m, p.pane)) {
+      duringHistoryMove(() => self.focusPane(p.m, p.pane));
+      return;
+    }
+    // Reuse an existing open leaf for the same document in the same workspace
+    // rather than duplicating it into the preview pane.
+    const existing = existingOpenLeaf(layout!, p.m, p.pane, leaf, p.path);
+    if (existing) {
+      duringHistoryMove(() => self.focusPane(p.m, existing.key));
+      replaceFocus(pluginSpot(p.m, existing.key, existing.view));
+      return;
+    }
+    const cleared = {
+      path: p.path,
+      line: undefined,
+      col: undefined,
+      endLine: undefined,
+      endCol: undefined,
+      reveal: undefined,
+    };
+    const nextView: L.PluginView = { ...leaf.view, ...cleared };
+    const wanted = documentOf(p.m, nextView);
+    // Never create an unpinned preview pointing at a dirty document.
+    const fields: Record<string, unknown> = wanted && documentGuard(wanted) ? { ...cleared, preview: false } : cleared;
+    duringHistoryMove(() => {
+      const detached = !isDetachedWindow() && detachedRecordForPane(p.m, p.pane);
+      if (detached) {
+        terms.mutate(p.m, (l) =>
+          L.samePane(leaf, L.findLeaf(l, p.pane)) ? L.focusPane(L.setViewFields(l, p.pane, fields), p.pane, false) : l,
+        );
+        void focusDetachedRecord(detached);
+        return;
+      }
+      useStore.getState().selectMachine(p.m);
+      terms.subscribe(p.m);
+      terms.mutate(p.m, (l) => (L.samePane(leaf, L.findLeaf(l, p.pane)) ? L.focusPane(L.setViewFields(l, p.pane, fields), p.pane) : l));
+      focusDom(p.m, p.pane);
+    });
+  }
+
   return {
     /** Shows a machine: its terminals are followed from now on. */
     showMachine(m: string) {
@@ -78,14 +207,30 @@ export function createNavigationActions(self: NavigationActionDeps) {
     },
 
     /** Goes back (-1) or forward (1) through the places shown: the panes
-     * focused, the empty workspaces shown and the settings tab's pages
-     * (paneHistory.ts). */
+     * focused (including path transitions in reusable previews), the empty
+     * workspaces shown and the settings tab's pages (paneHistory.ts). */
     goPane(step: -1 | 1) {
       const p = go(step, placeOpen);
       if (!p) return;
-      if (isSettingsSpot(p)) useStore.getState().openSettings({ page: p.settings, machine: p.machine });
-      else if (isWorkspaceSpot(p)) self.selectWorkspace(p.m, p.ws);
-      else self.focusPane(p.m, p.pane);
+      if (isSettingsSpot(p)) duringHistoryMove(() => useStore.getState().openSettings({ page: p.settings, machine: p.machine }));
+      else if (isWorkspaceSpot(p)) duringHistoryMove(() => self.selectWorkspace(p.m, p.ws));
+      else restoreSpot(p);
+    },
+
+    /** Steps back (-1) or forward (1) to the nearest path entry for `(m, pane)`
+     * on the single history stack and restores it safely. */
+    goPaneInPane(m: string, pane: string, step: -1 | 1) {
+      const layout = terms.presented(m) ?? useTerms.getState().machines[m]?.layout;
+      const leaf = layout ? L.findLeaf(layout, pane) : null;
+      const currentPath =
+        leaf && L.isPreviewLeaf(leaf)
+          ? leaf.preview.path
+          : leaf && L.isPluginLeaf(leaf) && hasPathHistory(m, leaf.view) && typeof leaf.view.path === 'string'
+            ? leaf.view.path
+            : '';
+      const p = goForPane(m, pane, currentPath, step, placeOpen);
+      if (!p) return;
+      restoreSpot(p);
     },
 
     cyclePane(step: number) {

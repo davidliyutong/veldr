@@ -16,6 +16,8 @@ export const VAULT_PROOF_CAPABILITY = 'vault.proof';
 export const BROWSER_CONTROL_CAPABILITY = 'browser.control';
 /** The hub preserves file digests and staged modes through node dispatch. */
 export const SAVE_PRECONDITIONS_CAPABILITY = 'save.preconditions';
+/** The files plugin accepts explicit conditional updates with exclusive recreation. */
+export const SAVE_RECREATE_CAPABILITY = 'save.recreate';
 
 export const MAX_CAPS = 128;
 export const MAX_BUILD_LEN = 128;

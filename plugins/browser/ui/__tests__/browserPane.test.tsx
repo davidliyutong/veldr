@@ -22,6 +22,8 @@ import { frameKey, reloadPage, useFrames } from '../frames';
 import { browserPaneMenu } from '../paneMenu';
 import type { MachineState } from '@host/machine';
 import { browserApi, BrowserError, browserMessage, forwardRequested } from '../api';
+import { emitReconnect } from '../../../../renderer/src/lib/reconnect';
+import { KEEPALIVE_MS } from '../BrowserLayer';
 import { useStore } from '../../../../renderer/src/state/store';
 import {
   click,
@@ -529,6 +531,98 @@ describe('Ports', () => {
       expect(calls.filter((c) => c.method === 'GET')).toEqual([]);
       expect(Object.keys(useFrames.getState().pages)).toEqual(['a|p1']);
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps refreshing automatic forwards while hidden and recovers on wake or reconnect by forwardIntent', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true, toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    const origHidden = Object.getOwnPropertyDescriptor(document, 'hidden');
+    const origVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    let hidden = false;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (hidden ? 'hidden' : 'visible') });
+    const setHidden = async (next: boolean) => {
+      hidden = next;
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await flush();
+    };
+    try {
+      // 1. Explicitly requested forward: stays refreshed while hidden; on wake or reconnect
+      // after idle reap, attachForward re-establishes and updates the local port.
+      let nextLocal = 3000;
+      let calls = fakeBrowserApi({
+        forward: () => json({ m: 'a', port: 3000, local: nextLocal, created: '', connections: 0 }),
+      });
+      h = await mountPane({ url: 'http://localhost:3000/app', m: 'a', port: 3000 }, { asked: true });
+      await flush();
+      expect(loadedSrc()).toBe('http://localhost:3000/app');
+      const posts = () => calls.filter((c) => c.method === 'POST').length;
+      expect(posts()).toBe(1);
+
+      await setHidden(true);
+      await act(async () => void (await vi.advanceTimersByTimeAsync(KEEPALIVE_MS + 1)));
+      await flush();
+      expect(posts()).toBe(2);
+      expect(loadedSrc()).toBe('http://localhost:3000/app');
+
+      // Wake after sleep reap: re-establishes on a fresh local port without unloading.
+      nextLocal = 41001;
+      await setHidden(false);
+      expect(posts()).toBe(3);
+      expect(loadedSrc()).toBe('http://localhost:41001/app');
+
+      // Reconnect after reap: re-establishes on a fresh local port as well.
+      nextLocal = 41002;
+      await act(async () => emitReconnect());
+      await flush();
+      expect(posts()).toBe(4);
+      expect(loadedSrc()).toBe('http://localhost:41002/app');
+      h.unmount();
+      h = undefined;
+
+      // 2. Restored layout tab (not explicitly requested): wake after reap unloads to Ask without POST.
+      let exists = true;
+      calls = fakeBrowserApi({
+        forwards: () => json({ forwards: exists ? [forwardOf(3000)] : [], available: true }),
+      });
+      h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 });
+      await flush();
+      expect(loadedSrc()).toBe('http://localhost:3000/');
+      expect(calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+
+      await setHidden(true);
+      exists = false;
+      await setHidden(false);
+      expect(calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+      expect(loadedSrc()).toBeUndefined();
+      expect(h.host.querySelector('[data-testid="browser-ask"]')).not.toBeNull();
+      h.unmount();
+      h = undefined;
+
+      // 3. Restored layout tab (not requested): reconnect after reap unloads to Ask without POST.
+      exists = true;
+      calls = fakeBrowserApi({
+        forwards: () => json({ forwards: exists ? [forwardOf(3000)] : [], available: true }),
+      });
+      h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 });
+      await flush();
+      expect(loadedSrc()).toBe('http://localhost:3000/');
+      expect(calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+
+      exists = false;
+      await act(async () => emitReconnect());
+      await flush();
+      expect(calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+      expect(loadedSrc()).toBeUndefined();
+      expect(h.host.querySelector('[data-testid="browser-ask"]')).not.toBeNull();
+    } finally {
+      if (origHidden) Object.defineProperty(document, 'hidden', origHidden);
+      else delete (document as { hidden?: unknown }).hidden;
+      if (origVis) Object.defineProperty(document, 'visibilityState', origVis);
+      else delete (document as { visibilityState?: unknown }).visibilityState;
       vi.useRealTimers();
     }
   });

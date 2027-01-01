@@ -8,6 +8,7 @@ import {
   PAIRING_REQUEST_CAPABILITY,
   VAULT_PROOF_CAPABILITY,
   SAVE_PRECONDITIONS_CAPABILITY,
+  SAVE_RECREATE_CAPABILITY,
   type HublinkSession,
   type Transport,
 } from '../../../backend/shared/proto/hublink/index';
@@ -33,6 +34,7 @@ export const CLIENT_HUBLINK_CAPS = [
   VAULT_PROOF_CAPABILITY,
   BROWSER_CONTROL_CAPABILITY,
   SAVE_PRECONDITIONS_CAPABILITY,
+  SAVE_RECREATE_CAPABILITY,
 ] as const;
 
 const HEX64_RE = /^[0-9a-fA-F]{64}$/;
@@ -207,10 +209,14 @@ export interface HubLink {
 
 export type HubConnection = HubOffline | HubAttempt | HubLink | { readonly state: 'removing'; readonly session?: HublinkSession };
 
+export type RemoteHubActivityKind = 'forward' | 'download';
+
 export interface HubRuntime {
   readonly id: string;
   connection: HubConnection;
   backoffMs: number;
   /** Windows currently attached to this hub (keeps session connected even if notifications=false). */
   readonly attachedWindows: Set<string>;
+  /** Active background activity leases (forwards, downloads) keeping the session connected. */
+  readonly activities: Set<symbol>;
 }

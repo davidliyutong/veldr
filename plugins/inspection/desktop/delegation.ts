@@ -11,6 +11,7 @@ import {
   captureLineLimit,
   inspectionPhaseMs,
   type CapturePlan,
+  type InspectionAllowResult,
   type InspectionOutput,
   inspectionRequest,
   inspectionEvents,
@@ -29,6 +30,15 @@ export interface InspectionBinding {
   readonly capture?: (plan: CapturePlan) => Promise<string | undefined>;
 }
 
+/** Immutable identity for one confirmation/sharing round so stale async
+ * callbacks, timeouts, or renderer IPC messages can never affect a later grant. */
+export interface ActiveGrant {
+  readonly id: symbol;
+  readonly token: number;
+  readonly binding: InspectionBinding;
+  readonly abort: AbortController;
+}
+
 type Poll = (job: InspectionJob | null) => void;
 
 export type InspectionChannel =
@@ -39,8 +49,8 @@ export type InspectionChannel =
 export type SharingState =
   | { readonly kind: 'unshared'; readonly closed: false; readonly binding?: InspectionBinding }
   | { readonly kind: 'unshared'; readonly closed: true }
-  | { readonly kind: 'confirming'; readonly binding: InspectionBinding }
-  | { readonly kind: 'sharing'; readonly binding: InspectionBinding; readonly channel: InspectionChannel };
+  | { readonly kind: 'confirming'; readonly grant: ActiveGrant }
+  | { readonly kind: 'sharing'; readonly grant: ActiveGrant; readonly channel: InspectionChannel };
 
 // Centralized sharing state transitions: illegal combinations (channel while
 // unshared/confirming, binding while closed, confirming without an offer)
@@ -59,36 +69,67 @@ export function clearOffer(state: SharingState, binding: InspectionBinding): Sha
   return { kind: 'unshared', closed: false };
 }
 
-export function beginConfirmation(state: SharingState): Extract<SharingState, { kind: 'confirming' }> | undefined {
+export function beginConfirmation(state: SharingState, token: number): Extract<SharingState, { kind: 'confirming' }> | undefined {
   if (state.kind !== 'unshared' || state.closed || !state.binding || !state.binding.current()) return undefined;
-  return { kind: 'confirming', binding: state.binding };
+  return {
+    kind: 'confirming',
+    grant: { id: Symbol('inspection-grant'), token, binding: state.binding, abort: new AbortController() },
+  };
 }
 
-export function approveSharing(state: SharingState): Extract<SharingState, { kind: 'sharing' }> | undefined {
-  if (state.kind !== 'confirming' || !state.binding.current()) return undefined;
-  return { kind: 'sharing', binding: state.binding, channel: { kind: 'idle' } };
+export function approveSharing(state: SharingState, grantId: symbol): Extract<SharingState, { kind: 'sharing' }> | undefined {
+  if (state.kind !== 'confirming' || state.grant.id !== grantId || state.grant.abort.signal.aborted || !state.grant.binding.current()) {
+    return undefined;
+  }
+  return { kind: 'sharing', grant: state.grant, channel: { kind: 'idle' } };
 }
 
-export function updateChannel(state: SharingState, channel: InspectionChannel): Extract<SharingState, { kind: 'sharing' }> | undefined {
-  if (state.kind !== 'sharing') return undefined;
+export function updateChannel(
+  state: SharingState,
+  grantId: symbol,
+  channel: InspectionChannel,
+): Extract<SharingState, { kind: 'sharing' }> | undefined {
+  if (state.kind !== 'sharing' || state.grant.id !== grantId) return undefined;
   return { ...state, channel };
+}
+
+export function revokeSharing(
+  state: SharingState,
+  grantId?: symbol,
+): {
+  next: SharingState;
+  changed: boolean;
+  grant?: ActiveGrant;
+  channel?: InspectionChannel;
+} {
+  if (state.kind !== 'confirming' && state.kind !== 'sharing') return { next: state, changed: false };
+  if (grantId !== undefined && state.grant.id !== grantId) return { next: state, changed: false };
+  const binding = state.grant.binding.current() ? state.grant.binding : undefined;
+  return {
+    next: binding ? { kind: 'unshared', closed: false, binding } : { kind: 'unshared', closed: false },
+    changed: true,
+    grant: state.grant,
+    channel: state.kind === 'sharing' ? state.channel : undefined,
+  };
 }
 
 export function stopSharing(state: SharingState): {
   next: Extract<SharingState, { kind: 'unshared'; closed: true }>;
   changed: boolean;
+  grant?: ActiveGrant;
   channel?: InspectionChannel;
 } {
   if (state.kind === 'unshared' && state.closed) return { next: state, changed: false };
   return {
     next: { kind: 'unshared', closed: true },
     changed: true,
+    grant: state.kind === 'confirming' || state.kind === 'sharing' ? state.grant : undefined,
     channel: state.kind === 'sharing' ? state.channel : undefined,
   };
 }
 
 // A native prompt or compositor call may outlive a window. Stop waiting
-// when the delegation ends, even if the underlying promise never settles.
+// when the grant or delegation ends, even if the underlying promise never settles.
 async function during<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T | undefined> {
   if (signal.aborted) return;
   try {
@@ -104,11 +145,28 @@ export class LayoutDelegation {
   private readonly cancelled = new AbortController();
   private readonly counts = new Map<string, number>();
   private serial = 0;
+  private grantSerial = 0;
 
   constructor(private readonly audit: Audit) {}
 
   private note(event: string): void {
     this.counts.set(event, (this.counts.get(event) ?? 0) + 1);
+  }
+
+  private teardownChannel(channel?: InspectionChannel): void {
+    if (!channel) return;
+    if (channel.kind === 'running') channel.finish(unavailable);
+    else if ('deliver' in channel) channel.deliver(null);
+  }
+
+  private flushSummary(): void {
+    if (this.counts.size === 0) return;
+    const summary = [...this.counts.entries()]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([k, n]) => `${k}=${n}`)
+      .join(' ');
+    this.counts.clear();
+    this.audit(`summary ${summary}`);
   }
 
   get signal() {
@@ -124,6 +182,10 @@ export class LayoutDelegation {
     return this.state.kind;
   }
 
+  get closed(): boolean {
+    return this.state.kind === 'unshared' && this.state.closed;
+  }
+
   offer(binding: InspectionBinding): boolean {
     const next = offerSharing(this.state, binding);
     if (next === this.state) return false;
@@ -135,46 +197,59 @@ export class LayoutDelegation {
     this.state = clearOffer(this.state, binding);
   }
 
-  async allow(confirm: () => Promise<boolean>): Promise<boolean> {
-    const confirming = beginConfirmation(this.state);
-    if (!confirming) return false;
+  async allow(confirm: (signal: AbortSignal) => Promise<boolean>): Promise<InspectionAllowResult> {
+    const confirming = beginConfirmation(this.state, ++this.grantSerial);
+    if (!confirming) return { ok: false };
+    const { grant } = confirming;
     this.state = confirming;
     try {
-      const ok = await during(this.signal, confirm);
+      const ok = await during(grant.abort.signal, () => confirm(grant.abort.signal));
       if (ok) {
-        const shared = approveSharing(this.state);
+        const shared = approveSharing(this.state, grant.id);
         if (shared) {
           this.state = shared;
           this.audit('allowed');
-          return true;
+          return { ok: true, grant: grant.token };
         }
+      } else if (
+        ok === false &&
+        this.state.kind === 'confirming' &&
+        this.state.grant.id === grant.id &&
+        !grant.abort.signal.aborted &&
+        grant.binding.current()
+      ) {
+        // Explicit user refusal ends the launch-pipe offer permanently.
+        this.stop();
+        return { ok: false };
       }
     } catch {
       /* A closed dialog cannot grant access. */
     }
-    this.stop();
-    return false;
+    this.revoke(grant.id);
+    return { ok: false };
   }
 
-  private live(): Extract<SharingState, { kind: 'sharing' }> | undefined {
+  private live(grantId: symbol): Extract<SharingState, { kind: 'sharing' }> | undefined {
     const state = this.state;
-    if (state.kind !== 'sharing') return undefined;
-    if (!state.binding.current() || this.state !== state) return undefined;
+    if (state.kind !== 'sharing' || state.grant.id !== grantId) return undefined;
+    if (state.grant.abort.signal.aborted || !state.grant.binding.current() || this.state !== state) return undefined;
     return state;
   }
 
-  private setChannel(channel: InspectionChannel): void {
-    const next = updateChannel(this.state, channel);
+  private setChannel(grantId: symbol, channel: InspectionChannel): void {
+    const next = updateChannel(this.state, grantId, channel);
     if (next) this.state = next;
   }
 
   // A renderer waits for one operation at a time. It returns the previous
-  // response when it asks for the next. No backlog survives a cancellation.
-  next(reply: InspectionReply | null): Promise<InspectionJob | null> {
-    if (this.state.kind !== 'sharing') return Promise.resolve(null);
-    const state = this.live();
+  // response when it asks for the next. No backlog survives a revocation or stop.
+  next(grantToken: number, reply: InspectionReply | null): Promise<InspectionJob | null> {
+    const current = this.state;
+    if (current.kind !== 'sharing' || current.grant.token !== grantToken) return Promise.resolve(null);
+    const grantId = current.grant.id;
+    const state = this.live(grantId);
     if (!state) {
-      this.stop();
+      this.revoke(grantId);
       return Promise.resolve(null);
     }
     const pending = state.channel;
@@ -182,11 +257,11 @@ export class LayoutDelegation {
     if (reply === null) {
       if (pending.kind !== 'idle') return Promise.resolve(null);
       return new Promise((deliver) => {
-        this.setChannel({ kind: 'waiting', deliver });
+        this.setChannel(grantId, { kind: 'waiting', deliver });
       });
     }
     if (pending.kind !== 'running' || pending.job.id !== reply.id) {
-      this.stop();
+      this.revoke(grantId);
       return Promise.resolve(null);
     }
     const { request } = pending.job;
@@ -199,12 +274,12 @@ export class LayoutDelegation {
         result.pluginSwitch.enabled === request.plugin.enabled &&
         result.pluginSwitch.scope === request.plugin.scope);
     if (!inspectionResponse(request, result) || !pluginMatches) {
-      this.stop();
+      this.revoke(grantId);
       return Promise.resolve(null);
     }
     // Hold the poll through delivery and the second observation of a capture.
     return new Promise((deliver) => {
-      this.setChannel({ kind: 'reserved', deliver });
+      this.setChannel(grantId, { kind: 'reserved', deliver });
       pending.finish(result);
     });
   }
@@ -216,34 +291,35 @@ export class LayoutDelegation {
       this.note('denied');
       return { ok: false, error: 'forbidden' };
     }
-    const initial = this.live();
+    const grant = this.state.grant;
+    const initial = this.live(grant.id);
     if (!initial) {
-      this.stop();
+      this.revoke(grant.id);
       return unavailable;
     }
-    if (raw.op === 'window.capture' && !initial.binding.capture) {
+    if (raw.op === 'window.capture' && !initial.grant.binding.capture) {
       this.note(inspectionEvents(raw.op).denied);
       return { ok: false, error: 'forbidden' };
     }
     if (initial.channel.kind !== 'waiting') return unavailable;
-    this.setChannel({ kind: 'reserved', deliver: initial.channel.deliver });
+    this.setChannel(grant.id, { kind: 'reserved', deliver: initial.channel.deliver });
     const ask = () => {
-      const cur = this.live();
+      const cur = this.live(grant.id);
       if (!cur || cur.channel.kind !== 'reserved') return Promise.resolve<InspectionResult>(unavailable);
       const { deliver } = cur.channel;
       const job = { request: raw, id: ++this.serial };
       return new Promise<InspectionResult>((finish) => {
-        this.setChannel({ kind: 'running', job, finish });
+        this.setChannel(grant.id, { kind: 'running', job, finish });
         deliver(job);
       });
     };
-    const timeout = setTimeout(this.stop, inspectionPhaseMs);
+    const timeout = setTimeout(() => this.revoke(grant.id), inspectionPhaseMs);
     timeout.unref();
     try {
       const result = await ask();
-      const cur = this.live();
+      const cur = this.live(grant.id);
       if (!cur) {
-        this.stop();
+        this.revoke(grant.id);
         return unavailable;
       }
       if (result.ok && 'capabilities' in result) {
@@ -256,7 +332,7 @@ export class LayoutDelegation {
           capabilities: {
             'layout.read': true,
             'performance.sample': offered['performance.sample'],
-            'window.capture': offered['window.capture'] && !!cur.binding.capture,
+            'window.capture': offered['window.capture'] && !!cur.grant.binding.capture,
             'sidebar.show': offered['sidebar.show'] === true,
             'panes.activity': offered['panes.activity'] === true,
             'plugins.list': offered['plugins.list'] === true,
@@ -265,14 +341,17 @@ export class LayoutDelegation {
         };
       }
       if (result.ok && 'capturePlan' in result) {
-        const capture = cur.binding.capture;
+        const capture = cur.grant.binding.capture;
         if (!capture) return unavailable;
         try {
-          const data = await during(this.signal, () => capture(result.capturePlan));
-          if (!data || !this.live()) return unavailable;
+          const data = await during(grant.abort.signal, () => capture(result.capturePlan));
+          if (!data || !this.live(grant.id)) {
+            if (!this.live(grant.id)) this.revoke(grant.id);
+            return unavailable;
+          }
           const after = await ask();
-          if (!this.live()) {
-            this.stop();
+          if (!this.live(grant.id)) {
+            this.revoke(grant.id);
             return unavailable;
           }
           if (!after.ok || !('capturePlan' in after) || JSON.stringify(after.capturePlan) !== JSON.stringify(result.capturePlan))
@@ -289,29 +368,41 @@ export class LayoutDelegation {
       return result;
     } finally {
       clearTimeout(timeout);
-      if (this.state.kind === 'sharing' && this.state.channel.kind === 'reserved') {
-        this.setChannel({ kind: 'waiting', deliver: this.state.channel.deliver });
+      if (this.state.kind === 'sharing' && this.state.grant.id === grant.id && this.state.channel.kind === 'reserved') {
+        this.setChannel(grant.id, { kind: 'waiting', deliver: this.state.channel.deliver });
       }
     }
   };
 
+  /** Revokes the current confirmation or sharing round while keeping the
+   * channel open for re-authorization when the binding still holds or is re-offered. */
+  revoke = (grantId?: symbol): boolean => {
+    const { next, changed, grant, channel } = revokeSharing(this.state, grantId);
+    if (!changed) return false;
+    this.state = next;
+    grant?.abort.abort();
+    this.teardownChannel(channel);
+    this.flushSummary();
+    this.audit('revoked');
+    return true;
+  };
+
+  /** IPC-facing revoke keyed by the numeric grant token; ignores stale tokens. */
+  revokeToken(token?: number): boolean {
+    if (token === undefined) return this.revoke();
+    const state = this.state;
+    if ((state.kind !== 'confirming' && state.kind !== 'sharing') || state.grant.token !== token) return false;
+    return this.revoke(state.grant.id);
+  }
+
   stop = () => {
-    const { next, changed, channel } = stopSharing(this.state);
+    const { next, changed, grant, channel } = stopSharing(this.state);
     if (!changed) return;
     this.state = next;
+    grant?.abort.abort();
     this.cancelled.abort();
-    if (channel) {
-      if (channel.kind === 'running') channel.finish(unavailable);
-      else if ('deliver' in channel) channel.deliver(null);
-    }
-    if (this.counts.size > 0) {
-      const summary = [...this.counts.entries()]
-        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-        .map(([k, n]) => `${k}=${n}`)
-        .join(' ');
-      this.counts.clear();
-      this.audit(`summary ${summary}`);
-    }
+    this.teardownChannel(channel);
+    this.flushSummary();
     this.audit('closed');
   };
 }

@@ -81,17 +81,28 @@ export class Session {
     this.retirement.abort();
   }
 
+  /** Marks this session as draining in the native host so a workspace crash
+   * during the drain window never re-adopts this superseded transport. */
+  markDraining(): void {
+    if ('markDraining' in this.mux && typeof this.mux.markDraining === 'function') {
+      this.mux.markDraining();
+    }
+  }
+
   /** Ends the session once; before runs only for the call that ends it. */
   async finish(err: Error, before?: () => void | Promise<void>): Promise<void> {
     if (this.ended) return;
     this.ended = true;
     this.reason = err;
     this.retirement.abort();
-    if (before) await before();
     this.mux.close();
-    this.closer?.();
-    for (const w of this.waiters) w();
-    this.waiters = [];
+    try {
+      if (before) await before();
+    } finally {
+      this.closer?.();
+      for (const w of this.waiters) w();
+      this.waiters = [];
+    }
   }
 
   /** Tears the session down. */

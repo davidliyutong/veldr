@@ -255,6 +255,65 @@ test('bridge commands', async () => {
   w.stream.end();
 });
 
+test('POST /bridge abort or timeout ends only the HTTP wait while shared prepare(m) finishes, and replacement Machine starts fresh', async () => {
+  const vc = await newHub({ timing: { bridgeCommandMs: 80, bridgeWindowMs: 25, bridgeGraceMs: 10, bridgePollMs: 5 } });
+  const hold1 = Promise.withResolvers<void>();
+  vc.agent.hold = hold1.promise;
+
+  // Concurrent /code/start and /bridge deduplicate onto one prepare(m).
+  const startRes = await vc.request('POST', '/api/m/local/code/start');
+  expect(startRes.status).toBe(202);
+  await waitFor('first start reached agent', () => vc.agent.headers.filter((h) => h.action === 'start').length === 1);
+
+  const clientAbort = new AbortController();
+  const abortedBridge = vc.request('POST', '/api/m/local/bridge', {
+    body: JSON.stringify({ cmd: 'openFile', path: '/srv/a', folder: '/srv' }),
+    signal: clientAbort.signal,
+  });
+  const timedOutBridge = vc.request('POST', '/api/m/local/bridge', {
+    body: JSON.stringify({ cmd: 'openFile', path: '/srv/b', folder: '/srv' }),
+  });
+
+  // Abort one caller and let the other hit bridgeCommandMs timeout.
+  clientAbort.abort(new Error('client disconnected'));
+  const [abortedRes, timedOutRes] = await Promise.all([abortedBridge, timedOutBridge]);
+  expect([abortedRes.status, await errorOf(abortedRes)]).toEqual([503, 'code_server_unavailable']);
+  expect([timedOutRes.status, await errorOf(timedOutRes)]).toEqual([504, 'timeout']);
+
+  // Still only one start RPC, and releasing hold completes preparation cleanly to ready: true.
+  expect(vc.agent.headers.filter((h) => h.action === 'start')).toHaveLength(1);
+  hold1.resolve();
+  await waitFor('code-server ready after bridge abort/timeout', async () => {
+    const s = (await (await vc.request('GET', '/api/m/local/code/status')).json()) as { ready: boolean };
+    return s.ready;
+  });
+
+  // Replacement Machine instance with the same id does not reuse the retired Machine's prepare promise.
+  await vc.machines.add({ id: 'box', label: 'box', target: 'box' });
+  await waitFor('box ready', () => vc.machines.get('box')?.ready === true);
+  const holdBox1 = Promise.withResolvers<void>();
+  vc.agent.hold = holdBox1.promise;
+  expect((await vc.request('POST', '/api/m/box/code/start')).status).toBe(202);
+  await waitFor('box1 start', () => vc.agent.headers.filter((h) => h.action === 'start').length === 2);
+
+  const removing = vc.machines.remove('box');
+  holdBox1.resolve();
+  await removing;
+
+  const holdBox2 = Promise.withResolvers<void>();
+  vc.agent.hold = holdBox2.promise;
+  await vc.machines.add({ id: 'box', label: 'box', target: 'box' });
+  await waitFor('box2 ready', () => vc.machines.get('box')?.ready === true);
+  const bridgeBox2 = vc.request('POST', '/api/m/box/bridge', {
+    body: JSON.stringify({ cmd: 'gitGraph', repo: '/srv', folder: '/srv' }),
+  });
+  await waitFor('box2 fresh start', () => vc.agent.headers.filter((h) => h.action === 'start').length === 3);
+  holdBox2.resolve();
+  const box2Res = await bridgeBox2;
+  // Preparation completed on box2 before bridge.command timed out with no_window.
+  expect([box2Res.status, await errorOf(box2Res)]).toEqual([503, 'no_window']);
+});
+
 // A code-server without connections or requests for --code-server-idle
 // is released; an open WebSocket keeps it.
 extended('idle code-servers are released', async () => {

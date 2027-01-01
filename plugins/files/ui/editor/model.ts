@@ -67,8 +67,7 @@ export type Version = FileBaseline;
 export { applyText, BOM, eolOf };
 
 /** A file's state on disk as a key: what Keep Editing dismissed. */
-export const diskKey = (e: Pick<Entry, 'exists' | 'size' | 'mtime' | 'stamp'>) =>
-  e.exists ? `${e.size}:${e.mtime}` + (e.stamp ? ':' + e.stamp : '') : 'gone';
+export const diskKey = (e: Pick<Entry, 'size' | 'mtime' | 'stamp'>) => `${e.size}:${e.mtime}` + (e.stamp ? ':' + e.stamp : '');
 
 /** Monotonic timestamp in milliseconds for scroll-sync suppression windows. */
 export const nowMs = () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now());
@@ -158,7 +157,8 @@ export type EditorStatus =
   | { kind: 'loading' }
   | { kind: 'ready'; dismissed?: string }
   | { kind: 'conflict'; disk: string }
-  | Exclude<Loaded, { kind: 'text' | 'missing' }>;
+  | { kind: 'saveAs' }
+  | Exclude<Loaded, { kind: 'text' }>;
 
 /** Shows line (1-based) and col of the editor's file in the middle of the
  * view, with the cursor there; when endLine >= line is also given, selects the

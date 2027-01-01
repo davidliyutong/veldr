@@ -155,7 +155,7 @@ export class Pages {
     if (o.trackActive !== false) {
       this.on('active', (p, m) => {
         const idle = typeof m.idle === 'number' && Number.isFinite(m.idle) ? m.idle : 0;
-        const focused = typeof m.focused === 'boolean' ? m.focused : true;
+        const focused = m.focused === true;
         const screenLocked = m.screenLocked === true;
         const mobilePolicy = normalizeMobilePushPolicy(m.mobilePolicy);
         this.markActive(p, idle, {
@@ -307,7 +307,7 @@ export class Pages {
         deviceClass: page.deviceClass,
         deviceId: page.deviceId,
         idleMs: idle,
-        focused: opts?.focused ?? true,
+        focused: opts?.focused ?? false,
         ...(opts?.screenLocked !== undefined ? { screenLocked: opts.screenLocked } : {}),
         ...(opts?.mobilePolicy !== undefined ? { mobilePolicy: opts.mobilePolicy } : {}),
       });

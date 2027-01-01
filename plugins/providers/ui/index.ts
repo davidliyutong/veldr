@@ -8,6 +8,7 @@ import { registerCoreControl, registerCorePage } from '@host/settingsPages';
 import { registerCoreMessages } from '@host/registry';
 import { AI_PAGE } from './pages';
 import { installDiscovery } from './discovery';
+import { installProviderWork } from './work';
 import { providersMessage } from '@host/owned/providers';
 import './providerRows.css';
 import './providers.css';
@@ -20,6 +21,7 @@ export const AI_SECTION = 'aiproviders';
 
 export const install: ResidentInstaller = (plan) => {
   installDiscovery(plan);
+  installProviderWork(plan);
   registerCorePage(plan, {
     id: AI_PAGE,
     aliases: ['providers'],

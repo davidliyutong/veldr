@@ -21,12 +21,15 @@ import {
   MAX_UPLOAD,
   MAX_USAGE_PATHS,
   MAX_WRITE,
+  MAX_FILTER_LINE,
   entry,
   filesProtocol,
+  filterEvent,
   result,
   type Change,
   type Entry,
   type Result,
+  type SaveParams,
 } from '../protocol.ts';
 import { excludeProblem } from '../shared/settings.ts';
 import { watchPaths } from '../../../backend/plugin-api/watches.ts';
@@ -73,20 +76,23 @@ export function auditTargets(
   if (p.dir) fields.dir = p.dir;
 }
 
-/** A save's query: path, and the state the editor loaded the file in
- * (mtime, in milliseconds since 1970, before it for an older file; size),
- * or new=1 for a file that must not exist, or force=1. */
-export function writeParams(q: URLSearchParams): { path: string; expect?: Entry; force?: true } {
-  const path = q.get('path') ?? '';
-  if (!path) throw new Fail('bad_request', 400, 'path required');
-  if (q.get('force') === '1') return { path, force: true };
-  if (q.get('new') === '1') return { path };
+// Require one explicit intent. A baseline alone used to require an
+// existing file and cannot authorize recreating a missing one.
+export function writeParams(q: URLSearchParams): SaveParams {
+  const path = q.get('path');
+  const modes = ['new', 'force', 'recreate'].filter((key) => q.has(key));
+  if (!path || modes.length !== 1 || q.getAll(modes[0]).length !== 1 || q.get(modes[0]) !== '1')
+    throw new Fail('bad_request', 400, 'path and one save mode required');
+  if (modes[0] !== 'recreate') {
+    if (q.has('mtime') || q.has('size') || q.has('sha256')) throw new Fail('bad_request', 400, 'unexpected save baseline');
+    return { path, mode: modes[0] === 'new' ? 'create' : 'overwrite' };
+  }
   const mtime = wholeNumber(q.get('mtime'), true);
   const size = wholeNumber(q.get('size'));
-  if (mtime === undefined || size === undefined) throw new Fail('bad_request', 400, 'mtime and size, new=1 or force=1 required');
+  if (mtime === undefined || size === undefined) throw new Fail('bad_request', 400, 'mtime and size required');
   const sha256 = q.get('sha256');
   if (sha256 !== null && !/^[0-9a-f]{64}$/.test(sha256)) throw new Fail('bad_request', 400, 'invalid sha256');
-  return { path, expect: { path, exists: true, size, mtime, ...(sha256 ? { sha256 } : {}) } };
+  return { path, mode: 'updateOrCreate', expect: { size, mtime, ...(sha256 ? { sha256 } : {}) } };
 }
 
 /** An upload's query (and optional X-Upload-* headers): path, replace=1 to
@@ -141,18 +147,17 @@ function uploaded(rep: Reply): Result {
 async function send(
   open: Context['open'],
   m: Machine,
-  action: 'write' | 'writeChecked',
-  params: Record<string, unknown> & { path: string },
+  params: SaveParams,
   body: Uint8Array | Request,
   limit: number,
   signal: AbortSignal,
 ): Promise<Result> {
   let conn: AgentStream;
   try {
-    ({ conn } = await open(m, filesProtocol, action, params as never, { signal }));
+    ({ conn } = await open(m, filesProtocol, 'save', params, { signal }));
   } catch (e) {
-    if (action === 'writeChecked' && e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message))
-      throw new Fail('outdated', 400, "the machine's node cannot verify file digests");
+    if (e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message))
+      throw new Fail('outdated', 400, "the machine's node cannot enforce save preconditions");
     throw e;
   }
   let rep: Reply;
@@ -164,7 +169,7 @@ async function send(
   }
   if (!rep.ok) throw uploadFailure(rep, true);
   const r = result.safeParse(rep.plugin ?? {});
-  if (!r.success) throw new Fail('invalid_result', 502, `files.${action}: ${r.error.message}`);
+  if (!r.success) throw new Fail('invalid_result', 502, `files.save: ${r.error.message}`);
   return r.data;
 }
 
@@ -221,46 +226,21 @@ export const filesPlugin = (o: FilesOptions = {}) =>
       return c.json({ entries });
     });
 
-    // Bounded recursive file/dir search under ?dir= for @ path completion
-    // (match=fuzzy, .gitignore-aware) and the file explorer's whole-project
-    // filename filter (match=name, optional regex/hidden/exclude).
-    api.get('/find', async (c) => {
+    /** What a search below ?dir= is asked for, checked. */
+    const searchParams = (c: Ctx, machine: Machine) => {
       const q = queryOf(c);
       const dir = q.get('dir') ?? '';
       if (!dir || Buffer.byteLength(dir) > 4096 || dir.includes('\0')) throw new Fail('bad_request', 400, 'dir required');
-      assertLocalHubPathAllowed({
-        machine: c.var.machine,
-
-        action: HubFileAction.Read,
-        paths: [dir],
-        settingsPath: ctx.settings.path,
-      });
+      assertLocalHubPathAllowed({ machine, action: HubFileAction.Read, paths: [dir], settingsPath: ctx.settings.path });
       const query = q.get('query') ?? '';
       if (Buffer.byteLength(query) > 256 || /[\0\r\n]/.test(query)) throw new Fail('bad_request', 400, 'invalid query');
-      const limitRaw = q.get('limit');
-      let limit: number | undefined;
-      if (limitRaw !== null && limitRaw !== '') {
-        if (!/^\d+$/.test(limitRaw)) throw new Fail('bad_request', 400, 'limit must be an integer');
-        const n = Number(limitRaw);
-        if (n < 1 || n > MAX_FIND_LIMIT) throw new Fail('bad_request', 400, `limit must be between 1 and ${MAX_FIND_LIMIT}`);
-        limit = n;
-      }
-      const matchRaw = q.get('match');
-      let match: 'fuzzy' | 'name' | undefined;
-      if (matchRaw !== null && matchRaw !== '') {
-        if (matchRaw !== 'fuzzy' && matchRaw !== 'name') throw new Fail('bad_request', 400, 'match must be fuzzy or name');
-        match = matchRaw;
-      }
-      const parseFlag = (key: string): boolean | undefined => {
+      const flag = <K extends string>(key: K): { [k in K]?: boolean } => {
         const v = q.get(key);
-        if (v === null || v === '') return undefined;
-        if (v === '1' || v === 'true') return true;
-        if (v === '0' || v === 'false') return false;
+        if (v === null || v === '') return {};
+        if (v === '1' || v === 'true') return { [key]: true } as { [k in K]?: boolean };
+        if (v === '0' || v === 'false') return { [key]: false } as { [k in K]?: boolean };
         throw new Fail('bad_request', 400, `${key} must be 1 or 0`);
       };
-      const regex = parseFlag('regex');
-      const noIgnore = parseFlag('noIgnore');
-      const hidden = parseFlag('hidden');
       let exclude: string[] | undefined;
       if (q.has('exclude')) {
         const raw = q.getAll('exclude');
@@ -268,20 +248,24 @@ export const filesPlugin = (o: FilesOptions = {}) =>
         const problem = excludeProblem(exclude);
         if (problem) throw new Fail('bad_request', 400, problem);
       }
+      return { q, flag, query, below: { dir, ...flag('hidden'), ...(exclude !== undefined ? { exclude } : {}) } };
+    };
+
+    // Bounded recursive file/dir search under ?dir= for @ path completion.
+    api.get('/find', async (c) => {
+      const { q, query, below } = searchParams(c, c.var.machine);
+      const limitRaw = q.get('limit');
+      let limit: number | undefined;
+      if (limitRaw !== null && limitRaw !== '') {
+        if (!/^\d+$/.test(limitRaw)) throw new Fail('bad_request', 400, 'limit must be an integer');
+        limit = Number(limitRaw);
+        if (limit < 1 || limit > MAX_FIND_LIMIT) throw new Fail('bad_request', 400, `limit must be between 1 and ${MAX_FIND_LIMIT}`);
+      }
       const res = await ctx.call(
         c.var.machine,
         filesProtocol,
         'find',
-        {
-          dir,
-          ...(query ? { query } : {}),
-          ...(limit !== undefined ? { limit } : {}),
-          ...(match !== undefined ? { match } : {}),
-          ...(regex !== undefined ? { regex } : {}),
-          ...(noIgnore !== undefined ? { noIgnore } : {}),
-          ...(hidden !== undefined ? { hidden } : {}),
-          ...(exclude !== undefined ? { exclude } : {}),
-        },
+        { ...below, ...(query ? { query } : {}), ...(limit !== undefined ? { limit } : {}) },
         { signal: c.req.raw.signal },
       );
       // A search of home (or /) reaches the hub's state directory below
@@ -289,6 +273,48 @@ export const filesPlugin = (o: FilesOptions = {}) =>
       const denied = localHubReadDenier({ machine: c.var.machine, settingsPath: ctx.settings.path });
       noStore(c);
       return c.json(denied ? { ...res, matches: res.matches.filter((m) => !denied(m.path)) } : res);
+    });
+
+    // Every name below ?dir= the explorer's filter matches, as NDJSON lines
+    // (filterEvent) while the machine finds them; the walk ends with the request.
+    api.get('/filter', async (c) => {
+      const { flag, query, below } = searchParams(c, c.var.machine);
+      if (!query) throw new Fail('bad_request', 400, 'query required');
+      const { conn } = await ctx.open(
+        c.var.machine,
+        filesProtocol,
+        'filter',
+        { ...below, query, ...flag('regex'), ...flag('noIgnore') },
+        { signal: c.req.raw.signal },
+      );
+      const denied = localHubReadDenier({ machine: c.var.machine, settingsPath: ctx.settings.path });
+      const close = () => void conn.stream.destroy();
+      c.req.raw.signal.addEventListener('abort', close, { once: true });
+      const text = new TextEncoder();
+      const body = new ReadableStream<Uint8Array>({
+        async pull(out) {
+          try {
+            let ev = filterEvent.parse(JSON.parse(await conn.reader.line(MAX_FILTER_LINE)));
+            if ('matches' in ev && denied) ev = { matches: ev.matches.filter((m) => !denied(m.path)) };
+            out.enqueue(text.encode(JSON.stringify(ev) + '\n'));
+            if (!('end' in ev)) return;
+            out.close();
+          } catch {
+            // Without its end line the client knows the answer is cut.
+            out.error(new Fail('transport', 502, 'the search ended early'));
+          }
+          c.req.raw.signal.removeEventListener('abort', close);
+          close();
+        },
+        cancel: close,
+      });
+      return new Response(body, {
+        headers: {
+          'Content-Type': 'application/x-ndjson; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
     });
 
     // The selection can exceed the URL limit. Abort the walk with the request.
@@ -360,7 +386,7 @@ export const filesPlugin = (o: FilesOptions = {}) =>
       const p = writeParams(queryOf(c));
       const size = contentLength(c.req.raw);
       auditTargets(c.var.audit, p);
-      if (p.force) c.var.audit.force = true;
+      if (p.mode === 'overwrite') c.var.audit.force = true;
       assertLocalHubPathAllowed({
         machine: c.var.machine,
 
@@ -371,15 +397,7 @@ export const filesPlugin = (o: FilesOptions = {}) =>
       if (size > maxWrite) throw new Fail('too_large', 413, `more than ${maxWrite} bytes`);
       let r: Result;
       try {
-        r = await send(
-          ctx.open,
-          c.var.machine,
-          p.expect?.sha256 ? 'writeChecked' : 'write',
-          p,
-          c.req.raw,
-          maxWrite,
-          AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(WRITE_MS)]),
-        );
+        r = await send(ctx.open, c.var.machine, p, c.req.raw, maxWrite, AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(WRITE_MS)]));
       } catch (e) {
         if (e instanceof Fail && e.code === 'conflict') throw new Conflict(conflictOf(e.message));
         throw e;

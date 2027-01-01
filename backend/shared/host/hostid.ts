@@ -14,9 +14,27 @@ import { join } from 'node:path';
  * (a binary /etc/hostid), which are hashed as they are. */
 export type MachineID = string | Uint8Array;
 
+let thisMachineID: MachineID | undefined;
 let thisKey: string | undefined;
 let thisID: string | undefined;
 let thisSuffix: string | undefined;
+let machineIDReader: () => MachineID = readMachineID;
+
+/** Adopts a parent-resolved host id (CORE_CONTROL_FD) for id() without
+ * re-deriving it independently. */
+export function bindHostID(hostId: string): void {
+  if (!validKey(hostId)) throw new Error(`invalid host id ${JSON.stringify(hostId)}`);
+  thisID = hostId;
+}
+
+/** Resets cached host identity values (tests). */
+export function resetHostIDCache(reader?: () => MachineID): void {
+  thisMachineID = undefined;
+  thisKey = undefined;
+  thisID = undefined;
+  thisSuffix = undefined;
+  machineIDReader = reader ?? readMachineID;
+}
 
 /** This host's key: its whole name (name) and, when the system has one,
  * "-" with the first 8 hex digits of the SHA-256 of its machine id
@@ -124,8 +142,15 @@ function trimID(id: MachineID): MachineID {
 }
 
 /** The machine's own id, which the system keeps on the machine (not on a
- * home that hosts share), "" for none. */
+ * home that hosts share), "" for none. Cached once per process so repeated
+ * identity lookups neither re-spawn ioreg/reg.exe nor drift on timeout. */
 export function machineID(): MachineID {
+  if (thisMachineID !== undefined) return thisMachineID;
+  thisMachineID = machineIDReader();
+  return thisMachineID;
+}
+
+function readMachineID(): MachineID {
   if (process.platform === 'win32') return windowsMachineID();
   if (process.platform === 'darwin') return platformUUID();
   return machineIDOfFiles(MACHINE_ID_FILES);

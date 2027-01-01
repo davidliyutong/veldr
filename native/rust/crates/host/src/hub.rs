@@ -231,9 +231,9 @@ impl Call {
             "ready" if value.is_null() => Self::Ready,
             "stdout" if value.is_null() => Self::Stdout,
             "ready" | "stdout" => return Err("bad_params".into()),
-            device_registry::rpc::METHOD => {
-                Self::Registry(serde_json::from_value(value).map_err(bad)?)
-            }
+            device_registry::rpc::METHOD => Self::Registry(
+                serde_json::from_value(value).map_err(|_| host_rpc::Error::from("invalid"))?,
+            ),
             "storage" => Self::Store(serde_json::from_value(value).map_err(bad)?),
             _ => Self::Network(crate::network::Operation::decode(name, value)?),
         })
@@ -331,8 +331,10 @@ async fn supervise(first: Workspace, launch: Arc<Launcher>) -> Result<i32> {
         let mut registry = device_registry::rpc::Service::new(network.devices.clone(), move |id| {
             net.disconnect_device(id)
         });
-        let mut storage =
-            crate::storage::Storage::new(crate::storage::Reserved(&[device_registry::TABLE]));
+        let mut storage = crate::storage::Storage::new(crate::storage::Reserved(&[
+            device_registry::TABLE,
+            device_registry::PENDING_TABLE,
+        ]));
         let (child, pipe) = next.take().unwrap();
         let mut child = Running(child);
         #[cfg(unix)]
@@ -383,7 +385,7 @@ async fn supervise(first: Workspace, launch: Arc<Launcher>) -> Result<i32> {
                                 let path = namespace.database(generation).unwrap().hub.clone();
                                 network.devices.bind(move || crate::storage::open(&path, 5000, Default::default())
                                     .map_err(|_| "database_unavailable"));
-                                network.saved_machines().into()
+                                network.claim_snapshot().into()
                             })),
                             // The shell supplies the namespace over the private desktop
                             // session. That transport must exist before the claim.

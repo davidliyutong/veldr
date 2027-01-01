@@ -3,7 +3,7 @@
 // answer a probe before replacing an existing session, so replaying a
 // handshake cannot disconnect a phone.
 import { dirname } from 'node:path';
-import { network, type ServiceConnection } from '#shared/host/network.ts';
+import { network, ServiceMux, type ServiceConnection } from '#shared/host/network.ts';
 import { makeRun } from '#shared/host/hostdirs.ts';
 import {
   getLoadedNativeAddonSync,
@@ -90,7 +90,7 @@ export class HublinkServer {
   private readonly replaceConfirmMs: number;
   private readonly sessions = new Set<ActiveSession>();
   private readonly stopWatchingRevocations: () => void;
-  private socketServer?: { path: string; listener: Pick<NativeSocketListener, 'close'> };
+  private socketServer?: { path: string; listener: { close(): void | Promise<void> } };
   private startingSocket = false;
   /** Handshakes under way, per budget (HandshakeBudget). */
   private readonly handshaking: Record<HandshakeBudget, number> = { socket: 0, network: 0 };
@@ -255,11 +255,11 @@ export class HublinkServer {
 
   /** Stops listening on client.sock and removes it; open sessions stay, and
    * listen may be called again. */
-  stopListening(): void {
+  async stopListening(): Promise<void> {
     const srv = this.socketServer;
     if (!srv) return;
     this.socketServer = undefined;
-    srv.listener.close();
+    await srv.listener.close();
   }
 
   /** Whether an unknown device that came this way may enter the pairing-only mode. */
@@ -316,9 +316,7 @@ export class HublinkServer {
         this.socketServer = {
           path: socketPath,
           listener: {
-            close: () => {
-              void listener.close().catch((e) => this.opts.logger(String(e)));
-            },
+            close: () => listener.close(),
           },
         };
         return;
@@ -332,7 +330,7 @@ export class HublinkServer {
       }
       this.socketServer = { path: socketPath, listener };
       void this.receiveSockets(listener).catch((e) => {
-        if (this.socketServer?.listener === listener) this.stopListening();
+        if (this.socketServer?.listener === listener) void this.stopListening();
         this.opts.logger('socket listener: ' + String(e));
       });
     } finally {
@@ -380,7 +378,23 @@ export class HublinkServer {
     return Buffer.from(JSON.stringify(response));
   }
 
-  async publishAdmission() {
+  private capabilitiesKey(): string {
+    return [...this.opts.hub.plugins.capabilities].sort().join('\0');
+  }
+
+  onCapabilitiesChange(fn: () => void): () => void {
+    const plugins = this.opts.hub.plugins;
+    if (!plugins?.onCatalogChange) return () => {};
+    let last = this.capabilitiesKey();
+    return plugins.onCatalogChange(() => {
+      const next = this.capabilitiesKey();
+      if (next === last) return;
+      last = next;
+      fn();
+    });
+  }
+
+  async publishAdmission(opts: { syncListeners?: boolean } = {}) {
     if (!network) return;
     await this.opts.hub.ready;
     await network.configure(
@@ -404,12 +418,13 @@ export class HublinkServer {
         maxConcurrentStreams: this.maxConcurrentRequests + this.maxConcurrentChannels + this.maxConcurrentForwards,
       },
       this.opts.identity.staticKeyPair.privateKey,
+      opts.syncListeners ?? true,
     );
   }
 
-  async acceptCore(connection: ServiceConnection, entry: Entry, remote?: string) {
-    if (this.closed || (entry === 'relay' && !this.currentPolicy.relay)) return;
-    await this.completeHandshakeAdmission(null, entry, remote, async (hooks) => connection(hooks));
+  async acceptCore(connection: ServiceConnection, entry: Entry, remote?: string, onAdmitted?: (active: ActiveSession) => void) {
+    if (this.closed) return;
+    await this.completeHandshakeAdmission(null, entry, remote, async (hooks) => connection(hooks), onAdmitted);
   }
 
   /** Accepts an incoming L0 Transport (from `client.sock`, `memory`, or future L0 transports). */
@@ -473,6 +488,7 @@ export class HublinkServer {
     entry: Entry,
     remote: string | undefined,
     awaitSession: (hooks: { onStream: (s: MuxStream) => void; onClose: (reason: string) => void }) => Promise<HublinkSession>,
+    onAdmitted?: (active: ActiveSession) => void,
   ): Promise<void> {
     let activeRef: ActiveSession | undefined;
     const earlyStreams: MuxStream[] = [];
@@ -526,6 +542,7 @@ export class HublinkServer {
     }
 
     this.auditSession(active);
+    onAdmitted?.(active);
     for (const stream of earlyStreams.splice(0)) this.handleStream(active, stream);
   }
 
@@ -644,7 +661,17 @@ export class HublinkServer {
     }
 
     // Revocation can happen while the handshake or the replacement probe waits.
-    const device = session.deviceId ? this.opts.access.devices.get(session.deviceId) : undefined;
+    // In supervised mode Rust already authenticated against SQLite; reload TS's
+    // cache on miss before rejecting a Rust-admitted session as device_revoked.
+    let device = session.deviceId ? this.opts.access.devices.get(session.deviceId) : undefined;
+    if (!device && native && session.deviceId) {
+      try {
+        this.opts.access.devices.reload();
+      } catch (e) {
+        this.opts.logger(`hublink devices reload: ${(e as Error).message}`);
+      }
+      device = this.opts.access.devices.get(session.deviceId);
+    }
     if (!device) {
       session.close(HublinkCloseReason.DeviceRevoked);
       return;
@@ -715,7 +742,10 @@ export class HublinkServer {
     const sessions = this.sessionsOf(deviceId);
     if (network && reason === HublinkCloseReason.DeviceRevoked) {
       // The native registry retired the transport before publishing the deletion.
-      for (const active of sessions) this.finishSession(active, reason);
+      for (const active of sessions) {
+        if (active.session.mux instanceof ServiceMux) active.session.mux.finish(reason);
+        this.finishSession(active, reason);
+      }
     } else {
       for (const active of sessions) this.dismissSession(active, reason);
     }
@@ -732,6 +762,6 @@ export class HublinkServer {
     }
     this.stopWatchingRevocations();
     this.closeWhere(() => true, HublinkCloseReason.ServerShutdown);
-    this.stopListening();
+    await this.stopListening().catch((e) => this.opts.logger(String(e)));
   }
 }

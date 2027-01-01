@@ -1,15 +1,16 @@
 import { manifest } from '../manifest.gen.ts';
-import { declareHub, SAVE_PRECONDITIONS_CAPABILITY } from '../../../backend/plugin-api/plugin.ts';
+import { declareHub, SAVE_PRECONDITIONS_CAPABILITY, SAVE_RECREATE_CAPABILITY } from '../../../backend/plugin-api/plugin.ts';
 import { ERROR_CODES, WS_EVENTS } from '../protocol.ts';
 import { settings } from '../shared/settings.ts';
 export const declarations = declareHub(manifest, {
-  capabilities: [SAVE_PRECONDITIONS_CAPABILITY],
+  capabilities: [SAVE_PRECONDITIONS_CAPABILITY, SAVE_RECREATE_CAPABILITY],
   settings,
   wsEvents: WS_EVENTS,
   errorCodes: ERROR_CODES,
   routes: [
     { method: 'POST', path: '/api/m/:id/p/files/stat', guard: true },
     { method: 'GET', path: '/api/m/:id/p/files/find', guard: true },
+    { method: 'GET', path: '/api/m/:id/p/files/filter', guard: true },
     { method: 'POST', path: '/api/m/:id/p/files/usage', guard: true },
     { method: 'POST', path: '/api/m/:id/p/files/mkdir', guard: true, events: ['files.mkdir'] },
     { method: 'POST', path: '/api/m/:id/p/files/mkdirs', guard: true, events: ['files.mkdirs'] },

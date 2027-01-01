@@ -15,7 +15,8 @@ import type { Vt } from '../module';
 import { hexColor, type Renderer } from '../renderer';
 import { TerminalReplica, type ReplicaOptions } from './replica';
 import { Terminal, newFrame, type Frame, type TerminalCallbacks } from '../terminal';
-import { prependPrelude, restorePaneScroll, savePaneScroll } from './prelude';
+import { ANCHOR_ROWS, type Place } from '../scrollMemory';
+import { prependPrelude, restorePaneScroll, restorePlace, savePaneScroll } from './prelude';
 import {
   ATTACH_BUSY_RETRIES,
   ATTACH_RETRIES,
@@ -69,6 +70,13 @@ export interface PaneStreamHost {
   onHold(held: boolean): void;
   schedule(): void;
 }
+
+const RESIZE_WATCH_MS = 1000;
+const RESIZE_REDRAW_MAX_MS = 2000;
+
+// A resize can cause an inline program to erase and reprint its entire transcript.
+// This gates presentation only. The VT still consumes and acknowledges ordered data.
+type ResizePaint = { place?: Place; total: number; limit: number } & ({ kind: 'watch' } | { kind: 'redraw'; timer: number });
 
 type Program = { pid: number; started?: number };
 type PendingInput = { chunks: Uint8Array[]; size: number };
@@ -187,6 +195,7 @@ export class PaneStreamController {
   private preludeTimer?: number;
   // The last frame can remain visible after the stream has ended.
   private replica?: TerminalReplica;
+  private resizePaint?: ResizePaint;
   // Only unsequenced hc streams need to infer the end of their initial paint.
   private rawPaint?: 'viewed' | { bytes: number; timer?: number; end: number; limit: number };
   // Frame-budgeted FIFO queue for visible panes when burst output exceeds the
@@ -212,8 +221,11 @@ export class PaneStreamController {
     return this.hiddenQueue.length - this.hiddenHead;
   }
 
-  get painting() {
+  private get initialPaint() {
     return this.replica ? !this.replica.ready : this.phase.kind === 'attaching' || typeof this.rawPaint === 'object';
+  }
+  get painting() {
+    return this.initialPaint || this.resizePaint?.kind === 'redraw' || (!!this.resizePaint?.place && this.loadingHistory);
   }
   get orderedGrid() {
     return !!this.replica || (this.phase.kind === 'attaching' && this.phase.retaining);
@@ -360,6 +372,8 @@ export class PaneStreamController {
     }
     this.frameParseMs = 0;
     this.frameParseBytes = 0;
+    // Interactive reads, scrolling and selection take precedence over an old anchor.
+    if (this.cancelResizePaint()) drained = true;
     if (drained && !this.inactive) {
       this.ack();
       if (!this.h.isHidden() && !this.painting) this.h.schedule();
@@ -409,7 +423,7 @@ export class PaneStreamController {
     const callbacks: TerminalCallbacks = {
       // Only herdr-core and stand-alone PTYs can need a client's reply.
       reply: (data) => !this.replica && effects() && owner?.kind === 'attached' && link.write(owner.stream, data, true),
-      bell: () => effects() && !this.painting && !this.h.isHidden() && this.h.o.onBell(),
+      bell: () => effects() && !this.initialPaint && !this.h.isHidden() && this.h.o.onBell(),
       title: (s) => effects() && this.h.o.onTitle?.(s),
       clipboard: (text) => effects() && programCopied(this.h.o.m, text),
       dark: () => this.h.getAppearance().theme === 'dark',
@@ -423,7 +437,8 @@ export class PaneStreamController {
       const metrics = this.h.getMetrics();
       if (metrics) next.resize(next.cols, next.rows, metrics.cw, metrics.ch);
       this.configure(next);
-      this.h.setFrame(newFrame(next.cols, next.rows));
+      // A replacement reuses the last painted frame until the new viewport is ready.
+      if (!this.resizePaint) this.h.setFrame(newFrame(next.cols, next.rows));
       this.h.resetScrollOffset();
       this.h.resetCursorAndBlink();
       this.h.getRenderer()?.invalidate();
@@ -468,7 +483,9 @@ export class PaneStreamController {
           return false;
         }
         this.h.resetScrollOffset();
-        legacy().resize(ev.cols, ev.rows);
+        const term = legacy();
+        term.resize(ev.cols, ev.rows);
+        if (this.rawPaint === 'viewed') this.watchResize(term);
         if (!this.h.isHidden() && !suppressSchedule) this.h.schedule();
         return true;
       }
@@ -484,6 +501,7 @@ export class PaneStreamController {
           const wasLoadingHistory = this.replica.loadingHistory;
           if (ev.syncKind === FrameKind.Grid) this.h.resetScrollOffset();
           this.replica.accept(ev.syncKind, ev.payload);
+          if (ev.syncKind === FrameKind.Grid && this.replica?.ready) this.watchResize(this.h.getTerm()!);
           announce();
           // Output chunks accepted while loadingHistory was true are buffered by
           // TerminalReplica with withheld credit until deferred drain or sync flush.
@@ -539,6 +557,10 @@ export class PaneStreamController {
                 },
                 install: (decoder, prefix) => {
                   const restored = new Terminal(vt, 1, 1, callbacks, { decoder, prefix });
+                  const previous = this.h.getTerm();
+                  if (announced && previous && (previous.cols !== restored.cols || previous.rows !== restored.rows)) {
+                    this.watchResize(previous);
+                  }
                   install(restored);
                   this.h.onHold(restored.mode(2026));
                   this.h.o.onTitle?.(restored.title);
@@ -551,6 +573,7 @@ export class PaneStreamController {
                   if (restored) {
                     this.h.resetScrollOffset();
                     restorePaneScroll(this.h.o.m, this.h.o.address, term, this.h.getFrame());
+                    if (this.resizePaint) this.watchResize(term);
                   } else {
                     this.h.onHold(term.mode(2026));
                     this.h.o.onTitle?.(term.title);
@@ -559,7 +582,7 @@ export class PaneStreamController {
                   this.h.schedule();
                 },
                 onHistoryProgress: () => {
-                  if (active() && !this.h.isHidden()) this.h.onHistoryProgress();
+                  if (active() && !this.h.isHidden() && !this.painting) this.h.onHistoryProgress();
                 },
                 onDeferredOutput: (chunks) => {
                   if (!active() || chunks.length === 0) return;
@@ -726,10 +749,55 @@ export class PaneStreamController {
     this.transition({ kind: 'backoff', timer });
   }
 
+  private watchResize(term: Terminal) {
+    if (this.h.isHidden() || this.resizePaint?.kind === 'redraw') return;
+    const bar = term.scrollbar();
+    this.resizePaint = undefined;
+    if (term.altScreen || bar.total < 2 * bar.len) return;
+    const place = bar.offset + bar.len >= bar.total ? undefined : { ...bar, rows: term.screenRowsText(bar.offset, ANCHOR_ROWS) };
+    this.resizePaint = { kind: 'watch', place, total: bar.total, limit: performance.now() + RESIZE_WATCH_MS };
+  }
+
+  private cancelResizePaint(): boolean {
+    const paint = this.resizePaint;
+    this.resizePaint = undefined;
+    if (paint?.kind !== 'redraw') return false;
+    mainWindow().clearTimeout(paint.timer);
+    return true;
+  }
+
+  private observeResizePaint(paint: ResizePaint) {
+    const term = this.h.getTerm();
+    const now = performance.now();
+    if (!term || term.altScreen || (paint.kind === 'watch' && now > paint.limit)) {
+      this.cancelResizePaint();
+      return;
+    }
+    const { total, len, offset } = term.scrollbar();
+    // Measure after reflow. A single write may refill the entire history
+    // but still evict a reader's viewport to the bottom.
+    if (paint.kind === 'watch' && paint.total - total < len && !(paint.place && offset + len >= total)) return;
+    if (paint.kind === 'redraw' && (paint.total === total || now >= paint.limit)) return;
+    const limit = paint.kind === 'watch' ? now + RESIZE_REDRAW_MAX_MS : paint.limit;
+    this.cancelResizePaint();
+    const quiet = total === len ? PAINT_MAX_MS : PAINT_QUIET_LONG_MS;
+    const timer = mainWindow().setTimeout(
+      () => {
+        this.resizePaint = undefined;
+        const current = this.h.getTerm();
+        if (paint.place && current) restorePlace(paint.place, current, this.h.getFrame());
+        this.h.schedule();
+      },
+      Math.max(0, Math.min(quiet, limit - now)),
+    );
+    this.resizePaint = { kind: 'redraw', place: paint.place, total, limit, timer };
+  }
+
   private output(bytes: number, deferAck = false, suppressSchedule = false) {
     const phase = this.phase;
     if (phase.kind !== 'attached' && phase.kind !== 'attaching') return;
     phase.unacked += bytes;
+    if (this.resizePaint && !this.loadingHistory) this.observeResizePaint(this.resizePaint);
     if (!this.painting && !this.h.isHidden()) {
       if (!suppressSchedule) this.h.schedule();
       return;
@@ -842,6 +910,7 @@ export class PaneStreamController {
   }
 
   private clearQueues() {
+    this.cancelResizePaint();
     this.clearVisibleQueue();
     this.clearHiddenQueue();
     this.frameParseMs = 0;
@@ -925,6 +994,7 @@ export class PaneStreamController {
   /** Moves any pending visibleQueue items ahead of hiddenQueue (strict FIFO)
    * when transitioning from visible to hidden. */
   onHidden() {
+    this.cancelResizePaint();
     this.frameParseMs = 0;
     this.frameParseBytes = 0;
     if (!this.hasVisiblePending()) return;
@@ -1025,7 +1095,7 @@ export class PaneStreamController {
       }
       if (!progressed) break;
     }
-    if (drainedVisible && !this.inactive && !this.h.isHidden()) this.h.schedule();
+    if ((this.cancelResizePaint() || drainedVisible) && !this.inactive && !this.h.isHidden()) this.h.schedule();
   }
 
   private cancelRawPaint() {
@@ -1107,6 +1177,7 @@ export class PaneStreamController {
   send(bytes: Uint8Array, user = true) {
     if (!bytes.length || !this.canSend()) return;
     if (user) {
+      if (this.cancelResizePaint()) this.h.schedule();
       userInput();
       const term = this.h.getTerm();
       if (term && (!term.atBottom || this.h.getScrollOffsetPx() > 0)) {

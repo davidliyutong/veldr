@@ -1,4 +1,5 @@
 export const zhCN = {
+  'performance.description': '查看应用各部分的 CPU 和内存占用，排查运行缓慢的原因。',
   'perf.usage': '当前占用',
   'perf.part': '应用的组成部分',
   'perf.cpu': 'CPU',

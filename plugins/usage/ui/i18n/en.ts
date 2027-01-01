@@ -7,7 +7,7 @@ export const en = {
   // usage plugin
   'usage.title': 'AI Usage',
   'usage.description':
-    'What the AI subscriptions signed in on your machines have left (Claude, Codex, Grok, Antigravity, Kimi Code, DeepSeek), and what the CLIs’ logs and OpenCode’s sessions would cost at API prices.',
+    'Check remaining AI subscription quotas on each machine and estimate API costs from local CLI logs and OpenCode sessions.',
   'usage.showUsed': 'Used',
   'usage.showRemaining': 'Remaining',
   'usage.overview': 'Overview',

@@ -15,7 +15,8 @@ trap 'rm -rf "$out"' EXIT
 # The cross toolchains run on the build host. The test container receives
 # one regular executable in an otherwise empty install directory.
 target=$(bun backend/scripts/targets.ts "linux-$arch")
-bun backend/scripts/build.ts --target "$target" --out "$out/hub" --version 0.0.0-1-g0000001 \
+bash scripts/plugin-assets.sh
+bun backend/scripts/build.ts --all-plugins --no-require-all-native --target "$target" --out "$out/hub" --version 0.0.0-1-g0000001 \
   --native "$native" --release-url https://releases.invalid
 image=$(docker build -q - <<'BUILD'
 FROM oven/bun:1.4.5

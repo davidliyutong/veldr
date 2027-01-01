@@ -1,9 +1,14 @@
 // Type contract for the search plugin's native Rust N-API addon
 // (`plugins/search/native/`).
 
-export const SEARCH_NATIVE_ABI_VERSION = 2;
+export const SEARCH_NATIVE_ABI_VERSION = 3;
 
 export type Span = [number, number];
+
+export interface SearchCursor {
+  path: string;
+  line: number;
+}
 
 export interface SearchMatch {
   [member: string]: unknown;
@@ -27,6 +32,7 @@ export interface NativeSearchResult {
   truncated?: boolean;
   reason?: string;
   skippedLongLines?: number;
+  nextCursor?: SearchCursor;
 }
 
 export interface SearchResult extends NativeSearchResult {
@@ -55,6 +61,7 @@ export interface NativeSearchOptions {
   maxFileSize?: number;
   maxFiles?: number;
   maxLineBytes?: number;
+  cursor?: SearchCursor;
 }
 
 export interface SearchNativeAddon {

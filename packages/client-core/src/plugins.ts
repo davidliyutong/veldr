@@ -94,7 +94,7 @@ export { restartRequest } from '@workspace/hub-contract/plugins';
 const packageId = z.string().check(z.regex(/^[a-z][a-z0-9]{0,63}$/));
 const version = z.string().check(z.minLength(1), z.maxLength(128));
 const label = z.string().check(z.minLength(1), z.maxLength(160));
-const source = z.union([digest, z.literal('builtin')]);
+const source = z.union([digest, z.literal(['builtin', 'registry'])]);
 const range = z.string().check(z.minLength(1), z.maxLength(256));
 const metadata = {
   dependencies: z.optional(z.record(packageId, range)),
@@ -112,6 +112,7 @@ const installed = z.object({
   source: z.optional(source),
   applied: z.boolean(),
   shipped: z.boolean(),
+  revoked: z.optional(z.boolean()),
   state: z.literal(['active', 'off', 'activating', 'retiring', 'blocked', 'failed', 'unavailable']),
   pending: z.optional(z.literal(['replace', 'remove'])),
   nextDigest: z.optional(z.nullable(digest)),
@@ -141,12 +142,19 @@ const packages = z.object({
   ),
 }) satisfies z.ZodMiniType<PackageSnapshot>;
 
-const release = { ...preview.shape, source, defaultInstall: z.boolean() };
+const release = {
+  ...preview.shape,
+  source,
+  defaultInstall: z.boolean(),
+  category: z.optional(z.literal(['development', 'monitoring', 'documents', 'ai'])),
+  description: metadata.title,
+  size: z.optional(count),
+};
 const location = z.string().check(z.minLength(1));
 const sources = z.array(
   z.object({
     id: source,
-    kind: z.literal('directory'),
+    kind: z.literal(['directory', 'registry']),
     location,
     unavailable: z.boolean(),
     rejected: z.array(z.object({ file: id, issue: z.literal(packageIssues) })),

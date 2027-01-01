@@ -125,7 +125,7 @@ describe('pending pairing requests', () => {
       // Device-only writes are still possible. A registration which also
       // consumes a request must check access on its own transaction handle.
       const input = { pubkey: req.pubkey, name: req.deviceName };
-      expect(() => live.devices.register(input, req.id)).toThrow('read-only');
+      expect(() => live.devices.registerConsumingPending(input)).toThrow('read-only');
       expect(live.devices.size).toBe(0);
       expect(db.all('SELECT id FROM paired_devices')).toEqual([]);
       expect(live.devices.register({ ...input, pubkey: pubkey(21) }).name).toBe('Box');
@@ -164,5 +164,78 @@ describe('pending pairing requests', () => {
     withShared(dbPath, (db) => {
       expect(db.all('SELECT id FROM access_pending_pair_requests')).toEqual([{ id: fresh.id }]);
     });
+  });
+
+  test('approvePairRequest uses a single timestamp without clock drift and approvePairCode tolerates expired or absent pending rows', () => {
+    const dbPath = join(tempDir('pair-atomic-'), 'pair-atomic.db');
+    let tick = 1_700_000_000_000;
+    // Ticking clock: every call to now() advances by 1000ms.
+    const access = Access.open(dbPath, { now: () => (tick += 1000) });
+
+    const req = access.submitPairRequest({ pubkey: pubkey(40), deviceName: 'Atomic', deviceClass: 'desktop' });
+    const approved = access.approvePairRequest(req.id);
+    const saved = access.devices.get(approved.deviceId)!;
+    // Single timestamp across expiry check, device creation, lastSeen, and approvedAt.
+    expect(approved.approvedAt).toBe(saved.createdAt);
+    expect(approved.approvedAt).toBe(saved.lastSeen);
+    expect(access.listPendingPairRequests()).toEqual([]);
+
+    // Persistent approvePairCode: consumes matching pending request atomically.
+    const events: string[] = [];
+    access.onChange((ev) => events.push(ev.kind));
+    const pkWithPending = pubkey(41);
+    access.submitPairRequest({ pubkey: pkWithPending, deviceName: 'Phone Pending', deviceClass: 'mobile' });
+    const issued1 = access.issuePairCode({ deviceClass: 'mobile', issuer: 'admin' });
+    access.claimPairCode({
+      code: issued1.secret,
+      pubkey: pkWithPending,
+      deviceName: 'Phone Code',
+      deviceClass: 'mobile',
+      transport: 'wss',
+      limitKey: '127.0.0.1',
+    });
+    events.length = 0;
+    const res1 = access.approvePairCode(issued1.view.id);
+    expect(res1.approved.pubkey).toBe(pkWithPending);
+    expect(access.listPendingPairRequests()).toEqual([]);
+    expect(events).toContain('pair_request');
+
+    // Persistent approvePairCode: when pending row expired right before approval,
+    // registration STILL succeeds (no 404 expiry race) and cleans up the stale row.
+    const pkExpiredPending = pubkey(42);
+    const expReq = access.submitPairRequest({ pubkey: pkExpiredPending, deviceName: 'Stale', deviceClass: 'mobile' });
+    withShared(dbPath, (db) => {
+      db.run('UPDATE access_pending_pair_requests SET expires_at = 1 WHERE id = ?', expReq.id);
+    });
+    const issued2 = access.issuePairCode({ deviceClass: 'mobile', issuer: 'admin' });
+    access.claimPairCode({
+      code: issued2.secret,
+      pubkey: pkExpiredPending,
+      deviceName: 'Fresh Phone',
+      deviceClass: 'mobile',
+      transport: 'wss',
+      limitKey: '127.0.0.1',
+    });
+    const res2 = access.approvePairCode(issued2.view.id);
+    expect(res2.approved.pubkey).toBe(pkExpiredPending);
+    withShared(dbPath, (db) => {
+      expect(db.all('SELECT id FROM access_pending_pair_requests WHERE id = ?', expReq.id)).toEqual([]);
+    });
+
+    // Persistent approvePairCode with no pending request does not emit a spurious pair_request event.
+    const pkNoPending = pubkey(43);
+    const issued3 = access.issuePairCode({ deviceClass: 'mobile', issuer: 'admin' });
+    access.claimPairCode({
+      code: issued3.secret,
+      pubkey: pkNoPending,
+      deviceName: 'Clean Phone',
+      deviceClass: 'mobile',
+      transport: 'wss',
+      limitKey: '127.0.0.1',
+    });
+    events.length = 0;
+    const res3 = access.approvePairCode(issued3.view.id);
+    expect(res3.approved.pubkey).toBe(pkNoPending);
+    expect(events).not.toContain('pair_request');
   });
 });

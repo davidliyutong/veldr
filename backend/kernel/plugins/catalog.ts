@@ -4,7 +4,7 @@ import { accepts, uiRequirements } from '#shared/plugins/dependencies.ts';
 import { encodeCatalog } from '#shared/plugins/machine.ts';
 import type { Distribution } from '#shared/plugins/archive.ts';
 import { enableSetting } from '../config/toggles.ts';
-import { hubModules } from '../config/modules.ts';
+import { hubModules, pluginSettingKeys } from '../config/modules.ts';
 import { collectCapabilities, coreCapabilities, pluginCapabilities } from '../hublink/capabilities.ts';
 import type { Http } from '../http/app.ts';
 import type { Declarations } from './declarations.ts';
@@ -22,6 +22,7 @@ export interface Metadata {
   machines?: import('./machines.ts').MachineEntry['machines'];
 }
 export interface CorePlugin extends Metadata {
+  readonly distribution?: Distribution;
   load(): Promise<{ activate(context: Context): void | Promise<void> }>;
 }
 
@@ -30,18 +31,25 @@ export interface CorePlugin extends Metadata {
 export type ExtensionSource = string | Distribution;
 export type CatalogEntry = CorePlugin | (Metadata & { readonly extension: ExtensionSource });
 
+type RemovedSettings = ReadonlyMap<string, readonly string[]>;
+
 export interface CatalogChange {
+  /** Names retained across restarts, supplied when restoring the catalog. */
+  readonly removedSettings?: RemovedSettings;
+  /** Revocation also withdraws reload-only code before accepting further calls. */
+  readonly immediate?: boolean;
   readonly remove?: readonly string[];
   readonly add?: readonly CatalogEntry[];
 }
 
 export type Resolved = Pick<Metadata, 'manifest'> & {
   readonly info: Declarations;
-  readonly implementation: Pick<CorePlugin, 'load'> | { readonly extension: ExtensionSource };
+  readonly implementation: Pick<CorePlugin, 'load' | 'distribution'> | { readonly extension: ExtensionSource };
 };
 
 export function distributionOf(entry: Resolved | undefined) {
   const source = entry?.implementation;
+  if (source && 'load' in source) return source.distribution;
   if (source && 'extension' in source && typeof source.extension !== 'string') return source.extension;
 }
 
@@ -69,13 +77,13 @@ export function resolveEntry(entry: CatalogEntry): Resolved {
   return {
     manifest,
     info: { ...info, toggle: hub.toggle, defaultOff: hub.defaultOff },
-    implementation: 'extension' in entry ? { extension: entry.extension } : { load: () => entry.load() },
+    implementation: 'extension' in entry ? { extension: entry.extension } : { load: () => entry.load(), distribution: entry.distribution },
   };
 }
 
 /** The effective catalog owns all reservations, including disabled entries.
  * Building another one never runs plugin code beyond its declarations. */
-export function catalogOf(byId: ReadonlyMap<string, Resolved>) {
+export function catalogOf(byId: ReadonlyMap<string, Resolved>, removedSettings: RemovedSettings = new Map()) {
   const levels: readonly (readonly Resolved[])[] = activationLevels(
     [...byId.values()].map((e) => e.manifest),
     { allowMissing: true },
@@ -155,7 +163,7 @@ export function catalogOf(byId: ReadonlyMap<string, Resolved>) {
     if (pkg?.panel) keys.push('view.panel.' + pkg.id);
     shortcuts.push(...pluginShortcuts(pkg.id, pkg.shortcuts ?? [], keys, pkg.shortcutSection));
   }
-  return { entries, levels, byId, capabilities, ui, switches, dependents, agents, forward, values, shortcuts, sections };
+  return { entries, levels, byId, removedSettings, capabilities, ui, switches, dependents, agents, forward, values, shortcuts, sections };
 }
 
 export type Catalog = ReturnType<typeof catalogOf>;
@@ -180,7 +188,7 @@ export function retirementOrder(current: Catalog, leaving: Iterable<string>) {
 export function planChange(
   current: Catalog,
   pending: Catalog | undefined,
-  { add = [], remove = [] }: CatalogChange,
+  { add = [], remove = [], removedSettings }: CatalogChange,
   defer: (entry: Resolved) => boolean,
 ) {
   const live = new Map(current.byId);
@@ -192,9 +200,12 @@ export function planChange(
     if (!entry || removed.has(id)) throw Error('unknown or duplicate plugin removal: ' + id);
     removed.add(id);
     if (defer(entry)) deferred.add(id);
-    else live.delete(id);
     target.delete(id);
   }
+  // Removing a batch together keeps its providers available until the last
+  // reload-only consumer releases them. Never leave half a batch running.
+  if (!add.length && deferred.size) for (const id of removed) deferred.add(id);
+  for (const id of removed) if (!deferred.has(id)) live.delete(id);
   for (const input of add) {
     const { id } = input.manifest;
     if (target.has(id) || (current.byId.has(id) && !removed.has(id))) throw Error('duplicate hub plugin: ' + id);
@@ -204,8 +215,16 @@ export function planChange(
   }
   const changed = (a: ReadonlyMap<string, Resolved>, b: ReadonlyMap<string, Resolved>) =>
     a.size !== b.size || [...a].some(([id, entry]) => b.get(id) !== entry);
-  const effective = changed(live, current.byId) ? catalogOf(live) : current;
-  const next = !changed(live, target) ? undefined : pending && !changed(pending.byId, target) ? pending : catalogOf(target);
+  // Keep the names with their catalog. A deferred uninstall leaves its
+  // settings active, and a failed installation restores the previous owners.
+  function build(entries: Map<string, Resolved>) {
+    const absent = new Map(removedSettings ?? current.removedSettings);
+    for (const [id, entry] of current.byId) if (!entries.has(id)) absent.set(id, pluginSettingKeys(entry.info));
+    for (const id of entries.keys()) absent.delete(id);
+    return catalogOf(entries, absent);
+  }
+  const effective = removedSettings || changed(live, current.byId) ? build(live) : current;
+  const next = !changed(live, target) ? undefined : pending && !changed(pending.byId, target) ? pending : build(target);
   const retire = retirementOrder(
     current,
     [...removed].filter((id) => !deferred.has(id)),
@@ -236,7 +255,7 @@ export function prepareCatalog(
     ...declarations.flatMap(({ id, routes }) => routes.map((route) => ({ ...route, feature: id }))),
   ]);
   const commands = kernel.keybindings?.prepareCommands(catalog.shortcuts, catalog.sections);
-  const settings = kernel.settings.prepareCatalog(hubModules(declarations));
+  const settings = kernel.settings.prepareCatalog(hubModules(declarations), new Set([...catalog.removedSettings.values()].flat()));
   const channel = (owner: 'ui' | 'backend') =>
     (owner === 'ui' ? kernel.uiPages : kernel.pages).prepareRoutes((routes) => {
       for (const info of declarations) {

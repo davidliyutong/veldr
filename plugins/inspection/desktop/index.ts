@@ -1,6 +1,7 @@
 // Desktop shell contribution for layout inspection: opens the opt-in launch
-// pipe delegation, binds the inspection IPC endpoints, and stops sharing on
-// quit, lock/suspend, hub switch, remote disconnect/revocation or window loss.
+// pipe delegation, binds the inspection IPC endpoints, revokes the active grant
+// on hide/minimize, power events, hub switch, remote disconnect/revocation or
+// window loss, and permanently stops on quit, explicit stop, or pipe close.
 import type { BrowserWindow, WebContents } from 'electron';
 import type { CapturePlan } from '@workspace/desktop-contract';
 import type { DesktopPlugin, DesktopPluginHost } from '../../../desktop/src/pluginHost';
@@ -51,14 +52,12 @@ export function installInspectionDesktop(
         if (details.isMainFrame) onGone();
       };
       const onHide = () => {
-        if (channel.session.bound) channel.session.stop();
+        if (channel.session.bound) channel.session.revoke();
       };
       const onGone = () => {
-        if (channel.session.bound) channel.session.stop();
-        else {
-          if (activeBinding) channel.session.unoffer(activeBinding);
-          detach();
-        }
+        if (channel.session.bound) channel.session.revoke();
+        if (activeBinding) channel.session.unoffer(activeBinding);
+        detach();
       };
       const detach = () => {
         if (bound?.contents === contents) bound = undefined;
@@ -86,16 +85,16 @@ export function installInspectionDesktop(
 
   ipc.handle('allow', (ctx, scope) => {
     const win = host.mainWindow();
-    if (!channel || !win || win.isDestroyed() || ctx.sender !== bound?.contents) return false;
+    if (!channel || !win || win.isDestroyed() || ctx.sender !== bound?.contents) return { ok: false };
     const paired = ctx.mode === 'remote';
-    return channel.session.allow(async () => {
+    return channel.session.allow(async (signal) => {
       const target = t(paired ? 'inspection.pairedTarget' : 'inspection.localTarget', {
         hub: host.mainHubId(),
         machine: scope.machine,
         workspace: scope.workspace,
       });
       const { response } = await host.showMessageBox(win, {
-        signal: channel.session.signal,
+        signal,
         type: 'warning',
         buttons: [t('inspection.allow'), host.translateCore('dialog.cancel')],
         defaultId: 1,
@@ -103,11 +102,14 @@ export function installInspectionDesktop(
         message: t('inspection.title'),
         detail: t('inspection.detail') + '\n\n' + target,
       });
-      return response === 0 && !channel.session.signal.aborted && host.mainWindow() === win && !win.isDestroyed();
+      return response === 0 && !signal.aborted && host.mainWindow() === win && !win.isDestroyed();
     });
   });
 
-  ipc.handle('next', (ctx, reply) => (ctx.sender === bound?.contents ? (channel?.session.next(reply) ?? null) : null));
+  ipc.handle('next', (ctx, { grant, reply }) => (ctx.sender === bound?.contents ? (channel?.session.next(grant, reply) ?? null) : null));
+  ipc.on('revoke', (ctx, grant) => {
+    if (ctx.sender === bound?.contents) channel?.session.revokeToken(grant);
+  });
   ipc.on('stop', (ctx) => {
     if (ctx.sender === bound?.contents) channel?.session.stop();
   });
@@ -116,12 +118,14 @@ export function installInspectionDesktop(
   if (channel) {
     disposers.push(
       host.onQuit(() => channel.close()),
-      host.onPowerEvent(() => channel.session.stop()),
+      host.onPowerEvent(() => {
+        if (channel.session.bound) channel.session.revoke();
+      }),
       host.onMainHubSwitch(() => {
-        if (channel.session.bound) channel.session.stop();
+        if (channel.session.bound) channel.session.revoke();
       }),
       host.onRemoteHubEnd((hubId) => {
-        if (host.mainHubId() === hubId && channel.session.bound) channel.session.stop();
+        if (host.mainHubId() === hubId && channel.session.bound) channel.session.revoke();
       }),
       host.onMainWindowClosing((win) => {
         if (bound?.win === win) bound.onGone();

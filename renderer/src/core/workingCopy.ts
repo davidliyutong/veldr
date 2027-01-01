@@ -158,6 +158,11 @@ export class WorkingCopy {
     this.onModelReady(this);
   }
 
+  // First hydration wins across views. Explicit reloads may replace that baseline.
+  initializeFileText(raw: string, fileVersion: FileBaseline | undefined, checkedAt: number): boolean {
+    return !this.disposed && (this.hydrated || this.dirty || this.loadFileText(raw, fileVersion, checkedAt));
+  }
+
   // A preview may reload the resource without having an editor of its
   // own. Never advance its baseline over a live model we cannot update.
   loadFileText(raw: string, fileVersion: FileBaseline | undefined, checkedAt: number): boolean {

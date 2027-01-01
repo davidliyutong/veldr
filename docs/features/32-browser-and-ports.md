@@ -24,7 +24,14 @@ Distinguish an explicit stop from idle expiry. A stop withdraws the page's decis
 
 ### Automatic and kept forwards
 
-Automatic forwards expire with inactivity. An open connection carrying no traffic cannot keep one alive. A manual forward represents a standing choice. Restore it only on its recorded local port because a bookmark may already depend on that address. If the port is occupied, report the conflict. Bind any replacement before giving up a working listener.
+Automatic forwards expire with inactivity (`browser.forwardIdle`). An open connection carrying no traffic cannot keep one alive. Their lifetime follows four cases owned by the hub (`Forwards`) in local mode and the desktop host (`RemoteForwardsManager`) in remote mode:
+
+- **Live hidden or minimized window:** `BrowserLayer` keeps refreshing automatic forwards via keepalive so hiding or minimizing the window does not drop active pages.
+- **Renderer freeze or OS sleep past `browser.forwardIdle`:** the resource owner reaps the idle listener, preserving the boundary against permanent exposure. On wake or reconnection, `BrowserLayer` syncs each open frame: explicitly requested forwards (`forwardIntent === 'requested'`) are re-established, while restored layout tabs without an explicit request and stopped forwards unload back to their prompt.
+- **Window closed or destroyed:** keepalive stops and the resource owner reaps idle automatic forwards once `browser.forwardIdle` elapses (releasing the desktop remote-hub forward activity lease when the last forward ends). Manual forwards stay standing.
+- **Explicit stop:** the resource owner closes the listener immediately, withdraws page intent and unloads affected panes.
+
+A manual forward represents a standing choice. Restore it only on its recorded local port because a bookmark may already depend on that address. If the port is occupied, report the conflict. Bind any replacement before giving up a working listener.
 
 The built-in hub keeps manual forwards in its [host database](38-sqlite-state.md). A listener can exist while its machine is offline. Check the machine ID and SSH target before restoring. When both sets of host keys are known, require a match. Older records and nodes can supply only the target.
 

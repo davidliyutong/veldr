@@ -71,17 +71,20 @@ export function resolveDependencies<T extends SourcePackage>(
   installed: Graph,
   candidates: readonly T[],
   reserved: ReadonlySet<string>,
+  selected: readonly T[] = [],
 ): { add: T[] } | { problem: DependencyProblem } {
   const graph = new Map(installed);
   graph.set(root.id, root);
-  const changed = new Set([root.id]);
+  for (const item of selected) graph.set(item.id, item);
+  const roots = [root.id, ...selected.map((p) => p.id)];
+  const changed = new Set(roots);
   const choices = new Map<string, T[]>();
   for (const item of [...candidates].sort(byPreference)) {
     const list = choices.get(item.id) ?? [];
     list.push(item);
     choices.set(item.id, list);
   }
-  const add: T[] = [];
+  const add: T[] = [...selected];
   let attempts = 0;
   function resolve(): DependencyProblem | undefined {
     const visited = new Set<string>();
@@ -98,7 +101,11 @@ export function resolveDependencies<T extends SourcePackage>(
       stack.delete(id);
       visited.add(id);
     };
-    const problem = visit(root.id) ?? dependencyProblem(graph, changed, visited);
+    for (const id of roots) {
+      const cycle = visit(id);
+      if (cycle) return cycle;
+    }
+    const problem = dependencyProblem(graph, changed, visited);
     if (problem?.kind !== 'missing') return problem;
     const { id, range } = problem;
     if (reserved.has(id)) return { ...problem, kind: 'pending' };

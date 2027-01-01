@@ -2,10 +2,13 @@
 // unified attachment phase transitions, timeout/detach late-response isolation,
 // re-attach generation isolation, and channel close cleanup.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { FrameKind, deltaPayload, encodeFrame } from '@workspace/terminal/protocol';
+import { FrameKind, decodeFrame, deltaPayload, encodeFrame } from '@workspace/terminal/protocol';
 import { ACK_FRAME_MS, CHANNEL_CLOSED, COMMAND_SUB_IDLE_MS, ChatChannel, TermChannel, type HubChannelHost } from '../ops/hubChannels.ts';
+import { MobileOpsClient } from '../ops/client.ts';
 import { HubOpError, LinkLostError, type MobileOpEventName } from '../ops/hubTypes.ts';
+import { queueKindOf } from '../ops/table.ts';
 import type { HublinkChannel } from '../transport/bridge.ts';
+import { createFakeLink } from './fakeLink.ts';
 
 const CHAT = 'c0123456789abcdef';
 
@@ -261,6 +264,118 @@ describe('TermChannel attachment lifecycle & late responses', () => {
     await expect(term.attach('m1', 't4', 80, 24, 0)).rejects.toBeInstanceOf(LinkLostError);
     await expect(term.call('m1', 'list', {})).rejects.toBeInstanceOf(LinkLostError);
   });
+
+  it('orders s1 input/resize before focus:false and detach, blocks rapid s2 attach on the drain barrier, and ignores stale s1 ops', async () => {
+    const { host, sent, json, hub } = createChannelHarness();
+    const term = new TermChannel(host, 5_000, 1_000);
+
+    const a1 = term.attach('m1', 't1', 80, 24, 0);
+    await vi.advanceTimersByTimeAsync(0);
+    hub({ t: 'backend', m: 'm1', state: 'ready' });
+    await vi.advanceTimersByTimeAsync(0);
+    const rid1 = json().find((m) => m.t === 'attach')!.rid;
+    hub({ t: 'attached', rid: rid1, s: 10, cols: 80, rows: 24 });
+    await expect(a1).resolves.toEqual({ stream: 10, cols: 80, rows: 24 });
+
+    const startLen = sent.length;
+    // Rapid sequence on the same tick: s1 input -> s1 giveBack resize -> s1 detach -> immediate s2 attach.
+    const in1 = term.input('m1', 't1', 'ls\r', 10);
+    const res1 = term.resize('m1', 't1', 100, 30, 10);
+    const det1 = term.detach('m1', 't1', 10);
+    const a2 = term.attach('m1', 't1', 0, 0, 0);
+
+    await expect(in1).resolves.toEqual({ sent: 3 });
+    await expect(res1).resolves.toEqual({});
+    await expect(det1).resolves.toEqual({});
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Inspect exact wire order after s1 was attached:
+    //   1. data(s=10) -> 2. resize(s=10) -> 3. focus(s=10, false) -> 4. detach(s=10) -> 5. attach(rid2)
+    const wireAfter = sent.slice(startLen).map((item) => {
+      if (item instanceof Uint8Array) {
+        const f = decodeFrame(item)!;
+        return ['data', f.stream, new TextDecoder().decode(f.payload)];
+      }
+      return [item.t, item.s ?? null, item.focused ?? (item.cols ? `${item.cols}x${item.rows}` : null)];
+    });
+    expect(wireAfter).toEqual([
+      ['data', 10, 'ls\r'],
+      ['resize', 10, '100x30'],
+      ['focus', 10, false],
+      ['detach', 10, null],
+      ['attach', null, null],
+    ]);
+
+    // Complete s2 attach.
+    const rid2 = json()
+      .filter((m) => m.t === 'attach')
+      .at(-1)!.rid;
+    expect(rid2).not.toBe(rid1);
+    hub({ t: 'attached', rid: rid2, s: 20, cols: 100, rows: 30 });
+    await expect(a2).resolves.toEqual({ stream: 20, cols: 100, rows: 30 });
+
+    // Stale s1 input/resize/focus reject with not_attached and never hit the wire; stale s1 detach is a no-op.
+    const sentBeforeStale = sent.length;
+    await expect(term.input('m1', 't1', 'stale', 10)).rejects.toMatchObject({ code: 'not_attached' });
+    await expect(term.resize('m1', 't1', 40, 20, 10)).rejects.toMatchObject({ code: 'not_attached' });
+    await expect(term.focus('m1', 't1', false, 10)).rejects.toMatchObject({ code: 'not_attached' });
+    await expect(term.detach('m1', 't1', 10)).resolves.toEqual({});
+    expect(sent).toHaveLength(sentBeforeStale);
+
+    // s2 remains alive and accepts its own resize.
+    await expect(term.resize('m1', 't1', 120, 40, 20)).resolves.toEqual({});
+    expect(json().at(-1)).toEqual({ t: 'resize', s: 20, cols: 120, rows: 40 });
+  });
+
+  it('aborts a re-attach cancelled while waiting on the prior stream drain barrier without sending wire attach', async () => {
+    const { host, json, hub } = createChannelHarness();
+    const term = new TermChannel(host, 5_000, 1_000);
+
+    const a1 = term.attach('m1', 't1', 80, 24, 0);
+    await vi.advanceTimersByTimeAsync(0);
+    hub({ t: 'backend', m: 'm1', state: 'ready' });
+    await vi.advanceTimersByTimeAsync(0);
+    hub({ t: 'attached', rid: json().find((m) => m.t === 'attach')!.rid, s: 10, cols: 80, rows: 24 });
+    await a1;
+
+    const r1 = term.resize('m1', 't1', 100, 30, 10);
+    const d1 = term.detach('m1', 't1', 10);
+    const a2 = term.attach('m1', 't1', 0, 0, 0);
+    // Detach s2 immediately while it is still preparing behind s1's drain barrier.
+    const d2 = term.detach('m1', 't1');
+
+    await expect(a2).rejects.toMatchObject({ code: 'detached' });
+    await expect(r1).resolves.toEqual({});
+    await expect(d1).resolves.toEqual({});
+    await expect(d2).resolves.toEqual({});
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Only the initial attach was ever sent; s2 never dispatched.
+    expect(json().filter((m) => m.t === 'attach')).toHaveLength(1);
+    expect(json().filter((m) => m.t === 'detach')).toEqual([{ t: 'detach', s: 10 }]);
+  });
+
+  it('queues terminal.unsubscribe in the terminal lane behind queued terminal.input and terminal.resize', async () => {
+    expect(queueKindOf('terminal.unsubscribe')).toBe('terminal');
+    const client = new MobileOpsClient({ terminalMaxInFlight: 1 });
+    const fake = createFakeLink();
+    client.attachLink(fake.link);
+
+    const inOp = client.call('terminal.input', { machineId: 'm1', terminal: 't1', s: 7, data: 'a' });
+    const resizeOp = client.call('terminal.resize', { machineId: 'm1', terminal: 't1', s: 7, cols: 100, rows: 30 });
+    const unsubOp = client.call('terminal.unsubscribe', { machineId: 'm1', terminal: 't1', s: 7 });
+
+    // Only terminal.input is dispatched initially; resize and unsubscribe wait strictly in FIFO order.
+    expect(fake.sent.map((s) => s.op)).toEqual(['terminal.input']);
+    fake.sent[0]!.resolve({});
+    await inOp.promise;
+    expect(fake.sent.map((s) => s.op)).toEqual(['terminal.input', 'terminal.resize']);
+    fake.sent[1]!.resolve({});
+    await resizeOp.promise;
+    expect(fake.sent.map((s) => s.op)).toEqual(['terminal.input', 'terminal.resize', 'terminal.unsubscribe']);
+    fake.sent[2]!.resolve({});
+    await unsubOp.promise;
+  });
 });
 
 describe('ChatChannel attachment lifecycle & late responses', () => {
@@ -409,6 +524,86 @@ describe('ChatChannel attachment lifecycle & late responses', () => {
     await expect(subPromise).rejects.toBeInstanceOf(HubOpError);
     await expect(subPromise).rejects.toMatchObject({ code: 'not_found' });
     expect(events.map((e) => e.data)).toEqual([{ kind: 'chat.detached', machineId: 'm1', chatId: CHAT, ref: 'v1', code: 'not_found' }]);
+  });
+
+  it('demotes view subscription to a draining slot on unsubscribe while commands are pending, opens fresh view on return, and detaches immediately on ack', async () => {
+    const { host, json, hub, events } = createChannelHarness();
+    const ch = new ChatChannel(host, 5_000);
+
+    const view1 = ch.subscribe('m1', CHAT, { tail: 20 }, 'v1');
+    await vi.advanceTimersByTimeAsync(0);
+    const sub1 = json().find((m) => m.op === 'attach')!.sub as string;
+    hub({ t: 'attached', sub: sub1, chat: { id: CHAT }, first: 1 });
+    await view1;
+    events.length = 0;
+
+    // Start a command on the view subscription, then leave the page (unsubscribe) before ack arrives.
+    const cmd1 = ch.command('m1', CHAT, (id) => ({ op: 'prompt', content: [{ type: 'text', text: 'hi' }], clientId: id }));
+    await vi.advanceTimersByTimeAsync(0);
+    const cmd1Id = json().find((m) => m.op === 'command')!.id as string;
+
+    await expect(ch.unsubscribe('m1', CHAT, 'v1')).resolves.toEqual({});
+    // Must NOT detach sub1 while cmd1 is pending.
+    expect(json().filter((m) => m.op === 'detach')).toEqual([]);
+
+    // Events arriving on draining sub1 carry no ref (do not reach the unmounted view).
+    hub({ t: 'event', sub: sub1, ev: { t: 'user', seq: 2, clientId: cmd1Id } });
+    expect(events.filter((e) => e.data.ref !== undefined)).toEqual([]);
+
+    // Returning immediately (even with the same ref 'v1') opens a fresh view subscription sub2.
+    const view2 = ch.subscribe('m1', CHAT, { from: 2 }, 'v1');
+    await vi.advanceTimersByTimeAsync(0);
+    const sub2 = json()
+      .filter((m) => m.op === 'attach')
+      .at(-1)!.sub as string;
+    expect(sub2).not.toBe(sub1);
+    hub({ t: 'attached', sub: sub2, chat: { id: CHAT }, first: 1 });
+    await view2;
+
+    // A new command uses sub2 (not draining sub1).
+    const cmd2 = ch.command('m1', CHAT, () => ({ op: 'cancel' }));
+    await vi.advanceTimersByTimeAsync(0);
+    const cmd2Id = json()
+      .filter((m) => m.op === 'command')
+      .at(-1)!.id as string;
+
+    // Settling cmd1 immediately detaches draining sub1 without waiting for COMMAND_SUB_IDLE_MS, while leaving sub2 intact.
+    hub({ t: 'ack', id: cmd1Id });
+    await expect(cmd1).resolves.toEqual({});
+    expect(json().filter((m) => m.op === 'detach')).toEqual([{ op: 'detach', sub: sub1 }]);
+
+    // sub2 still delivers events and completes cmd2.
+    hub({ t: 'ack', id: cmd2Id });
+    await expect(cmd2).resolves.toEqual({});
+    hub({ t: 'event', sub: sub2, ev: { t: 'turn', seq: 3, state: 'end' } });
+    expect(events.filter((e) => e.event === 'chat.event' && e.data.ref === 'v1')).toHaveLength(1);
+    expect(json().filter((m) => m.op === 'detach')).toEqual([{ op: 'detach', sub: sub1 }]);
+  });
+
+  it('keeps an awaiting view sub alive while draining a pending command and suppresses chat.attached', async () => {
+    const { host, json, hub, events } = createChannelHarness();
+    const ch = new ChatChannel(host, 5_000);
+
+    const view1 = ch.subscribe('m1', CHAT, { tail: 20 }, 'v1');
+    const cmd1 = ch.command('m1', CHAT, () => ({ op: 'cancel' }));
+    await vi.advanceTimersByTimeAsync(0);
+    const sub1 = json().find((m) => m.op === 'attach')!.sub as string;
+
+    // Unsubscribe while sub1 is still awaiting attached and cmd1 is pending on it.
+    await expect(ch.unsubscribe('m1', CHAT, 'v1')).resolves.toEqual({});
+    expect(json().filter((m) => m.op === 'detach')).toEqual([]);
+
+    // Hub finishes attach -> no chat.attached emitted to unmounted view, cmd1 dispatches on sub1.
+    hub({ t: 'attached', sub: sub1, chat: { id: CHAT }, first: 1 });
+    await view1;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(events.filter((e) => e.event === 'chat.attached')).toEqual([]);
+    const cmd1Id = json().find((m) => m.op === 'command')!.id as string;
+
+    // Ack settles cmd1 and immediately detaches sub1.
+    hub({ t: 'ack', id: cmd1Id });
+    await expect(cmd1).resolves.toEqual({});
+    expect(json().filter((m) => m.op === 'detach')).toEqual([{ op: 'detach', sub: sub1 }]);
   });
 });
 

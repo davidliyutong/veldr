@@ -6,7 +6,7 @@ import { randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import { join } from 'node:path';
 import type * as chat from '../../../../backend/shared/contracts/chatproto.ts';
-import { validateMcpServerName, type ManagedMcpServerDef } from '../../../collab/protocol.ts';
+import { validateMcpServerName, type ManagedMcpServerDef } from '../../../../backend/shared/contracts/managedMcp.ts';
 import {
   buildCompiledInstructions,
   ensureRenderedSkillsDir,

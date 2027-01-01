@@ -8,11 +8,13 @@
 // refused text saving nothing), and adding one choosing it.
 
 import { dispatchInput } from '@workspace/ui/testing/input';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 
 import { t } from '@host/i18n';
+import { useDialog } from '@workspace/ui/dialogState';
 import { isItem, useMenu } from '@workspace/ui/contextMenu';
+import { useStore } from '../../../../renderer/src/state/store';
 import { loadWebApps, useWebApps, type WebApp, type WebProfile } from '../webApps';
 import { WebAppsSettings } from '../WebAppsSettings';
 import { click, webAppFixture, fakeBrowserApi, flush } from '../../../browser/ui/__tests__/browserHarness';
@@ -301,5 +303,49 @@ describe('Web Apps settings: a master–detail list', () => {
     expect(saves()[0]?.apps).toEqual([{ id: expect.any(String), name: 'Docs', url: 'https://docs.example.com/' }]);
     expect(q('[data-testid="webapps-app-form"]')).toBeNull();
     expect(q('[data-testid="webapps-app-detail"] h3')?.textContent).toBe('Docs');
+  });
+
+  it('surfaces catalog save and clear-site-data failures via global toast when Settings unmounts mid-flight', async () => {
+    fakeBrowserApi();
+    seed();
+    useStore.setState({ toasts: [] });
+    let finishSave!: (r: { ok: false; error: 'save' }) => void;
+    fixture.desktop.catalogSave = () =>
+      new Promise((resolve) => {
+        finishSave = resolve;
+      });
+
+    await mount();
+    await click(q('[data-testid="webapps-select-app-console"]'));
+    await click(q<HTMLButtonElement>('[data-testid="webapps-app-new-tab-menu"] [role="switch"]'));
+    // Unmount Settings while catalog save is in flight.
+    await fixture.render(null);
+    await act(async () => finishSave({ ok: false, error: 'save' }));
+    await flush();
+    expect(useStore.getState().toasts.at(-1)).toMatchObject({ kind: 'error', msg: expect.stringContaining('Could not save') });
+
+    // Clear site data fails after Settings unmounts -> global error toast fires.
+    useStore.setState({ toasts: [] });
+    let finishClear!: (ok: boolean) => void;
+    const clearSpy = vi.spyOn(fixture.desktop.ports.profiles, 'clearData').mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          finishClear = resolve;
+        }),
+    );
+    await mount();
+    await click(q('[data-testid="webapps-clear-data-default"]'));
+    const ask = useDialog.getState().current;
+    await act(async () => {
+      if (ask?.kind === 'confirm') ask.resolve(true);
+    });
+    await fixture.render(null);
+    await act(async () => finishClear(false));
+    await flush();
+    expect(useStore.getState().toasts.at(-1)).toMatchObject({
+      kind: 'error',
+      msg: t('webapps.clearDataFailed', { profile: t('identity.defaultProfile') }),
+    });
+    clearSpy.mockRestore();
   });
 });

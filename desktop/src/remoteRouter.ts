@@ -11,7 +11,12 @@ import {
   type Port,
 } from '../../backend/shared/proto/hublink/bridge';
 import { badPath, requestPath, windowPath } from './paths';
-import { HUBLINK_API_VERSION, SAVE_PRECONDITIONS_CAPABILITY, type HublinkSession } from '../../backend/shared/proto/hublink/index';
+import {
+  HUBLINK_API_VERSION,
+  SAVE_PRECONDITIONS_CAPABILITY,
+  SAVE_RECREATE_CAPABILITY,
+  type HublinkSession,
+} from '../../backend/shared/proto/hublink/index';
 import type { HubConnectionState } from '@workspace/desktop-contract';
 import { APP_HOST, APP_ORIGIN, remoteHubOrigin } from './origin';
 
@@ -40,11 +45,12 @@ export async function sendHublinkRequest(session: HublinkSession, req: Request):
   // Older hubs silently discard these preconditions. Check the actual
   // sending session before opening a stream. Index baselines live inside
   // the body, so protect that whole endpoint without buffering the draft.
+  const fileSave = /^\/api\/m\/[^/]+\/p\/files\/write\/?$/.test(u.pathname);
+  const guarded = /^\/api\/m\/[^/]+\/p\/git\/writeIndex\/?$/.test(u.pathname) || (fileSave && u.searchParams.has('sha256'));
   if (
     req.method === 'POST' &&
-    !session.caps.includes(SAVE_PRECONDITIONS_CAPABILITY) &&
-    (/^\/api\/m\/[^/]+\/p\/git\/writeIndex\/?$/.test(u.pathname) ||
-      (/^\/api\/m\/[^/]+\/p\/files\/write\/?$/.test(u.pathname) && u.searchParams.has('sha256')))
+    ((guarded && !session.caps.includes(SAVE_PRECONDITIONS_CAPABILITY)) ||
+      (fileSave && u.searchParams.has('recreate') && !session.caps.includes(SAVE_RECREATE_CAPABILITY)))
   ) {
     return Response.json({ error: 'hub_outdated' }, { status: 400 });
   }

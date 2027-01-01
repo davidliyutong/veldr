@@ -1,15 +1,15 @@
-// Bounded recursive file & directory finder on a machine:
-// - match: "fuzzy" (default, for @ path completion): read-only BFS walk (never
-//   follows symlinks), .gitignore-aware, capped at MAX_VISITED entries and
+// Recursive file & directory finders on a machine:
+// - findFiles (for @ path completion): read-only BFS walk (never follows
+//   symlinks), .gitignore-aware, ranked, capped at MAX_VISITED entries and
 //   FIND_TIMEOUT_MS so huge repositories stay snappy.
-// - match: "name" (for the File Explorer's whole-project filename filter):
-//   read-only BFS walk (never follows symlinks), honoring the explorer's hidden
-//   and exclude settings, optional regular expressions (RE2's syntax, matched
-//   in linear time: a pattern from the client cannot stall the node by
-//   backtracking, which no deadline between entries would stop), higher
-//   visit/time caps,
-//   and two-priority traversal so project files are searched before heavy
-//   dependency/build directories when not explicitly excluded.
+// - filterFiles (for the File Explorer's whole-project filename filter): the
+//   same walk without a bound on what it visits or finds, told in batches as
+//   it goes and kept nowhere, honoring the explorer's hidden and exclude
+//   settings and optional regular expressions (RE2's syntax, matched in
+//   linear time: a pattern from the client cannot stall the node by
+//   backtracking). Heavy dependency/build directories come after the
+//   project's own files. FILTER_TIMEOUT_MS only ends a walk nobody would
+//   wait for (a dead mount, a file system without an end).
 // Either reads a folder's names in batches (#machine/sys/dirnames.ts, a
 // reader of the walk's own) and no more of them than it may still visit,
 // plus one that says there is more: a folder within that is read whole and
@@ -28,16 +28,26 @@ import { RE2JS } from '../../../backend/shared/vendor/re2.ts';
 import { Fail } from '../../../backend/shared/lib/fail.ts';
 import { Pending } from '../../../backend/shared/lib/wait.ts';
 import type { TypedFolder } from '../../../backend/machine/sys/dirnames.ts';
-import { MAX_FIND_LIMIT, type FindMatch, type FindResult } from '../protocol.ts';
+import {
+  FILTER_BATCH,
+  MAX_FILTER_BYTES,
+  MAX_FIND_LIMIT,
+  type FilterEnd,
+  type FilterMatch,
+  type FindMatch,
+  type FindResult,
+} from '../protocol.ts';
 import { DEFAULT_EXCLUDE, compileExclude } from '../shared/contract.ts';
 
 export const DEFAULT_FIND_LIMIT = 50;
 export { MAX_FIND_LIMIT };
 export const MAX_VISITED = 2000;
 export const FIND_TIMEOUT_MS = 2000;
-export const EXPLORER_MAX_VISITED = 50_000;
-export const EXPLORER_TIMEOUT_MS = 5_000;
-const MAX_HITS = 5_000;
+export const FILTER_TIMEOUT_MS = 2 * 60_000;
+/** What a folder that waits for its turn takes (its paths, its rules). */
+const WAITING_BYTES = 400;
+/** How long found matches wait for more before they are told. */
+const FILTER_FLUSH_MS = 100;
 
 const DEFAULT_SKIP = new Set([
   '.git',
@@ -56,7 +66,7 @@ const DEFAULT_SKIP = new Set([
 ]);
 
 /** Heavy dependency/cache directories searched only after regular project
- * directories in explorer filename search (unless already excluded). */
+ * directories by the explorer's filter (unless already excluded). */
 const DEFERRED_DIRS = new Set(['node_modules', 'target', '__pycache__', '.venv', 'venv', '.next', '.nuxt', '.cache']);
 
 /** Scores how well rel/name matches query (lower is better; -1 = no match). */
@@ -86,16 +96,11 @@ function scoreMatch(rel: string, name: string, q: string): number {
   return 5 + Math.min(gaps, 50) * 0.02;
 }
 
-export interface FindOptions {
+interface WalkOptions {
   dir: string;
   query?: string;
-  limit?: number;
-  match?: 'fuzzy' | 'name';
-  regex?: boolean;
-  noIgnore?: boolean;
   hidden?: boolean;
   exclude?: readonly string[];
-  maxVisited?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
   /** Counts the calls the walk starts until they return (default: its own). */
@@ -108,57 +113,39 @@ export interface FindOptions {
   opendir?: (p: string, follow: boolean) => Promise<TypedFolder>;
 }
 
-/** Scores a filename/path substring match for explorer search (-1 = no match). */
-function scoreName(rel: string, name: string, q: string, matchPath: boolean): number {
-  const ln = name.toLowerCase();
-  if (!matchPath) {
-    if (ln === q) return 0;
-    if (ln.startsWith(q)) return 1;
-    const ni = ln.indexOf(q);
-    return ni >= 0 ? 2 + Math.min(ni, 50) * 0.01 : -1;
-  }
-  const lr = rel.toLowerCase();
-  if (lr === q) return 0;
-  if (lr.startsWith(q)) return 1;
-  const ri = lr.indexOf(q);
-  return ri >= 0 ? 2 + Math.min(ri, 100) * 0.005 : -1;
+export interface FindOptions extends WalkOptions {
+  limit?: number;
+  maxVisited?: number;
 }
 
-/** Scores a regular-expression match against name (or rel when pattern includes /). */
-function scoreRegex(rel: string, name: string, re: RE2JS, matchPath: boolean): number {
-  const m = re.matcher(name);
-  if (m.find()) {
-    if (m.start() === 0 && m.end() === name.length) return 0;
-    if (m.start() === 0) return 1;
-    return 2 + Math.min(m.start(), 50) * 0.01;
-  }
-  if (!matchPath) return -1;
-  const rm = re.matcher(rel);
-  if (!rm.find()) return -1;
-  return 3 + Math.min(rm.start(), 100) * 0.005;
+export interface FilterOptions extends WalkOptions {
+  regex?: boolean;
+  noIgnore?: boolean;
+  /** The most memory of the walk (default MAX_FILTER_BYTES). */
+  maxBytes?: number;
+  /** Called once the folder and the query are known to be good. */
+  started?: () => Promise<void>;
+  /** Takes the matches found since; the walk waits for it. */
+  found: (matches: FilterMatch[]) => Promise<void>;
 }
 
-/** Walks dir breadth-first (without following symlinks), returning matching
- * files and directories ranked by relevance to query. */
-export async function findFiles(o: FindOptions): Promise<FindResult> {
+/** The walk's calls, once dir is known to be a folder; undefined when the
+ * time or its caller stopped it before that. */
+async function begin(o: WalkOptions, timeoutMs: number) {
   if (!o.dir || o.dir.includes('\0')) throw new Fail('bad_params', 400, 'dir required');
-  const mode = o.match ?? 'fuzzy';
-  const isNameMode = mode === 'name';
-  const respectGitignore = !isNameMode || !o.noIgnore;
-  const signal = o.signal ?? new AbortController().signal;
-  const timeoutMs = o.timeoutMs ?? (isNameMode ? EXPLORER_TIMEOUT_MS : FIND_TIMEOUT_MS);
-  const deadline = Date.now() + timeoutMs;
-  const stop = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+  if (Buffer.byteLength(o.query ?? '') > 256 || /[\0\r\n]/.test(o.query ?? '')) throw new Fail('bad_params', 400, 'invalid query');
+  const deadline = Date.now() + (o.timeoutMs ?? timeoutMs);
+  const stop = AbortSignal.any([...(o.signal ? [o.signal] : []), AbortSignal.timeout(o.timeoutMs ?? timeoutMs)]);
   const stopped = () => stop.aborted || Date.now() >= deadline;
   const pending = o.pending ?? new Pending();
-  const w = walkCalls(stop, stopped, pending, o.lstat);
+  const calls = walkCalls(stop, stopped, pending, o.lstat);
   // Nobody waits for an answer: no call.
-  if (stopped()) return { matches: [], truncated: true };
+  if (stopped()) return undefined;
   let isDir: boolean;
   try {
-    isDir = (await w.call(() => (o.stat ?? stat)(o.dir))).isDirectory();
+    isDir = (await calls.call(() => (o.stat ?? stat)(o.dir))).isDirectory();
   } catch (e) {
-    if (e instanceof Stopped) return { matches: [], truncated: true };
+    if (e instanceof Stopped) return undefined;
     const code = (e as NodeJS.ErrnoException).code;
     const msg = `${o.dir}: ${(e as Error).message}`;
     if (code === 'ENOENT' || code === 'ENOTDIR') throw new Fail('not_found', 404, msg);
@@ -166,116 +153,113 @@ export async function findFiles(o: FindOptions): Promise<FindResult> {
     throw new Fail('failed', 400, msg);
   }
   if (!isDir) throw new Fail('not_dir', 400, `${o.dir} is not a directory`);
+  return { calls, deadline, stop, pending };
+}
 
-  const useRegex = o.regex === true;
-  const rawInput = o.query ?? '';
-  if (Buffer.byteLength(rawInput) > 256 || /[\0\r\n]/.test(rawInput)) throw new Fail('bad_params', 400, 'invalid query');
-  const rawQuery = useRegex ? rawInput : rawInput.trim();
-  const q = useRegex ? rawQuery : rawQuery.replace(/^\.\//, '').toLowerCase();
-
-  let regex: RE2JS | undefined;
-  if (useRegex && rawQuery !== '') {
-    try {
-      regex = RE2JS.compile(rawQuery, RE2JS.CASE_INSENSITIVE);
-    } catch (e) {
-      throw new Fail('bad_regex', 400, (e as Error).message, { detail: (e as Error).message });
-    }
+/** What tells whether the explorer's filter matches an entry: its name, or
+ * its path when the query has a slash (a regular expression then either). */
+function filterMatcher(query: string, regex: boolean): (rel: string, name: string) => boolean {
+  if (!regex) {
+    const q = query.trim().replace(/^\.\//, '').toLowerCase();
+    return q.includes('/') ? (rel) => rel.toLowerCase().includes(q) : (_, name) => name.toLowerCase().includes(q);
   }
+  let re: RE2JS;
+  try {
+    re = RE2JS.compile(query, RE2JS.CASE_INSENSITIVE);
+  } catch (e) {
+    throw new Fail('bad_regex', 400, (e as Error).message, { detail: (e as Error).message });
+  }
+  const path = query.includes('/');
+  return (rel, name) => re.matcher(name).find() || (path && re.matcher(rel).find());
+}
 
-  if (isNameMode && !q) return { matches: [] };
+/** Tells every file and folder below dir that matches query, in batches as
+ * they are found; resolves with why it ended. */
+export async function filterFiles(o: FilterOptions): Promise<FilterEnd> {
+  const matches = filterMatcher(o.query ?? '', o.regex === true);
+  const w = await begin(o, FILTER_TIMEOUT_MS);
+  if (!w) return 'timeout';
+  await o.started?.();
+  const isExcluded = compileExclude(o.exclude ?? DEFAULT_EXCLUDE);
+  let batch: FilterMatch[] = [];
+  let told = 0;
+  const result = await walkProject({
+    dir: o.dir,
+    calls: w.calls,
+    pending: w.pending,
+    ignore: !o.noIgnore,
+    maxEntries: Infinity,
+    maxWaiting: Math.floor((o.maxBytes ?? MAX_FILTER_BYTES) / WAITING_BYTES),
+    opendir: o.opendir,
+    initial: null,
+    defer: (name) => DEFERRED_DIRS.has(name),
+    accept: ({ name }) => (o.hidden || !name.startsWith('.')) && !isExcluded(name),
+    visit({ name, rel, directory }) {
+      if (matches(rel, name)) batch.push({ path: posix.join(o.dir, rel), ...(directory ? { is_dir: true } : {}) });
+      if (!batch.length || (batch.length < FILTER_BATCH && Date.now() - told < FILTER_FLUSH_MS)) return true;
+      const full = batch;
+      batch = [];
+      return o.found(full).then(() => {
+        told = Date.now();
+        return true;
+      });
+    },
+  });
+  if (batch.length) await o.found(batch);
+  return result === 'limit' ? 'memory' : result === 'stopped' ? 'timeout' : result;
+}
 
+/** Walks dir breadth-first (without following symlinks), returning matching
+ * files and directories ranked by relevance to query. */
+export async function findFiles(o: FindOptions): Promise<FindResult> {
+  const w = await begin(o, FIND_TIMEOUT_MS);
+  if (!w) return { matches: [], truncated: true };
+  const q = (o.query ?? '').trim().replace(/^\.\//, '').toLowerCase();
   const limit = Math.max(1, Math.min(o.limit ?? DEFAULT_FIND_LIMIT, MAX_FIND_LIMIT));
-  const maxVisited = o.maxVisited ?? (isNameMode ? EXPLORER_MAX_VISITED : MAX_VISITED);
-  const matchPath = q.includes('/');
+  const maxVisited = o.maxVisited ?? MAX_VISITED;
   const firstSeg = q.split('/')[0] ?? '';
-  const allowHidden = o.hidden ?? (!isNameMode && (q.startsWith('.') || q.includes('/.')));
+  const allowHidden = o.hidden ?? (q.startsWith('.') || q.includes('/.'));
   const hits: Array<{ match: FindMatch; score: number }> = [];
   let truncated = false;
+  /** Takes an entry; false once enough are known. */
+  const visit = (rel: string, name: string, isDir: boolean): boolean => {
+    const score = scoreMatch(rel, name, q);
+    if (score >= 0) hits.push({ score, match: { path: posix.join(o.dir, rel), rel, name, ...(isDir ? { is_dir: true } : {}) } });
+    return !!q || hits.length < limit * 2;
+  };
   if (!o.stat && !o.lstat && !o.opendir) {
-    const remainingMs = Math.max(1, deadline - Date.now());
-    const skipDirs = !isNameMode ? [...DEFAULT_SKIP].filter((name) => firstSeg !== name.toLowerCase()) : [];
-    const deferDirs = isNameMode ? [...DEFERRED_DIRS] : [];
-    const excludeGlobs = isNameMode ? [...(o.exclude ?? DEFAULT_EXCLUDE)] : o.exclude ? [...o.exclude] : [];
-    const allowNames = !isNameMode ? ['.env.example'] : [];
     const walked = await walkDir({
       dir: o.dir,
       mode: 'bfs',
-      respectGitignore,
+      respectGitignore: true,
       includeHidden: allowHidden,
-      allowNames,
-      skipDirs,
-      deferDirs,
-      excludeGlobs,
+      allowNames: ['.env.example'],
+      skipDirs: [...DEFAULT_SKIP].filter((name) => firstSeg !== name.toLowerCase()),
+      deferDirs: [],
+      excludeGlobs: [...(o.exclude ?? [])],
       maxEntries: maxVisited,
-      timeoutMs: remainingMs,
-      signal: stop,
-      pending,
+      timeoutMs: Math.max(1, w.deadline - Date.now()),
+      signal: w.stop,
+      pending: w.pending,
     });
     if (walked.truncated) truncated = true;
-    for (const ent of walked.entries) {
-      const score = regex
-        ? scoreRegex(ent.rel, ent.name, regex, matchPath)
-        : isNameMode
-          ? scoreName(ent.rel, ent.name, q, matchPath)
-          : scoreMatch(ent.rel, ent.name, q);
-      if (score >= 0) {
-        hits.push({
-          score,
-          match: {
-            path: posix.join(o.dir, ent.rel),
-            rel: ent.rel,
-            name: ent.name,
-            ...(ent.isDir ? { is_dir: true } : {}),
-          },
-        });
-        if (hits.length >= MAX_HITS) {
-          truncated = true;
-          break;
-        }
-      }
-      if (!q && hits.length >= limit * 2) break;
-    }
+    for (const ent of walked.entries) if (!visit(ent.rel, ent.name, ent.isDir)) break;
   } else {
-    const isExcluded = isNameMode ? compileExclude(o.exclude ?? DEFAULT_EXCLUDE) : o.exclude ? compileExclude(o.exclude) : () => false;
+    const isExcluded = o.exclude ? compileExclude(o.exclude) : () => false;
     const result = await walkProject({
       dir: o.dir,
-      calls: w,
-      pending,
-      ignore: respectGitignore,
+      calls: w.calls,
+      pending: w.pending,
+      ignore: true,
       maxEntries: maxVisited,
       opendir: o.opendir,
       initial: null,
-      defer: (name) => isNameMode && DEFERRED_DIRS.has(name),
       accept({ name, directory }) {
-        if (!isNameMode && directory && DEFAULT_SKIP.has(name) && firstSeg !== name.toLowerCase()) return false;
-        if (name.startsWith('.') && !allowHidden && (isNameMode || name !== '.env.example')) return false;
+        if (directory && DEFAULT_SKIP.has(name) && firstSeg !== name.toLowerCase()) return false;
+        if (name.startsWith('.') && !allowHidden && name !== '.env.example') return false;
         return !isExcluded(name);
       },
-      visit({ name, rel, directory: entIsDir }) {
-        const abs = posix.join(o.dir, rel);
-        const score = regex
-          ? scoreRegex(rel, name, regex, matchPath)
-          : isNameMode
-            ? scoreName(rel, name, q, matchPath)
-            : scoreMatch(rel, name, q);
-        if (score >= 0) {
-          hits.push({
-            score,
-            match: {
-              path: abs,
-              rel,
-              name,
-              ...(entIsDir ? { is_dir: true } : {}),
-            },
-          });
-          if (hits.length >= MAX_HITS) {
-            truncated = true;
-            return false;
-          }
-        }
-
-        return !!q || hits.length < limit * 2;
-      },
+      visit: ({ name, rel, directory }) => visit(rel, name, directory),
     });
     if (result !== 'done') truncated = true;
   }

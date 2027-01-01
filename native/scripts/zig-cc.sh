@@ -10,8 +10,10 @@
 #   - Linux musl: dynamic `cdylib` against `libc.musl-*.so.1`
 #   - Linux & Windows GNU: strips `-Wl,-O[0-9]` emitted by rustc at opt-level 2/3,
 #     which Zig 0.17 ignores with a deprecation warning surfaced by rustc
-#   - Windows GNU: strips `-lnode` (emitted by `napi`'s build.rs even when
-#     `dyn-symbols` resolves Node-API symbols dynamically from the host process);
+#   - Windows GNU/gnullvm: strips `-lnode` (emitted by `napi`'s build.rs even when
+#     `dyn-symbols` resolves Node-API symbols dynamically from the host process)
+#     and `-nolibc`/`-static-libgcc` (emitted by `gnullvm` so Zig supplies its
+#     own CRT); maps `--unwindlib=libunwind` and `-lgcc_eh` to `-lunwind`;
 #     `SOURCE_DATE_EPOCH=0` zeroes the PE COFF header timestamp.
 set -euo pipefail
 
@@ -267,11 +269,11 @@ case "$target" in
         -target)
           skip_next=1
           ;;
-        --target=* | -Wl,-O[0-9] | -lnode | -Wl,-lnode | -l:libnode.dll | -l:libnode.dll.a | -Wl,-Bdynamic | -Wl,--disable-auto-image-base | -nodefaultlibs | -l:libpthread.a | -lmsvcrt | -lgcc | -lmingwex | -lmingw32)
+        --target=* | -Wl,-O[0-9] | -lnode | -Wl,-lnode | -l:libnode.dll | -l:libnode.dll.a | -Wl,-Bdynamic | -Wl,--disable-auto-image-base | -nodefaultlibs | -nolibc | -static-libgcc | -l:libpthread.a | -lmsvcrt | -lgcc | -lmingwex | -lmingw32)
           ;;
-        -lgcc_eh)
+        -lgcc_eh | --unwindlib=libunwind)
           # Zig ships LLVM libunwind (with Windows SEH _GCC_specific_handler)
-          # instead of GCC's libgcc_eh.
+          # instead of GCC's libgcc_eh; gnullvm requests it via --unwindlib=libunwind.
           args+=(-lunwind)
           ;;
         -lsynchronization)
@@ -289,8 +291,8 @@ case "$target" in
             filtered=$(mktemp)
             tmp_rsp+=("$filtered")
             tr -d '\r' < "$rsp" \
-              | grep -vE '^"?(--target=.*|-Wl,-O[0-9]|-lnode|-Wl,-lnode|-l:libnode\.dll(\.a)?|-Wl,-Bdynamic|-Wl,--disable-auto-image-base|-nodefaultlibs|-l:libpthread\.a|-lmsvcrt|-lgcc|-lmingwex|-lmingw32)"?$' \
-              | sed -E 's/^("-Wl,)(.*\.def")$/"\2/; s/^-Wl,(.*\.def)$/\1/; s/^("?)-lsynchronization("?)$/\1-lapi-ms-win-core-synch-l1-2-0\2/; s/^("?)-lgcc_eh("?)$/\1-lunwind\2/' > "$filtered" || true
+              | grep -vE '^"?(--target=.*|-Wl,-O[0-9]|-lnode|-Wl,-lnode|-l:libnode\.dll(\.a)?|-Wl,-Bdynamic|-Wl,--disable-auto-image-base|-nodefaultlibs|-nolibc|-static-libgcc|-l:libpthread\.a|-lmsvcrt|-lgcc|-lmingwex|-lmingw32)"?$' \
+              | sed -E 's/^("-Wl,)(.*\.def")$/"\2/; s/^-Wl,(.*\.def)$/\1/; s/^("?)-lsynchronization("?)$/\1-lapi-ms-win-core-synch-l1-2-0\2/; s/^("?)(-lgcc_eh|--unwindlib=libunwind)("?)$/\1-lunwind\3/' > "$filtered" || true
             args+=("@$(win_path "$filtered")")
           else
             args+=("$arg")

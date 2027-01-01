@@ -33,11 +33,14 @@ import {
   JS_RUNTIME_STAGING_MS,
   JsRuntimeStore,
   candidateRuntimePaths,
+  formatRuntimeChoice,
+  inspectManagedRuntime,
   probeJsRuntime,
   readActiveJsRuntimePin,
   resolveChatHostLaunch,
   stageChatHostBundle,
   writeActiveJsRuntimePin,
+  type ChatHostRuntimeChoice,
   type JsRuntimeWirePin,
 } from '../jsruntime.ts';
 
@@ -295,7 +298,7 @@ describe('chat-host.mjs staging, 3-tier resolution, and verification', () => {
     ).rejects.toThrow(/digest mismatch/);
   });
 
-  test('resolveChatHostLaunch selects Tier 1 -> Tier 2 -> Tier 3 fallback cleanly', async () => {
+  test('resolveChatHostLaunch selects Tier 1 -> Tier 2 -> Tier 3 fallback with explicit ChatHostRuntimeChoice', async () => {
     const dir = tempDir('jsrt-tiers-');
     const base = join(dir, 'base');
     const host = join(dir, 'host');
@@ -316,21 +319,41 @@ describe('chat-host.mjs staging, 3-tier resolution, and verification', () => {
       verifyExecutable,
     };
 
-    // Tier 1: Probed external node >= 22
-    const t1 = await resolveChatHostLaunch({
+    // Tier 1 (system): Probed external node >= 22
+    const t1System = await resolveChatHostLaunch({
       ...common,
       probeRuntime: async () => ({ kind: 'node', bin: '/usr/local/bin/node', version: '22.14.0', source: 'common' }),
     });
-    expect(t1.tier).toBe(1);
-    expect(t1.argv).toEqual(cleanStart(['/usr/local/bin/node', bundlePath, '--base', base, '--run', run]));
+    expect(t1System.choice).toEqual({
+      tier: 1,
+      source: 'system',
+      kind: 'node',
+      bin: '/usr/local/bin/node',
+      version: '22.14.0',
+    });
+    expect(t1System.argv).toEqual(cleanStart(['/usr/local/bin/node', bundlePath, '--base', base, '--run', run]));
 
-    // Tier 3: Neither Tier 1 nor Tier 2 installed -> built-in fallback
+    // Tier 1 (env): Explicit override reports source='env'
+    const t1Env = await resolveChatHostLaunch({
+      ...common,
+      probeRuntime: async () => ({ kind: 'bun', bin: '/custom/bun', version: '1.4.2', source: 'env' }),
+    });
+    expect(t1Env.choice).toEqual({
+      tier: 1,
+      source: 'env',
+      kind: 'bun',
+      bin: '/custom/bun',
+      version: '1.4.2',
+    });
+
+    // Tier 3: Neither Tier 1 nor Tier 2 installed -> built-in fallback (reason='no_runtime')
     const t3 = await resolveChatHostLaunch({
       ...common,
       probeRuntime: async () => null,
     });
-    expect(t3).toMatchObject({ tier: 3, why: 'no_runtime' });
-    expect(t3.argv).toEqual(['/opt/veldr', 'chat-host', '--base', base, '--run', run]);
+    expect(t3.choice).toEqual({ tier: 3, source: 'builtin', kind: 'builtin', reason: 'no_runtime' });
+    expect(t3.argv).toEqual(['/opt/veldr', 'chat-host', '--base', base, '--run', run, '--host', host]);
+    expect(await inspectManagedRuntime({ base, logger: () => {}, managedPin: pin, verifyExecutable })).toEqual({ status: 'absent' });
 
     // Tier 2: Managed js-runtime installed -> launches <managed-bin> <bundle>
     const store = new JsRuntimeStore({ base, logger: () => {}, pin, verifyExecutable });
@@ -339,8 +362,37 @@ describe('chat-host.mjs staging, 3-tier resolution, and verification', () => {
       ...common,
       probeRuntime: async () => null,
     });
-    expect(t2.tier).toBe(2);
+    expect(t2.choice).toEqual({
+      tier: 2,
+      source: 'managed',
+      kind: 'bun',
+      bin: store.bin,
+      version: '1.9.1',
+    });
     expect(t2.argv).toEqual(cleanStart(runtimeArgv('bun', store.bin, bundlePath, '--base', base, '--run', run)));
+    expect(await inspectManagedRuntime({ base, logger: () => {}, managedPin: pin, verifyExecutable })).toEqual({
+      status: 'installed',
+      kind: 'bun',
+      bin: store.bin,
+      version: '1.9.1',
+    });
+
+    // Tier 3 when Tier 2 managed binary is quarantined -> reason='quarantined'
+    const t3Quarantined = await resolveChatHostLaunch({
+      ...common,
+      probeRuntime: async () => null,
+      avoid: (bin) => bin === store.bin,
+    });
+    expect(t3Quarantined.choice).toEqual({ tier: 3, source: 'builtin', kind: 'builtin', reason: 'quarantined' });
+    expect(
+      await inspectManagedRuntime({
+        base,
+        logger: () => {},
+        managedPin: pin,
+        verifyExecutable,
+        avoid: (bin) => bin === store.bin,
+      }),
+    ).toEqual({ status: 'quarantined', bin: store.bin, version: '1.9.1' });
 
     // Tier 3 when no standalone bundle exists (e.g. source dev run)
     const t3NoBundle = await resolveChatHostLaunch({
@@ -348,7 +400,43 @@ describe('chat-host.mjs staging, 3-tier resolution, and verification', () => {
       stageBundle: async () => null,
       probeRuntime: async () => ({ kind: 'bun', bin: '/usr/local/bin/bun', version: '1.4.5', source: 'path' }),
     });
-    expect(t3NoBundle).toMatchObject({ tier: 3, why: 'no_bundle' });
+    expect(t3NoBundle.choice).toEqual({ tier: 3, source: 'builtin', kind: 'builtin', reason: 'no_bundle' });
+  });
+
+  test('formatRuntimeChoice emits one consistent startup log line across all tiers and reasons', () => {
+    const cases: Array<[ChatHostRuntimeChoice, string]> = [
+      [
+        { tier: 1, source: 'env', kind: 'node', bin: '/opt/custom/node', version: '22.14.0' },
+        'chat: runtime tier=1 source=env kind=node version=22.14.0 bin=/opt/custom/node',
+      ],
+      [
+        { tier: 1, source: 'system', kind: 'node', bin: '/opt/homebrew/bin/node', version: '22.14.0' },
+        'chat: runtime tier=1 source=system kind=node version=22.14.0 bin=/opt/homebrew/bin/node',
+      ],
+      [
+        { tier: 2, source: 'managed', kind: 'bun', bin: '/home/u/.veldr/deps/js-runtime/1.4.0/bun', version: '1.4.0' },
+        'chat: runtime tier=2 source=managed kind=bun version=1.4.0 bin=/home/u/.veldr/deps/js-runtime/1.4.0/bun',
+      ],
+      [
+        { tier: 3, source: 'builtin', kind: 'builtin', reason: 'no_bundle' },
+        'chat: runtime tier=3 source=builtin kind=builtin reason=no_bundle',
+      ],
+      [
+        { tier: 3, source: 'builtin', kind: 'builtin', reason: 'no_runtime' },
+        'chat: runtime tier=3 source=builtin kind=builtin reason=no_runtime',
+      ],
+      [
+        { tier: 3, source: 'builtin', kind: 'builtin', reason: 'quarantined' },
+        'chat: runtime tier=3 source=builtin kind=builtin reason=quarantined',
+      ],
+      [
+        { tier: 3, source: 'builtin', kind: 'builtin', reason: 'trial_failed' },
+        'chat: runtime tier=3 source=builtin kind=builtin reason=trial_failed',
+      ],
+    ];
+    for (const [choice, expected] of cases) {
+      expect(formatRuntimeChoice(choice)).toBe(expected);
+    }
   });
 
   test('verifyChatHostBundle rejects SDK_MARKER, static Agent SDK imports, bun:* imports, Bun.* globals, and bare specifiers', () => {
@@ -530,7 +618,7 @@ describe('chat-host.mjs staging, 3-tier resolution, and verification', () => {
 });
 
 // Helper used exclusively inside extendedDescribe below (test-hygiene safe).
-async function smokeChatHostRuntime(runtimeBin: string, bundlePath: string, version: string): Promise<void> {
+async function smokeChatHostRuntime(runtimeBin: string, bundlePath: string, version: string, expectedKind: 'bun' | 'node'): Promise<void> {
   const work = tempDir('ch-smoke-');
   const base = join(work, 'base');
   const run = join(work, 'run');
@@ -564,7 +652,10 @@ async function smokeChatHostRuntime(runtimeBin: string, bundlePath: string, vers
       });
       const reader = new Reader(sock);
       try {
-        const hello = JSON.parse(await reader.line(64 << 10)) as { host: { proto: number; version: string; pid: number } };
+        const hello = JSON.parse(await reader.line(64 << 10)) as {
+          host: { proto: number; version: string; pid: number };
+          runtime?: { kind: string; version: string };
+        };
         await write(sock, chat.line(req));
         const reply = JSON.parse((await chat.readLine(reader)).toString('utf8')) as { ok: boolean; chats?: unknown[] };
         return { hello, reply };
@@ -577,6 +668,8 @@ async function smokeChatHostRuntime(runtimeBin: string, bundlePath: string, vers
     expect(chatsRes.hello.host.proto).toBe(chat.PROTO);
     expect(chatsRes.hello.host.version).toBe(version);
     expect(chatsRes.hello.host.pid).toBe(child.pid!);
+    expect(chatsRes.hello.runtime?.kind).toBe(expectedKind);
+    expect(chatsRes.hello.runtime?.version).toMatch(/^\d+\.\d+\.\d+/);
     expect(chatsRes.reply.ok).toBe(true);
     expect(chatsRes.reply.chats).toEqual([]);
 
@@ -630,7 +723,7 @@ extendedDescribe.skipIf(process.platform === 'win32')('standalone ESM chat-host.
     writeFileSync(bundlePath, bytes, { mode: 0o600 });
 
     // 1. Always smoke-test under real Bun (current executable)
-    await smokeChatHostRuntime(process.execPath, bundlePath, version);
+    await smokeChatHostRuntime(process.execPath, bundlePath, version, 'bun');
 
     // 2. Also smoke-test under real Node (>= 22) when available on this host
     const nodeBin = await probeJsRuntime({
@@ -642,7 +735,7 @@ extendedDescribe.skipIf(process.platform === 'win32')('standalone ESM chat-host.
       },
     });
     if (nodeBin?.kind === 'node') {
-      await smokeChatHostRuntime(nodeBin.bin, bundlePath, version);
+      await smokeChatHostRuntime(nodeBin.bin, bundlePath, version, 'node');
     }
   }, 30_000);
 });

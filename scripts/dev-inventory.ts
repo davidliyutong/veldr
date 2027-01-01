@@ -1,6 +1,6 @@
 // Offline discovery. No authority is inferred from an HTTP verb, a command
 // predicate, an import or a tool name.
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import { backendSource, hostExports, sourceProjects, workspaceExports } from './lib/workspace.mts';
 import { REPO_BACKEND_ALIASES, extractImports, resolveTsSpecifier, parseSource, type SourceNode } from '../backend/scripts/import-graph.ts';
@@ -10,7 +10,7 @@ import { enableSetting } from '../backend/kernel/config/toggles.ts';
 import { pluginImpact } from './dev-guidance.ts';
 import { routes as catalogRoutes } from '../backend/hosts/common/catalog.ts';
 import { COLLAB_TOOLS } from '../plugins/collab/hub/mcp.ts';
-import { COLLAB_TOOL_NAMES } from '../plugins/collab/protocol.ts';
+import { COLLAB_TOOL_NAMES } from '../backend/shared/contracts/managedMcp.ts';
 import { ROUTE_OWNERSHIP, WS_EVENTS } from '../backend/kernel/ownership.ts';
 import { builtinCommands } from '../backend/kernel/config/keybindings/builtins.ts';
 import { inspectionPolicy, inspectionEvents } from '../packages/desktop-contract/src/contract/inspection.ts';
@@ -47,6 +47,7 @@ const probes = new Map([
   ['listReader', 'read-owner'],
   ['readOwner', 'read-owner'],
   ['latestLoad', 'read-owner'],
+  ['workOwner', 'work-owner'],
   ['captureMachine', 'write-guard'],
   ['observeFileConnection', 'subscription'],
   ['onFileScopeChange', 'subscription'],
@@ -65,6 +66,8 @@ const probes = new Map([
   ['onChange', 'subscription'],
   ['onVisibilityChange', 'subscription'],
   ['startVisiblePolling', 'timer'],
+  ['startKeepAlive', 'timer'],
+  ['startPeriodicTask', 'timer'],
   ['subscribe', 'subscription'],
   ['onReconnect', 'reconnect'],
   ['addEventListener', 'subscription'],
@@ -649,12 +652,14 @@ export function stateInventory(root: string) {
 }
 
 // The ordinary inventory needs no compiler project. Only enforce ownership
-// where the project's compiler resolves a direct reader construction.
-export async function readerInventory(root: string) {
-  const entry = workspaceExports(root).get('@host/listReader');
-  if (!entry) throw Error('Missing @host/listReader export');
-  const names = [...probes].filter(([, signal]) => signal === 'read-owner').map(([name]) => name);
-  const { owners } = stateInventory(root);
+// where the project's compiler resolves a direct reader or work-owner construction.
+async function collectFactoryCalls(
+  root: string,
+  owners: ReturnType<typeof stateInventory>['owners'],
+  entry: string,
+  names: readonly string[],
+  ignored: ReadonlySet<string>,
+) {
   const { readerReferences } = await import('../backend/scripts/state-references.ts');
   const projects = await readerReferences(root, entry, names);
   const calls = [];
@@ -665,7 +670,7 @@ export async function readerInventory(root: string) {
     for (const { name, references, omitted } of factories) {
       unresolved += omitted;
       for (const { path, line, column, kind } of references) {
-        if (kind === 'binding' || inventoryTest(path) || path === entry) continue;
+        if (kind === 'binding' || inventoryTest(path) || ignored.has(path)) continue;
         if (!path.startsWith('renderer/src/') && !/^plugins\/[^/]+\/ui\//.test(path)) continue;
         const key = [path, line, column, name, kind].join(':');
         if (seen.has(key)) continue;
@@ -680,10 +685,61 @@ export async function readerInventory(root: string) {
       }
     }
   }
+  return { calls, indirect, unresolved };
+}
+
+function resolveWorkOwnerSource(root: string, hostEntry: string) {
+  const canonical = 'renderer/src/lib/workOwner.ts';
+  if (hostEntry === 'renderer/src/plugin-host/workOwner.ts' && existsSync(join(root, canonical))) {
+    return { source: canonical, ignored: new Set([hostEntry, canonical]) };
+  }
+  return { source: hostEntry, ignored: new Set([hostEntry]) };
+}
+
+export async function workOwnerInventory(root: string) {
+  const hostEntry = workspaceExports(root).get('@host/workOwner');
+  if (!hostEntry) throw Error('Missing @host/workOwner export');
+  const names = [...probes].filter(([, signal]) => signal === 'work-owner').map(([name]) => name);
+  const { owners } = stateInventory(root);
+  const { source, ignored } = resolveWorkOwnerSource(root, hostEntry);
+  const { calls, indirect, unresolved } = await collectFactoryCalls(root, owners, source, names, ignored);
+  return {
+    scope:
+      'Direct renderer and plugin UI workOwner calls in TypeScript projects. A state declaration describes its file. Indirect references need separate review.',
+    entry: hostEntry,
+    calls,
+    indirect,
+    unresolved,
+    missing: calls.filter((call) => !call.states.length),
+  };
+}
+
+export async function readerInventory(root: string) {
+  const exports = workspaceExports(root);
+  const entry = exports.get('@host/listReader');
+  if (!entry) throw Error('Missing @host/listReader export');
+  const names = [...probes].filter(([, signal]) => signal === 'read-owner').map(([name]) => name);
+  const { owners } = stateInventory(root);
+  const readerResult = await collectFactoryCalls(root, owners, entry, names, new Set([entry]));
+  const calls = [...readerResult.calls];
+  const indirect = [...readerResult.indirect];
+  let unresolved = readerResult.unresolved;
+
+  const workEntry = exports.get('@host/workOwner');
+  if (workEntry) {
+    const workNames = [...probes].filter(([, signal]) => signal === 'work-owner').map(([name]) => name);
+    const { source, ignored } = resolveWorkOwnerSource(root, workEntry);
+    const workResult = await collectFactoryCalls(root, owners, source, workNames, ignored);
+    calls.push(...workResult.calls);
+    indirect.push(...workResult.indirect);
+    unresolved += workResult.unresolved;
+  }
+
   return {
     scope:
       'Direct renderer and plugin UI calls in TypeScript projects. A state declaration describes its file. Indirect references need separate review.',
     entry,
+    ...(workEntry ? { workOwnerEntry: workEntry } : {}),
     calls,
     indirect,
     unresolved,

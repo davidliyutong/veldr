@@ -95,13 +95,19 @@ export interface MobileOpParams {
     readonly sync?: TerminalSync;
     readonly display?: Display;
   };
-  'terminal.unsubscribe': { readonly machineId: string; readonly terminal: string };
-  'terminal.input': { readonly machineId: string; readonly terminal: string } & TerminalDataPayload;
+  'terminal.unsubscribe': { readonly machineId: string; readonly terminal: string; readonly s?: number };
+  'terminal.input': { readonly machineId: string; readonly terminal: string; readonly s?: number } & TerminalDataPayload;
   'terminal.answer': { readonly machineId: string; readonly terminal: string; readonly s: number } & TerminalDataPayload;
   'terminal.ack': { readonly machineId: string; readonly terminal: string; readonly s: number; readonly n: number };
   'terminal.facts': { readonly machineId: string; readonly terminal: string; readonly s: number; readonly display: Display };
-  'terminal.resize': { readonly machineId: string; readonly terminal: string; readonly cols: number; readonly rows: number };
-  'terminal.focus': { readonly machineId: string; readonly terminal: string; readonly focused?: boolean };
+  'terminal.resize': {
+    readonly machineId: string;
+    readonly terminal: string;
+    readonly cols: number;
+    readonly rows: number;
+    readonly s?: number;
+  };
+  'terminal.focus': { readonly machineId: string; readonly terminal: string; readonly focused?: boolean; readonly s?: number };
   'terminal.kill': { readonly machineId: string; readonly terminal: string };
   'push.setTarget': { readonly routingId: string; readonly pushPubkey: string };
   'push.clearTarget': Record<string, never>;
@@ -140,12 +146,12 @@ export interface TermChannelDispatch {
     display?: Display,
   ): Promise<unknown>;
   facts(s: number, display: Display): Promise<unknown>;
-  input(m: string, terminal: string, data: string | Uint8Array): Promise<unknown>;
+  input(m: string, terminal: string, data: string | Uint8Array, s?: number): Promise<unknown>;
   answer(s: number, bytes: Uint8Array): Promise<unknown>;
   ack(s: number, n: number): void;
-  resize(m: string, terminal: string, cols: number, rows: number): Promise<unknown>;
-  focus(m: string, terminal: string, focused: boolean): Promise<unknown>;
-  detach(m: string, terminal: string): Promise<unknown>;
+  resize(m: string, terminal: string, cols: number, rows: number, s?: number): Promise<unknown>;
+  focus(m: string, terminal: string, focused: boolean, s?: number): Promise<unknown>;
+  detach(m: string, terminal: string, s?: number): Promise<unknown>;
 }
 
 export interface HubOpDispatchContext {
@@ -471,11 +477,13 @@ const _MOBILE_OP_TABLE = {
     },
   },
   'terminal.unsubscribe': {
+    queue: 'terminal',
     targetKey: 'terminal',
     dispatch: (ctx, p) => {
       const m = str(p, 'machineId');
       const term = str(p, 'terminal');
-      return ctx.term().detach(m, term);
+      const s = optInt(p, 's', 0, 0xffff_ffff);
+      return ctx.term().detach(m, term, s);
     },
   },
   'terminal.input': {
@@ -488,7 +496,8 @@ const _MOBILE_OP_TABLE = {
       const m = str(p, 'machineId');
       const term = str(p, 'terminal');
       const data = inputBytes(p);
-      return ctx.term().input(m, term, data);
+      const s = optInt(p, 's', 0, 0xffff_ffff);
+      return ctx.term().input(m, term, data, s);
     },
   },
   'terminal.answer': {
@@ -538,7 +547,8 @@ const _MOBILE_OP_TABLE = {
       const cols = optInt(p, 'cols', 1, 1000);
       const rows = optInt(p, 'rows', 1, 1000);
       if (cols === undefined || rows === undefined) throw new HubOpError('usage', 'cols and rows');
-      return ctx.term().resize(m, term, cols, rows);
+      const s = optInt(p, 's', 0, 0xffff_ffff);
+      return ctx.term().resize(m, term, cols, rows, s);
     },
   },
   'terminal.focus': {
@@ -546,7 +556,8 @@ const _MOBILE_OP_TABLE = {
     dispatch: (ctx, p) => {
       const m = str(p, 'machineId');
       const term = str(p, 'terminal');
-      return ctx.term().focus(m, term, p.focused !== false);
+      const s = optInt(p, 's', 0, 0xffff_ffff);
+      return ctx.term().focus(m, term, p.focused !== false, s);
     },
   },
   'terminal.kill': passiveTermCallOp('terminal.kill', (p) => ({ terminal: str(p, 'terminal') }), 'terminal'),

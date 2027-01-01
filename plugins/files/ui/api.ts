@@ -31,6 +31,8 @@ import {
   request,
 } from '@host/http';
 
+import type { FilterEnd, FilterEvent, FilterMatch } from '../shared/contract.ts';
+
 export type Entry = FileStatEntry;
 
 /** What a change made: the new paths, and the codes of the paths an
@@ -41,28 +43,14 @@ export interface Result {
   failed?: Record<string, string>;
 }
 
-/** One file or directory returned by GET /api/m/{id}/p/files/find. */
-export interface FindMatch {
-  path: string;
-  rel: string;
-  name: string;
-  is_dir?: boolean;
-}
-
-export interface FindResult {
-  matches: FindMatch[];
-  truncated?: boolean;
-}
-
-export interface FindParams {
+/** What the explorer's filter asks a machine for, below dir. */
+export interface FilterParams {
   dir: string;
   query: string;
-  match?: 'fuzzy' | 'name';
   regex?: boolean;
   noIgnore?: boolean;
   hidden?: boolean;
   exclude?: readonly string[];
-  limit?: number;
 }
 
 /** A path of a usage as it is itself (a link's own state). */
@@ -178,22 +166,40 @@ export const filesApi = {
     return answer<Usage>(r, failure);
   },
 
-  /** Bounded recursive file/directory search below dir. */
-  async find(m: string, p: FindParams, signal?: AbortSignal): Promise<FindResult> {
-    const q = new URLSearchParams({ dir: p.dir });
-    if (p.query) q.set('query', p.query);
-    if (p.match) q.set('match', p.match);
+  /** Every file and folder below dir that matches: found takes them as the
+   * machine finds them and answers false to end it for want of memory;
+   * resolves with why it ended. Aborting signal stops
+   * the machine's walk. */
+  async filter(m: string, p: FilterParams, found: (matches: FilterMatch[]) => boolean, signal?: AbortSignal): Promise<FilterEnd> {
+    const q = new URLSearchParams({ dir: p.dir, query: p.query });
     if (p.regex) q.set('regex', '1');
     if (p.noIgnore) q.set('noIgnore', '1');
     if (p.hidden !== undefined) q.set('hidden', p.hidden ? '1' : '0');
-    if (p.limit !== undefined) q.set('limit', String(p.limit));
     if (p.exclude !== undefined) {
       if (p.exclude.length === 0) q.append('exclude', '');
       else for (const pat of p.exclude) q.append('exclude', pat);
     }
-    const r = await request(`${base(m)}/find?${q}`, { cache: 'no-store', signal });
-    const data = await answer<FindResult>(r, failure);
-    return { matches: Array.isArray(data.matches) ? data.matches : [], truncated: data.truncated };
+    const r = await request(`${base(m)}/filter?${q}`, { cache: 'no-store', signal });
+    if (!r.ok || !r.body) {
+      await answer(r, failure);
+      throw new FilesError('transport', 'no answer');
+    }
+    const reader = r.body.getReader();
+    const text = new TextDecoder();
+    let left = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) throw new FilesError('transport', 'the search ended early');
+      const lines = (left + text.decode(value, { stream: true })).split('\n');
+      left = lines.pop()!;
+      for (const line of lines) {
+        const ev = JSON.parse(line) as FilterEvent;
+        if ('end' in ev) return ev.end;
+        if (found(ev.matches)) continue;
+        await reader.cancel();
+        return 'memory';
+      }
+    }
   },
 
   /** Shows path in the file manager of the hub's own computer (Finder on
@@ -261,6 +267,7 @@ export const filesApi = {
     if (expect === 'new') q.set('new', '1');
     else if (expect === 'force') q.set('force', '1');
     else {
+      q.set('recreate', '1');
       q.set('mtime', String(expect.mtime));
       q.set('size', String(expect.size));
       q.set('sha256', await sha256Hex(expect.original));

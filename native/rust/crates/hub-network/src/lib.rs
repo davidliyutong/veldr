@@ -15,7 +15,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::sync::oneshot;
@@ -56,6 +59,8 @@ enum Command {
     },
     Configure {
         config: Box<admission::Policy>,
+        #[serde(default)]
+        listeners: Option<Vec<Id>>,
     },
     Message {
         session: Id,
@@ -124,6 +129,7 @@ struct Session {
     streams: HashMap<Id, Stream>,
     assembling: Arc<tokio::sync::Semaphore>,
     registration: Option<Registration>,
+    close_notified: Arc<AtomicBool>,
 }
 
 struct Registration {
@@ -138,6 +144,7 @@ enum Listener {
     Wss {
         options: Box<net_wss::Listen>,
         port: u16,
+        gen: u64,
         stop: CancellationToken,
         done: oneshot::Receiver<()>,
     },
@@ -203,13 +210,21 @@ struct State {
     budget: admission::Budget,
     workspace: Workspace,
     listeners: HashMap<Id, Listener>,
+    listener_gen: HashMap<Id, u64>,
     sessions: HashMap<Id, Session>,
     machines: machine::Machines,
     rtc: HashMap<Id, rtc::Signal>,
 }
 
 impl State {
+    fn bump_listener_gen(&mut self, id: Id) -> u64 {
+        let gen = self.listener_gen.entry(id).or_default();
+        *gen = gen.wrapping_add(1);
+        *gen
+    }
+
     fn withdraw(&mut self, id: Id) -> Option<oneshot::Receiver<()>> {
+        self.bump_listener_gen(id);
         for session in self
             .sessions
             .values()
@@ -331,10 +346,26 @@ impl Network {
     }
 
     pub fn disconnect_device(&self, device: &str) {
-        self.state
-            .lock()
-            .unwrap()
-            .disconnect(device, "device_revoked", Duration::from_secs(1));
+        let closed =
+            self.state
+                .lock()
+                .unwrap()
+                .disconnect(device, "device_revoked", Duration::from_secs(1));
+        for (id, notified) in closed {
+            if !notified.swap(true, Ordering::AcqRel) {
+                let _ = self
+                    .peer
+                    .notify(json!({"op":"close","session":id,"reason":"device_revoked"}));
+            }
+        }
+    }
+
+    pub fn claim_snapshot(&self) -> Value {
+        let mut snapshot = self.saved_machines();
+        if let Some(obj) = snapshot.as_object_mut() {
+            obj.insert("listeners".into(), self.listeners_snapshot());
+        }
+        snapshot
     }
 
     pub fn retire(&self) {
@@ -374,8 +405,11 @@ impl Network {
         // admission. No listener snapshot, stream bytes or viewer state travel.
         for (&id, session) in &state.sessions {
             if let Some(r) = &session.registration {
-                if session.device.is_some() && !session.mux.is_closed() {
-                    let _ = self.announce(id, r);
+                if session.device.is_some()
+                    && !session.mux.is_closed()
+                    && self.announce(id, r).is_err()
+                {
+                    break;
                 }
             }
         }
@@ -550,7 +584,19 @@ impl Network {
                 }
                 Ok(())
             }
-            Configure { config } => self.configure(*config, data),
+            Configure { config, listeners } => match self.configure(*config, listeners, data) {
+                Ok(dones) if !dones.is_empty() => {
+                    tokio::spawn(async move {
+                        for done in dones {
+                            let _ = done.await;
+                        }
+                        request.answer(Ok(Value::Null.into()));
+                    });
+                    return;
+                }
+                Ok(_) => Ok(()),
+                Err(err) => Err(err),
+            },
             Message { session } => self
                 .session(session)
                 .and_then(|mux| mux.send_session_message(&data).map_err(closed)),

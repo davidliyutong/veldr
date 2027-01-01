@@ -499,7 +499,8 @@ export function composeHub(o: ComposeOptions): Composed {
     const { devices } = access;
     const base = settingsFile && dirname(settingsFile);
     const catalog = o.catalog;
-    const packages = base && o.checkModule ? new PluginPackages(base, catalog, o.checkModule, o.distributions) : undefined;
+    const packages =
+      base && o.checkModule ? new PluginPackages(base, catalog, o.checkModule, o.distributions, payloads.offline) : undefined;
     let closePackages: (() => Promise<void>) | undefined;
     const hubDbPath = settingsFile ? hubDBBeside(settingsFile, 'settings') : '';
     if (!o.inputs?.stateWorkerPool && hubDbPath) {
@@ -637,6 +638,10 @@ export function composeHub(o: ComposeOptions): Composed {
           // Hand edits of the settings, keybindings and web apps apply without a restart.
           const watching = Promise.all([settings.watch(signal), keybindings.watch(signal)]).catch(() => {});
           const running = hub.run(signal);
+          const trust =
+            packages && !payloads.offline
+              ? hub.ready.then(() => packages.followTrust(signal, (err) => logger('plugin trust: ' + String(err)))).catch(() => {})
+              : undefined;
           await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
           // Restore can still be reading packages when a launch is cancelled.
           if (packages) {
@@ -648,7 +653,7 @@ export function composeHub(o: ComposeOptions): Composed {
           let timer: ReturnType<typeof setTimeout> | undefined;
           const late = await Promise.race([
             // Maintenance ends its own thread, which a stalled disk can hold.
-            Promise.all([running, tidying]).then(() => false),
+            Promise.all([running, tidying, trust]).then(() => false),
             new Promise<boolean>((r) => {
               timer = setTimeout(() => r(true), 15_000);
             }),

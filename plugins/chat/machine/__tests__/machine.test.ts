@@ -5,8 +5,15 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { launchService } from '../../../../backend/machine/service.ts';
+import { servePlugin } from '../../../../backend/machine/dispatch.ts';
+import { listenUnix } from '../../../../backend/machine/sockets.ts';
+import { Reader } from '../../../../backend/shared/lib/streamio.ts';
+import { Op, readLine, writeLine } from '../../../../backend/shared/proto/agentproto/index.ts';
+import { Session as Yamux, closeStream } from '../../../../backend/shared/proto/yamux.ts';
+import { duplexPair } from 'node:stream';
 import * as chat from '../../../../backend/shared/proto/chatproto/index.ts';
-import type { ActionContext, MachineEnv } from '../../../../backend/machine/feature.ts';
+import type { ActionContext, MachineEnv, ServiceGrant } from '../../../../backend/machine/feature.ts';
+import { chatProtocol } from '../../protocol.ts';
 import { buildChatHostBundle } from '../../../../backend/scripts/chat-host-bundle.ts';
 import { ZipFile } from '../../../../backend/shared/testdata/vendor/yazl.ts';
 import { cleanStart, runtimeArgv } from '../../shared/runtimecommand.ts';
@@ -105,15 +112,17 @@ async function open(
   o: {
     start?: boolean;
     version?: string;
+    packageVersion?: string;
     timing?: Partial<ChatMachineTiming>;
     served?: ReturnType<ReturnType<typeof chatMachine>['start']>;
   } = {},
 ) {
   const served =
     o.served ??
-    chatMachine({ timing: { ...timing, ...o.timing }, command: () => [process.execPath, HOST], version: o.version ?? 'v1.1.0' }).start(
-      m.machineEnv(),
-    );
+    chatMachine({ timing: { ...timing, ...o.timing }, command: () => [process.execPath, HOST], version: o.version ?? 'v1.1.0' }).start({
+      ...m.machineEnv(),
+      packageVersion: o.packageVersion,
+    });
   const grant = await served.actions.open(o.start === undefined ? {} : { start: o.start }, m.machineEnv());
   const c = await Client.dial(join(m.run, grant.socket));
   expect(c.hello?.host.pid).toBe(grant.pid);
@@ -189,6 +198,287 @@ describe('the chat feature on a machine', () => {
     expect(await served.actions.sdk({ pin: altFilesPin }, ctx)).toEqual({ installed: true, version: f.pin.version });
     expect((await readActiveSdkPin(m.base))?.files).toEqual(['package.json', 'sdk.mjs']);
   });
+
+  test('deferred upgrade deduplicates activators via chat.defer.lock and marks unconfirmed/non-deferred older grants uncacheable', async () => {
+    const m = new FakeMachine();
+    machines.push(m);
+    const openSockets = new Set<import('node:net').Socket>();
+    let proto = 99;
+    let pluginVersion = '1.0.0';
+    let shutdownReply: chat.Response = { error: { code: chat.Code.Busy, message: 'busy' } };
+    const { server } = await listenUnix(m.sock, async (s) => {
+      openSockets.add(s);
+      s.on('close', () => openSockets.delete(s));
+      s.on('error', () => {});
+      s.write(chat.line({ host: { proto, version: 'v1.0.0', pluginVersion, pid: process.pid } }));
+      const line = await chat.readLine(new Reader(s)).catch(() => undefined);
+      if (!line) return;
+      const req = JSON.parse(line.toString('utf8')) as { op?: string };
+      if (req.op === chat.Op.Shutdown) {
+        s.end(chat.line(shutdownReply));
+      } else if (req.op === chat.Op.Watch) {
+        s.write(chat.line({ ok: true, states: [{ id: 'c1', state: chat.State.Working }] }));
+      }
+    });
+    const mkServed = () =>
+      chatMachine({ timing, version: 'v1.0.0', command: () => [process.execPath, HOST] }).start({
+        ...m.machineEnv(),
+        packageVersion: '1.1.0',
+      });
+    try {
+      // 1. Incompatible busy older host: only the first activator holds chat.defer.lock
+      //    and stays resident (canSuspend() === false); concurrent retries exit immediately.
+      const s1 = mkServed();
+      const s2 = mkServed();
+      const s3 = mkServed();
+      try {
+        await expect(s1.actions.open({ start: true }, m.machineEnv())).rejects.toMatchObject({ code: 'upgrading' });
+        expect(await s1.canSuspend?.()).toBe(false);
+        await expect(s2.actions.open({ start: true }, m.machineEnv())).rejects.toMatchObject({ code: 'upgrading' });
+        expect(await s2.canSuspend?.()).toBe(true);
+        await expect(s3.actions.open({ start: true }, m.machineEnv())).rejects.toMatchObject({ code: 'upgrading' });
+        expect(await s3.canSuspend?.()).toBe(true);
+      } finally {
+        await s2.close?.();
+        await s3.close?.();
+        await s1.close?.();
+      }
+
+      // 2. Compatible busy older host: first activator wins chat.defer.lock (cacheable default);
+      //    second activator loses the lock and marks its grant cacheable: false.
+      proto = chat.PROTO;
+      pluginVersion = '1.2.0';
+      const newer = mkServed();
+      try {
+        await newer.actions.open({ start: true }, m.machineEnv());
+        expect(await newer.canSuspend?.()).toBe(true);
+      } finally {
+        await newer.close?.();
+      }
+      pluginVersion = '1.0.0';
+      const c1 = mkServed();
+      const c2 = mkServed();
+      try {
+        const g1 = await c1.actions.open({ start: true }, m.machineEnv());
+        expect(g1.cacheable).toBeUndefined();
+        expect(await c1.canSuspend?.()).toBe(false);
+
+        const g2 = await c2.actions.open({ start: true }, m.machineEnv());
+        expect(g2.cacheable).toBe(false);
+        expect(await c2.canSuspend?.()).toBe(true);
+      } finally {
+        await c2.close?.();
+        await c1.close?.();
+      }
+
+      // 3. Compatible older host whose shutdown returns 'unconfirmed': never deferred,
+      //    grant has cacheable: false, and servePlugin forwards cacheable: false to host.grant.
+      shutdownReply = { error: { code: 'bad_request', message: 'unconfirmed' } };
+      const u = mkServed();
+      const grants: Array<Omit<ServiceGrant, 'result'>> = [];
+      const [a, b] = duplexPair();
+      const cli = new Yamux(a, true);
+      const srv = new Yamux(b, false);
+      try {
+        const task = (async () => {
+          const st = await srv.accept();
+          const reader = new Reader(st);
+          const header = await readLine<import('../../../../backend/shared/proto/agentproto/index.ts').Header>(reader);
+          await servePlugin(
+            { stream: st, reader },
+            header,
+            new Map([[chatProtocol.id, { protocol: chatProtocol, served: u }]]),
+            (signal) => ({ ...m.machineEnv(), signal }),
+            AbortSignal.timeout(5000),
+            () => {},
+            {
+              grant: async (peer) => {
+                grants.push(peer);
+              },
+            },
+          );
+        })();
+        const st = await cli.open();
+        const reader = new Reader(st);
+        await writeLine(st, { op: Op.Plugin, plugin: chatProtocol.id, action: 'open', transfer: 'service', service_start: true });
+        const rep = await readLine<{ ok: boolean }>(reader);
+        reader.release();
+        closeStream(st);
+        await task;
+        expect(rep.ok).toBe(true);
+        expect(grants).toHaveLength(1);
+        expect(grants[0]!.cacheable).toBe(false);
+        expect(await u.canSuspend?.()).toBe(true);
+      } finally {
+        cli.close();
+        srv.close();
+        await u.close?.();
+      }
+    } finally {
+      for (const s of openSockets) s.destroy();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  test.skipIf(process.platform === 'win32')(
+    'Tier 1 trial failure sets needsRuntime when Tier 2 is absent, skips when Tier 2 is installed, and Tier 2 failure/quarantine never sets needsRuntime',
+    async () => {
+      const makePin = async (ver: string) => {
+        const zip = await new Promise<Buffer>((resolve, reject) => {
+          const zf = new ZipFile();
+          const out: Buffer[] = [];
+          zf.outputStream.on('data', (b: Buffer) => out.push(b));
+          zf.outputStream.on('error', reject);
+          zf.outputStream.on('end', () => resolve(Buffer.concat(out)));
+          zf.addBuffer(Buffer.from(`#!/bin/sh\necho ${ver}\n`, 'utf8'), 'bun-x/bun', { mode: 0o100755 });
+          zf.end();
+        });
+        const pin: JsRuntimeWirePin = {
+          ...defaultJsRuntimePin()!,
+          version: ver,
+          file: `bun-${ver}.zip`,
+          sha256: createHash('sha256').update(zip).digest('hex'),
+          sizeBytes: zip.byteLength,
+        };
+        return { zip, pin };
+      };
+
+      // Starts an in-process mock chat host when builtinCommand runs, and fails
+      // immediately when an external/managed runtime trial runs.
+      const runScenario = async (opts: {
+        probeRuntime: ChatMachineOptions['probeRuntime'];
+        runtimePin: JsRuntimeWirePin | null;
+        installManaged?: Buffer;
+      }) => {
+        const m = new FakeMachine();
+        machines.push(m);
+        const bundlePath = join(m.base, 'chat-host.mjs');
+        writeFileSync(bundlePath, 'export {};\n', { mode: 0o600 });
+        if (opts.installManaged && opts.runtimePin) {
+          const store = new JsRuntimeStore({
+            base: m.base,
+            logger: () => {},
+            pin: opts.runtimePin,
+            verifyExecutable: async () => {},
+          });
+          await store.receive(
+            (async function* () {
+              yield opts.installManaged!;
+            })(),
+          );
+        }
+
+        const logs: string[] = [];
+        const launched: string[][] = [];
+        let server: import('node:net').Server | undefined;
+        const openSockets = new Set<import('node:net').Socket>();
+        const stopServer = async () => {
+          for (const s of openSockets) s.destroy();
+          openSockets.clear();
+          if (server) {
+            const cur = server;
+            server = undefined;
+            await new Promise<void>((r) => cur.close(() => r()));
+          }
+          rmSync(m.sock, { force: true });
+        };
+
+        const env: MachineEnv = {
+          ...m.machineEnv(),
+          logger: (line) => logs.push(line),
+          launchService: async (argv, signal) => {
+            signal.throwIfAborted();
+            launched.push(argv);
+            if (argv.includes('--holder-sha256')) {
+              throw new Error('simulated runtime trial failure');
+            }
+            const listened = await listenUnix(m.sock, (s) => {
+              openSockets.add(s);
+              s.on('close', () => openSockets.delete(s));
+              s.on('error', () => {});
+              s.write(
+                chat.line({
+                  host: { proto: chat.PROTO, version: 'v1.1.0', pid: process.pid, modes: [...chat.MODES] },
+                  runtime: { kind: 'builtin', version: process.versions.bun ?? '' },
+                }),
+              );
+            });
+            server = listened.server;
+            return { pid: process.pid, exitCode: null, signalCode: null, once: () => {}, kill: () => {} } as unknown as ChildProcess;
+          },
+        };
+
+        const served = chatMachine({
+          timing,
+          version: 'v1.1.0',
+          command: () => ['/mock/veldr'],
+          stageBundle: async () => bundlePath,
+          probeRuntime: opts.probeRuntime,
+          runtimePin: opts.runtimePin,
+          verifyRuntimeExecutable: async () => {},
+        }).start(env);
+
+        return { m, env, served, logs, launched, stopServer };
+      };
+
+      // 1. Tier 1 fails readiness trial with NO Tier 2 installed -> needsRuntime=true on first open!
+      const { pin: pin1 } = await makePin('1.9.1');
+      const s1 = await runScenario({
+        probeRuntime: async () => ({ kind: 'node', bin: '/broken/node', version: '22.14.0', source: 'path' }),
+        runtimePin: pin1,
+      });
+      try {
+        const g1 = await s1.served.actions.open({ start: true }, s1.env);
+        expect(g1.result).toEqual({ needsRuntime: true });
+        expect(s1.logs).toContain('chat: runtime tier=1 source=system kind=node version=22.14.0 bin=/broken/node');
+        expect(s1.logs).toContain('chat: runtime tier=3 source=builtin kind=builtin reason=trial_failed');
+      } finally {
+        await s1.served.close?.();
+        await s1.stopServer();
+      }
+
+      // 2. Tier 1 fails readiness trial when a healthy Tier 2 IS already installed -> needsRuntime=false!
+      const { zip: zip2, pin: pin2 } = await makePin('1.9.2');
+      const s2 = await runScenario({
+        probeRuntime: async () => ({ kind: 'node', bin: '/broken/node', version: '22.14.0', source: 'env' }),
+        runtimePin: pin2,
+        installManaged: zip2,
+      });
+      try {
+        const g2 = await s2.served.actions.open({ start: true }, s2.env);
+        expect(g2.result).toEqual({ needsRuntime: false });
+        expect(s2.logs).toContain('chat: runtime tier=1 source=env kind=node version=22.14.0 bin=/broken/node');
+        expect(s2.logs).toContain('chat: runtime tier=3 source=builtin kind=builtin reason=trial_failed');
+      } finally {
+        await s2.served.close?.();
+        await s2.stopServer();
+      }
+
+      // 3. Tier 2 managed runtime itself fails trial -> quarantined, needsRuntime=false on BOTH first and subsequent starts!
+      const { zip: zip3, pin: pin3 } = await makePin('1.9.3');
+      const s3 = await runScenario({
+        probeRuntime: async () => null,
+        runtimePin: pin3,
+        installManaged: zip3,
+      });
+      try {
+        const first = await s3.served.actions.open({ start: true }, s3.env);
+        expect(first.result).toEqual({ needsRuntime: false });
+        expect(s3.logs.some((l) => l.startsWith('chat: runtime tier=2 source=managed kind=bun version=1.9.3 bin='))).toBe(true);
+        expect(s3.logs).toContain('chat: runtime tier=3 source=builtin kind=builtin reason=trial_failed');
+
+        // Restart host while Tier 2 stays quarantined -> chooses Tier 3 reason=quarantined, still needsRuntime=false.
+        await s3.stopServer();
+        s3.logs.length = 0;
+        const second = await s3.served.actions.open({ start: true }, s3.env);
+        expect(second.result).toEqual({ needsRuntime: false });
+        expect(s3.logs).toContain('chat: runtime tier=3 source=builtin kind=builtin reason=quarantined');
+      } finally {
+        await s3.served.close?.();
+        await s3.stopServer();
+      }
+    },
+  );
 });
 
 extendedDescribe('the chat feature on a machine (host subprocess lifecycle)', () => {
@@ -199,7 +489,7 @@ extendedDescribe('the chat feature on a machine (host subprocess lifecycle)', ()
     expect(c.hello?.host.proto).toBe(chat.PROTO);
     const asked = m.runs.length;
     expect(m.all).toHaveLength(1);
-    expect(m.runs[0]!.slice(2)).toEqual(['chat-host', '--base', m.base, '--run', m.run]);
+    expect(m.runs[0]!.slice(2)).toEqual(['chat-host', '--base', m.base, '--run', m.run, '--host', m.base]);
     expect(existsSync(m.machineEnv().hcSocket)).toBe(false);
     await c.send({ op: chat.Op.Chats });
     expect(await c.next()).toEqual({ ok: true, chats: [] });
@@ -212,6 +502,25 @@ extendedDescribe('the chat feature on a machine (host subprocess lifecycle)', ()
     expect(await again.c.next()).toEqual({ ok: true, states: [] });
     c.close();
     again.c.close();
+  });
+
+  test('a newer Chat package on the same node replaces an idle host only on active demand', async () => {
+    const m = new FakeMachine();
+    machines.push(m);
+    m.env = { TEST_HOST_VERSION: 'v1.1.0' };
+    const first = await open(m, { packageVersion: '1.0.0' });
+    const pid = first.c.hello!.host.pid;
+    first.c.close();
+    const passive = await open(m, { start: false, packageVersion: '1.1.0' });
+    expect(passive.c.hello!.host.pid).toBe(pid);
+    passive.c.close();
+    const second = await open(m, { packageVersion: '1.1.0' });
+    expect(second.c.hello!.host.pid).not.toBe(pid);
+    expect(second.c.hello!.host.pluginVersion).toBe('1.1.0');
+    second.c.close();
+    const older = await open(m, { packageVersion: '1.0.0' });
+    expect(older.c.hello!.host.pid).toBe(second.c.hello!.host.pid);
+    older.c.close();
   });
 
   test('a host of the same build is kept, a newer one never replaced', async () => {
@@ -707,17 +1016,18 @@ async function endHost(m: FakeMachine) {
 
 extendedDescribe('the runtime of the chat host', () => {
   const BUILTIN = 'v1.0.0-builtin';
-  const STANDALONE = 'v1.0.0-standalone';
+  const NODE_VERSION = 'v1.0.0-node';
   let bundle: Promise<Buffer> | undefined;
 
   async function serve(m: FakeMachine, o: ChatMachineOptions, environ: Record<string, string> = {}) {
     const file = join(m.base, 'chat-host.mjs');
-    writeFileSync(file, await (bundle ??= buildChatHostBundle({ version: STANDALONE })), { mode: 0o600 });
+    writeFileSync(file, await (bundle ??= buildChatHostBundle()), { mode: 0o600 });
     m.env = { TEST_HOST_VERSION: BUILTIN, NODE_OPTIONS: '--require /nowhere.cjs', BUN_OPTIONS: '--preload /nowhere.js' };
     const env = m.machineEnv();
     return chatMachine({
       timing,
       command: () => cleanStart(runtimeArgv('bun', process.execPath, HOST)),
+      version: NODE_VERSION,
       stageBundle: async () => file,
       ...o,
     }).start({
@@ -736,7 +1046,7 @@ extendedDescribe('the runtime of the chat host', () => {
       const served = await serve(m, {}, { PATH: path });
       const { c, reply } = await open(m, { served });
       expect(reply).toEqual({ needsRuntime: false });
-      expect(c.hello?.host.version).toBe(STANDALONE);
+      expect(c.hello?.host.version).toBe(NODE_VERSION);
       expect(commandOf(c.hello!.host.pid)).toStartWith(join(path, kind));
       expect(existsSync(join(m.home, 'OWNED'))).toBe(false);
       c.close();
@@ -781,7 +1091,7 @@ extendedDescribe('the runtime of the chat host', () => {
     await endHost(m);
     const old = new Date(Date.now() - 30 * 24 * 60 * 60_000);
     const next = await open(m, { served });
-    expect(next.c.hello?.host.version).toBe(STANDALONE);
+    expect(next.c.hello?.host.version).toBe(NODE_VERSION);
     expect(commandOf(next.c.hello!.host.pid)).toStartWith(store.bin);
     // The host itself counts its runtime as used: started without the node.
     await endHost(m);
@@ -800,8 +1110,9 @@ extendedDescribe('the runtime of the chat host', () => {
     };
     const served = await serve(m, options);
     const tried = () => m.all.filter((t) => t.argv.includes('/usr/bin/false')).length;
-    const { c } = await open(m, { served });
+    const { c, reply } = await open(m, { served });
     expect(c.hello?.host.version).toBe(BUILTIN);
+    expect(reply).toEqual({ needsRuntime: true });
     c.close();
     const before = tried();
     expect(before).toBeGreaterThan(0);
@@ -817,7 +1128,7 @@ extendedDescribe('the runtime of the chat host', () => {
   test("bun runs collab-mcp in an agent's project without the project's code", async () => {
     const m = trappedMachine();
     const script = join(m.base, 'chat-host.mjs');
-    writeFileSync(script, await (bundle ??= buildChatHostBundle({ version: STANDALONE })));
+    writeFileSync(script, await (bundle ??= buildChatHostBundle()));
     const [file, ...args] = runtimeArgv(
       'bun',
       process.execPath,

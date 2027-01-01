@@ -3,7 +3,7 @@
 import { useCallback, useRef, useState } from 'react';
 import type { EditorStatus } from './model';
 
-type Notice = Extract<EditorStatus, { kind: 'ready' | 'conflict' }>;
+type Notice = Extract<EditorStatus, { kind: 'ready' | 'conflict' | 'saveAs' }>;
 type Editing = { kind: 'editing'; key: string; notice: Notice };
 type Saving = { kind: 'saving'; from: Editing };
 type Blocked = Exclude<EditorStatus, Notice>;
@@ -12,9 +12,10 @@ type Event =
   | { type: 'block'; status: Blocked }
   | { type: 'loaded'; key: string }
   | { type: 'save'; key: string }
-  | { type: 'failed'; attempt: Saving; conflict?: string }
-  | { type: 'disk'; disk: string; same: boolean }
-  | { type: 'dismiss'; disk: string };
+  | { type: 'failed'; attempt: Saving; notice?: Notice }
+  | { type: 'saveAs' }
+  | { type: 'disk'; conflict?: string }
+  | { type: 'dismiss'; disk?: string };
 
 function transition(state: Session, event: Event): Session {
   switch (event.type) {
@@ -26,13 +27,16 @@ function transition(state: Session, event: Event): Session {
       return state.kind === 'editing' && state.key === event.key ? { kind: 'saving', from: state } : state;
     case 'failed':
       if (state !== event.attempt) return state;
-      return event.conflict ? { ...event.attempt.from, notice: { kind: 'conflict', disk: event.conflict } } : { ...event.attempt.from };
+      return { ...event.attempt.from, notice: event.notice ?? event.attempt.from.notice };
+    case 'saveAs':
+      return state.kind === 'editing' ? { ...state, notice: { kind: 'saveAs' } } : state;
     case 'disk':
-      if (state.kind !== 'editing') return state;
-      if (event.same) return state.notice.kind === 'conflict' ? { ...state, notice: { kind: 'ready' } } : state;
-      if (state.notice.kind === 'ready' && state.notice.dismissed === event.disk) return state;
-      return { ...state, notice: { kind: 'conflict', disk: event.disk } };
+      if (state.kind !== 'editing' || state.notice.kind === 'saveAs') return state;
+      if (!event.conflict) return state.notice.kind === 'conflict' ? { ...state, notice: { kind: 'ready' } } : state;
+      if (state.notice.kind === 'ready' && state.notice.dismissed === event.conflict) return state;
+      return { ...state, notice: { kind: 'conflict', disk: event.conflict } };
     case 'dismiss':
+      if (state.kind === 'editing' && state.notice.kind === 'saveAs' && !event.disk) return { ...state, notice: { kind: 'ready' } };
       return state.kind === 'editing' && state.notice.kind === 'conflict' && state.notice.disk === event.disk
         ? { ...state, notice: { kind: 'ready', dismissed: event.disk } }
         : state;

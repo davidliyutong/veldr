@@ -5,6 +5,8 @@
 #                                         helpers without arguments) into
 #                                         ${NATIVE_OUT:-dist/native}, and its
 #                                         SHA256SUMS
+#   native/build.sh release-e2e <plat...> only the helpers and platforms
+#                                         needed for E2E (sets NATIVE_TARGETS)
 #   native/build.sh host <helper> <out>   one helper for this host (tests)
 #   native/build.sh test                  formatting, vet and the tests
 #   native/build.sh --print-matrix        "<helper> <platform> <file>" lines
@@ -40,6 +42,7 @@ RUST_TARGETS=(
   linux-amd64-musl:x86_64-unknown-linux-musl:x86_64-linux-musl
   linux-arm64-musl:aarch64-unknown-linux-musl:aarch64-linux-musl
   windows-amd64:x86_64-pc-windows-gnu:x86_64-windows-gnu
+  windows-arm64:aarch64-pc-windows-gnullvm:aarch64-windows-gnu
 )
 
 PYTHON=${PYTHON:-python3}
@@ -217,6 +220,9 @@ host_native_platform() {
     aarch64 | arm64) arch=arm64 ;;
     *) echo "native/build.sh: unsupported architecture $(uname -m)" >&2; exit 1 ;;
   esac
+  if [[ "$os" == windows && ( "${PROCESSOR_ARCHITECTURE:-}" == ARM64 || "${PROCESSOR_ARCHITEW6432:-}" == ARM64 ) ]]; then
+    arch=arm64
+  fi
   echo "${os}-${arch}${suffix}"
 }
 
@@ -426,8 +432,8 @@ build_rust_target() { # manifest pkg lib_stem install_name platform rust_triple 
   rustflags_toml+="]"
 
   local extra_env=()
-  if [[ "$triple" == x86_64-pc-windows-gnu ]]; then
-    # napi's build.rs checks for libnode.dll on windows-gnu even when
+  if [[ "$triple" == *-pc-windows-gnu* ]]; then
+    # napi's build.rs checks for libnode.dll on windows-gnu/gnullvm even when
     # dyn-symbols is enabled; provide a 0-byte sentinel and let zig-cc.sh strip
     # `-lnode` so the PE import table has zero static dependency on node/libnode.
     local stub_dir="$CARGO_TARGET_DIR/win-node-stub"
@@ -435,21 +441,27 @@ build_rust_target() { # manifest pkg lib_stem install_name platform rust_triple 
     : > "$stub_dir/libnode.dll"
     extra_env+=("LIBNODE_PATH=$(to_win_mixed "$stub_dir")")
   fi
-  if [[ "$triple" == x86_64-pc-windows-gnu || "$host_triple" == x86_64-pc-windows-gnu ]]; then
-    # rustc invokes `x86_64-w64-mingw32-dlltool` (cross) or `dlltool.exe` (native
-    # Windows host) for `raw-dylib` imports; route both to pinned `zig dlltool`.
+  if [[ "$triple" == *-pc-windows-gnu* || "$host_triple" == *-pc-windows-gnu* ]]; then
+    # rustc invokes `x86_64-w64-mingw32-dlltool` / `aarch64-w64-mingw32-dlltool` /
+    # `llvm-dlltool` (cross) or `dlltool.exe` (native Windows host) for `raw-dylib`
+    # imports; route all of them to pinned `zig dlltool` (which is llvm-dlltool).
+    local dlltool_name
     if is_windows_host; then
       local dlltool_cfg
       dlltool_cfg=$(printf 'arg:%s\narg:dlltool' "$zig_win")
-      write_win_wrapper "$linker_dir" "$zig_bin" x86_64-w64-mingw32-dlltool "$dlltool_cfg" >/dev/null
-      write_win_wrapper "$linker_dir" "$zig_bin" dlltool "$dlltool_cfg" >/dev/null
+      for dlltool_name in x86_64-w64-mingw32-dlltool aarch64-w64-mingw32-dlltool llvm-dlltool dlltool; do
+        write_win_wrapper "$linker_dir" "$zig_bin" "$dlltool_name" "$dlltool_cfg" >/dev/null
+      done
     else
-      local dlltool_script="$linker_dir/x86_64-w64-mingw32-dlltool" dlltool_body
+      local dlltool_script dlltool_body
       dlltool_body=$(printf '#!/usr/bin/env bash\nexec "%s" dlltool "$@"\n' "$zig_bin")
-      if [[ ! -f "$dlltool_script" ]] || [[ "$(cat "$dlltool_script")" != "$dlltool_body" ]]; then
-        printf '%s\n' "$dlltool_body" > "$dlltool_script"
-        chmod 0755 "$dlltool_script"
-      fi
+      for dlltool_name in x86_64-w64-mingw32-dlltool aarch64-w64-mingw32-dlltool llvm-dlltool; do
+        dlltool_script="$linker_dir/$dlltool_name"
+        if [[ ! -f "$dlltool_script" ]] || [[ "$(cat "$dlltool_script")" != "$dlltool_body" ]]; then
+          printf '%s\n' "$dlltool_body" > "$dlltool_script"
+          chmod 0755 "$dlltool_script"
+        fi
+      done
     fi
   fi
 
@@ -522,6 +534,7 @@ build_native_all() { # destdir
   local dest=$1 entry platform rest triple zig_target
   for entry in "${RUST_TARGETS[@]}"; do
     platform=${entry%%:*}
+    target_selected "$platform" || continue
     rest=${entry#*:}
     triple=${rest%%:*}
     zig_target=${rest#*:}
@@ -539,6 +552,7 @@ build_plugin_native_all() { # id destdir
   lib_stem=${info#* }
   while read -r platform; do
     [[ -z "$platform" ]] && continue
+    target_selected "$platform" || continue
     rest=$(rust_target_info "$platform")
     triple=${rest%%:*}
     zig_target=${rest#*:}
@@ -547,9 +561,43 @@ build_plugin_native_all() { # id destdir
   done < <(platforms_of "$id")
 }
 
+# Filters platforms by NATIVE_TARGETS (space/comma-separated platform list).
+# Empty NATIVE_TARGETS selects all platforms.
+target_selected() { # platform
+  local want=$1 filter=${NATIVE_TARGETS:-}
+  [[ -z "$filter" ]] && return 0
+  local norm=",${filter//[[:space:]]/,},"
+  [[ "$norm" == *",$want,"* ]]
+}
+
+# Linux helper platforms (gui-helper, gpupick) use linux-<arch> for both glibc
+# and musl Linux targets.
+linux_target_selected() { # linux-<arch>
+  local want=$1 filter=${NATIVE_TARGETS:-}
+  [[ -z "$filter" ]] && return 0
+  target_selected "$want" || target_selected "${want}-musl"
+}
+
+selected_csv() { # items...
+  local out="" sep="" item
+  for item in "$@"; do
+    out+="${sep}${item}"
+    sep=","
+  done
+  printf '%s' "$out"
+}
+
 build_termcore_zig() { # only($holder|termcore|all) destdir
   local only=$1 dest=$2
-  local ghostty_src sqlite_args=() prefix
+  local ghostty_src sqlite_args=() target_args=() selected_ptys=() prefix t p
+  for t in "${PTY_TARGETS[@]}"; do
+    p=${t%%:*}
+    target_selected "$p" && selected_ptys+=("$p")
+  done
+  (( ${#selected_ptys[@]} > 0 )) || return 0
+  if [[ -n "${NATIVE_TARGETS:-}" ]]; then
+    target_args=(-Dtargets="$(selected_csv "${selected_ptys[@]}")")
+  fi
   ghostty_src=$("$here/scripts/vt.sh" --source-only)
   if [[ "$only" != "$holder" ]]; then
     local sqlite_src
@@ -560,18 +608,17 @@ build_termcore_zig() { # only($holder|termcore|all) destdir
   (cd "$here/termcore" && zig build \
     -Donly="$only" \
     -Dholder="$holder" -Dghostty-src="$ghostty_src" \
+    "${target_args[@]+"${target_args[@]}"}" \
     "${sqlite_args[@]+"${sqlite_args[@]}"}" \
     --prefix "$prefix" \
     --cache-dir "$ZIG_LOCAL_CACHE_DIR/termcore")
   if [[ "$only" == "$holder" || "$only" == "all" ]]; then
-    for t in "${PTY_TARGETS[@]}"; do
-      local p=${t%%:*}
+    for p in "${selected_ptys[@]}"; do
       install -m 0755 "$prefix/bin/${holder}-$p" "$dest/${holder}-$p"
     done
   fi
   if [[ "$only" == "termcore" || "$only" == "all" ]]; then
-    for t in "${PTY_TARGETS[@]}"; do
-      local p=${t%%:*}
+    for p in "${selected_ptys[@]}"; do
       install -m 0755 "$prefix/bin/termcore-$p" "$dest/termcore-$p"
     done
   fi
@@ -579,10 +626,17 @@ build_termcore_zig() { # only($holder|termcore|all) destdir
 }
 
 build_gui_helper() { # destdir
-  local prefix
-  prefix=$(mktemp -d)
-  (cd "$here/gui-helper" && zig build --prefix "$prefix" --cache-dir "$ZIG_LOCAL_CACHE_DIR/gui-helper")
+  local prefix selected_linux=() target_args=() p
   for p in "${LINUX_TARGETS[@]}"; do
+    linux_target_selected "$p" && selected_linux+=("$p")
+  done
+  (( ${#selected_linux[@]} > 0 )) || return 0
+  if [[ -n "${NATIVE_TARGETS:-}" ]]; then
+    target_args=(-Dtargets="$(selected_csv "${selected_linux[@]}")")
+  fi
+  prefix=$(mktemp -d)
+  (cd "$here/gui-helper" && zig build "${target_args[@]+"${target_args[@]}"}" --prefix "$prefix" --cache-dir "$ZIG_LOCAL_CACHE_DIR/gui-helper")
+  for p in "${selected_linux[@]}"; do
     install -m 0755 "$prefix/bin/gui-helper-$p" "$1/gui-helper-$p"
   done
   rm -rf "$prefix"
@@ -607,6 +661,13 @@ write_sums() {
   [[ -f "$sums" ]] && cp "$sums" "$tmp"
   for h in "$@"; do
     while read -r p; do
+      if [[ -n "${NATIVE_TARGETS:-}" ]]; then
+        case "$h" in
+          vt) ;;
+          gui-helper | gpupick) linux_target_selected "$p" || continue ;;
+          *) target_selected "$p" || continue ;;
+        esac
+      fi
       local f
       f=$(file_of "$h" "$p")
       grep -v "  $f\$" "$tmp" > "$tmp.n" || true
@@ -616,6 +677,17 @@ write_sums() {
   done
   LC_ALL=C sort -k2 "$tmp" > "$sums"
   rm -f "$tmp"
+}
+
+rust_triples_for_selected() {
+  local entry platform rest triple
+  for entry in "${RUST_TARGETS[@]}"; do
+    platform=${entry%%:*}
+    target_selected "$platform" || continue
+    rest=${entry#*:}
+    triple=${rest%%:*}
+    echo "$triple"
+  done
 }
 
 release() {
@@ -638,7 +710,17 @@ release() {
     esac
   done
   ((need_zig)) && use_zig
-  ((need_rust)) && use_rust --all-targets
+  if ((need_rust)); then
+    if [[ -n "${NATIVE_TARGETS:-}" ]]; then
+      local rust_triples=() rt
+      while read -r rt; do
+        [[ -n "$rt" ]] && rust_triples+=("$rt")
+      done < <(rust_triples_for_selected)
+      use_rust "${rust_triples[@]+"${rust_triples[@]}"}"
+    else
+      use_rust --all-targets
+    fi
+  fi
   local built_termcore_all=0
   for h in "${helpers[@]}"; do
     case "$h" in
@@ -661,12 +743,23 @@ release() {
         cp "$vt/bin/ghostty-vt.wasm" "$out/ghostty-vt.wasm"
         ;;
       gui-helper)
-        echo "==> $h" >&2
-        build_gui_helper "$out"
+        local p any_linux=0
+        for p in "${LINUX_TARGETS[@]}"; do linux_target_selected "$p" && any_linux=1; done
+        if ((any_linux)); then
+          echo "==> $h" >&2
+          build_gui_helper "$out"
+        fi
         ;;
       gpupick)
-        echo "==> $h" >&2
-        for p in "${LINUX_TARGETS[@]}"; do build_gpupick "$p" "$out/$(file_of gpupick "$p")"; done
+        local p any_gpupick=0
+        for p in "${LINUX_TARGETS[@]}"; do linux_target_selected "$p" && any_gpupick=1; done
+        if ((any_gpupick)); then
+          echo "==> $h" >&2
+          for p in "${LINUX_TARGETS[@]}"; do
+            linux_target_selected "$p" || continue
+            build_gpupick "$p" "$out/$(file_of gpupick "$p")"
+          done
+        fi
         ;;
       native)
         echo "==> $h" >&2
@@ -680,6 +773,14 @@ release() {
   done
   write_sums "${helpers[@]}"
   echo "==> $out/SHA256SUMS" >&2
+}
+
+release_e2e() {
+  if [[ $# -eq 0 ]]; then
+    echo "usage: native/build.sh release-e2e <platform> [platform...]" >&2
+    exit 2
+  fi
+  NATIVE_TARGETS="$*" release
 }
 
 host() { # helper out
@@ -803,6 +904,7 @@ case "$cmd" in
     build_rust_target "$here/rust/Cargo.toml" host host "" "$platform" "$triple" "${rest#*:}" "$3"
     ;;
   release) release "$@" ;;
+  release-e2e) release_e2e "$@" ;;
   host) host "$@" ;;
   test) run_tests ;;
   --print-matrix) print_matrix ;;

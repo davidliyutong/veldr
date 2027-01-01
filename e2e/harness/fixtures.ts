@@ -73,6 +73,8 @@ interface TestFixtures {
     args?: readonly string[];
     prepare?: (instance: Instance) => void;
     executable?: string;
+    terminalCore?: boolean;
+    preseed?: boolean;
   };
   term: TermClient;
   /** Options controlling the Electron remote-mode `app` / `remoteClient` fixture. */
@@ -178,6 +180,7 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
   },
 
   term: async ({ instance }, use) => {
+    await instance.ensureTerminalCore();
     const t = new TermClient(instance);
     await use(t);
     t.close();
@@ -243,12 +246,14 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
             .catch(() => {});
         }
       }
+      let deferredRemoval = false;
       if (isolated) {
         if (paired) d.unregisterRemoteTarget(paired.target);
         await d.close();
       } else if (paired) {
         try {
-          await d.disconnectRemote(paired.hubId, paired.target);
+          await d.disconnectRemote(paired.hubId, paired.target, { deferRemoval: true });
+          deferredRemoval = d.activeHubId === paired.hubId;
         } catch {
           // If the shared worker Electron became unresponsive, drop it so the
           // next test gets a clean Electron instance.
@@ -261,10 +266,14 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
       }
       // Wait briefly for any `<slug> dial` process spawned for this instance to
       // exit before `instance.stop()` checks `processesOf(instance.home)`.
-      await waitFor(() => processesOf(instance.home).every((p) => !p.command.includes(' dial ')), {
-        what: 'remote dial child to exit',
-        timeout: 5_000,
-      }).catch(() => {});
+      // When removal is deferred, `instance.stop()` closes `client.sock` next,
+      // terminating `dial` immediately, and `home.remove()` enforces zero leftovers.
+      if (!deferredRemoval) {
+        await waitFor(() => processesOf(instance.home).every((p) => !p.command.includes(' dial ')), {
+          what: 'remote dial child to exit',
+          timeout: 5_000,
+        }).catch(() => {});
+      }
     }
   },
 

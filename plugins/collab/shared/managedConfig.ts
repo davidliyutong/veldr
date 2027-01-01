@@ -11,7 +11,12 @@ import { basename, dirname, join, posix } from 'node:path';
 import { promisify } from 'node:util';
 import { Fail } from '../../../backend/shared/contracts/errors.ts';
 import { defaultRedactor, detectSecretPatterns } from '../../../backend/shared/contracts/errors.ts';
-import { MANAGED_CONFIG_CATEGORIES, parseManagedMcpJson, RESERVED_MCP_PREFIX, type ManagedMcpParseProblem } from '../protocol.ts';
+import {
+  MANAGED_CONFIG_CATEGORIES,
+  parseManagedMcpJson,
+  RESERVED_MCP_PREFIX,
+  type ManagedMcpParseProblem,
+} from '../../../backend/shared/contracts/managedMcp.ts';
 import type { ManagedConfigFile } from './types.ts';
 import type {
   ConfigProblem,

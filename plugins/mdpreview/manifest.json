@@ -5,7 +5,7 @@
     "host": "^1.0.0"
   },
   "api": "workbench",
-  "defaultInstall": true,
+  "category": "documents",
   "entrypoints": {
     "ui": "ui/index.ts"
   },

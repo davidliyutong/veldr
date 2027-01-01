@@ -64,6 +64,7 @@ import { usageProtocol } from '../protocol.ts';
 export type { LocateSession, Transcript } from './session.ts';
 
 export interface UsageMachineOptions {
+  worker?: typeof import('../../../backend/machine/state-worker.ts').machineWorker;
   /** The providers' endpoints (tests point them at fake servers). */
   urls?: Partial<Urls>;
   timing?: Partial<UsageTiming>;
@@ -117,7 +118,7 @@ export function usageMachine(o: UsageMachineOptions = {}) {
     const now = o.now ?? Date.now;
     const memo = new Memo();
     const pricing = new PriceCache<MachineSession>();
-    const cache = new CacheWorker(env.base, env.signal);
+    const cache = new CacheWorker(env.base, env.signal, o.worker);
     const dbLimits: DBLimits = { ...DB_LIMITS, ...o.dbLimits };
     const scanner = new CostScanner(env.base, dbLimits, cache);
     const sessions = new SessionReader(scanner, { ...SESSION_LIMITS, ...o.sessionLimits });

@@ -1,12 +1,47 @@
 // Temporary herdr-core adapter. A new or changed terminal service always
 // requires the caller to retry through the native owner.
+import { closeSync, constants, fstatSync, openSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { Fail } from '#shared/lib/fail.ts';
 import { defaultRedactor } from '#shared/lib/redact.ts';
 import { classifySystemError } from '#shared/lib/syserr.ts';
+import { sleep } from '#shared/lib/wait.ts';
 import { HCCode, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import { validDigest, type TerminalCore } from './core.ts';
 import { prepareCoreSocket } from './coresocket.ts';
 import type { Conn } from './stream.ts';
+import { tryLock } from './sys/fs.ts';
+
+const CORE_LOCK_TIMEOUT_MS = 15_000;
+const CORE_LOCK_POLL_MS = 50;
+
+/** Acquires the instance's shared `termcore.lock` (matching Rust `daemon.rs`)
+ * so delegated legacy mutations never race native `termcore` launches or stops. */
+async function acquireCoreLock(run: string, signal: AbortSignal): Promise<number> {
+  signal.throwIfAborted();
+  const fd = openSync(
+    join(run, 'termcore.lock'),
+    constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    0o600,
+  );
+  try {
+    const st = fstatSync(fd);
+    const uid = process.geteuid?.() ?? process.getuid!();
+    if (!st.isFile() || st.uid !== uid || st.nlink !== 1 || (st.mode & 0o077) !== 0) {
+      throw new Fail(HCCode.StartFailed, 409, 'unsafe terminal core lock');
+    }
+    const deadline = Date.now() + CORE_LOCK_TIMEOUT_MS;
+    while (!tryLock(fd, 'exclusive')) {
+      if (Date.now() >= deadline) throw new Fail(HCCode.StartFailed, 409, 'terminal core lock busy');
+      await sleep(CORE_LOCK_POLL_MS, signal);
+      signal.throwIfAborted();
+    }
+    return fd;
+  } catch (e) {
+    closeSync(fd);
+    throw e;
+  }
+}
 
 type Failed = (code: string, e: unknown, extra?: Pick<Reply, 'hc_installed'>) => Promise<void>;
 
@@ -40,68 +75,85 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
       return failed(HCCode.StartFailed, new Fail(HCCode.StartFailed, 409, 'another node serves this instance now'), {
         hc_installed: false,
       });
-    switch (h.action) {
-      case 'ensure':
-        return ensure(conn, h, core, signal, failed);
-      case 'start':
-      case 'restart': {
-        const decision = await core.decide(pref, signal);
-        if (decision.action === 'refuse-occupied') {
-          return failed(HCCode.StartFailed, new Fail(HCCode.StartFailed, 409, `terminal core socket is occupied (${decision.reason})`));
-        }
-        const kind = decision.kind;
-        const running = decision.action === 'adopt';
-        if (kind === 'internal') return failed(HCCode.StartFailed, new Error('terminal service changed'));
-        // TEMPORARY herdr-core compatibility (AGENTS.md Rule 7): adopt running legacy core.
-        if (running && h.action === 'start') break;
-        const herdr = core.herdr;
-        if (h.digest) {
-          const got = await herdr.digest(true);
-          if (got === '') return failed(HCCode.NotInstalled, new Error('herdr-core is not installed'));
-          if (got !== h.digest)
-            return failed(HCCode.BadDigest, new Error(`herdr-core's sha256 ${got} does not match expected ${h.digest}`));
-        } else if ((await herdr.digest()) === '') return failed(HCCode.NotInstalled, new Error('herdr-core is not installed'));
-        // herdr-core starts the core detached from the node (a user service
-        // or launchd job); a restart's successor adopts the programs.
-        try {
-          if (!running) await prepareCoreSocket(core.socket);
-          await herdr.run(['server', h.action, '--json'], signal);
-        } catch (e) {
-          return failed(codeOf(e, HCCode.StartFailed), e);
-        }
-        await herdr.privateSocket();
-        break;
+    let lockFd: number | undefined;
+    if (h.action === 'ensure' || h.action === 'start' || h.action === 'restart' || h.action === 'stop') {
+      try {
+        lockFd = await acquireCoreLock(dirname(core.socket), signal);
+      } catch (e) {
+        if (signal.aborted) throw e;
+        return failed(
+          h.action === 'stop' ? HCCode.StopFailed : HCCode.StartFailed,
+          e,
+          h.action === 'ensure' ? { hc_installed: false } : undefined,
+        );
       }
-      case 'stop':
-        try {
-          await core.stopLegacy(signal);
-        } catch (e) {
-          return failed(e instanceof Fail && e.code === HCCode.NotInstalled ? e.code : HCCode.StopFailed, e);
-        }
-        break;
-      case 'install': {
-        // herdr-core's executable, uploaded by the hub.
-        await writeLine(st, { ok: true } satisfies Reply);
-        try {
-          await core.herdr.install(h.digest ?? '', conn.reader);
-        } catch (e) {
-          return failed(codeOf(e, HCCode.BadDigest), e);
-        }
-        break;
-      }
-      case 'install-embedded':
-        // The herdr-core this build carries, when it is the one the hub
-        // expects (the digest this build reported).
-        try {
-          await core.herdr.installEmbedded(h.digest ?? '');
-        } catch (e) {
-          return failed((e as { code?: string }).code ?? HCCode.BadDigest, e);
-        }
-        break;
-      default:
-        return writeLine(st, { ok: false, error: `hc: unknown action ${JSON.stringify(h.action ?? '')}` } satisfies Reply);
     }
-    return writeLine(st, { ok: true, hc: await core.status(signal, pref) } satisfies Reply);
+    try {
+      switch (h.action) {
+        case 'ensure':
+          return await ensure(conn, h, core, signal, failed);
+        case 'start':
+        case 'restart': {
+          const decision = await core.decide(pref, signal);
+          if (decision.action === 'refuse-occupied') {
+            return failed(HCCode.StartFailed, new Fail(HCCode.StartFailed, 409, `terminal core socket is occupied (${decision.reason})`));
+          }
+          const kind = decision.kind;
+          const running = decision.action === 'adopt';
+          if (kind === 'internal') return failed(HCCode.StartFailed, new Error('terminal service changed'));
+          // TEMPORARY herdr-core compatibility (AGENTS.md Rule 7): adopt running legacy core.
+          if (running && h.action === 'start') break;
+          const herdr = core.herdr;
+          if (h.digest) {
+            const got = await herdr.digest(true);
+            if (got === '') return failed(HCCode.NotInstalled, new Error('herdr-core is not installed'));
+            if (got !== h.digest)
+              return failed(HCCode.BadDigest, new Error(`herdr-core's sha256 ${got} does not match expected ${h.digest}`));
+          } else if ((await herdr.digest()) === '') return failed(HCCode.NotInstalled, new Error('herdr-core is not installed'));
+          // herdr-core starts the core detached from the node (a user service
+          // or launchd job); a restart's successor adopts the programs.
+          try {
+            if (!running) await prepareCoreSocket(core.socket);
+            await herdr.run(['server', h.action, '--json'], signal);
+          } catch (e) {
+            return failed(codeOf(e, HCCode.StartFailed), e);
+          }
+          await herdr.privateSocket();
+          break;
+        }
+        case 'stop':
+          try {
+            await core.stopLegacy(signal);
+          } catch (e) {
+            return failed(e instanceof Fail && e.code === HCCode.NotInstalled ? e.code : HCCode.StopFailed, e);
+          }
+          break;
+        case 'install': {
+          // herdr-core's executable, uploaded by the hub.
+          await writeLine(st, { ok: true } satisfies Reply);
+          try {
+            await core.herdr.install(h.digest ?? '', conn.reader);
+          } catch (e) {
+            return failed(codeOf(e, HCCode.BadDigest), e);
+          }
+          break;
+        }
+        case 'install-embedded':
+          // The herdr-core this build carries, when it is the one the hub
+          // expects (the digest this build reported).
+          try {
+            await core.herdr.installEmbedded(h.digest ?? '');
+          } catch (e) {
+            return failed((e as { code?: string }).code ?? HCCode.BadDigest, e);
+          }
+          break;
+        default:
+          return writeLine(st, { ok: false, error: `hc: unknown action ${JSON.stringify(h.action ?? '')}` } satisfies Reply);
+      }
+      return writeLine(st, { ok: true, hc: await core.status(signal, pref) } satisfies Reply);
+    } finally {
+      if (lockFd !== undefined) closeSync(lockFd);
+    }
   });
 }
 

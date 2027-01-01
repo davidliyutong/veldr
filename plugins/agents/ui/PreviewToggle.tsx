@@ -12,7 +12,6 @@ import { useTerms } from '@host/terminals';
 import { isLive } from '@workspace/terminal/protocol';
 import { IconButton } from '@workspace/ui/IconButton';
 import type { HeaderActionsComponent } from '@host/contributions';
-import '@workspace/session-views/terminalPreview/terminalPreview.css';
 
 export const PreviewToggle: HeaderActionsComponent = ({ m, terminal }) => {
   const record = useTerms((s) => s.machines[m]?.terminals[terminal]);

@@ -1,6 +1,7 @@
 // The Git plugin's requests to the hub (plugins/git): reads are
 // GETs with their parameters in the query, changes POSTs with a JSON body.
 // The types are those of the machine side (plugins/git/protocol.ts).
+import type { RemoteReply, RemoteStart, RemoteStep } from '../shared/contract.ts';
 import type { GitBlob } from '@host/services';
 import { answer, ApiError, failureOf, httpCode, jsonInit, makeErrorText, request } from '@host/http';
 
@@ -408,4 +409,38 @@ export const gitApi = {
     post<WriteIndexResult>(m, 'writeIndex', { ...body, repo, path }, signal),
   /** A change (Params of plugins/git/protocol.ts). */
   run: (m: string, repo: string, action: string, params: Record<string, unknown> = {}) => post(m, action, { ...params, repo }),
+  /** Prompt changes and the final result share one response, including while the user is away. */
+  async remoteRun(m: string, body: RemoteStart, signal: AbortSignal, onPrompt: (step: Extract<RemoteStep, { op: string }>) => void) {
+    const res = await request(`${base(m)}/remote`, { ...jsonInit('POST', body), cache: 'no-store', signal });
+    if (!res.ok || !res.body) {
+      await answer(res, failure);
+      throw new GitError('transport', 'no git response');
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let left = '';
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        const lines = (left + decoder.decode(value, { stream: !done })).split('\n');
+        if (!done) left = lines.pop()!;
+        for (const line of lines) {
+          if (!line) continue;
+          const step = JSON.parse(line) as RemoteStep;
+          if ('done' in step) return step;
+          onPrompt(step);
+        }
+        if (done) throw new GitError('transport', 'git operation ended without a result');
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+  },
+  remoteReply: (m: string, body: RemoteReply, signal: AbortSignal) => post<{ accepted: true }>(m, 'remote', body, signal),
+  /** Cancels an active interactive remote Git operation on the hub. */
+  cancelRemote: (m: string, op: string): Promise<void> =>
+    request(`${base(m)}/remote/${encodeURIComponent(op)}`, { method: 'DELETE', cache: 'no-store' }).then(
+      () => undefined,
+      () => undefined,
+    ),
 };

@@ -12,12 +12,12 @@ use napi::{Env, Error, Result, Status};
 use napi_derive::napi;
 
 use crate::search::{
-    run_search, SearchError, SearchOptions, SearchOutput, SearchState, MAX_FILES, MAX_FILE_SIZE,
-    MAX_LINE_BYTES,
+    run_search, SearchCursor, SearchError, SearchOptions, SearchOutput, SearchState, MAX_FILES,
+    MAX_FILE_SIZE, MAX_LINE_BYTES,
 };
 
 /// ABI version verified by the search plugin machine loader.
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 
 /// Searches at once in this process, whichever worker started them.
 const MAX_RUNNING: usize = 4;
@@ -112,6 +112,12 @@ impl Default for SearchCancelToken {
 }
 
 #[napi(object)]
+pub struct NativeSearchCursor {
+    pub path: String,
+    pub line: u32,
+}
+
+#[napi(object)]
 pub struct NativeSearchOptions {
     pub dir: String,
     pub query: String,
@@ -126,6 +132,7 @@ pub struct NativeSearchOptions {
     pub max_file_size: Option<u32>,
     pub max_files: Option<u32>,
     pub max_line_bytes: Option<u32>,
+    pub cursor: Option<NativeSearchCursor>,
 }
 
 #[napi(object)]
@@ -150,6 +157,7 @@ pub struct NativeSearchResult {
     pub truncated: Option<bool>,
     pub reason: Option<String>,
     pub skipped_long_lines: Option<u32>,
+    pub next_cursor: Option<NativeSearchCursor>,
 }
 
 impl From<SearchOutput> for NativeSearchResult {
@@ -177,6 +185,10 @@ impl From<SearchOutput> for NativeSearchResult {
             truncated: out.truncated,
             reason: out.reason,
             skipped_long_lines: out.skipped_long_lines,
+            next_cursor: out.next_cursor.map(|c| NativeSearchCursor {
+                path: c.path,
+                line: c.line,
+            }),
         }
     }
 }
@@ -214,6 +226,10 @@ pub fn search_project<'env>(
             .max_line_bytes
             .map(|v| v as usize)
             .unwrap_or(MAX_LINE_BYTES),
+        cursor: options.cursor.map(|c| SearchCursor {
+            path: c.path,
+            line: c.line,
+        }),
     };
     let state = Arc::clone(&token.state);
     let (deferred, promise) = env.create_deferred::<NativeSearchResult, Resolver>()?;

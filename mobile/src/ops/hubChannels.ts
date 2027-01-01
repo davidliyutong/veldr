@@ -150,6 +150,8 @@ interface TermAttachmentMeta {
   readonly terminal: string;
   readonly requestedCols: number;
   readonly requestedRows: number;
+  /** Per-attachment FIFO wire-write tail so input/resize/focus finish before detach. */
+  tail: Promise<void>;
 }
 
 interface TermAttachResult {
@@ -157,6 +159,8 @@ interface TermAttachResult {
   readonly cols: number;
   readonly rows: number;
 }
+
+type TermAttachment = AttachmentEntry<TermAttachmentMeta, number, number, TermAttachResult>;
 
 function termError(err: { kind?: unknown; message?: unknown }): HubOpError {
   return new HubOpError(typeof err.kind === 'string' ? err.kind : 'error', typeof err.message === 'string' ? err.message : undefined);
@@ -173,6 +177,10 @@ export class TermChannel extends JsonChannel {
    * follows one only while its terminal core runs (passive). */
   private readonly machines = new Map<string, MachineBackendState>();
   private readonly attachments = new AttachmentTable<TermAttachmentMeta, number, number, TermAttachResult>();
+  /** Per-(machine, terminal) drain barrier for an evicted stream whose queued
+   * writes and detach frame are still hitting the wire; a subsequent attach
+   * waits on it before dispatching `{ t: 'attach' }`. */
+  private readonly draining = new Map<string, Promise<void>>();
   /** Output bytes shown and not yet acknowledged, by stream. */
   private readonly unacked = new Map<number, number>();
   private ackTimer?: ReturnType<typeof setTimeout>;
@@ -271,9 +279,11 @@ export class TermChannel extends JsonChannel {
       terminal,
       requestedCols: cols,
       requestedRows: rows,
+      tail: Promise.resolve(),
     });
     this.ready(m).then(
-      () => {
+      async () => {
+        while (this.draining.has(slot)) await this.draining.get(slot);
         if (!this.attachments.isPreparing(entry)) return;
         const rid = ++this.rid;
         if (!this.attachments.dispatch(entry, rid, this.answerTimeoutMs, () => new LinkLostError('no answer to attach in time'))) {
@@ -292,19 +302,49 @@ export class TermChannel extends JsonChannel {
     return entry.ready;
   }
 
-  private stream(m: string, terminal: string): Promise<number> {
-    const entry = this.attachments.getSlot(key(m, terminal));
-    return entry
-      ? entry.ready.then((r) => r.stream)
-      : Promise.reject(new HubOpError('not_attached', `terminal ${terminal} is not subscribed`));
+  private resolveEntry(m: string, terminal: string, s?: number): TermAttachment | undefined {
+    if (s !== undefined) {
+      const entry = this.attachments.getByBinding(s);
+      if (!entry || entry.meta.machine !== m || entry.meta.terminal !== terminal) return undefined;
+      return entry;
+    }
+    return this.attachments.getSlot(key(m, terminal));
+  }
+
+  private enqueue<T>(m: string, terminal: string, s: number | undefined, work: (stream: number) => Promise<T>): Promise<T> {
+    const entry = this.resolveEntry(m, terminal, s);
+    if (!entry) {
+      return Promise.reject(
+        new HubOpError(
+          'not_attached',
+          s !== undefined ? `terminal ${terminal} stream ${s} is not subscribed` : `terminal ${terminal} is not subscribed`,
+        ),
+      );
+    }
+    const bound = entry.phase.kind === 'attached' ? entry.phase.binding : undefined;
+    const prev = entry.meta.tail;
+    const next = prev.then(async () => {
+      const stream = bound !== undefined ? bound : (await entry.ready).stream;
+      if (entry.phase.kind === 'detached' && entry.phase.reason !== 'local') {
+        throw new HubOpError('not_attached', `terminal ${terminal} is not subscribed`);
+      }
+      return work(stream);
+    });
+    entry.meta.tail = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
   }
 
   /** Types bytes (or text, as UTF-8) into the terminal's stream. */
-  input(m: string, terminal: string, data: string | Uint8Array): Promise<unknown> {
+  input(m: string, terminal: string, data: string | Uint8Array, s?: number): Promise<unknown> {
     const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
-    // Inputs of a terminal wait for the same attach, so they go out in the
-    // order they were given.
-    return this.stream(m, terminal).then((s) => this.send(encodeFrame(s, FrameKind.Data, bytes)).then(() => ({ sent: bytes.byteLength })));
+    // Inputs of a terminal serialize on its attachment tail so they go out in
+    // order and strictly ahead of a local detach.
+    return this.enqueue(m, terminal, s, (stream) =>
+      this.send(encodeFrame(stream, FrameKind.Data, bytes)).then(() => ({ sent: bytes.byteLength })),
+    );
   }
 
   /** The terminal's own answers to its program (device attributes, cursor
@@ -319,23 +359,40 @@ export class TermChannel extends JsonChannel {
     return this.send(JSON.stringify({ t: 'facts', s, display })).then(() => ({}));
   }
 
-  resize(m: string, terminal: string, cols: number, rows: number): Promise<unknown> {
-    return this.stream(m, terminal).then((s) => this.send(JSON.stringify({ t: 'resize', s, cols, rows })).then(() => ({})));
+  resize(m: string, terminal: string, cols: number, rows: number, s?: number): Promise<unknown> {
+    return this.enqueue(m, terminal, s, (stream) => this.send(JSON.stringify({ t: 'resize', s: stream, cols, rows })).then(() => ({})));
   }
 
-  focus(m: string, terminal: string, focused: boolean): Promise<unknown> {
-    return this.stream(m, terminal).then((s) => this.send(JSON.stringify({ t: 'focus', s, focused })).then(() => ({})));
+  focus(m: string, terminal: string, focused: boolean, s?: number): Promise<unknown> {
+    return this.enqueue(m, terminal, s, (stream) => this.send(JSON.stringify({ t: 'focus', s: stream, focused })).then(() => ({})));
   }
 
-  detach(m: string, terminal: string): Promise<unknown> {
-    const detached = this.attachments.detachSlot(key(m, terminal), new HubOpError('detached', 'unsubscribed'));
+  detach(m: string, terminal: string, s?: number): Promise<unknown> {
+    const slot = key(m, terminal);
+    let detached: DetachedAttachment<TermAttachmentMeta, number, number, TermAttachResult> | undefined;
+    if (s !== undefined) {
+      const entry = this.attachments.getByBinding(s);
+      if (!entry || entry.meta.machine !== m || entry.meta.terminal !== terminal) return Promise.resolve({});
+      detached = this.attachments.detachEntry(entry, new HubOpError('detached', 'unsubscribed'));
+    } else {
+      detached = this.attachments.detachSlot(slot, new HubOpError('detached', 'unsubscribed'));
+    }
     if (!detached || detached.binding === undefined) return Promise.resolve({});
-    const s = detached.binding;
-    this.unacked.delete(s);
-    void this.send(JSON.stringify({ t: 'focus', s, focused: false })).catch(() => {});
-    return this.send(JSON.stringify({ t: 'detach', s }))
-      .then(() => ({}))
-      .catch(() => ({}));
+    const stream = detached.binding;
+    const entry = detached.entry;
+    this.unacked.delete(stream);
+    const drain = entry.meta.tail.then(async () => {
+      if (this.dead) return;
+      await this.send(JSON.stringify({ t: 'focus', s: stream, focused: false })).catch(() => {});
+      if (this.dead) return;
+      await this.send(JSON.stringify({ t: 'detach', s: stream })).catch(() => {});
+    });
+    entry.meta.tail = drain;
+    this.draining.set(slot, drain);
+    void drain.finally(() => {
+      if (this.draining.get(slot) === drain) this.draining.delete(slot);
+    });
+    return drain.then(() => ({}));
   }
 
   protected receive(data: string | Uint8Array): void {
@@ -517,6 +574,7 @@ export class TermChannel extends JsonChannel {
     if (this.ackTimer !== undefined) clearTimeout(this.ackTimer);
     this.ackTimer = undefined;
     this.unacked.clear();
+    this.draining.clear();
     const err = cause ?? new LinkLostError(`terminal channel closed: ${reason}`);
     this.calls.rejectAll(err);
     for (const entry of this.machines.values()) {
@@ -552,8 +610,11 @@ interface ChatSubMeta {
   readonly machine: string;
   readonly chat: string;
   /** The client's name of a view's subscription, which its events and its
-   * end are told with; none for one that only carries commands. */
-  readonly ref?: string;
+   * end are told with; none for one that only carries commands or is draining. */
+  ref?: string;
+  /** Demoted from a view subscription while in-flight commands settle;
+   * detaches immediately once pending reaches 0. */
+  draining?: boolean;
   /** Its commands whose ack has not come. */
   pending: number;
   idle?: ReturnType<typeof setTimeout>;
@@ -563,6 +624,7 @@ type ChatAttachment = AttachmentEntry<ChatSubMeta, string, string, Record<string
 
 const viewSlot = (ref: string) => `v\u0000${ref}`;
 const commandSlot = (machine: string, chat: string) => `c\u0000${machine}\u0000${chat}`;
+const drainingSlot = (sub: string) => `d\u0000${sub}`;
 
 /** One `/api/p/chat/ws` channel: the chats it attached, the permissions they
  * ask and its commands' acks.
@@ -610,10 +672,20 @@ export class ChatChannel extends JsonChannel {
     return this.open(slot, machine, chat, msg, ref).ready;
   }
 
-  /** Ends the view's subscription named ref (by default, the chat's). */
+  /** Ends the view's subscription named ref (by default, the chat's).
+   * When commands are still awaiting ack on this subscription, detaches only
+   * the view identity and moves the entry to a unique draining slot so a
+   * returning view opens a fresh subscription while in-flight commands settle. */
   unsubscribe(machine: string, chat: string, ref = key(machine, chat)): Promise<unknown> {
-    const entry = this.attachments.getSlot(viewSlot(ref));
+    const slot = viewSlot(ref);
+    const entry = this.attachments.getSlot(slot);
     if (!entry) return Promise.resolve({});
+    if (entry.meta.pending > 0) {
+      entry.meta.ref = undefined;
+      entry.meta.draining = true;
+      this.attachments.moveSlot(slot, drainingSlot(entry.meta.sub));
+      return Promise.resolve({});
+    }
     return this.end(entry);
   }
 
@@ -645,15 +717,20 @@ export class ChatChannel extends JsonChannel {
    * (the hub takes a command on any of the chat's), else one attached for
    * commands only, which replays nothing. */
   private commandSub(machine: string, chat: string): ChatAttachment {
-    const existing = this.attachments.findActive((e) => e.meta.machine === machine && e.meta.chat === chat);
+    const existing = this.attachments.findActive((e) => !e.meta.draining && e.meta.machine === machine && e.meta.chat === chat);
     if (existing) return existing;
     return this.open(commandSlot(machine, chat), machine, chat, { from: AFTER_ALL });
   }
 
-  /** A subscription only commands use ends once none was sent for a while. */
+  /** A subscription only commands use ends once none was sent for a while;
+   * a demoted draining view subscription detaches immediately on drain. */
   private idle(entry: ChatAttachment): void {
     const meta = entry.meta;
     if (meta.ref !== undefined || meta.pending > 0 || !this.attachments.isActive(entry)) return;
+    if (meta.draining) {
+      void this.end(entry);
+      return;
+    }
     if (meta.idle !== undefined) clearTimeout(meta.idle);
     meta.idle = setTimeout(() => {
       meta.idle = undefined;

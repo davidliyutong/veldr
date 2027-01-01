@@ -38,10 +38,14 @@ export const MACHINE_NATIVE_PLATFORMS = [
 ] as const;
 
 /** All platforms supported by hub-side plugin native addons (POSIX + Windows). */
-export const HUB_NATIVE_PLATFORMS = [...MACHINE_NATIVE_PLATFORMS, 'windows-amd64'] as const;
+export const HUB_NATIVE_PLATFORMS = [...MACHINE_NATIVE_PLATFORMS, 'windows-amd64', 'windows-arm64'] as const;
 
 export type MachineNativePlatform = (typeof MACHINE_NATIVE_PLATFORMS)[number];
 export type NativePlatform = (typeof HUB_NATIVE_PLATFORMS)[number];
+
+export function isMachineNativePlatform(platform: NativePlatform): platform is MachineNativePlatform {
+  return !platform.startsWith('windows-');
+}
 
 /** Upper bound on a single plugin native addon binary (16 MiB). */
 export const MAX_PLUGIN_NATIVE_BYTES = 16 << 20;
@@ -81,7 +85,7 @@ export interface PluginNativeLoaderOptions {
   readonly bypassCache?: boolean;
 }
 
-/** Platforms a plugin declaring `targets` builds native binaries for: all 7
+/** Platforms a plugin declaring `targets` builds native binaries for: all 8
  * when `hub` is targeted, or the 6 POSIX targets for `machine`-only plugins. */
 export function nativePlatformsFor(targets: readonly NativeTarget[]): readonly NativePlatform[] {
   return targets.includes('hub') ? HUB_NATIVE_PLATFORMS : MACHINE_NATIVE_PLATFORMS;
@@ -118,7 +122,7 @@ export function currentNativePlatform(opts?: {
     if (a === 'amd64') return musl ? 'linux-amd64-musl' : 'linux-amd64';
     return musl ? 'linux-arm64-musl' : 'linux-arm64';
   }
-  if (platform === 'win32' && a === 'amd64') return 'windows-amd64';
+  if (platform === 'win32') return a === 'arm64' ? 'windows-arm64' : 'windows-amd64';
   return null;
 }
 

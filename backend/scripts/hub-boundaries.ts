@@ -20,7 +20,7 @@ interface Plugin {
 const api =
   /^backend\/plugin-api\/(?:plugin|http|settings|machines|store|log|schema|access|async|brand|channels|errors|worker|watches|filesystem|userfile|transfer|network|agents|streams|agentproto|chatproto|chat|terminal|text|layout|loopback|artifacts|downloads|models|ai-runtime|code-server|sdk|perf|environment|owned\/machines)\.ts$/;
 const portable =
-  /^backend\/shared\/contracts\/(?:oneshot|protocol|agentproto|chat|chatproto|agents|brand|errors|languages|terminal|sdk)\.ts$/;
+  /^backend\/shared\/contracts\/(?:oneshot|protocol|agentproto|chat|chatproto|agents|managedMcp|brand|errors|languages|terminal|sdk)\.ts$/;
 const vendor = /^backend\/shared\/vendor\/\w+\.ts$/;
 
 export function hubImports(root: string, plugins: readonly Plugin[]) {
@@ -44,6 +44,13 @@ export function hubImports(root: string, plugins: readonly Plugin[]) {
     if (wrapper && file.program.body.some((n) => n.type !== 'ExportNamedDeclaration' || !n.source)) report('invalid vendor export');
     for (const { specifier, typeOnly } of refs) {
       if (isBuiltin(specifier) || specifier === 'bun' || specifier.startsWith('bun:')) continue;
+      // Generated resources may be absent before a package build. Only
+      // the owner can inline them and the packer resolves symlinks.
+      if (owner && /\.(?:vsix\?base64|bin\?gzip)$/.test(specifier)) {
+        const asset = join(source, '..', specifier).replaceAll('\\', '/');
+        if (pure || !asset.startsWith('plugins/' + owner.id + '/')) report(specifier);
+        continue;
+      }
       let target = workspace.get(specifier) ?? resolveTsSpecifier(source, specifier, files, REPO_BACKEND_ALIASES, root);
       if (!target) {
         const pkg = specifier

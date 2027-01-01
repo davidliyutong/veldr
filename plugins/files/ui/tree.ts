@@ -21,11 +21,10 @@ import { mainWindow } from '@workspace/ui/window';
 // (pasted in any explorer of its machine), and a change on a machine lists
 // its folders again in every tree that shows them.
 
-import { compileExclude } from '../shared/contract.ts';
+import { compileExclude, MAX_FILTER_BYTES, type FilterEnd, type FilterMatch } from '../shared/contract.ts';
 import { fileRead } from './reads';
 import { create, type StoreApi, type UseBoundStore } from 'zustand';
 import type { PluginContext } from '@host/services';
-import { httpCode } from '@host/http';
 import { listDir, type RemoteStat } from '@host/files';
 import { baseName, crumbs, folderProblem, join, parentOf, relativePath, within } from '@host/paths';
 import { createViewHistory } from '@workspace/client-core/viewHistory';
@@ -43,7 +42,7 @@ import {
   type NavRow,
   type Selection,
 } from '@workspace/ui/selection';
-import { errorText, filesApi, FilesError, type Entry, type FindMatch } from './api';
+import { errorText, filesApi, FilesError, type Entry } from './api';
 import { attachTreeBridge, explorerRefreshed } from './decorations';
 import { followFile, isPushed } from './gone';
 import { FOLLOW_PREF, HIDDEN_PREF } from './overrides';
@@ -76,8 +75,9 @@ export interface Edit {
 /** Result of the whole-project recursive filename search for the active filter. */
 export interface FilterSearch {
   key: string;
-  matches?: FindMatch[];
-  truncated?: boolean;
+  matches?: readonly FilterMatch[];
+  /** Why not everything was searched. */
+  cut?: Exclude<FilterEnd, 'done'>;
   loading?: boolean;
   error?: string;
   errorCode?: string;
@@ -461,18 +461,20 @@ export function treeRows(
   if (compiled.active && s.filterSearch?.key === searchKey && s.filterSearch.errorCode === 'bad_regex') return [];
   if (compiled.active && s.filterSearch?.key === searchKey && s.filterSearch.matches) {
     const children = new Map<string, Map<string, RemoteStat>>();
+    const listed = new Map<string, Map<string, RemoteStat>>();
     const ensure = (parent: string, name: string, isDir: boolean) => {
       let map = children.get(parent);
       if (!map) {
         map = new Map();
         children.set(parent, map);
+        listed.set(parent, new Map(s.dirs[parent]?.entries?.map((e) => [e.name, e])));
       }
       const existing = map.get(name);
       if (existing) {
         if (isDir && !existing.is_dir) existing.is_dir = true;
         return;
       }
-      const loaded = s.dirs[parent]?.entries?.find((e) => e.name === name);
+      const loaded = listed.get(parent)?.get(name);
       map.set(name, loaded ? { ...loaded, is_dir: loaded.is_dir || isDir } : { name, is_dir: isDir, size: 0, mode: 0, mtime: 0 });
     };
     const hasMatchDescendant = new Set<string>();
@@ -736,8 +738,23 @@ export function setScrollMemory(m: string, root: string, scrollTop: number) {
 
 /** Debounce delay before querying the machine for whole-project filename matches. */
 export const FILTER_SEARCH_MS = 150;
-/** Maximum matches fetched for the explorer's whole-project filename filter. */
-export const FILTER_FIND_LIMIT = 500;
+/** How often the matches found so far are drawn: at first this often, then
+ * more rarely the more there are, since each time draws the tree anew. */
+const FILTER_DRAW_MS = 200;
+
+/** About what a match takes here with its row, and each folder it is the
+ * first to show, while the tree is drawn (measured; the path's text apart). */
+const MATCH_BYTES = 700;
+const FOLDER_BYTES = 800;
+
+/** What path adds, told after prev: a walk tells a folder's matches together. */
+export function matchBytes(path: string, prev: string): number {
+  let i = 0;
+  while (i < path.length && path[i] === prev[i]) i++;
+  let folders = 0;
+  for (i = path.indexOf('/', i); i >= 0; i = path.indexOf('/', i + 1)) folders++;
+  return MATCH_BYTES + 2 * path.length + folders * FOLDER_BYTES;
+}
 
 function cancelTreeReads(tree: Tree) {
   tree.generation++;
@@ -780,6 +797,9 @@ function noteExternalTreeChange() {
   if (tr.externalFilterTimer !== undefined) clearTimeout(tr.externalFilterTimer);
   tr.externalFilterTimer = setTimeout(() => {
     tr.externalFilterTimer = undefined;
+    // A search that runs finishes first: a project that keeps changing
+    // would otherwise start it again and again.
+    if (tr.filterAbort) return inTree(tr, noteExternalTreeChange);
     const now = tr.store.getState();
     if (now.m && now.root && compileFilter(now.filter, now.filterRegex).active) inTree(tr, () => scheduleFilterSearch(false));
   }, 300);
@@ -814,31 +834,37 @@ export function scheduleFilterSearch(debounced = true) {
     const ac = new AbortController();
     tr.filterAbort = ac;
     try {
-      const res = await fileRead('filter', ac.signal, () =>
-        filesApi.find(
+      const matches: FilterMatch[] = [];
+      let drawn = Date.now();
+      let bytes = 0;
+      let last = root;
+      const current = () => !ac.signal.aborted && gen === tr.generation && filterSearchKey(tr.store.getState()) === key;
+      const end = await fileRead('filter', ac.signal, () =>
+        filesApi.filter(
           m,
-          {
-            dir: root,
-            query: compiled.query,
-            match: 'name',
-            regex: s.filterRegex,
-            noIgnore: s.noIgnore,
-            hidden: s.hidden,
-            exclude: s.exclude,
-            limit: FILTER_FIND_LIMIT,
+          { dir: root, query: compiled.query, regex: s.filterRegex, noIgnore: s.noIgnore, hidden: s.hidden, exclude: s.exclude },
+          (found) => {
+            for (const f of found) {
+              bytes += matchBytes(f.path, last);
+              if (bytes > MAX_FILTER_BYTES) return false;
+              matches.push(f);
+              last = f.path;
+            }
+            // Searched again, what is shown stays until the new answer is whole.
+            if (prev?.key === key || Date.now() - drawn < FILTER_DRAW_MS + matches.length / 50 || !current()) return true;
+            put({ filterSearch: { key, matches: [...matches], loading: true } });
+            drawn = Date.now();
+            return true;
           },
           ac.signal,
         ),
       );
-      if (ac.signal.aborted || gen !== tr.generation) return;
-      if (filterSearchKey(tr.store.getState()) !== key) return;
-      put({ filterSearch: { key, matches: res.matches, truncated: res.truncated, loading: false } });
+      if (current()) put({ filterSearch: { key, matches, ...(end !== 'done' ? { cut: end } : {}), loading: false } });
     } catch (e) {
       if (ac.signal.aborted || gen !== tr.generation) return;
       if (filterSearchKey(tr.store.getState()) !== key) return;
       if (e instanceof FilesError) {
-        // Older agents without /find fall back silently to already-listed folders.
-        if (e.code === 'unknown_plugin' || e.code === 'plugin_disabled' || e.code === httpCode(404)) {
+        if (e.code === 'plugin_disabled') {
           put({ filterSearch: undefined });
           return;
         }

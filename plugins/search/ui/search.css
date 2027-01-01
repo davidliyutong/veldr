@@ -101,6 +101,16 @@
 .search-rows {
   position: relative;
 }
+.search-footer {
+  padding: 6px 12px 10px;
+}
+.search-footer .ui-loading {
+  padding: 0;
+}
+.search-footer .ui-error {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
 .search-row {
   cursor: pointer;
 }

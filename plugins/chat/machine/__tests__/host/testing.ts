@@ -31,7 +31,7 @@ import type {
 } from '../../adapter.ts';
 import { OPTION_ALLOW_ONCE, OPTION_REJECT_ONCE } from '../../adapter.ts';
 import type { AgentProcess } from '../../agentproc.ts';
-import { HOST_TIMING, serveHost, type Host, type HostOptions } from '../../host/host.ts';
+import { HOST_TIMING, serveHost, type Host, type HostOptions, type HostRuntimeInfo } from '../../host/host.ts';
 
 /** How long a test waits for something that must happen. */
 export const PATIENCE = 10_000;
@@ -453,7 +453,7 @@ export class FakeAdapter implements Adapter {
 export class Client {
   readonly sock: Duplex;
   readonly reader: Reader;
-  hello: chat.Hello | null = null;
+  hello: (chat.Hello & { runtime?: HostRuntimeInfo }) | null = null;
 
   private constructor(sock: Duplex) {
     this.sock = sock;
@@ -474,7 +474,7 @@ export class Client {
   static async fromStream(sock: Duplex): Promise<Client> {
     sock.on('error', () => {});
     const c = new Client(sock);
-    c.hello = (await c.next()) as unknown as chat.Hello;
+    c.hello = (await c.next()) as unknown as chat.Hello & { runtime?: HostRuntimeInfo };
     return c;
   }
 

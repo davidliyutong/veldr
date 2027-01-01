@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { ArrowLeft, ChevronDown, ChevronUp, FileUp, FolderOpen, Puzzle, Search, Settings as SettingsIcon } from 'lucide-react';
+import { ChevronDown, ChevronUp, FileUp, Store, Puzzle, Search, Settings as SettingsIcon } from 'lucide-react';
 import { useSettings, type Section, type SettingDef, type SettingState } from '../../core/settings';
 import { enableSetting, enabledOn, pluginSwitch, pluginName, usePluginList } from '../../plugin-host/registry';
 import type { PluginDef } from '../../plugin-host/api';
@@ -9,7 +9,7 @@ import { t } from '../../i18n';
 import { EmptyState, IconButton, Segmented, Switch } from '@workspace/ui';
 import { matchesText, useSettingAvailability } from './helpers';
 import { anyString, useSettingsMemory } from './memory';
-import { pluginSettingsPage } from '../../plugin-host/settingsCatalog';
+import { MARKET_PAGE, pluginSettingsPage } from '../../plugin-host/settingsCatalog';
 import { localParts } from '../../core/hubPlugins.gen';
 import { hasHubPlugin, pluginRow, useHubPlugins } from '../../core/hubPlugins';
 import { PluginRestart } from './PluginRestart';
@@ -18,6 +18,7 @@ import type { InstalledPackage } from '@workspace/hub-contract/plugins';
 import { hostMode } from '../../host';
 import { usePackageManager, type Target, type PackageManager, type Inventory } from './packageManager';
 import { PackageSources } from './PackageSources';
+import { useRemovalSelection } from './PackageSelection';
 import { PackageReview } from './PackageReview';
 import { LinkedProcesses, NodeSummary, PackageBadges, PackageDetails, packageName } from './PackageDetails';
 
@@ -204,6 +205,7 @@ export function PluginRows({ plugins, inventory, ...controls }: RowControls & { 
 
 function PackageRow({
   pack,
+  checkbox,
   p,
   controls,
   manager,
@@ -211,6 +213,7 @@ function PackageRow({
   toggle,
 }: {
   pack: InstalledPackage;
+  checkbox: ReactNode;
   p?: PluginDef;
   controls: RowControls;
   manager: PackageManager;
@@ -228,6 +231,7 @@ function PackageRow({
       data-package={pack.id}
       title={
         <>
+          {checkbox}
           <Icon className="plugin-icon" aria-hidden />
           <bdi>{title}</bdi>
         </>
@@ -268,12 +272,12 @@ function PackageRow({
   );
 }
 
-export function PluginsPage({ onOpen }: { onOpen?(page: string): void }) {
+export function PluginsPage({ onOpen, market = false }: { onOpen?(page: string): void; market?: boolean }) {
   const remote = hostMode() === 'remote';
   const [target, setTarget] = useState<Target>('workspace');
   return (
     <div className="settings-section" data-plugins-page="">
-      <h2 className="settings-page-title">{t('settings.section.plugins')}</h2>
+      <h2 className="settings-page-title">{t(market ? 'settings.section.plugin-market' : 'settings.section.plugins')}</h2>
       {remote && (
         <Segmented<Target>
           aria-label={t('plugins.pack.target')}
@@ -286,17 +290,17 @@ export function PluginsPage({ onOpen }: { onOpen?(page: string): void }) {
           onChange={setTarget}
         />
       )}
-      <Catalog key={target} target={target} remote={remote} onOpen={onOpen} />
+      <Catalog key={target + market} market={market} target={target} remote={remote} onOpen={onOpen} />
     </div>
   );
 }
 
-function Catalog({ target, remote, onOpen }: { target: Target; remote: boolean; onOpen?(page: string): void }) {
+function Catalog({ target, remote, onOpen, market }: { market: boolean; target: Target; remote: boolean; onOpen?(page: string): void }) {
   const list = usePluginList((s) => s.list);
   const local = useHubPlugins((s) => s.local?.packages);
   const defs = useSettings((s) => s.defs);
   const sections = useSettings((s) => s.sections);
-  const [query, setQuery] = useSettingsMemory<string>('plugins.filter', '', anyString);
+  const [query, setQuery] = useSettingsMemory<string>(market ? 'plugins.market.filter' : 'plugins.filter', '', anyString);
   // A plugin restart briefly disconnects the catalog. Keep the selected
   // package visible through that gap, including after the version changes.
   const [expanded, setExpanded] = useSettingsMemory<string>('plugins.expanded.' + target, '', anyString);
@@ -313,6 +317,7 @@ function Catalog({ target, remote, onOpen }: { target: Target; remote: boolean; 
     if (!matchesText([pack.id, pack.version, packageName(pack), p && t(p.title), p?.description && t(p.description)], query)) return [];
     return [{ pack, p }];
   });
+  const removals = useRemovalSelection(manager, market ? [] : installed.map(({ pack }) => pack));
   const linked =
     target === 'device'
       ? []
@@ -333,16 +338,10 @@ function Catalog({ target, remote, onOpen }: { target: Target; remote: boolean; 
             onChange={(e) => setQuery(e.target.value)}
           />
         </label>
-        {snapshot?.canChange && (
-          <button
-            type="button"
-            data-plugin-sources=""
-            aria-expanded={!!manager.listing}
-            onClick={() => (manager.listing ? manager.hideSources() : void manager.sources())}
-            disabled={busy || failed}
-          >
-            {manager.listing ? <ArrowLeft aria-hidden /> : <FolderOpen aria-hidden />}
-            {t(manager.listing ? 'plugins.sources.back' : 'plugins.sources.title')}
+        {!market && snapshot?.canChange && (
+          <button type="button" data-plugin-sources="" onClick={() => open(MARKET_PAGE)}>
+            <Store aria-hidden />
+            {t('settings.section.plugin-market')}
           </button>
         )}
         {snapshot?.canChange && (
@@ -380,22 +379,19 @@ function Catalog({ target, remote, onOpen }: { target: Target; remote: boolean; 
       ) : (
         remote && <p className="muted small">{t(workspace ? 'plugins.pack.remoteHint' : 'plugins.pack.deviceHint')}</p>
       )}
-      {operation.step === 'scanning' && (
-        <p className="muted small" role="status">
-          {t('plugins.sources.scanning')}
-        </p>
-      )}
-      {manager.listing ? (
-        <PackageSources manager={manager} query={query} remote={remote && workspace} />
+      {market ? (
+        snapshot?.canChange && <PackageSources key={snapshot.bootId} manager={manager} query={query} remote={remote && workspace} />
       ) : (
         <>
           {snapshot && <NodeSummary nodes={snapshot.nodes} />}
           {installed.length > 0 && (
             <>
               <h3>{t('plugins.pack.installed', { n: installed.length })}</h3>
+              {removals.bar}
               {installed.map(({ pack, p }) => (
                 <PackageRow
                   key={pack.id}
+                  checkbox={removals.checkbox(pack, p ? t(p.title) : packageName(pack))}
                   pack={pack}
                   p={p}
                   controls={controls}

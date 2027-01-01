@@ -232,14 +232,13 @@ export function guidance(files: string[], root = REPO_ROOT, plugins = pluginImpa
       file === 'renderer/playground.html' ||
       file.startsWith('e2e/harness/playground') ||
       file === 'e2e/inspect.ts' ||
-      file === 'e2e/tests/playground-inspection.spec.ts' ||
       file === 'packages/desktop-contract/src/contract/inspectionRpc.ts' ||
       file.startsWith('renderer/src/pages/playground')
     )
       add(
         file,
-        "make e2e E2E_ARGS='tests/playground-inspection.spec.ts'",
-        'Check isolated input and screenshot consent, stale targets and cancellation.',
+        'bun scripts/dev.ts playground --check',
+        'Check isolated playground geometry, input and screenshot consent, stale targets and cancellation.',
       );
     const matrix =
       playgroundSource(file) ||

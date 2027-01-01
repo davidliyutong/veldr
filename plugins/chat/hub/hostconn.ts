@@ -26,7 +26,18 @@ const hello = z.object({
       modes: z.array(z.string()).nullish(),
     })
     .nullish(),
+  runtime: z
+    .object({
+      kind: z.enum(['node', 'bun', 'builtin']),
+      version: z.string(),
+    })
+    .nullish(),
 });
+
+export interface HelloRuntime {
+  readonly kind: 'node' | 'bun' | 'builtin';
+  readonly version: string;
+}
 
 const chatErr = z.object({ code: z.string(), message: z.string().nullish(), stderr: z.string().nullish() });
 
@@ -90,6 +101,8 @@ async function writeWithin(conn: AgentStream, text: string, ms: number): Promise
 export class HostConn {
   /** What the host's Hello said. */
   info: chat.HostInfo = { proto: 0, version: '', pid: 0 };
+  /** Optional active runtime metadata reported in `Hello.runtime`. */
+  runtime?: HelloRuntime;
   private readonly conn: AgentStream;
   private readonly signal: AbortSignal;
   private readonly writeMs: number;
@@ -136,6 +149,7 @@ export class HostConn {
       pid: h.host?.pid ?? 0,
       ...(modes ? { modes } : {}),
     };
+    this.runtime = h.runtime ? { kind: h.runtime.kind, version: h.runtime.version } : undefined;
   }
 
   /** Whether this chat host advertises Mode.Auto support in its Hello info. */

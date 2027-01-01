@@ -95,20 +95,26 @@ export class Access {
   }
 
   /** Registration is synchronous. Pairing and the link handshake share this registry. */
-  private register(id: string, input: SubmitPairRequestInput, via: ApprovedPairDevice['via'], pendingId?: string): ApprovedPairDevice {
+  private register(id: string, input: SubmitPairRequestInput, via: ApprovedPairDevice['via']): ApprovedPairDevice {
     if (this.readOnly) throw new Fail('database_read_only', 409, 'pairing database is read-only');
     const { pubkey, deviceName, deviceClass } = input;
-    const device = this.devices.register(
-      { pubkey, name: deviceName, deviceClass, user: OWNER_USER },
-      this.requests instanceof AccessStore ? pendingId : undefined,
-    );
+    const device = this.devices.register({ pubkey, name: deviceName, deviceClass, user: OWNER_USER });
     this.audit?.log({ user: device.user }, 'device.pair', {
       subject: device.user,
       device: device.id,
       device_class: device.deviceClass,
       ...(via === 'pair_code' ? { code_id: id, via } : { request_id: id, via: 'pair_approval' }),
     });
-    return { requestId: id, deviceId: device.id, pubkey, deviceName, deviceClass, userId: device.user, approvedAt: this.now(), via };
+    return {
+      requestId: id,
+      deviceId: device.id,
+      pubkey: device.pubkey,
+      deviceName: device.name,
+      deviceClass: device.deviceClass,
+      userId: device.user,
+      approvedAt: device.lastSeen,
+      via,
+    };
   }
 
   private pending(id: string): PendingPairRequest {
@@ -118,8 +124,30 @@ export class Access {
   }
 
   approvePairRequest(id: string): ApprovedPairDevice {
+    if (this.requests instanceof AccessStore) {
+      const { device, requestId, approvedAt } = this.devices.approvePending(id, OWNER_USER);
+      this.audit?.log({ user: device.user }, 'device.pair', {
+        subject: device.user,
+        device: device.id,
+        device_class: device.deviceClass,
+        request_id: requestId,
+        via: 'pair_approval',
+      });
+      this.consumed(requestId);
+      this.pairCodes.releaseClaimsOf(device.pubkey);
+      return {
+        requestId,
+        deviceId: device.id,
+        pubkey: device.pubkey,
+        deviceName: device.name,
+        deviceClass: device.deviceClass,
+        userId: device.user,
+        approvedAt,
+        via: 'pair_request',
+      };
+    }
     const req = this.pending(id);
-    const approved = this.register(id, req, 'pair_request', id);
+    const approved = this.register(id, req, 'pair_request');
     this.consumed(id);
     this.pairCodes.releaseClaimsOf(req.pubkey);
     return approved;
@@ -141,12 +169,40 @@ export class Access {
   }
 
   approvePairCode(id: string) {
-    let pendingId: string | undefined;
+    let consumedPending = false;
+    let pendingIdToDelete: string | undefined;
     const result = this.pairCodes.approve(id, ({ claim, deviceClass }) => {
-      pendingId = this.listPendingPairRequests().find((p) => p.pubkey === claim.pubkey)?.id;
-      return this.register(id, { ...claim, deviceClass }, 'pair_code', pendingId);
+      if (this.requests instanceof AccessStore) {
+        const { device, consumedPending: consumed } = this.devices.registerConsumingPending({
+          pubkey: claim.pubkey,
+          name: claim.deviceName,
+          deviceClass,
+          user: OWNER_USER,
+        });
+        consumedPending = consumed;
+        this.audit?.log({ user: device.user }, 'device.pair', {
+          subject: device.user,
+          device: device.id,
+          device_class: device.deviceClass,
+          code_id: id,
+          via: 'pair_code',
+        });
+        return {
+          requestId: id,
+          deviceId: device.id,
+          pubkey: device.pubkey,
+          deviceName: device.name,
+          deviceClass: device.deviceClass,
+          userId: device.user,
+          approvedAt: device.lastSeen,
+          via: 'pair_code',
+        };
+      }
+      pendingIdToDelete = this.listPendingPairRequests().find((p) => p.pubkey === claim.pubkey)?.id;
+      return this.register(id, { ...claim, deviceClass }, 'pair_code');
     });
-    if (pendingId) this.consumed(pendingId);
+    if (consumedPending) this.notify('pair_request');
+    else if (pendingIdToDelete) this.consumed(pendingIdToDelete);
     return result;
   }
 

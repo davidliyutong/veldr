@@ -204,6 +204,17 @@ export class PluginRuntime {
     return distributionOf(this.#catalog.byId.get(id));
   }
 
+  // A switch changes intent before disposal. The outgoing activation
+  // still needs its selected machine code to release acquired resources.
+  machinePackages() {
+    return this.#catalog.entries.flatMap((entry) => {
+      const kind = this.#states.get(entry.manifest.id)?.kind;
+      if (kind !== 'activating' && kind !== 'active' && kind !== 'retiring') return [];
+      const dist = distributionOf(entry);
+      return dist?.modules.machine ? [dist] : [];
+    });
+  }
+
   processes() {
     return this.#catalog.entries.flatMap(({ manifest: { id, hub } }) => {
       if (this.#states.get(id)?.kind !== 'active') return [];
@@ -248,10 +259,7 @@ export class PluginRuntime {
       .run(() =>
         withMachine(slot.activation, this.#options.kernel.machines, machine, async (scope) => {
           ownStream(scope, conn);
-          if (network) {
-            await network.catalog({ op: 'dispatch', binding: slot.activation.id, endpoint: { kind: 'agent', name: header.op } });
-            slot.activation.assertActive();
-          }
+          slot.activation.assertActive();
           await slot.agents.get(header.op)!(machine, conn, header);
         }),
       )
@@ -318,8 +326,11 @@ export class PluginRuntime {
   }
 
   /** Startup and subsequent deltas use the same queue as switches and restarts. */
-  change({ add = [], remove = [] }: CatalogChange, transaction?: { stage(): (failed: string) => never }) {
-    const delta = { add: [...add], remove: [...remove] };
+  change(
+    { add = [], remove = [], removedSettings, immediate = false }: CatalogChange,
+    transaction?: { stage(): (failed: string) => never },
+  ) {
+    const delta = { add: [...add], remove: [...remove], removedSettings };
     this.#changes++;
     return this.#queue.run(async () => {
       try {
@@ -328,7 +339,7 @@ export class PluginRuntime {
           this.#catalog,
           this.#pending,
           delta,
-          ({ manifest }) => needsReload(manifest) && this.#states.get(manifest.id)?.kind === 'active',
+          ({ manifest }) => !immediate && needsReload(manifest) && this.#states.get(manifest.id)?.kind === 'active',
         );
         if (effective === this.#catalog && next === this.#pending) return;
         // Both the intermediate and post-restart views must be usable.
@@ -595,7 +606,13 @@ export class PluginRuntime {
     current.detach();
     this.#publish();
     notify();
-    if (network) await network.catalog({ op: 'withdraw', binding: current.activation.id });
+    if (network) {
+      try {
+        await network.catalog({ op: 'withdraw', binding: current.activation.id });
+      } catch (error) {
+        this.#options.report(id, error);
+      }
+    }
     await this.#drain(current.activation, reason, deadline);
     this.#states.set(id, this.#blocked.has(id) ? { kind: 'blocked', by: 'hubRestart' } : { kind: 'off' });
     this.#publish();
@@ -925,16 +942,23 @@ export class PluginRuntime {
         await network.catalog({
           op: 'register',
           binding: activation.id,
-          digest: distributionOf(item.entry)?.digest,
           endpoints: [
             ...declarations.routes.map(({ method, path }) => ({ kind: 'route' as const, method, path })),
-            ...(declarations.wsEvents ?? []).filter((e) => e.direction === 'in').map((e) => ({ kind: 'event' as const, name: e.type })),
-            ...(declarations.agentOps ?? []).map((name) => ({ kind: 'agent' as const, name })),
             ...(declarations.forward ? [{ kind: 'forward' as const }] : []),
           ],
         });
         registered = true;
-        if (this.#closed) throw Error('plugin_unavailable');
+        if (this.#closed) {
+          activation.seal();
+          try {
+            await network.catalog({ op: 'withdraw', binding: activation.id });
+          } catch (withdrawError) {
+            this.#options.report(id, withdrawError);
+          }
+          await this.#drain(activation, 'shutdown');
+          this.#states.set(id, this.#blocked.has(id) ? { kind: 'blocked', by: 'hubRestart' } : { kind: 'off' });
+          return;
+        }
       }
       registryBatch = this.#registry.publish((tx) => {
         for (const stage of pending.values()) stage(tx);
@@ -942,7 +966,18 @@ export class PluginRuntime {
       });
     } catch (error) {
       activation.seal();
-      if (registered) await network!.catalog({ op: 'withdraw', binding: activation.id });
+      if (registered) {
+        try {
+          await network!.catalog({ op: 'withdraw', binding: activation.id });
+        } catch (withdrawError) {
+          this.#options.report(id, withdrawError);
+        }
+      }
+      if (this.#closed) {
+        await this.#drain(activation, 'shutdown');
+        this.#states.set(id, this.#blocked.has(id) ? { kind: 'blocked', by: 'hubRestart' } : { kind: 'off' });
+        return;
+      }
       this.#options.report(id, error);
       await this.#drain(activation, 'restart');
       this.#states.set(id, this.#blocked.has(id) ? { kind: 'blocked', by: 'hubRestart' } : { kind: 'failed', code: 'commit_invalid' });

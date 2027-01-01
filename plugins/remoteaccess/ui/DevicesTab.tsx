@@ -43,25 +43,31 @@ export function DevicesTab({
 
   const readOnly = !!devices?.readOnly;
 
-  const { reason, run } = useTableChanges(setRevokeError, onChanged, readOnly && t('devices.readOnlyDb'));
+  const { reason, run } = useTableChanges('devices:revoke', setRevokeError, onChanged, readOnly && t('devices.readOnlyDb'));
   const revokeMany = (list: readonly PairedDeviceInfo[]) =>
-    run(list, revokePairedDevice, () => {
+    run(list, revokePairedDevice, (signal) => {
       const n = list.length;
       if (n === 1) {
         const d = list[0]!;
-        return confirmDialog({
-          title: t('remote.devices.revokeTitle', { name: d.name }),
-          message: t('remote.devices.revokeMessage', { name: d.name }),
-          confirm: t('devices.revoke'),
-          danger: true,
-        });
+        return confirmDialog(
+          {
+            title: t('remote.devices.revokeTitle', { name: d.name }),
+            message: t('remote.devices.revokeMessage', { name: d.name }),
+            confirm: t('devices.revoke'),
+            danger: true,
+          },
+          signal,
+        );
       }
-      return confirmDialog({
-        title: t('remote.devices.revokeNTitle', { n }),
-        message: t('remote.devices.revokeNMessage', { n, names: namesOf(list.map((d) => d.name)) }),
-        confirm: t('remote.devices.revokeNConfirm', { n }),
-        danger: true,
-      });
+      return confirmDialog(
+        {
+          title: t('remote.devices.revokeNTitle', { n }),
+          message: t('remote.devices.revokeNMessage', { n, names: namesOf(list.map((d) => d.name)) }),
+          confirm: t('remote.devices.revokeNConfirm', { n }),
+          danger: true,
+        },
+        signal,
+      );
     });
 
   /** A device's menu: copy what names it, revoke it; on a device of

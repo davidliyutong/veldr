@@ -75,8 +75,8 @@ export interface Routes {
   listening?: (probe: boolean, url: string) => Response;
   stopProcess?: (port: number, body: Record<string, unknown>) => Response | Promise<Response>;
   forwards?: () => Response;
-  stop?: (port: number) => Response;
-  disable?: (port: number) => Response;
+  stop?: (port: number) => Response | Promise<Response>;
+  disable?: (port: number) => Response | Promise<Response>;
 }
 
 export const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });

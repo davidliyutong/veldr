@@ -12,7 +12,7 @@ test('the host binds its offline decision before exposing machine sources', asyn
   const release = 'https://releases.example/v1';
   writeFileSync(join(payloadDir, 'machine', 'release.json'), JSON.stringify({ version: 'v1', release }));
   for (const offline of [false, true]) {
-    const source = await openPayloads({ payloadDir, agentDir: '', extDir: '', offline });
+    const source = await openPayloads({ payloadDir, agentDir: '', offline });
     const build = await source.machine({ os: 'linux', arch: 'amd64' });
     expect(source.offline).toBe(offline);
     if (offline) expect(build.url).toBeUndefined();

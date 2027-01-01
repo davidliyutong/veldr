@@ -92,7 +92,7 @@ extendedDescribe.skipIf(!hasNative || process.platform === 'win32')('packaged No
         [join(backend, 'scripts/build.ts'), '--out', core, '--version', 'it', '--native', join(backend, '../dist/native')],
         { stdio: 'pipe' },
       );
-  }, 240_000);
+  }, 600_000); // Includes the cold Rust release build on clean macOS runners.
   test('invalid upgrade offers and non-SSH requests cannot publish a listener', async () => {
     const h = tempHome();
     const session = h.session('hub-test', '127.0.0.1 50000 127.0.0.1 22');

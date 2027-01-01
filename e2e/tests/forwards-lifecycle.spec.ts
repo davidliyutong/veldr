@@ -1,4 +1,3 @@
-import { switchHot } from '../harness/settings.ts';
 // @covers-plugin browser machines
 // Kept port-forwards lifecycle & Desktop SSH askpass / saved login secrets:
 //   1. Kept remote forwards (`remote-forwards.json`) across BOTH a real
@@ -28,6 +27,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { createServer } from 'node:http';
 import { createServer as createTcpServer, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
+import { switchHot } from '../harness/settings.ts';
 import { promisify } from 'node:util';
 import type { Page } from '@playwright/test';
 import type { SecretStatus } from '../../plugins/machines/shared/contract';
@@ -35,7 +35,7 @@ import { Desktop, desktopUnavailable } from '../harness/desktop';
 import { expect, test } from '../harness/fixtures';
 import { Instance } from '../harness/instance';
 import { paths } from '../harness/paths';
-import { IMAGE, sshUnavailable } from '../harness/sshd';
+import { e2eBinMountArgs, IMAGE, sshUnavailable } from '../harness/sshd';
 import { showPanel } from '../harness/ui';
 import { waitFor } from '../harness/wait';
 
@@ -91,12 +91,7 @@ interface ThrowawaySshd {
 /** Launches a throwaway container from the E2E sshd image (`IMAGE`),
  * optionally bound to a caller-chosen loopback port (for same-port host swaps)
  * and optionally configured for password-only authentication. */
-async function startThrowawaySshd(opts: {
-  authorizedKey: string;
-  fixedPort?: number;
-  password?: string;
-  installHttp?: boolean;
-}): Promise<ThrowawaySshd> {
+async function startThrowawaySshd(opts: { authorizedKey: string; fixedPort?: number; password?: string }): Promise<ThrowawaySshd> {
   const id = randomBytes(4).toString('hex');
   const container = `${paths.slug}-e2e-fl-${id}`;
   let port = opts.fixedPort ?? 0;
@@ -118,6 +113,7 @@ async function startThrowawaySshd(opts: {
         `${PID_LABEL}=${process.pid}`,
         '-p',
         `127.0.0.1:${port}:22`,
+        ...e2eBinMountArgs(dockerArch()),
         '-e',
         `E2E_AUTHORIZED_KEY=${opts.authorizedKey}`,
         IMAGE,
@@ -138,9 +134,6 @@ async function startThrowawaySshd(opts: {
   const execRoot = (cmd: string) => docker('exec', container, 'sh', '-c', cmd);
 
   try {
-    if (opts.installHttp) {
-      await docker('cp', paths.linuxHttp(dockerArch()), `${container}:/usr/local/bin/e2e-http`);
-    }
     await waitFor(async () => (await execRoot('test -f /run/e2e-ready && echo ok')).trim() === 'ok', {
       what: `sshd ready in ${container}`,
       timeout: 20_000,
@@ -387,7 +380,7 @@ async function fetchRefused(url: string): Promise<boolean> {
     const pubKey = readFileSync(`${keyPath}.pub`, 'utf8').trim();
 
     const alias = 'e2e-swap-sshd';
-    const host1 = await startThrowawaySshd({ authorizedKey: pubKey, installHttp: true });
+    const host1 = await startThrowawaySshd({ authorizedKey: pubKey });
     let host2: ThrowawaySshd | undefined;
 
     try {
@@ -480,7 +473,7 @@ async function fetchRefused(url: string): Promise<boolean> {
 
       const sharedPort = host1.port;
       await host1.remove();
-      host2 = await startThrowawaySshd({ authorizedKey: pubKey, fixedPort: sharedPort, installHttp: true });
+      host2 = await startThrowawaySshd({ authorizedKey: pubKey, fixedPort: sharedPort });
       expect(host2.fingerprint).not.toBe(host1.fingerprint);
 
       // Replace host1's entry in hub known_hosts with host2's key (as if another host now

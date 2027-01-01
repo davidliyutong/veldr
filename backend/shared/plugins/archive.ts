@@ -13,7 +13,7 @@ export const MAX_NATIVE_MODULE = MAX_PLUGIN_NATIVE_BYTES;
 export const MAX_MANIFEST = 64 << 10;
 const MAX_EXPANDED = 64 << 20;
 const paths = new Set(['manifest.json', signatureFile, ...sides.map(modulePath)]);
-const NATIVE_ENTRY_RE = /^native\/[a-z][a-z0-9]*-(?:darwin-(?:arm64|amd64)|linux-(?:amd64|arm64)(?:-musl)?|windows-amd64)\.node$/;
+const NATIVE_ENTRY_RE = /^native\/[a-z][a-z0-9]*-(?:darwin-(?:arm64|amd64)|linux-(?:amd64|arm64)(?:-musl)?|windows-(?:amd64|arm64))\.node$/;
 const MAX_ENTRIES = paths.size + HUB_NATIVE_PLATFORMS.length;
 
 export interface Distribution {

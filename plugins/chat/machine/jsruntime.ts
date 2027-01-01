@@ -12,8 +12,9 @@
 //     `<base>/deps/js-runtime/<version>/` via `#machine/artifacts.ts` (SHA-256
 //     verified before unpack, safe yauzl ZIP extraction, atomic rename, 14-day
 //     retention pruning) and launch `<runtime> <hostDir>/chat-host.mjs`.
-//   - Tier 3: Transitional fallback to built-in `<slug> chat-host` when
-//     offline/unseeded or when `chat-host.mjs` is not staged.
+//   - Tier 3: Immediate built-in `<slug> chat-host` fallback when
+//     `chat-host.mjs` is not staged, no qualifying external/managed runtime
+//     is available, or a runtime fails its startup readiness trial.
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
@@ -52,7 +53,7 @@ import {
   type ArtifactRoot,
   type Staged,
 } from '../../../backend/machine/artifacts.ts';
-import { carriedFile, type Carried } from '../../../backend/machine/exefile.ts';
+import type { Carried } from '../../../backend/machine/exefile.ts';
 import { cleanStart, runtimeArgv, type ExternalRuntimeKind } from '../shared/runtimecommand.ts';
 
 /** Starts run under the transition lock, in a new launcher process each
@@ -92,9 +93,6 @@ export const JS_RUNTIME_ENV = brandEnv('JS_RUNTIME');
 
 /** Environment variable naming an explicit standalone `chat-host.mjs` bundle (dev/tests). */
 export const CHAT_HOST_BUNDLE_ENV = brandEnv('CHAT_HOST_BUNDLE');
-
-/** Embedded gzipped asset name inside compiled executables (`backend/scripts/build.ts`). */
-export const CHAT_HOST_EMBED_NAME = 'chat-host.mjs.gz';
 
 /** Staged filename inside `<hostDir>/` (protected by `backend/machine/housekeeping.ts`). */
 export const CHAT_HOST_BUNDLE_NAME = 'chat-host.mjs';
@@ -785,8 +783,8 @@ export async function stageChatHostBundle(hostDir: string, opts: StageChatHostBu
     }
   }
 
-  // 2. Compiled executable's embedded `chat-host.mjs.gz`.
-  const c = await (opts.carried ? opts.carried() : carriedFile(CHAT_HOST_EMBED_NAME));
+  // 2. The verified machine module carries its own standalone program.
+  const c = await opts.carried?.();
   if (c) {
     await ensurePrivateDir(hostDir, 'chat-host bundle directory');
     if ((await existingFileDigest(dest)) === c.digest) {
@@ -816,24 +814,73 @@ export async function stageChatHostBundle(hostDir: string, opts: StageChatHostBu
 
 // ---- 3-Tier Chat Host Launch Resolution ----
 
-export type ResolvedChatHostLaunch =
+export type ChatHostRuntimeChoice =
   | {
       readonly tier: 1;
-      readonly runtime: ProbedRuntime;
-      readonly bundle: string;
-      readonly argv: string[];
+      readonly source: 'env' | 'system';
+      readonly kind: ExternalRuntimeKind;
+      readonly bin: string;
+      readonly version: string;
     }
   | {
       readonly tier: 2;
-      readonly runtime: { readonly kind: 'managed'; readonly bin: string; readonly version: string };
+      readonly source: 'managed';
+      readonly kind: ExternalRuntimeKind;
+      readonly bin: string;
+      readonly version: string;
+    }
+  | {
+      readonly tier: 3;
+      readonly source: 'builtin';
+      readonly kind: 'builtin';
+      readonly reason: 'no_bundle' | 'no_runtime' | 'quarantined' | 'trial_failed';
+    };
+
+/** Formats a ChatHostRuntimeChoice into a single consistent startup log line. */
+export function formatRuntimeChoice(choice: ChatHostRuntimeChoice): string {
+  if (choice.tier === 3) {
+    return `chat: runtime tier=3 source=builtin kind=builtin reason=${choice.reason}`;
+  }
+  return `chat: runtime tier=${choice.tier} source=${choice.source} kind=${choice.kind} version=${choice.version} bin=${choice.bin}`;
+}
+
+export type ManagedRuntimeState =
+  | { readonly status: 'installed'; readonly kind: ExternalRuntimeKind; readonly bin: string; readonly version: string }
+  | { readonly status: 'quarantined'; readonly bin: string; readonly version: string }
+  | { readonly status: 'absent' };
+
+/** Inspects whether the active/default Tier 2 managed js-runtime is installed,
+ * quarantined after a recent failure, or absent. */
+export async function inspectManagedRuntime(o: {
+  readonly base: string;
+  readonly logger: Logger;
+  readonly managedPin?: JsRuntimeWirePin | null;
+  readonly verifyExecutable?: (bin: string, signal?: AbortSignal) => Promise<void>;
+  readonly avoid?: (bin: string) => boolean;
+}): Promise<ManagedRuntimeState> {
+  const pin = o.managedPin !== undefined ? o.managedPin : ((await readActiveJsRuntimePin(o.base)) ?? defaultJsRuntimePin());
+  if (!pin) return { status: 'absent' };
+  const store = new JsRuntimeStore({ base: o.base, logger: o.logger, pin, verifyExecutable: o.verifyExecutable });
+  if (o.avoid?.(store.bin)) return { status: 'quarantined', bin: store.bin, version: pin.version };
+  if (await store.installed()) {
+    return {
+      status: 'installed',
+      kind: inferKindFromPath(pin.entry) === 'node' ? 'node' : 'bun',
+      bin: store.bin,
+      version: pin.version,
+    };
+  }
+  return { status: 'absent' };
+}
+
+export type ResolvedChatHostLaunch =
+  | {
+      readonly choice: Extract<ChatHostRuntimeChoice, { readonly tier: 1 | 2 }>;
       readonly bundle: string;
       readonly argv: string[];
     }
   | {
-      readonly tier: 3;
-      readonly runtime: { readonly kind: 'builtin' };
-      /** no_runtime: a managed runtime would have been used. */
-      readonly why: 'no_bundle' | 'no_runtime' | 'runtime_failed';
+      readonly choice: Extract<ChatHostRuntimeChoice, { readonly tier: 3 }>;
       readonly argv: string[];
     };
 
@@ -859,16 +906,16 @@ export interface ResolveLaunchOptions {
   readonly avoid?: (bin: string) => boolean;
 }
 
-/** Resolves the chat-host command across the 3 tiers:
- *   - Tier 1: Probed existing `node >= 22.13.0` or `bun >= 1.4.0` + `<hostDir>/chat-host.mjs`
- *   - Tier 2: Verified managed `js-runtime` in `<base>/deps/js-runtime/<version>/` + `<hostDir>/chat-host.mjs`
- *   - Tier 3: Transitional fallback to built-in `<slug> chat-host`. */
+/** Resolves the chat-host command across the intentional 3-tier order:
+ *   - Tier 1: `${ENV_PREFIX}JS_RUNTIME` explicit override or probed system
+ *     `node >= 22.13.0` / `bun >= 1.4.0` + `<hostDir>/chat-host.mjs`
+ *   - Tier 2: Verified managed `js-runtime` in `<base>/deps/js-runtime/<version>/`
+ *     + `<hostDir>/chat-host.mjs`
+ *   - Tier 3: Immediate built-in `<slug> chat-host` fallback. */
 export async function resolveChatHostLaunch(o: ResolveLaunchOptions): Promise<ResolvedChatHostLaunch> {
-  const builtin = (why: 'no_bundle' | 'no_runtime' | 'runtime_failed'): ResolvedChatHostLaunch => ({
-    tier: 3,
-    runtime: { kind: 'builtin' },
-    why,
-    argv: [...o.builtinCommand(), 'chat-host', '--base', o.base, '--run', o.run],
+  const builtin = (reason: 'no_bundle' | 'no_runtime' | 'quarantined'): ResolvedChatHostLaunch => ({
+    choice: { tier: 3, source: 'builtin', kind: 'builtin', reason },
+    argv: [...o.builtinCommand(), 'chat-host', '--base', o.base, '--run', o.run, '--host', o.host],
   });
 
   let bundle: string | null = null;
@@ -882,34 +929,41 @@ export async function resolveChatHostLaunch(o: ResolveLaunchOptions): Promise<Re
   const script = bundle;
   const external = (kind: ExternalRuntimeKind, bin: string) => cleanStart(runtimeArgv(kind, bin, script, '--base', o.base, '--run', o.run));
 
-  // Tier 1: Probe existing remote node (>=22.13.0) / bun (>=1.4.0).
+  // Tier 1: Explicit `${ENV_PREFIX}JS_RUNTIME` override, then system node (>=22.13.0) / bun (>=1.4.0).
   const probed = await (o.probeRuntime
     ? o.probeRuntime(o.signal)
     : probeJsRuntime({ env: o.env, home: o.home, signal: o.signal, logger: o.logger, avoid: o.avoid }));
   if (probed && !o.avoid?.(probed.bin)) {
     return {
-      tier: 1,
-      runtime: probed,
+      choice: {
+        tier: 1,
+        source: probed.source === 'env' ? 'env' : 'system',
+        kind: probed.kind,
+        bin: probed.bin,
+        version: probed.version,
+      },
       bundle,
       argv: external(probed.kind, probed.bin),
     };
   }
 
-  // Tier 2: Check independently installed managed js-runtime in `<base>/deps/js-runtime/<version>/`.
-  const pin = o.managedPin !== undefined ? o.managedPin : ((await readActiveJsRuntimePin(o.base)) ?? defaultJsRuntimePin());
-  if (pin) {
-    const store = new JsRuntimeStore({ base: o.base, logger: o.logger, pin, verifyExecutable: o.verifyExecutable });
-    if (o.avoid?.(store.bin)) return builtin('runtime_failed');
-    if (await store.installed()) {
-      return {
+  // Tier 2: Verified managed js-runtime in `<base>/deps/js-runtime/<version>/`.
+  const managed = await inspectManagedRuntime(o);
+  if (managed.status === 'quarantined') return builtin('quarantined');
+  if (managed.status === 'installed') {
+    return {
+      choice: {
         tier: 2,
-        runtime: { kind: 'managed', bin: store.bin, version: pin.version },
-        bundle,
-        argv: external(inferKindFromPath(pin.entry) === 'node' ? 'node' : 'bun', store.bin),
-      };
-    }
+        source: 'managed',
+        kind: managed.kind,
+        bin: managed.bin,
+        version: managed.version,
+      },
+      bundle,
+      argv: external(managed.kind, managed.bin),
+    };
   }
 
-  // Tier 3: Transitional fallback to built-in `<slug> chat-host`.
+  // Tier 3: Immediate built-in `<slug> chat-host` fallback.
   return builtin('no_runtime');
 }

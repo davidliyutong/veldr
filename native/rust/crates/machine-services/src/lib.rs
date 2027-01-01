@@ -7,7 +7,7 @@ mod runtime;
 pub use runtime::{command, Namespace, Services};
 mod endpoint;
 mod launcher;
-pub use launcher::{CommandFactory, Launcher};
+pub use launcher::{CommandFactory, Launcher, SpawnedChild};
 pub mod session;
 mod transfer;
 pub use net_machine as transport;

@@ -81,6 +81,8 @@ vi.mock('../../../../renderer/src/editor/monaco', () => ({
 }));
 
 import { anyUnsaved, unsavedPanes } from '../../../../renderer/src/state/panes';
+import { useStore } from '../../../../renderer/src/state/store';
+import { t } from '@host/i18n';
 import { workingCopies } from '../../../../renderer/src/editor/workingCopy';
 import { confirmUnsaved } from '../../../../renderer/src/workbench/unsaved';
 import { useDialog } from '@workspace/ui/dialogState';
@@ -115,12 +117,13 @@ describe('EditorPane kept edits', () => {
     await act(async () => root.unmount());
     host.remove();
   };
-  const editorPane = () =>
+  const editorPane = (shown?: boolean) =>
     createElement(EditorPane, {
       m: 'm',
       pane: 'view:v1',
       view: { id: 'v1', plugin: 'files', kind: 'editor', path: '/home/u/notes.txt', preview: false },
       focused: true,
+      ...(shown !== undefined ? { shown } : {}),
     });
 
   let hub: FakeHub;
@@ -261,5 +264,69 @@ describe('EditorPane kept edits', () => {
     expect(workingCopies.detachedForPane('m', 'view:v1')).toBeDefined();
     expect(anyUnsaved()).toBe(true);
     workingCopies.reset();
+  });
+
+  it('surfaces save errors and conflicts globally when EditorPane unmounts or is hidden while saving', async () => {
+    let finishWrite: ((r: Response) => void) | undefined;
+    vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+      const url = new URL(input, 'http://x');
+      if (url.pathname === '/api/m/m/file') {
+        const headers = { ETag: `W/"${file.size.toString(16)}-${file.mtime.toString(16)}"`, 'Content-Length': String(file.size) };
+        return new Response(init?.method === 'HEAD' ? null : file.text, { status: 200, headers });
+      }
+      if (url.pathname === '/api/m/m/p/files/write') {
+        return new Promise<Response>((resolve) => (finishWrite = resolve));
+      }
+      return new Response('{}');
+    });
+
+    // 1. Unmount while saveCopy is in flight, then reject with denied -> global error toast fires.
+    useStore.setState({ toasts: [] });
+    await mount(editorPane());
+    await act(async () => editor.model!.setValue('unsaved-1'));
+    const saveBtn = () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('files.save')}"]`)!;
+    finishWrite = undefined;
+    await act(async () => saveBtn().click());
+    await vi.waitFor(() => expect(finishWrite).toBeDefined());
+    await unmount();
+    await act(async () => finishWrite!(new Response(JSON.stringify({ error: 'denied' }), { status: 403 })));
+    await flush();
+    expect(useStore.getState().toasts.at(-1)).toMatchObject({
+      kind: 'error',
+      msg: t('files.saveFailed', { error: t('files.error.denied') }),
+    });
+
+    // 2. Unmount while saveCopy is in flight, then reject with 409 conflict -> global conflict toast fires.
+    useStore.setState({ toasts: [] });
+    await mount(editorPane());
+    finishWrite = undefined;
+    await act(async () => saveBtn().click());
+    await vi.waitFor(() => expect(finishWrite).toBeDefined());
+    await unmount();
+    await act(async () =>
+      finishWrite!(new Response(JSON.stringify({ error: 'conflict', current: { exists: true, size: 9, mtime: 8888 } }), { status: 409 })),
+    );
+    await flush();
+    expect(useStore.getState().toasts.at(-1)).toMatchObject({
+      kind: 'error',
+      msg: t('files.conflict.changed', { name: 'notes.txt' }),
+    });
+
+    // 3. Hidden kept EditorPane (shown={false}) hitting 409 conflict also surfaces a global conflict toast.
+    useStore.setState({ toasts: [] });
+    await mount(editorPane(true));
+    finishWrite = undefined;
+    await act(async () => saveBtn().click());
+    await vi.waitFor(() => expect(finishWrite).toBeDefined());
+    await act(async () => root.render(editorPane(false)));
+    await act(async () =>
+      finishWrite!(new Response(JSON.stringify({ error: 'conflict', current: { exists: true, size: 10, mtime: 9999 } }), { status: 409 })),
+    );
+    await flush();
+    expect(useStore.getState().toasts.at(-1)).toMatchObject({
+      kind: 'error',
+      msg: t('files.conflict.changed', { name: 'notes.txt' }),
+    });
+    await unmount();
   });
 });

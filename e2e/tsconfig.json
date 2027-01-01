@@ -11,5 +11,5 @@
     "allowImportingTsExtensions": true
   },
   "include": ["**/*.ts", "../plugins/*/tests/*.spec.ts", "../plugins/*/tests/harness/**/*.ts"],
-  "exclude": ["node_modules", "machines/payloads", "native", "cloud-mobile.test.ts"]
+  "exclude": ["node_modules", "machines/payloads", "native", "cloud-mobile.test.ts", "headless", "it"]
 }

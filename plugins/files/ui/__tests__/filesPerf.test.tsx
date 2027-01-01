@@ -25,6 +25,7 @@ import {
   forgetPageTreeMemory,
   getScrollMemory,
   resetTreeMemory,
+  setEdit,
   setExpanded,
   setScrollMemory,
   showRoot,
@@ -173,6 +174,33 @@ describe('FilesPanel scroll throttling and narrow useTerms selector', () => {
       }));
     });
     expect(renders).toBe(0);
+  });
+
+  it('scrolls to the row of a new name and keeps it, with its text, when scrolled away', async () => {
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(100);
+    await act(async () => {
+      ui.draw(inPanel(FilesPanel));
+    });
+    for (let i = 0; i < 4; i++) await act(async () => settle());
+    const el = ui.host.querySelector<HTMLElement>('.files-tree')!;
+    const scrollTo = async (top: number) => {
+      el.scrollTop = top;
+      await act(async () => void el.dispatchEvent(new Event('scroll', { bubbles: true })));
+      await act(async () => settle());
+    };
+    await scrollTo(600);
+    expect(el.querySelector('[data-path="/proj/f00.ts"]')).toBeNull();
+
+    await act(async () => setEdit({ kind: 'file', path: '/proj' }));
+    const input = el.querySelector<HTMLInputElement>('input.files-edit')!;
+    expect(el.scrollTop).toBe(0);
+    expect(document.activeElement).toBe(input);
+
+    input.value = 'draft.ts';
+    await scrollTo(600);
+    expect(el.querySelector('input.files-edit')).toBe(input);
+    expect(input.value).toBe('draft.ts');
+    await act(async () => setEdit(undefined));
   });
 
   it('throttles setScrollMemory writes while scrolling and flushes on timer or unmount', async () => {

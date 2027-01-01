@@ -5,6 +5,8 @@ cd "$(dirname "$0")/../.."
 slug=$(bun -p 'require("./backend/shared/lib/brand.ts").SLUG')
 core=${1:-"$PWD/dist/$slug-$(scripts/platform.sh)"}
 [[ -x "$core" ]] || { echo "build the host core first" >&2; exit 1; }
+# The packaged recovery probe selects the optional Chat service.
+bun backend/scripts/chat-host-bundle.ts
 for probe in hub dial lifecycle recovery workspace; do
   echo "Checking $probe ($core)"
   python3 -B "e2e/native/$probe.py" "$core"

@@ -40,7 +40,6 @@ async function guiHub(o: { machines?: Machines; gui?: GUIOptions } = {}) {
   const terminals = terminalsPlugin();
   const features = withDependencies([terminals, gui]);
   const settings = new Settings('', { catalog: catalogModules(features) });
-  settings.set('plugins.chat.enabled', '', false);
   const machines = o.machines ?? testMachines([localSpec(), sshSpec('m1')]);
   const hub = createHub({
     guard: new Guard(),

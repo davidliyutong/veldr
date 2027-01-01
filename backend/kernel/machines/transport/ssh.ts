@@ -12,6 +12,7 @@ import { execa } from 'execa';
 import { AGENT_DIR, HUB_BIN, NAME } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { UNSET_FOREIGN_RUNTIME_VARS } from '#shared/lib/bunenv.ts';
+import { ServiceMachine } from '#shared/host/machine-network.ts';
 import { network } from '#shared/host/network.ts';
 import { dialMachine } from './dial.ts';
 import { Op } from '#shared/proto/agentproto/index.ts';
@@ -1034,35 +1035,54 @@ f="${remotePath}"
   [ "$(find "$f" -prune -user "$(id -u)" -perm 0700 -print)" = "$f" ] && [ "$(sum "$f")" = "${digest}" ] ||
   { echo 'invalid machine build' >&2; exit 3; }
 exec "$f" node dial --instance '${o.instance}'`;
-  const retained = network?.retained(identity);
-  const candidate = openNode(o, identity, command);
-  if (!retained) return candidate;
-  try {
-    // Alias, configuration path and even home can stay the same when a
-    // target moves. Compare a fresh authenticated probe with the listener
-    // behind the surviving connection before any business request.
-    const [output, reply] = await Promise.all([
-      run(o, command + ' --probe', { signal, timeoutMs: 10_000 }),
-      candidate.request({ op: Op.NodeProbe }, { signal, timeoutMs: 10_000 }),
-    ]);
-    const matches = [...output.matchAll(/^@node=([0-9a-f]{32})$/gm)];
-    if (matches.length === 1 && matches[0]![1] === reply.node_generation) return candidate;
-  } catch {
-    // Missing proof requires normal SSH admission, including host checks.
+  const adopted = network ? await network.tryAdopt(identity).catch(() => ({ status: 'none' as const })) : { status: 'none' as const };
+  if (adopted.status === 'adopted') {
+    const candidate = adoptNode(o, network!, { ...adopted, identity });
+    if (signal?.aborted) {
+      candidate.close();
+      signal.throwIfAborted();
+    }
+    try {
+      // Alias, configuration path and even home can stay the same when a
+      // target moves. Compare a fresh authenticated probe with the listener
+      // behind the surviving connection before any business request.
+      const [output, reply] = await Promise.all([
+        run(o, command + ' --probe', { signal, timeoutMs: 10_000 }),
+        candidate.request({ op: Op.NodeProbe }, { signal, timeoutMs: 10_000 }),
+      ]);
+      const matches = [...output.matchAll(/^@node=([0-9a-f]{32})$/gm)];
+      if (matches.length === 1 && matches[0]![1] === reply.node_generation) return candidate;
+    } catch {
+      // Missing proof requires normal SSH admission, including host checks.
+    }
+    candidate.close();
+    signal?.throwIfAborted();
   }
-  candidate.close();
-  signal?.throwIfAborted();
   return openNode(o, identity, command);
 }
 
-function openNode(o: SSHOptions, identity: string, command: string): Session {
-  const { process: p, mux: conn } = dialMachine({
-    identity,
-    executable: 'ssh',
-    args: runArgs(o, `${command} --client ${CLIENT_ID}`),
-    cwd: o.configCwd,
+function adoptNode(
+  o: SSHOptions,
+  host: NonNullable<typeof network>,
+  adopted: { machine: number; kind: 'yamux' | 'quic'; identity: string },
+): Session {
+  if (adopted.kind === 'quic') {
+    // An adopted QUIC transport has no SSH child process or ControlMaster.
+    const transport = ServiceMachine.adopted(host, adopted);
+    return new Session(transport, () => transport.close());
+  }
+  const transport = ServiceMachine.adopted(host, {
+    ...adopted,
     onStderr: (line) => o.logger(`ssh ${o.target}: ${line}`),
   });
+  return wrapSSHNode(o, transport, transport);
+}
+
+function wrapSSHNode(
+  o: SSHOptions,
+  p: { exited(): Promise<number>; stderrTail(): string },
+  conn: import('#shared/proto/mux.ts').StreamMux,
+): Session {
   const exited = p.exited();
   let session!: Session;
   const closer = () => {
@@ -1081,6 +1101,17 @@ function openNode(o: SSHOptions, identity: string, command: string): Session {
   session = new Session(conn, closer, lost);
   void exited.then((code) => session.finish(classifySSHError(p.stderrTail(), new Error(`exit status ${code}`))));
   return session;
+}
+
+function openNode(o: SSHOptions, identity: string, command: string): Session {
+  const { process: p, mux: conn } = dialMachine({
+    identity,
+    executable: 'ssh',
+    args: runArgs(o, `${command} --client ${CLIENT_ID}`),
+    cwd: o.configCwd,
+    onStderr: (line) => o.logger(`ssh ${o.target}: ${line}`),
+  });
+  return wrapSSHNode(o, p, conn);
 }
 
 /** How long the node an older build reaches may take to answer. */

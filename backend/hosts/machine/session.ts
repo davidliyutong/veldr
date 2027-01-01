@@ -70,8 +70,15 @@ export class MachineSession implements StreamMux {
     this.#closed = true;
     this.#control.destroy();
     const error = Error('machine session closed');
-    this.#accept?.reject(error);
-    for (const waiter of this.#opening.values()) waiter.reject(error);
-    for (const stream of this.#streams) stream.destroy();
+    const accept = this.#accept;
+    this.#accept = undefined;
+    accept?.reject(error);
+    const opening = [...this.#opening.values()];
+    this.#opening.clear();
+    for (const waiter of opening) waiter.reject(error);
+    this.#queued.length = 0;
+    const streams = [...this.#streams];
+    this.#streams.clear();
+    for (const stream of streams) stream.destroy();
   }
 }

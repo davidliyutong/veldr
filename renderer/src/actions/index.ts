@@ -12,6 +12,7 @@
 
 import { attentionList, focusAttentionWith, type AttentionItem } from './attention';
 import { createNavigationActions } from './navigation';
+export { usePaneNavHistory } from './navigation';
 import { createPaneActions } from './panes';
 import { createViewActions } from './views';
 import { createWorkspaceActions } from './workspaces';

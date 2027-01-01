@@ -57,6 +57,7 @@ import {
   type Unrestored,
 } from '../api';
 import { resetFrames } from '../frames';
+import { resetForwardsWork } from '../forwardsWork';
 import { portRows, portStatus, remapOf, resetPorts, rowId } from '../ports';
 import { nextFreeLocal } from '../ForwardsPanel';
 import { click, fakeBrowserApi, flush, json } from './browserHarness';
@@ -139,6 +140,8 @@ const fwd = (m: string, port: number, o: Partial<Forward> = {}): Forward => ({
 beforeEach(() => {
   resetFrames();
   resetPorts();
+  resetForwardsWork();
+  useStore.setState({ toasts: [] });
   useMenu.setState({ menu: undefined });
   useForwards.setState({ forwards: [], unrestored: [], disabled: [], available: undefined, rev: 0 });
   seedMachines([readyMachine('a', { label: 'Box A' }), machineState('b', { label: 'Box B', status: 'error' })], 'a');
@@ -1598,5 +1601,87 @@ describe('Ports panel', () => {
       else delete (document as { visibilityState?: unknown }).visibilityState;
       vi.useRealTimers();
     }
+  });
+
+  it('preserves concurrency guards and surfaces mutation errors via toast after panel unmount', async () => {
+    let finishDisable!: (r: Response) => void;
+    let finishStopProcess!: (r: Response) => void;
+    let finishSet!: (r: Response) => void;
+    const calls = fakeBrowserApi({
+      forwards: () => json({ forwards: [fwd('a', 3000, { mode: 'manual', label: 'Web' })], available: true, rev: 1 }),
+      listening: () => json({ ports: [{ port: 3000, process: 'vite', pid: 4242, protocol: 'http' }] }),
+      disable: () => new Promise<Response>((resolve) => (finishDisable = resolve)),
+      stopProcess: () => new Promise<Response>((resolve) => (finishStopProcess = resolve)),
+      setForward: () => new Promise<Response>((resolve) => (finishSet = resolve)),
+    });
+
+    // 1. Disable fails after ForwardsPanel unmounts -> global error toast fires.
+    let el = await mountPanel();
+    await click(action(rowOf(el, 'a', 3000), 'disable'));
+    expect(calls.filter((c) => c.url.endsWith('/disable'))).toHaveLength(1);
+    act(() => root!.unmount());
+    hostEl!.remove();
+    root = undefined;
+    hostEl = undefined;
+
+    await act(async () => finishDisable(json({ error: 'offline', message: 'down' }, 409)));
+    await flush();
+    expect(useStore.getState().toasts.at(-1)).toMatchObject({
+      kind: 'error',
+      msg: t('browser.error.offline', { machine: 'Box A', port: 3000 }),
+    });
+
+    // 2. stopProcess confirmation survives panel unmount via confirmWork, keeps busy guard on remount, and toasts errors if unmounted.
+    useStore.setState({ toasts: [] });
+    el = await mountPanel();
+    const stopItem = pick(await menuOn(rowOf(el, 'a', 3000)), t('browser.forwardsPanel.stopProcessNamed', { process: 'vite' }))!;
+    act(() => stopItem.run!());
+    const ask = useDialog.getState().current as { kind: string; resolve(ok: boolean): void };
+    expect(ask.kind).toBe('confirm');
+    act(() => root!.unmount());
+    hostEl!.remove();
+    root = undefined;
+    hostEl = undefined;
+
+    // Confirm while unmounted -> request still runs.
+    await act(async () => ask.resolve(true));
+    await flush();
+    expect(calls.filter((c) => c.url.endsWith('/listening/3000/stop'))).toHaveLength(1);
+
+    // Remount while still in flight -> concurrency guard keeps row actions busy.
+    el = await mountPanel();
+    expect(action(rowOf(el, 'a', 3000), 'disable')?.getAttribute('aria-disabled')).toBe('true');
+
+    // Unmount again and fail -> global error toast surfaces stopProcess error.
+    act(() => root!.unmount());
+    hostEl!.remove();
+    root = undefined;
+    hostEl = undefined;
+    await act(async () => finishStopProcess(json({ error: 'stale', message: 'changed' }, 409)));
+    await flush();
+    expect(useStore.getState().toasts.at(-1)).toMatchObject({
+      kind: 'error',
+      msg: t('browser.forwardsPanel.stopProcessError.stale', { machine: 'Box A' }),
+    });
+
+    // 3. addForward failing after panel unmount surfaces error via toast instead of swallowing.
+    useStore.setState({ toasts: [] });
+    el = await mountPanel();
+    await click(addButton(el));
+    setInput(field(newForm(), 'browser.forwardsPanel.remotePort'), '8080');
+    setInput(field(newForm(), 'browser.forwardsPanel.localPort'), '18080');
+    await act(async () => {
+      newForm()!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    act(() => root!.unmount());
+    hostEl!.remove();
+    root = undefined;
+    hostEl = undefined;
+    await act(async () => finishSet(json({ error: 'port_in_use', message: 'busy' }, 409)));
+    await flush();
+    expect(useStore.getState().toasts.at(-1)).toMatchObject({
+      kind: 'error',
+      msg: t('browser.error.port_in_use', { machine: 'Box A', port: 18080 }),
+    });
   });
 });

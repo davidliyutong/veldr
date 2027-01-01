@@ -26,7 +26,7 @@ import {
 } from './lib/runner-utils.ts';
 import { clientBoundaries, rendererBoundaries } from './client-boundaries.mts';
 import { PRESETS, SUITES, runSuiteOnce, runSuiteRepeated } from './test-all.ts';
-import { executionEvidence, detectChangedFiles, createTestPlanner } from './test-changed.ts';
+import { executionEvidence, detectChangedFiles, createTestPlanner, planChangedE2E } from './test-changed.ts';
 import { isKnownRuntimeWarning } from '../desktop/src/testConsoleGuard.ts';
 import { formattedConsole, plainConsole, scoped } from './__tests__/consoleGuard.ts';
 
@@ -1368,5 +1368,38 @@ describe('same', () => {
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe('planChangedE2E', () => {
+  test('selects plugin specs and @covers-plugin scenarios without triggering full suite', () => {
+    const gitPlan = planChangedE2E(['plugins/git/ui/state.ts'], REPO_ROOT);
+    expect(gitPlan.mode).toBe('targeted');
+    expect(gitPlan.specs).toContain('plugins/git/tests/git.spec.ts');
+    expect(gitPlan.specs).toContain('e2e/tests/paired-mobile.spec.ts');
+    expect(gitPlan.headless).toEqual([]);
+
+    const statsPlan = planChangedE2E(['plugins/statistics/machine/index.ts'], REPO_ROOT);
+    expect(statsPlan.mode).toBe('targeted');
+    expect(statsPlan.headless).toContain('e2e/headless/statistics-sync.test.ts');
+
+    const machinesPlan = planChangedE2E(['plugins/machines/hub/index.ts'], REPO_ROOT);
+    expect(machinesPlan.mode).toBe('targeted');
+    expect(machinesPlan.specs).toContain('plugins/machines/tests/ssh.spec.ts');
+    expect(machinesPlan.specs).toContain('e2e/tests/forwards-lifecycle.spec.ts');
+    expect(machinesPlan.headless).toContain('e2e/headless/nodes.test.ts');
+    expect(machinesPlan.headless).toContain('e2e/headless/quic.test.ts');
+
+    const infraPlan = planChangedE2E(['scripts/e2e.sh'], REPO_ROOT);
+    expect(infraPlan.mode).toBe('full');
+    expect(infraPlan.headless).toContain('e2e/headless/nodes.test.ts');
+
+    for (const path of ['backend/shared/proto/hublink/hello.ts', 'renderer/src/editor/workingCopy.ts', 'packages/redaction/src/index.ts']) {
+      expect(planChangedE2E([path, 'plugins/git/ui/state.ts'], REPO_ROOT).mode).toBe('full');
+    }
+    const docPlan = planChangedE2E(['README.md'], REPO_ROOT);
+    expect(docPlan.mode).toBe('none');
+    expect(docPlan.specs).toEqual([]);
+    expect(docPlan.headless).toEqual([]);
   });
 });

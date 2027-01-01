@@ -11,6 +11,7 @@ import { createElement, Fragment, useCallback, useEffect, useLayoutEffect, useMe
 import { ArrowLeft, ArrowRight, Code as CodeIcon, Copy, Download, Eye, FileQuestion, Search } from 'lucide-react';
 import { useStore } from '@host/windowState';
 import { terms } from '@host/terminals';
+import { actions, usePaneNavHistory } from '@host/workspace';
 import { registerPane } from '@workspace/terminal/panes';
 import * as L from '@host/layout';
 import { errorText, plainFailure, request } from '@host/http';
@@ -161,9 +162,10 @@ function PreviewContent({ generation, m, pane, path, focused, shown = true, onAc
   );
   const url = fileUrl(m, path);
   const show = (next: string) => terms.mutate(m, (l) => L.setPreviewPath(l, pane, next));
+  const { canBack, canForward } = usePaneNavHistory(m, pane, path);
   const home = useStore((s) => s.machines[m]?.info?.home);
   const isMarkdown = isMarkdownPath(path);
-  const base = useMemo(() => ({ m, dir: dirname(path) }), [m, path]);
+  const base = useMemo(() => ({ m, dir: dirname(path), home }), [m, path, home]);
   const canFindText = text !== undefined;
   const hasScrollableContent = !isMedia && (text !== undefined || dirEntries !== undefined);
   const hasScrollableContentRef = useRef(hasScrollableContent);
@@ -381,6 +383,28 @@ function PreviewContent({ generation, m, pane, path, focused, shown = true, onAc
   // place among the media of the folder is its state, beside the title.
   const stepping = siblings.length > 1 && index >= 0;
   const headerItems: ActionBarItem[] = [];
+  if (canBack || canForward) {
+    headerItems.push(
+      {
+        id: 'preview.back',
+        label: t('quicklook.nav.back'),
+        icon: ArrowLeft,
+        command: 'pane.back',
+        priority: 45,
+        disabledReason: canBack ? undefined : { text: t('quicklook.nav.noBack') },
+        onPress: () => actions.goPaneInPane(m, pane, -1),
+      },
+      {
+        id: 'preview.forward',
+        label: t('quicklook.nav.forward'),
+        icon: ArrowRight,
+        command: 'pane.forward',
+        priority: 45,
+        disabledReason: canForward ? undefined : { text: t('quicklook.nav.noForward') },
+        onPress: () => actions.goPaneInPane(m, pane, 1),
+      },
+    );
+  }
   if (stepping) {
     headerItems.push(
       { id: 'preview.previous', label: t('quicklook.previous'), icon: ArrowLeft, shortcut: '←', priority: 30, onPress: () => go(-1) },
@@ -473,7 +497,16 @@ function PreviewContent({ generation, m, pane, path, focused, shown = true, onAc
         {loading && !error && text === undefined && !dirEntries && <LoadingState>{t('preview.loading')}</LoadingState>}
         {error && (
           <div className="preview-note">
-            <ErrorState onRetry={() => setLoads((n) => n + 1)}>{error}</ErrorState>
+            <ErrorState
+              onRetry={() => setLoads((n) => n + 1)}
+              action={
+                canBack
+                  ? { label: t('quicklook.nav.back'), onPress: () => actions.goPaneInPane(m, pane, -1), 'data-action': 'back' }
+                  : undefined
+              }
+            >
+              {error}
+            </ErrorState>
           </div>
         )}
         {binary && (
@@ -491,7 +524,20 @@ function PreviewContent({ generation, m, pane, path, focused, shown = true, onAc
             </EmptyState>
           </div>
         )}
-        {isMedia && <MediaView m={m} path={path} pane={pane} shown={shown} menu={fileItems} />}
+        {isMedia && (
+          <MediaView
+            m={m}
+            path={path}
+            pane={pane}
+            shown={shown}
+            menu={fileItems}
+            errorAction={
+              canBack
+                ? { label: t('quicklook.nav.back'), onPress: () => actions.goPaneInPane(m, pane, -1), 'data-action': 'back' }
+                : undefined
+            }
+          />
+        )}
         {text !== undefined &&
           (isMarkdown && rendered ? (
             <div className="markdown-preview" ref={mdRef} key={`${path}:md:${text.length}`}>

@@ -104,7 +104,7 @@ test.describe('always-on activation failure', () => {
       expect(states.length).toBeGreaterThanOrEqual(2);
       expect(new Set(states)).toEqual(new Set(['ready']));
       expect(slot(after, 'databases').state).not.toEqual(slot(before, 'databases').state);
-      expect(slot(after, 'ai').state.kind).toBe('off');
+      expect(slot(after, 'ai').state.kind).toBe('active');
       await expect(panel.locator('[data-plugin-restart]')).toHaveCount(0);
       const live = new TermClient(instance);
       try {

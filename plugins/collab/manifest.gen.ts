@@ -9,5 +9,11 @@ export const manifest = {
   machineSockets: ['collab.sock'],
   machineOrder: 170,
   shortcuts: [{ id: 'view.panel.collab', section: 'view', order: 60 }],
-  exports: { machine: ['protocol.ts'], hub: ['protocol.ts'] },
+  dependencies: { chat: '^1.0.0' },
+  version: '1.0.1',
+  engines: { host: '^1.0.0' },
+  api: 'workbench',
+  category: 'ai',
+  entrypoints: { hub: 'hub/package.ts', machine: 'machine/package.ts', ui: 'ui/package.ts' },
+  service: true,
 } as const;

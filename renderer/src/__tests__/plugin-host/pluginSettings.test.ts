@@ -111,7 +111,7 @@ describe("plugins' settings pages", () => {
 
   it('updates the plugin menu without losing the open page', async () => {
     expect(ui.host.querySelector('[data-domain="plugins"] [data-page="usage"]')).not.toBeNull();
-    await act(async () => navButton('Plugins').click());
+    await act(async () => navButton('Plugin management').click());
     const row = ui.host.querySelector('[data-plugins-page] [data-plugin="usage"]')!;
     const open = row.querySelector<HTMLButtonElement>('[data-plugin-settings]')!;
     expect(open.getAttribute('aria-label')).toBe(t('plugins.page.settings', { plugin: t('usage.title') }));
@@ -138,7 +138,7 @@ describe("plugins' settings pages", () => {
     expect(ui.host.querySelector('.demo-extra')?.textContent).toBe('Export…');
     // Always on: no off note, "Always on" for a switch.
     expect(ui.host.querySelector('.plugin-header[data-plugin="demo"]')?.textContent).toContain(t('plugins.page.always'));
-    await act(async () => navButton('Plugins').click());
+    await act(async () => navButton('Plugin management').click());
     expect(ui.host.querySelector('[data-plugins-page] [data-plugin="demo"] [data-plugin-settings]')).not.toBeNull();
   });
 
@@ -159,7 +159,7 @@ describe("plugins' settings pages", () => {
         sections: [...s.sections, { id: 'gui', order: 70, advanced: true }],
       }));
     });
-    await act(async () => navButton('Plugins').click());
+    await act(async () => navButton('Plugin management').click());
     const guiRow = ui.host.querySelector('[data-plugins-page] [data-plugin="gui"]')!;
     const gear = guiRow.querySelector<HTMLButtonElement>('[data-plugin-settings]');
     expect(gear).not.toBeNull();

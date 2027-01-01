@@ -28,6 +28,9 @@ case "$(uname -m)" in
   aarch64 | arm64) arch=arm64 ;;
   *) echo "toolchain.sh: unsupported architecture $(uname -m)" >&2; exit 1 ;;
 esac
+if [[ "$os" == windows && ( "${PROCESSOR_ARCHITECTURE:-}" == ARM64 || "${PROCESSOR_ARCHITEW6432:-}" == ARM64 ) ]]; then
+  arch=arm64
+fi
 
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -67,6 +70,7 @@ rust_target_key() { # triple or platform -> key in toolchains.env
     linux-amd64-musl | x86_64-unknown-linux-musl) echo linux_amd64_musl ;;
     linux-arm64-musl | aarch64-unknown-linux-musl) echo linux_arm64_musl ;;
     windows-amd64 | x86_64-pc-windows-gnu) echo windows_amd64 ;;
+    windows-arm64 | aarch64-pc-windows-gnullvm) echo windows_arm64 ;;
     *) echo "toolchain.sh: unknown rust target $1" >&2; exit 2 ;;
   esac
 }
@@ -80,6 +84,7 @@ rust_target_triple() { # key -> Rust target triple
     linux_amd64_musl) echo x86_64-unknown-linux-musl ;;
     linux_arm64_musl) echo aarch64-unknown-linux-musl ;;
     windows_amd64) echo x86_64-pc-windows-gnu ;;
+    windows_arm64) echo aarch64-pc-windows-gnullvm ;;
     *) echo "toolchain.sh: unknown rust target key $1" >&2; exit 2 ;;
   esac
 }
@@ -131,6 +136,7 @@ install_rust() {
         x86_64-unknown-linux-musl
         aarch64-unknown-linux-musl
         x86_64-pc-windows-gnu
+        aarch64-pc-windows-gnullvm
       )
     else
       local tk
@@ -170,7 +176,10 @@ install_rust() {
     install_rust_component CLIPPY "$host_key" "$stage"
     install_rust_component RUSTFMT "$host_key" "$stage"
     if [[ "$os" == windows ]]; then
-      install_rust_component RUST_MINGW "$host_key" "$stage"
+      local mingw_url_var="RUST_MINGW_URL_${host_key}"
+      if [[ -n "${!mingw_url_var:-}" ]]; then
+        install_rust_component RUST_MINGW "$host_key" "$stage"
+      fi
     fi
     install_rust_component RUST_STD "$host_key" "$stage"
     touch "$stage/lib/rustlib/$host_triple/.ready"

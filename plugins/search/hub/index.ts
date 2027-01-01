@@ -26,7 +26,18 @@ import { machineReply } from '../../../backend/plugin-api/http.ts';
 import { defineExtensionPlugin } from '../../../backend/plugin-api/plugin.ts';
 import { Fail, forbidden } from '../../../backend/plugin-api/errors.ts';
 import { readBody } from '../../../backend/plugin-api/http.ts';
-import { MAX_GLOBS, MAX_QUERY, MAX_RESULTS, SEARCH_MS, searchProtocol, type searchResult, type SearchParams } from '../protocol.ts';
+import {
+  cursorProblem,
+  MAX_CURSOR_LINE,
+  MAX_GLOBS,
+  MAX_QUERY,
+  MAX_RESULTS,
+  SEARCH_MS,
+  searchCursor,
+  searchProtocol,
+  type searchResult,
+  type SearchParams,
+} from '../protocol.ts';
 
 /** Bounds a search's JSON. */
 export const MAX_BODY = 16 << 10;
@@ -52,6 +63,7 @@ const body = z
     include: str,
     exclude: str,
     maxResults: z.int().optional(),
+    cursor: searchCursor.optional(),
   })
   .transform((b): SearchParams => {
     const p: SearchParams = { dir: b.dir ?? '', query: b.query ?? '' };
@@ -62,6 +74,7 @@ const body = z
     if (b.include) p.include = b.include;
     if (b.exclude) p.exclude = b.exclude;
     if (b.maxResults) p.maxResults = b.maxResults;
+    if (b.cursor) p.cursor = b.cursor;
     return p;
   });
 
@@ -72,6 +85,10 @@ export function problem(p: SearchParams): string | undefined {
   if (!p.dir || p.dir.includes('\0')) return 'dir required';
   if (bytes(p.include) > MAX_GLOBS || bytes(p.exclude) > MAX_GLOBS) return 'patterns of at most 4000 bytes';
   if ((p.maxResults ?? 0) < 0 || (p.maxResults ?? 0) > MAX_RESULTS) return 'maxResults between 0 and 5000';
+  if (p.cursor) {
+    const why = cursorProblem(p.cursor);
+    if (why) return why;
+  }
   return undefined;
 }
 
@@ -111,9 +128,12 @@ export function withoutDenied(r: SearchAnswer, denied: ((abs: string) => boolean
   if (!denied) return { answer: r, dropped: 0 };
   const files = r.files.filter((f) => !denied(posix.join(r.dir, f.path)));
   const dropped = r.files.length - files.length;
-  if (dropped === 0) return { answer: r, dropped };
+  const cursorDenied = !!r.nextCursor && denied(posix.join(r.dir, r.nextCursor.path));
+  if (dropped === 0 && !cursorDenied) return { answer: r, dropped };
+  const nextCursor = cursorDenied && r.nextCursor ? { path: r.nextCursor.path, line: MAX_CURSOR_LINE } : r.nextCursor;
+  if (dropped === 0) return { answer: { ...r, nextCursor }, dropped };
   const matchCount = files.reduce((n, f) => n + f.matches.reduce((k, m) => k + (m.ranges.length || 1), 0), 0);
-  return { answer: { ...r, files, matchCount }, dropped };
+  return { answer: { ...r, files, matchCount, ...(nextCursor ? { nextCursor } : {}) }, dropped };
 }
 
 export const searchPlugin = (o: SearchOptions = {}) =>

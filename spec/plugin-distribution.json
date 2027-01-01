@@ -1,0 +1,4 @@
+{
+  "linked": ["terminals", "machines", "deps", "providers", "transfers", "gui", "remoteaccess", "ai"],
+  "bundled": ["git", "pricing", "files", "browser", "output", "quicklook", "mdpreview", "search"]
+}

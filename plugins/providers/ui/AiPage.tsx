@@ -13,18 +13,19 @@ import { confirmDialog } from '@workspace/ui/dialogState';
 import {
   disabledTriggerProps,
   Select,
+  showToast,
   StatusBadge,
   Switch,
   TabPanel,
   Tabs,
   Tooltip,
   undoToast,
-  useAsyncAction,
   type DisabledReason,
   type Status,
 } from '@workspace/ui';
 import { setSetting, useSettings } from '@host/settings';
 import { useStore } from '@host/windowState';
+import { confirmWork, useWork, useWorkVisibility, type WorkRetain, type WorkRunContext } from '@host/workOwner';
 import { pluginSwitch, usePluginList, useActivePlugins } from '@host/registry';
 import { ProviderLogo } from '@workspace/session-views/components/AgentIcon';
 import { agentMachine, ModelPicker, reasonLabel, usePurposeMachine } from './ModelPicker';
@@ -63,6 +64,15 @@ import {
 import { anyString, oneOf, useSettingsMemory } from '@host/settingsMemory';
 import type { CorePageProps } from '@host/settingsPages';
 import { SettingItem } from '@host/settingItem';
+import {
+  ADD_PROVIDER_WORK_KEY,
+  AI_PAGE_WORK_KEY,
+  endpointWorkKey,
+  providersVisibility,
+  providersWork,
+  removeProviderWorkKey,
+  type ProviderWorkResult,
+} from './work';
 
 import { AI_PAGE } from './pages';
 export { AI_PAGE };
@@ -78,6 +88,7 @@ function placeOf(row: string | undefined): { tab: Tab; provider?: string } | und
 }
 
 export function AiPage({ visit }: CorePageProps) {
+  useWorkVisibility(providersVisibility, AI_PAGE_WORK_KEY);
   const row = useStore((s) => s.settingsTab?.view.row);
   const asked = placeOf(row);
   // The tab and provider shown last are shown again (settings/memory.ts),
@@ -234,31 +245,71 @@ function reportFailure(error: unknown) {
   if (!isDomException(error, 'AbortError')) useProviders.setState({ error: providerErrorText(error) });
 }
 
-async function confirmProvider(p: ProviderView, options: Parameters<typeof confirmDialog>[0]) {
-  const current = captureWrite();
-  const valid = () => {
-    if (!current()) return false;
-    if (sameProvider(p)) return true;
+function confirmProviderWork(
+  workKeyId: string,
+  p: ProviderView,
+  options: Parameters<typeof confirmDialog>[0],
+  exec: (ctx: WorkRunContext) => Promise<ProviderWorkResult>,
+  opts?: { retain?: WorkRetain },
+) {
+  if (!sameProvider(p)) {
     useProviders.setState({ error: t('providers.changed') });
-    return false;
-  };
-  return valid() && (await confirmDialog(options)) && valid();
+    return Promise.resolve(undefined);
+  }
+  return confirmWork(
+    providersWork,
+    workKeyId,
+    async (signal) => {
+      if (!sameProvider(p)) {
+        useProviders.setState({ error: t('providers.changed') });
+        return false;
+      }
+      const ok = await confirmDialog(options, signal);
+      if (!ok || signal.aborted) return false;
+      if (!sameProvider(p)) {
+        if (providersVisibility.isVisible(workKeyId) || providersVisibility.isVisible(AI_PAGE_WORK_KEY)) {
+          useProviders.setState({ error: t('providers.changed') });
+        } else {
+          showToast(t('providers.changed'), 'error');
+        }
+        return false;
+      }
+      return true;
+    },
+    exec,
+    opts,
+  );
 }
 
 /** Removes a provider after asking, naming the purposes and backups that
  * use it; then done (its page goes back to the list). */
-async function removeProvider(p: ProviderView, done: () => void = () => {}) {
+function removeProvider(p: ProviderView, done: () => void = () => {}) {
   const used = choicesUsing(p.id, useProviders.getState().purposes, useSettings.getState().values).map((c) => c.title);
-  if (
-    !(await confirmProvider(p, {
+  return confirmProviderWork(
+    removeProviderWorkKey(p.id),
+    p,
+    {
       title: t('providers.remove.title', { provider: nameOf(p) }),
       message: used.length ? t('providers.remove.messageUsed', { purposes: used.join(', ') }) : t('providers.remove.message'),
       confirm: t('providers.remove'),
       danger: true,
-    }))
-  )
-    return;
-  await providerCommands.remove(p).then(done, reportFailure);
+    },
+    async () => {
+      try {
+        await providerCommands.remove(p);
+        done();
+        return undefined;
+      } catch (error) {
+        if (isDomException(error, 'AbortError')) return undefined;
+        if (providersVisibility.isVisible(AI_PAGE_WORK_KEY)) {
+          useProviders.setState({ error: providerErrorText(error) });
+          return undefined;
+        }
+        throw error;
+      }
+    },
+    { retain: 'none' },
+  );
 }
 
 async function toggle(p: ProviderView | undefined, enabled: boolean) {
@@ -302,23 +353,41 @@ function AddApiProvider({ type, onDone, onCancel }: { type: ApiType; onDone(id: 
   const [baseUrl, setBaseUrl] = useState(type === 'openai-compatible' ? '' : DEFAULT_BASE_URLS[type]);
   const [apiKey, setApiKey] = useState('');
   const [fim, setFim] = useState<FimStyle | ''>('');
-  const [created, setCreated] = useState<ProviderView>();
-  const [submit, { busy, error }] = useAsyncAction(async () => {
-    const saved = await providerCommands.create({
-      type,
-      name: name.trim() || undefined,
-      baseUrl: baseUrl.trim() || undefined,
-      apiKey: apiKey.trim() || undefined,
-      fim: fim || undefined,
-    });
-    setCreated(saved);
-  }, providerErrorText);
-  // The catalog can accept a late receipt. Only a still-open form may navigate.
+  const work = useWork(providersWork, ADD_PROVIDER_WORK_KEY, { visibility: providersVisibility });
+  const busy = work?.kind === 'running';
+  const error = work?.kind === 'failed' ? work.error : undefined;
+  const mountedRef = useRef(true);
+  const onDoneRef = useRef(onDone);
+  onDoneRef.current = onDone;
   useEffect(() => {
-    if (!created || !sameProvider(created)) return;
-    void providerCommands.refreshModels(created);
-    onDone(created.id);
-  }, [created]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    providersWork.dismiss(ADD_PROVIDER_WORK_KEY);
+  }, [type]);
+  const submit = () =>
+    providersWork.run(ADD_PROVIDER_WORK_KEY, async ({ permitted }) => {
+      try {
+        const saved = await providerCommands.create({
+          type,
+          name: name.trim() || undefined,
+          baseUrl: baseUrl.trim() || undefined,
+          apiKey: apiKey.trim() || undefined,
+          fim: fim || undefined,
+        });
+        if (!permitted() || !sameProvider(saved)) return undefined;
+        // Refresh models even if the form closed before creation settled; only navigate while mounted.
+        void providerCommands.refreshModels(saved);
+        if (mountedRef.current) onDoneRef.current(saved.id);
+        return { kind: 'created' as const, id: saved.id };
+      } catch (e) {
+        if (isDomException(e, 'AbortError')) return undefined;
+        throw e;
+      }
+    });
   // Why Add cannot act yet: it is adding, or a compatible endpoint has no address.
   const blocked: DisabledReason | undefined = busy
     ? 'running'
@@ -446,6 +515,15 @@ function ProviderPage({
   onPurposes(): void;
 }) {
   const p = useProviders((s) => s.providers.find((x) => x.id === id));
+  const mountedRef = useRef(true);
+  const onBackRef = useRef(onBack);
+  onBackRef.current = onBack;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   if (!p) {
     return (
       <>
@@ -454,7 +532,10 @@ function ProviderPage({
       </>
     );
   }
-  const remove = () => removeProvider(p, onBack);
+  const remove = () =>
+    removeProvider(p, () => {
+      if (mountedRef.current) onBackRef.current();
+    });
   return (
     <div data-provider-page={p.id}>
       <ProviderPageHead
@@ -528,46 +609,60 @@ type EndpointAction =
   | { kind: 'removeKey' }
   | { kind: 'update'; patch: Parameters<typeof providerCommands.update>[1] };
 
+async function execEndpoint(entry: ProviderView, action: EndpointAction): Promise<ProviderWorkResult> {
+  try {
+    switch (action.kind) {
+      case 'test': {
+        const r = await providerCommands.test(entry);
+        if (!sameProvider(entry)) return undefined;
+        invalidateProviderModels(entry.id);
+        return { kind: 'endpoint', revision: entry.editRevision, text: t('providers.test.ok', { ms: r.latencyMs, n: r.models }) };
+      }
+      case 'setKey': {
+        const saved = await providerCommands.setKey(entry, action.key);
+        if (!sameProvider(saved)) return undefined;
+        void providerCommands.refreshModels(saved);
+        return { kind: 'endpoint', revision: saved.editRevision, text: t('providers.key.saved') };
+      }
+      case 'removeKey':
+        await providerCommands.deleteKey(entry);
+        return undefined;
+      case 'update': {
+        const saved = await providerCommands.update(entry, action.patch);
+        return { kind: 'endpoint', revision: saved.editRevision, text: t('providers.saved') };
+      }
+    }
+  } catch (e) {
+    if (isDomException(e, 'AbortError')) return undefined;
+    throw e;
+  }
+}
+
 function Endpoint({ provider: p }: { provider: ProviderView }) {
   const [name, setName] = useState(p.name);
   const [baseUrl, setBaseUrl] = useState(p.baseUrl ?? '');
   // Undefined keeps the saved-key hint visible. Even an empty string is a replacement draft.
   const [key, setKey] = useState<string>();
-  const [notice, setNotice] = useState<{ revision: string; text: string }>();
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   useEffect(() => setName(p.name), [p.name]);
   useEffect(() => setBaseUrl(p.baseUrl ?? ''), [p.baseUrl]);
   useEffect(() => setKey(undefined), [p.modelRevision]);
-  const [submit, { busy, error }] = useAsyncAction(
-    async (entry: ProviderView, action: EndpointAction) => {
-      setNotice(undefined);
-      switch (action.kind) {
-        case 'test': {
-          const r = await providerCommands.test(entry);
-          if (!sameProvider(entry)) return;
-          invalidateProviderModels(entry.id);
-          setNotice({ revision: entry.editRevision, text: t('providers.test.ok', { ms: r.latencyMs, n: r.models }) });
-          return;
-        }
-        case 'setKey': {
-          const saved = await providerCommands.setKey(entry, action.key);
-          if (!sameProvider(saved)) return;
-          setKey(undefined);
-          setNotice({ revision: saved.editRevision, text: t('providers.key.saved') });
-          void providerCommands.refreshModels(saved);
-          return;
-        }
-        case 'removeKey':
-          await providerCommands.deleteKey(entry);
-          return;
-        case 'update': {
-          const saved = await providerCommands.update(entry, action.patch);
-          setNotice({ revision: saved.editRevision, text: t('providers.saved') });
-        }
-      }
-    },
-    (e) => providerErrorText(e, { names: (id) => (id === p.id ? nameOf(p) : id) }),
-  );
-  const run = (action: EndpointAction) => submit(p, action);
+  const endpointKey = endpointWorkKey(p.id);
+  const work = useWork(providersWork, endpointKey, { visibility: providersVisibility });
+  const busy = work?.kind === 'running';
+  const error = work?.kind === 'failed' ? work.error : undefined;
+  const notice = work?.kind === 'done' && work.value?.kind === 'endpoint' ? work.value : undefined;
+  const run = async (action: EndpointAction) => {
+    const entry = p;
+    const outcome = await providersWork.run(endpointKey, () => execEndpoint(entry, action));
+    if (action.kind === 'setKey' && outcome?.kind === 'done' && mountedRef.current) setKey(undefined);
+  };
   const message = error ?? (notice?.revision === p.editRevision ? notice.text : undefined);
   const save = (patch: Parameters<typeof providerCommands.update>[1]) => run({ kind: 'update', patch });
   const urlChanged = !!baseUrl.trim() && baseUrl.trim() !== (p.baseUrl ?? '');
@@ -575,18 +670,36 @@ function Endpoint({ provider: p }: { provider: ProviderView }) {
   // before rather than found after.
   const saveUrl = async () => {
     if (busy) return;
-    if (
-      p.key?.set &&
-      !(await confirmProvider(p, {
-        title: t('providers.baseUrl.title'),
-        message: t('providers.baseUrl.dropsKey'),
-        confirm: t('providers.baseUrl.save'),
-        danger: true,
-      }))
-    )
+    const nextUrl = baseUrl.trim();
+    const entry = p;
+    if (entry.key?.set) {
+      await confirmProviderWork(
+        endpointKey,
+        entry,
+        {
+          title: t('providers.baseUrl.title'),
+          message: t('providers.baseUrl.dropsKey'),
+          confirm: t('providers.baseUrl.save'),
+          danger: true,
+        },
+        () => execEndpoint(entry, { kind: 'update', patch: { baseUrl: nextUrl } }),
+      );
       return;
-    await save({ baseUrl: baseUrl.trim() });
+    }
+    await save({ baseUrl: nextUrl });
   };
+  const removeKey = () =>
+    confirmProviderWork(
+      endpointKey,
+      p,
+      {
+        title: t('providers.key.removeTitle', { provider: nameOf(p) }),
+        message: t('providers.key.removeMessage'),
+        confirm: t('providers.key.remove'),
+        danger: true,
+      },
+      () => execEndpoint(p, { kind: 'removeKey' }),
+    );
   const busyReason: DisabledReason | undefined = busy ? 'running' : undefined;
   const keyReason: DisabledReason | undefined =
     busyReason ?? (key?.trim() ? undefined : { text: t('ui.form.fill', { field: t('providers.field.apiKey') }) });
@@ -637,22 +750,7 @@ function Endpoint({ provider: p }: { provider: ProviderView }) {
               {t('providers.key.replace')}
             </button>
             <Tooltip disabledReason={busyReason}>
-              <button
-                type="button"
-                className="sm danger"
-                {...disabledTriggerProps(busyReason)}
-                onClick={async () => {
-                  if (
-                    await confirmProvider(p, {
-                      title: t('providers.key.removeTitle', { provider: nameOf(p) }),
-                      message: t('providers.key.removeMessage'),
-                      confirm: t('providers.key.remove'),
-                      danger: true,
-                    })
-                  )
-                    void run({ kind: 'removeKey' });
-                }}
-              >
+              <button type="button" className="sm danger" {...disabledTriggerProps(busyReason)} onClick={() => void removeKey()}>
                 {t('providers.key.remove')}
               </button>
             </Tooltip>

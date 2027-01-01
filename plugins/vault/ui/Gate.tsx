@@ -10,12 +10,14 @@ import { useEffect, useRef, useState } from 'react';
 import { Fingerprint, KeyRound, Lock, LockOpen, Settings, ShieldCheck } from 'lucide-react';
 import { useStore } from '@host/windowState';
 import { t } from '@host/i18n';
-import { settingValue } from '@host/settings';
 import { IconButton, NoticeBar, showToast, Tooltip, type MenuEntry } from '@workspace/ui';
 import { errorText, isVaultUnlocked, loadVault, lockVault, setPassphrase, unlockVault, useVault, VaultError } from './api';
 import { StrengthBar, noManager } from './fields';
 import { unlockWays, unlockWithDesktop, unlockWithPrf } from './proof';
 import { unlockWayName, useCanUnlock } from './useWay';
+import { runVaultWork, useVaultWork } from './work';
+
+const UNLOCK_WORK = 'gate:unlock';
 
 /** When the passphrase was set, so that one the user did not choose shows
  * (on hover). */
@@ -124,25 +126,34 @@ export function Gate({
 /** Creating the passphrase, or changing it. */
 function PassphraseCard({ kind, onDone }: { kind: 'create' | 'change'; onDone?(): void }) {
   const guard = useVault((s) => s.guard);
+  const workKey = `gate:passphrase:${kind}`;
+  const workState = useVaultWork(workKey);
+  const busy = workState?.kind === 'running';
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [old, setOld] = useState('');
   const [pass, setPass] = useState('');
   const [repeat, setRepeat] = useState('');
   const [err, setErr] = useState('');
-  const [busy, setBusy] = useState(false);
   // A new passphrase removes biometrics added with the old one.
   const resets = kind === 'change' && !!guard && guard.authenticators.length > 0;
   const submit = async () => {
+    if (busy) return;
     setErr('');
     if (pass !== repeat) return setErr(t('vault.error.mismatch'));
-    setBusy(true);
-    try {
-      await setPassphrase(pass, kind === 'change' ? old : undefined);
-      onDone?.();
-    } catch (e) {
-      setErr(errorText(e));
-    } finally {
-      setBusy(false);
-    }
+    const nextPass = pass;
+    const prevPass = kind === 'change' ? old : undefined;
+    const settled = await runVaultWork(workKey, async () => {
+      await setPassphrase(nextPass, prevPass);
+    });
+    if (!mountedRef.current) return;
+    if (settled?.kind === 'done') onDone?.();
+    else if (settled?.kind === 'failed') setErr(settled.error);
   };
   return (
     <form
@@ -210,13 +221,6 @@ function PassphraseCard({ kind, onDone }: { kind: 'create' | 'change'; onDone?()
   );
 }
 
-/** The days within which biometrics unlock after the passphrase (the
- * setting vault.passphraseDays), for the message that it is due. */
-function passphraseDays(): number {
-  const v = settingValue('vault.passphraseDays');
-  return typeof v === 'number' && v > 0 ? v : 14;
-}
-
 /** Unlocking a locked vault, in one line: the passphrase and Unlock, then
  * biometrics where this page has an unlock entry (the desktop app's key or a
  * WebAuthn credential's PRF) while the passphrase is not due. */
@@ -230,39 +234,49 @@ function UnlockBar({ onUnlockEntry }: { onUnlockEntry(on: boolean): void }) {
     return () => onUnlockEntry(false);
   }, [byUnlock, onUnlockEntry]);
   const field = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const unlockState = useVaultWork(UNLOCK_WORK);
+  const busy = unlockState?.kind === 'running';
   const [pass, setPass] = useState('');
   const [err, setErr] = useState('');
-  const [busy, setBusy] = useState(false);
   const submit = async () => {
+    if (busy) return;
     setErr('');
-    setBusy(true);
-    try {
-      await unlockVault(pass);
-      setPass('');
-    } catch (e) {
-      setErr(errorText(e));
-    } finally {
-      setBusy(false);
-    }
+    const typed = pass;
+    const settled = await runVaultWork(UNLOCK_WORK, async () => {
+      await unlockVault(typed);
+    });
+    if (!mountedRef.current) return;
+    if (settled?.kind === 'done') setPass('');
+    else if (settled?.kind === 'failed') setErr(settled.error);
   };
   // An unlock entry unlocks the locked vault; a cancel says nothing.
   const withUnlock = async () => {
+    if (busy) return;
     setErr('');
-    setBusy(true);
-    try {
-      await (u.desktop ? unlockWithDesktop() : unlockWithPrf());
-    } catch (e) {
-      const code = e instanceof VaultError ? e.code : '';
-      if (code === 'passphrase_due') setErr(t('vault.gate.due', { days: passphraseDays() }));
-      else if (code === 'unlock_stale') setErr(t('vault.gate.stale'));
-      else setErr(errorText(e));
-      if (code === 'passphrase_due' || code === 'unlock_stale') {
-        field.current?.focus();
-        // What the list offers changed with it.
-        void loadVault();
+    const desktop = !!u.desktop;
+    const settled = await runVaultWork(UNLOCK_WORK, async () => {
+      try {
+        await (desktop ? unlockWithDesktop() : unlockWithPrf());
+      } catch (e) {
+        const code = e instanceof VaultError ? e.code : '';
+        if (code === 'passphrase_due' || code === 'unlock_stale') {
+          // What the list offers changed with it.
+          void loadVault();
+        }
+        throw e;
       }
-    } finally {
-      setBusy(false);
+    });
+    if (!mountedRef.current) return;
+    if (settled?.kind === 'failed') {
+      setErr(settled.error);
+      if (settled.code === 'passphrase_due' || settled.code === 'unlock_stale') field.current?.focus();
     }
   };
   const due = byUnlock && unlock?.due ? new Date(unlock.due) : undefined;

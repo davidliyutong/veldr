@@ -9,11 +9,14 @@
 // falling back on old kernels; O_NOFOLLOW; renameat2 without replacing)
 // and by the files feature (a path through a link into the data directory
 // refused, a link removed rather than followed). run.sh gives the driver an isolated runtime and native addon.
+import { execFileSync } from 'node:child_process';
 import { constants, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ChunkWriter, Op, readLine, type Reply } from '../../../../backend/shared/proto/agentproto/index.ts';
 import { closeStream } from '../../../../backend/shared/proto/yamux.ts';
 import { call } from '../../../../backend/kernel/agent.ts';
+import { digest, readPackage } from '../../../../backend/shared/plugins/archive.ts';
+import { encodeCatalog } from '../../../../backend/shared/plugins/machine.ts';
 import { filesProtocol } from '../../../../plugins/files/protocol.ts';
 import { machineOf } from '../../../../backend/machine/testing.ts';
 import { linkGuard, openNoLinks, renameNoReplace } from '../../../../backend/machine/sys/fs.ts';
@@ -58,6 +61,15 @@ await step('hello', async () => {
   const rep = await session.request({ op: Op.Hello }, { timeoutMs: 60_000 });
   check(rep.ok && rep.info?.home === home && rep.info?.os === 'linux', `node answers: ${JSON.stringify(rep.info)}`);
   console.log(`INFO the machine build: ${exe}`);
+});
+
+await step('select the packaged file service', async () => {
+  const zip = join(home, 'files.zip');
+  execFileSync(exe, ['plugin', 'export', filesProtocol.id, '--out', zip], { env, cwd: home });
+  const files = await readPackage(readFileSync(zip));
+  const body = encodeCatalog(digest(Buffer.from(instance)), [files]);
+  session.packages.select({ body, code: new Map([[filesProtocol.id, files]]) }, console.error);
+  await session.packages.ready(filesProtocol.id, files.digest);
 });
 
 await step('a terminal of its terminal core', async () => {

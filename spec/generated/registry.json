@@ -1130,7 +1130,6 @@
     "settings.plugins.databases.enabled",
     "settings.plugins.files.enabled",
     "settings.plugins.git.enabled",
-    "settings.plugins.history.enabled",
     "settings.plugins.latex.enabled",
     "settings.plugins.monitor.enabled",
     "settings.plugins.pricing.enabled",
@@ -2052,6 +2051,209 @@
       ]
     }
   ],
+  "pluginSettings": {
+    "providers": [],
+    "deps": [
+      "deps.autoCheck",
+      "deps.channel",
+      "deps.manifestUrl",
+      "deps.sdkAutoUpdate"
+    ],
+    "machines": [],
+    "terminals": [
+      "history.capture",
+      "history.days",
+      "history.interval",
+      "history.lines",
+      "history.maxTerminals",
+      "history.maxTotalMB",
+      "machines.terminalCore",
+      "terminal.sshEnv"
+    ],
+    "transfers": [],
+    "gui": [
+      "gui.display",
+      "gui.enabled",
+      "gui.gpu",
+      "gui.gpuChoice",
+      "gui.gpuPick",
+      "gui.video"
+    ],
+    "vscode": [
+      "codeServer.install",
+      "codeServer.path",
+      "plugins.vscode.enabled"
+    ],
+    "browser": [
+      "browser.forwardIdle",
+      "browser.openLinks",
+      "plugins.browser.enabled"
+    ],
+    "files": [
+      "files.confirmTrash",
+      "files.exclude",
+      "files.followFocus",
+      "files.markdownPreview",
+      "files.openLinks",
+      "files.showHidden",
+      "files.sortOrder",
+      "files.wordWrap",
+      "plugins.files.enabled"
+    ],
+    "search": [
+      "plugins.search.enabled",
+      "search.respectIgnoreFiles"
+    ],
+    "git": [
+      "git.autoFetch",
+      "git.changesView",
+      "git.confirmCommitAll",
+      "git.confirmSync",
+      "git.diffCollapseUnchanged",
+      "git.diffInline",
+      "git.diffWordWrap",
+      "git.graphPageSize",
+      "git.mixedLineEndings",
+      "git.untrackedChanges",
+      "plugins.git.enabled"
+    ],
+    "monitor": [
+      "monitor.confirmKill",
+      "monitor.refreshSeconds",
+      "monitor.statusBar",
+      "plugins.monitor.enabled"
+    ],
+    "pricing": [
+      "plugins.pricing.enabled",
+      "pricing.prices"
+    ],
+    "usage": [
+      "plugins.usage.enabled",
+      "usage.alerts",
+      "usage.antigravityCli",
+      "usage.claudeKeychain",
+      "usage.codexHomes",
+      "usage.costRefresh",
+      "usage.kimiRefresh",
+      "usage.providers.antigravity",
+      "usage.providers.claude",
+      "usage.providers.codex",
+      "usage.providers.deepseek",
+      "usage.providers.grok",
+      "usage.providers.kimi",
+      "usage.providers.opencode",
+      "usage.providers.pi",
+      "usage.refresh",
+      "usage.refreshIdle",
+      "usage.refreshOpen",
+      "usage.refreshWorking",
+      "usage.statusBar",
+      "usage.statusBarProvider",
+      "usage.statusBarWindow",
+      "usage.thresholds"
+    ],
+    "vault": [
+      "plugins.vault.enabled",
+      "vault.autoLock",
+      "vault.passphraseDays",
+      "vault.runMaxTimeout",
+      "vault.runOutput",
+      "vault.runTimeout"
+    ],
+    "agents": [
+      "plugins.agents.enabled"
+    ],
+    "chat": [
+      "chat.allowFullAccess",
+      "chat.autoCompactRatio",
+      "chat.compactOptions",
+      "chat.contextWindowTokens",
+      "chat.globalInstructions",
+      "chat.handoffMaxKB",
+      "chat.idleStopMinutes",
+      "chat.lastModel.agy",
+      "chat.lastModel.claude",
+      "chat.lastModel.codex",
+      "chat.lastModel.grok",
+      "chat.lastModel.kimi",
+      "chat.lastModel.pi",
+      "chat.maxChatMB",
+      "chat.maxChats",
+      "chat.maxLive",
+      "chat.maxTotalMB",
+      "chat.minimap",
+      "chat.newTabMenu.agy",
+      "chat.newTabMenu.claude",
+      "chat.newTabMenu.codex",
+      "chat.newTabMenu.grok",
+      "chat.newTabMenu.kimi",
+      "chat.newTabMenu.pi",
+      "chat.permissionMode",
+      "chat.permissionMode.agy",
+      "chat.permissionMode.claude",
+      "chat.permissionMode.codex",
+      "chat.permissionMode.grok",
+      "chat.permissionMode.kimi",
+      "chat.permissionMode.pi",
+      "chat.retentionDays",
+      "plugins.chat.enabled",
+      "purpose.chat.agy",
+      "purpose.chat.claude",
+      "purpose.chat.codex",
+      "purpose.chat.grok",
+      "purpose.chat.kimi",
+      "purpose.chat.pi"
+    ],
+    "ai": [
+      "ai.allowOptInSubscriptions",
+      "ai.commit.format",
+      "ai.commit.historyCommits",
+      "ai.commit.instructions",
+      "ai.commit.language",
+      "ai.commit.maxDiffKiB",
+      "ai.complete.contextTokens",
+      "ai.complete.debounceMs",
+      "ai.complete.maxTokens",
+      "ai.complete.multiline",
+      "ai.speech.autoPolish",
+      "ai.translate.defaultLanguage",
+      "plugins.ai.enabled",
+      "purpose.ai.commit",
+      "purpose.ai.commit.fallback",
+      "purpose.ai.complete",
+      "purpose.ai.complete.fallback",
+      "purpose.ai.explain",
+      "purpose.ai.explain.fallback",
+      "purpose.ai.polish",
+      "purpose.ai.polish.fallback",
+      "purpose.ai.review",
+      "purpose.ai.review.fallback",
+      "purpose.ai.speech",
+      "purpose.ai.translate",
+      "purpose.ai.translate.fallback"
+    ],
+    "whiteboard": [
+      "plugins.whiteboard.enabled"
+    ],
+    "databases": [
+      "databases.maxSessions",
+      "databases.sessionIdle",
+      "plugins.databases.enabled"
+    ],
+    "collab": [
+      "collab.approvalTimeout",
+      "collab.managedConfig.default",
+      "collab.mcp.default",
+      "collab.waitTimeout",
+      "plugins.collab.enabled"
+    ],
+    "latex": [
+      "plugins.latex.enabled"
+    ],
+    "statistics": [
+      "plugins.statistics.enabled"
+    ]
+  },
   "sections": {
     "ai": {
       "domain": "ai",
@@ -2887,7 +3089,6 @@
     "plugins.databases.enabled": "backend",
     "plugins.files.enabled": "backend",
     "plugins.git.enabled": "backend",
-    "plugins.history.enabled": "backend",
     "plugins.latex.enabled": "backend",
     "plugins.monitor.enabled": "backend",
     "plugins.pricing.enabled": "backend",
@@ -3114,14 +3315,13 @@
     "notifications.updates": true,
     "performance.keptTerminals": 12,
     "plugins.agents.enabled": true,
-    "plugins.ai.enabled": false,
+    "plugins.ai.enabled": true,
     "plugins.browser.enabled": true,
     "plugins.chat.enabled": true,
     "plugins.collab.enabled": true,
-    "plugins.databases.enabled": false,
+    "plugins.databases.enabled": true,
     "plugins.files.enabled": true,
     "plugins.git.enabled": true,
-    "plugins.history.enabled": true,
     "plugins.latex.enabled": true,
     "plugins.monitor.enabled": true,
     "plugins.pricing.enabled": true,
@@ -3129,7 +3329,7 @@
     "plugins.statistics.enabled": true,
     "plugins.usage.enabled": true,
     "plugins.vault.enabled": true,
-    "plugins.vscode.enabled": false,
+    "plugins.vscode.enabled": true,
     "plugins.whiteboard.enabled": true,
     "pricing.prices": [],
     "purpose.ai.commit": "",

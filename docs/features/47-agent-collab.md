@@ -4,7 +4,7 @@
 
 ## Enabling collaboration
 
-Bind enrollment to the hub, machine and workspace. Agents generally discover tools at startup. Require confirmation before interrupting an existing chat to add them. A successful launch alone cannot establish that the server attached. Wait for tool discovery and allow time for both user approval and a peer reply.
+Install Agent Collaboration in Settings → Plugins before configuring a workspace. Bind enrollment to the hub, machine and workspace. Agents generally discover tools at startup. Require confirmation before interrupting an existing chat to add them. A successful launch alone cannot establish that the server attached. Wait for tool discovery and allow time for both user approval and a peer reply.
 
 Pi can prefer a configured server over an extension with the same name. Use a fresh name and a launch-specific marker to verify the built-in extension before prompting. Keep managed servers separate. In ACP Auto, only the exact injected collaboration server and a known tool qualify for a single-use automatic answer. Neither check authorizes a sensitive action at the hub.
 

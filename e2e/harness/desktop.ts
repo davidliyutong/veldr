@@ -285,7 +285,12 @@ function installDynamicSshShim(home: TestHome): string {
     '    */*|""|.|..) return 1 ;;',
     '  esac',
     '  spec="$targets_dir/$target"',
-    '  [ -f "$spec" ] || return 1',
+    '  if [ ! -f "$spec" ]; then',
+    '    case "$target" in',
+    '      e2e-hub-*) exit 255 ;;',
+    '    esac',
+    '    return 1',
+    '  fi',
     '  remote_home=$(sed -n "1p" "$spec")',
     '  remote_bin=$(sed -n "2p" "$spec")',
     '  [ -n "$remote_home" ] && [ -n "$remote_bin" ] || return 1',
@@ -310,6 +315,9 @@ export class Desktop {
   win: Page;
   /** Currently active hubId in the main window (`'local'` or a remote hubId). */
   activeHubId = 'local';
+  /** Remote hubId parked from the previous shared-app test, removed right after
+   * switching directly to the next test's hub (1 window switch instead of 2). */
+  private pendingRemovalHubId?: string;
   readonly screenshotMode: boolean;
   private readonly targetsDir: string;
 
@@ -539,13 +547,24 @@ export class Desktop {
     return nextWin;
   }
 
-  /** Pairs with `inst`, switches the main window to that remote Hub, and waits
-   * until a machine of it (a peer hub may have no local machine, only its
-   * SSH machines) and the statusbar connection indicator show. */
+  /** Pairs with `inst`, switches the main window directly to that remote Hub,
+   * removes any deferred previous remote Hub from the prior shared-app test,
+   * and waits until a machine of it (a peer hub may have no local machine, only
+   * its SSH machines) and the statusbar connection indicator show. */
   async connectRemote(inst: Instance, opts: { name?: string; deviceName?: string } = {}): Promise<PairedRemote & { win: Page }> {
     const paired = await this.pairRemote(inst, opts);
     try {
       const win = await this.switchHub(paired.hubId);
+      if (this.pendingRemovalHubId && this.pendingRemovalHubId !== paired.hubId) {
+        const prev = this.pendingRemovalHubId;
+        this.pendingRemovalHubId = undefined;
+        await win
+          .evaluate(async (id) => {
+            const sh = (window as unknown as { desktopShell: { hubs: { remove(hubId: string): Promise<boolean> } } }).desktopShell;
+            await sh.hubs.remove(id);
+          }, prev)
+          .catch(() => {});
+      }
       await expect(win.locator('[data-machine-head]').first()).toBeVisible({ timeout: 30_000 });
       await expect(win.locator('.statusbar .conn.on')).toBeVisible({ timeout: 30_000 });
       return { ...paired, win };
@@ -575,13 +594,19 @@ export class Desktop {
       .catch(() => {});
   }
 
-  /** Switches back to the local window, removes the paired remote Hub (which
-   * closes its hublink session, removes hubs.json entry, and deletes its
-   * `persist:hub-<hubId>` partition), and unregisters its SSH shim target. */
-  async disconnectRemote(hubId: string, target?: string): Promise<void> {
+  /** Removes the paired remote Hub and unregisters its SSH shim target.
+   * When `deferRemoval: true` and the main window is still displaying `hubId`,
+   * keeps the current window parked and records `pendingRemovalHubId` so the
+   * next test's `connectRemote()` switches directly to the new Hub and cleans
+   * up `hubId` in one window switch instead of two. */
+  async disconnectRemote(hubId: string, target?: string, opts: { deferRemoval?: boolean } = {}): Promise<void> {
     try {
       await this.closeExtraWindows();
-      if (this.activeHubId !== 'local' && !this.win.isClosed()) {
+      if (opts.deferRemoval && this.activeHubId === hubId && !this.win.isClosed()) {
+        this.pendingRemovalHubId = hubId;
+        return;
+      }
+      if (this.activeHubId === hubId && !this.win.isClosed()) {
         await this.switchHub('local');
       }
       if (!this.win.isClosed()) {
@@ -590,6 +615,7 @@ export class Desktop {
           await sh.hubs.remove(id);
         }, hubId);
       }
+      if (this.pendingRemovalHubId === hubId) this.pendingRemovalHubId = undefined;
     } finally {
       if (target) this.unregisterRemoteTarget(target);
     }
@@ -597,66 +623,94 @@ export class Desktop {
 
   /** Resets all local UI-side state (UI settings, keybindings, web apps, and
    * local window storage) on the worker's Electron built-in Hub so each test
-   * starts from a clean, deterministic UI state (PLAN.md §2.2). */
+   * starts from a clean, deterministic UI state (PLAN.md §2.2). Runs directly
+   * from the active main window without switching back to `'local'`, skipping
+   * already-default values and empty Web Apps catalogs. */
   async resetUiState(opts: { screenshotMode?: boolean } = {}): Promise<void> {
     const shot = opts.screenshotMode ?? this.screenshotMode;
     await this.closeExtraWindows();
-    if (this.activeHubId !== 'local') {
-      await this.switchHub('local');
-    }
-    await this.setKeybindings([]);
-    await this.win.evaluate(async (isShot) => {
-      const r = await fetch('/api/ui/settings');
-      if (!r.ok) throw Error('UI settings unavailable');
-      const data = (await r.json()) as { defsRev: number; values?: Record<string, { source?: string }> };
-      const headers = { 'X-Settings-Defs-Rev': String(data.defsRev) };
-      for (const [key, entry] of Object.entries(data.values ?? {})) {
-        if (entry?.source === 'global') {
-          const response = await fetch(`/api/ui/settings?key=${encodeURIComponent(key)}`, { method: 'DELETE', headers });
-          if (!response.ok) throw Error('failed to reset ' + key);
+    const isLocalWindow = this.activeHubId === 'local';
+    await this.win.evaluate(
+      async ([isShot, clearLocal]) => {
+        const kbRes = await fetch('/api/ui/keybindings');
+        if (!kbRes.ok) throw Error('UI keybindings unavailable');
+        const kb = (await kbRes.json()) as { revision: string; user?: unknown[] };
+        if (Array.isArray(kb.user) && kb.user.length > 0) {
+          const putKb = await fetch('/api/ui/keybindings?expectedRevision=' + encodeURIComponent(kb.revision), {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: '[]',
+          });
+          if (!putKb.ok) throw new Error(`PUT /api/ui/keybindings: ${putKb.status} ${await putKb.text()}`);
         }
-      }
-      const setUi = async (key: string, value: unknown) => {
-        const res = await fetch('/api/ui/settings', {
-          method: 'PUT',
-          headers: { ...headers, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ key, value, machine: '' }),
-        });
-        if (!res.ok) throw new Error(`PUT /api/ui/settings ${key}: ${res.status} ${await res.text()}`);
-      };
-      await setUi('appearance.language', 'en');
-      if (isShot) {
-        await setUi('appearance.theme', 'dark');
-        await setUi('window.material', 'opaque');
-      }
 
-      // The shell's Web Apps catalog: one profile removed per save.
-      type Catalog = { digest: string; rev: number; profiles: { id: string; name: string; color: string }[] };
-      type Answer = { ok: boolean; catalog?: Catalog; error?: string };
-      const profiles = (
-        window as unknown as { desktopShell: { profiles: { catalog(): Promise<Answer>; saveCatalog(r: unknown): Promise<Answer> } } }
-      ).desktopShell.profiles;
-      const read = await profiles.catalog();
-      if (!read.catalog) throw new Error(`reading Web Apps: ${read.error}`);
-      let state = read.catalog;
-      do {
-        const saved = await profiles.saveCatalog({
-          version: 1,
-          apps: [],
-          profiles: state.profiles.slice(1),
-          deleteProfile: state.profiles[0]?.id,
-          digest: state.digest,
-          rev: state.rev,
-        });
-        if (!saved.catalog) throw new Error(`saving Web Apps: ${saved.error}`);
-        if (saved.catalog.profiles.length && saved.catalog.profiles.length >= state.profiles.length)
-          throw new Error('Web App profile reset failed');
-        state = saved.catalog;
-      } while (state.profiles.length);
+        const r = await fetch('/api/ui/settings');
+        if (!r.ok) throw Error('UI settings unavailable');
+        const data = (await r.json()) as { defsRev: number; values?: Record<string, { source?: string; value?: unknown }> };
+        const headers = { 'X-Settings-Defs-Rev': String(data.defsRev) };
+        const desired: Record<string, unknown> = isShot
+          ? { 'appearance.language': 'en', 'appearance.theme': 'dark', 'window.material': 'opaque' }
+          : { 'appearance.language': 'en' };
 
-      localStorage.clear();
-      sessionStorage.clear();
-    }, shot);
+        const deletes: Promise<void>[] = [];
+        for (const [key, entry] of Object.entries(data.values ?? {})) {
+          if (entry?.source === 'global' && !Object.hasOwn(desired, key)) {
+            deletes.push(
+              fetch(`/api/ui/settings?key=${encodeURIComponent(key)}`, { method: 'DELETE', headers }).then((response) => {
+                if (!response.ok) throw Error('failed to reset ' + key);
+              }),
+            );
+          }
+        }
+        const puts: Promise<void>[] = [];
+        for (const [key, value] of Object.entries(desired)) {
+          const cur = data.values?.[key];
+          if (cur?.source === 'global' && cur.value === value) continue;
+          puts.push(
+            fetch('/api/ui/settings', {
+              method: 'PUT',
+              headers: { ...headers, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ key, value, machine: '' }),
+            }).then(async (res) => {
+              if (!res.ok) throw new Error(`PUT /api/ui/settings ${key}: ${res.status} ${await res.text()}`);
+            }),
+          );
+        }
+        await Promise.all([...deletes, ...puts]);
+
+        // The shell's Web Apps catalog: skip saving when already empty.
+        type Catalog = { digest: string; rev: number; apps?: unknown[]; profiles: { id: string; name: string; color: string }[] };
+        type Answer = { ok: boolean; catalog?: Catalog; error?: string };
+        const profiles = (
+          window as unknown as { desktopShell: { profiles: { catalog(): Promise<Answer>; saveCatalog(r: unknown): Promise<Answer> } } }
+        ).desktopShell.profiles;
+        const read = await profiles.catalog();
+        if (!read.catalog) throw new Error(`reading Web Apps: ${read.error}`);
+        let state = read.catalog;
+        if (state.profiles.length > 0 || (state.apps?.length ?? 0) > 0) {
+          do {
+            const saved = await profiles.saveCatalog({
+              version: 1,
+              apps: [],
+              profiles: state.profiles.slice(1),
+              deleteProfile: state.profiles[0]?.id,
+              digest: state.digest,
+              rev: state.rev,
+            });
+            if (!saved.catalog) throw new Error(`saving Web Apps: ${saved.error}`);
+            if (saved.catalog.profiles.length && saved.catalog.profiles.length >= state.profiles.length)
+              throw new Error('Web App profile reset failed');
+            state = saved.catalog;
+          } while (state.profiles.length);
+        }
+
+        if (clearLocal) {
+          localStorage.clear();
+          sessionStorage.clear();
+        }
+      },
+      [shot, isLocalWindow] as const,
+    );
   }
 
   /** Sets a UI-owned setting on the desktop's built-in local Hub via the active window. */

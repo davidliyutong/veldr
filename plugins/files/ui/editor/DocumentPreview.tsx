@@ -52,8 +52,8 @@ export function DocumentPreview({
     };
   }, [generation]);
   const openRelative = useCallback(
-    (target: string) => {
-      if (generation.live && current()) void openEditor(m, target, { preview: true });
+    (target: string, line?: number, col?: number) => {
+      if (generation.live && current()) void openEditor(m, target, { preview: true, line, col });
     },
     [m, generation, current],
   );

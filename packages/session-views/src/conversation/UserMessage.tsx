@@ -1,5 +1,5 @@
 // User prompt message bubble with long-prompt collapsing, hover actions, and inline rewind/edit/fork panels.
-import { useContext, useEffect, useMemo, useRef, useReducer, type KeyboardEvent } from 'react';
+import { createContext, useContext, useEffect, useMemo, useRef, useReducer, type KeyboardEvent } from 'react';
 import { GitFork, Languages, Pencil, RotateCcw, TriangleAlert } from 'lucide-react';
 import { t } from '@workspace/session-i18n';
 import { Markdown } from '../markdown/Markdown';
@@ -56,12 +56,36 @@ function transition(panel: Panel, change: Change): Panel {
   }
 }
 
+export interface RewindFeedback {
+  /** Whether the conversation hosting this message is currently visible to the user. */
+  readonly isShown: () => boolean;
+  /** Surfaces a rewind/fork failure when the inline panel is no longer visible or mounted. */
+  readonly reportError: (error: string) => void;
+}
+
+const defaultRewindFeedback: RewindFeedback = {
+  isShown: () => true,
+  reportError: (error) => {
+    showToast(error, 'error');
+  },
+};
+
+export const RewindFeedbackContext = createContext<RewindFeedback>(defaultRewindFeedback);
+
 export function UserMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext }) {
   const actions = useContext(TimelineActionsContext);
+  const feedback = useContext(RewindFeedbackContext);
   const messageActions = useConversationAiHooks((s) => s.messageActions);
   const text = blocksText(item.content);
   const [open, setOpen] = useItemOpen(item.id);
   const [panel, dispatch] = useReducer(transition, { phase: 'closed' });
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const busy = panel.phase === 'pending';
   const form = panel.phase === 'open' || panel.phase === 'pending' ? panel.form : undefined;
   const info = panel.phase === 'info';
@@ -120,10 +144,12 @@ export function UserMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext
         ...(actions.rewindFiles && form.restoreFiles ? { restoreFiles: true } : {}),
       });
     } catch (e) {
-      dispatch({ type: 'failed', error: errorText(e, ctx.agent, 'conversation.commandFailed') });
+      const error = errorText(e, ctx.agent, 'conversation.commandFailed');
+      if (mountedRef.current) dispatch({ type: 'failed', error });
+      if (!mountedRef.current || !feedback.isShown()) feedback.reportError(error);
       return;
     }
-    dispatch({ type: 'done' });
+    if (mountedRef.current) dispatch({ type: 'done' });
     clearTarget();
     if (!sendEdit && draft) actions.prefillComposer?.(draft);
   };
@@ -134,11 +160,11 @@ export function UserMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext
     dispatch({ type: lossy ? 'submit' : 'direct-fork' });
     try {
       await actions.fork(item.seq);
-      dispatch({ type: 'done' });
+      if (mountedRef.current) dispatch({ type: 'done' });
     } catch (e) {
       const error = errorText(e, ctx.agent, 'conversation.commandFailed');
-      if (!lossy) showToast(error, 'error');
-      dispatch({ type: 'failed', error });
+      if (mountedRef.current) dispatch({ type: 'failed', error });
+      if (!lossy || !mountedRef.current || !feedback.isShown()) feedback.reportError(error);
     }
   };
 

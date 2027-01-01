@@ -14,6 +14,7 @@ const DMG = 'veldr-1.2.0-mac-arm64.dmg';
 const FILES = [
   DMG,
   'veldr-1.2.0-win-x64.exe',
+  'veldr-1.2.0-win-arm64.exe',
   'veldr-1.2.0-linux-amd64.deb',
   'veldr-1.2.0-linux-x86_64.AppImage',
   'veldr-1.2.0-linux-arm64.AppImage',
@@ -135,6 +136,7 @@ test('says something without an update only when asked', async (t) => {
 test("each system's installer; an AppImage is shown, as is what the system cannot open", async (t) => {
   for (const [over, end] of [
     [{ platform: 'win32', arch: 'x64' }, ['open /updates/v1.2.0/veldr-1.2.0-win-x64.exe']],
+    [{ platform: 'win32', arch: 'arm64' }, ['open /updates/v1.2.0/veldr-1.2.0-win-arm64.exe']],
     [{ platform: 'linux', arch: 'x64', open: async () => 'no application' }, ['show /updates/v1.2.0/veldr-1.2.0-linux-amd64.deb']],
     [{ platform: 'linux', arch: 'x64', appImage: '/a/x.AppImage' }, ['show /updates/v1.2.0/veldr-1.2.0-linux-x86_64.AppImage']],
     [{ platform: 'linux', arch: 'arm64', appImage: '/a/x.AppImage' }, ['show /updates/v1.2.0/veldr-1.2.0-linux-arm64.AppImage']],

@@ -194,6 +194,10 @@ pub struct Session {
     current: RwLock<Option<Selection>>,
     writer: tokio::sync::Mutex<()>,
 }
+pub struct Services<'a> {
+    pub programs: Vec<Value>,
+    _active: RwLockReadGuard<'a, Option<Selection>>,
+}
 pub struct Grant<'a> {
     pub program: Value,
     _active: RwLockReadGuard<'a, Option<Selection>>,
@@ -213,7 +217,7 @@ impl Drop for Session {
         if withdrawn {
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn_blocking(move || {
-                    let _ = lease::prune(&dir, &selected);
+                    lease::prune(&dir, &selected);
                 });
             }
         }
@@ -221,6 +225,22 @@ impl Drop for Session {
 }
 
 impl Session {
+    /// Metadata crosses only the private host channel. The machine host
+    /// re-opens each immutable module and checks its size and integrity.
+    /// Keep the selection live until the private loader acknowledges it.
+    pub async fn services(&self) -> Services<'_> {
+        let current = self.current.read().await;
+        let programs = current
+            .iter()
+            .flat_map(|selection| selection.entries.values())
+            .filter(|r| r.module.service == Some(true))
+            .map(|r| json!({"module":r.module,"directory":r.directory}))
+            .collect();
+        Services {
+            programs,
+            _active: current,
+        }
+    }
     pub async fn grant(&self, id: &str, digest: &str, action: &str) -> io::Result<Grant<'_>> {
         let current = self.current.read().await;
         let program = current
@@ -321,7 +341,7 @@ impl Session {
         .await??;
         *current = Some(next);
         drop(current);
-        spawn_blocking(move || lease::prune(&dir, &selected)).await??;
+        spawn_blocking(move || lease::prune(&dir, &selected)).await?;
         stream.write_all(b"{\"ok\":true,\"plugin\":[]}\n").await?;
         stream.shutdown().await
     }

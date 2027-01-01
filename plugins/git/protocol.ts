@@ -11,6 +11,7 @@
 // results are loose objects: they are typed, and a member a later agent
 // adds still reaches the page. A member the agent leaves out when empty is
 // optional.
+import { REMOTE_ACTIONS, REMOTE_PROMPT_KINDS, type RemotePrompt } from './shared/contract.ts';
 import { z } from '../../backend/shared/vendor/zod.ts';
 import { defineProtocol, type Action } from '../../backend/shared/contracts/protocol.ts';
 
@@ -343,6 +344,42 @@ export type Read = (typeof READS)[number];
 export type BodyRead = (typeof BODY_READS)[number];
 export type Write = (typeof WRITES)[number];
 
+export const MAX_REMOTE_EVENT_LINE = 64 << 10;
+export const remotePromptKind = z.enum(REMOTE_PROMPT_KINDS);
+
+export const remoteRunParams = params.extend({
+  action: z.enum(REMOTE_ACTIONS),
+});
+export type RemoteRunParams = z.input<typeof remoteRunParams>;
+
+export const remotePromptEvent = z.object({
+  t: z.literal('prompt'),
+  id: z.string(),
+  kind: remotePromptKind,
+  text: z.string(),
+  host: z.string().optional(),
+  fingerprint: z.string().optional(),
+}) satisfies z.ZodType<RemotePromptEvent>;
+export const remoteDoneEvent = z.object({
+  t: z.literal('done'),
+  ok: z.boolean(),
+  output: z.string().optional(),
+  code: z.string().optional(),
+  message: z.string().optional(),
+  detail: z.string().optional(),
+});
+export const remoteEvent = z.discriminatedUnion('t', [remotePromptEvent, remoteDoneEvent]);
+export type RemotePromptEvent = RemotePrompt & { t: 'prompt' };
+export type RemoteDoneEvent = z.infer<typeof remoteDoneEvent>;
+export type RemoteEvent = z.infer<typeof remoteEvent>;
+
+export const remoteCommand = z.discriminatedUnion('t', [
+  z.object({ t: z.literal('answer'), id: z.string(), value: z.string().max(4096) }),
+  z.object({ t: z.literal('acceptHostKey'), id: z.string(), fingerprint: z.string().max(128) }),
+  z.object({ t: z.literal('decline'), id: z.string() }),
+]);
+export type RemoteCommand = z.infer<typeof remoteCommand>;
+
 /** Bounds the repositories one git watch stream follows on a machine. */
 export const MAX_GIT_WATCH = 64;
 export const MAX_GIT_WATCH_PATH = 4096;
@@ -404,6 +441,9 @@ export const gitProtocol = defineProtocol('git', {
    * owned by the hub (machine/watchStream.ts). Nodes of earlier releases refuse
    * with bad_params ("unknown action") and clients fall back to polling. */
   watchStream: { params: z.object({}), result: z.object({}), stream: true },
+  /** Runs a user-initiated remote Git action with a per-run SSH askpass bridge
+   * (machine/askpass.ts), streaming prompt/done events and answer commands. */
+  remoteRun: { params: remoteRunParams, result: z.object({ started: z.literal(true) }), stream: true, timeoutMs: WRITE_MS },
   ...(Object.fromEntries(WRITES.map((w) => [w, write])) as Record<Write, typeof write>),
   writeIndex: { params, result: writeIndexResult, timeoutMs: WRITE_MS },
   // Older nodes must reject the action before they can ignore the mode.
@@ -428,10 +468,12 @@ export const ERROR_CODES = [
   'failed',
   'git_failed',
   'git_missing',
+  'host_key_mismatch',
   'index_busy',
   'index_conflict',
   'not_a_repo',
   'not_found',
+  'op_gone',
   'outdated',
   'stale',
   'timeout',

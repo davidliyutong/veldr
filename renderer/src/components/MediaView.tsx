@@ -19,6 +19,7 @@ import { isTag } from '@workspace/ui/window';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Image as ImageIcon } from 'lucide-react';
 import { openMenu, type MenuEntry } from '@workspace/ui/contextMenu';
+import { ErrorState, type StateAction } from '@workspace/ui';
 import { t } from '../i18n';
 import { copyImage } from '@workspace/session-views/markdown/copyImage';
 import { fileUrl } from '../lib/files';
@@ -47,6 +48,7 @@ export function MediaView({
   reload = 0,
   pdf,
   menu,
+  errorAction,
 }: {
   m: string;
   path: string;
@@ -59,6 +61,8 @@ export function MediaView({
   /** The file's entries of its context menu (Download, Copy Path,
    * Reveal…), after an image's Copy Image. */
   menu?: () => MenuEntry[];
+  /** Optional recovery action (e.g. Go Back in a preview pane) shown on media load failure. */
+  errorAction?: StateAction;
 }) {
   const [videoError, setVideoError] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
@@ -105,7 +109,15 @@ export function MediaView({
     });
   }, [m, path, streamed, shown, follow]);
   const url = src ?? fileUrl(m, path);
-  const failed = media?.status === 'error' && <div className="error pad">{media.error}</div>;
+  const failed =
+    media?.status === 'error' &&
+    (errorAction ? (
+      <div className="pad">
+        <ErrorState action={errorAction}>{media.error}</ErrorState>
+      </div>
+    ) : (
+      <div className="error pad">{media.error}</div>
+    ));
   // The file's menu on the media itself; an image copies its picture too.
   const onMenu = (e: React.MouseEvent<HTMLElement>) => {
     const img = isTag(e.currentTarget, 'img') ? e.currentTarget : undefined;
@@ -129,7 +141,13 @@ export function MediaView({
           )))}
       {videoExt.test(path) &&
         (videoError ? (
-          <div className="pad muted">{t('preview.videoUnsupported')}</div>
+          errorAction ? (
+            <div className="pad">
+              <ErrorState action={errorAction}>{t('preview.videoUnsupported')}</ErrorState>
+            </div>
+          ) : (
+            <div className="pad muted">{t('preview.videoUnsupported')}</div>
+          )
         ) : (
           <video
             key={reloadKey}

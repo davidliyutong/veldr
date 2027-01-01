@@ -13,6 +13,7 @@ import { isStreamMux, type MuxStream, type StreamMux } from '#shared/proto/mux.t
 import { createYamux, closeStream } from '#shared/proto/yamux.ts';
 import { servePlugin, type Running } from './dispatch.ts';
 import { createPluginNativeLoader } from '#shared/plugins/native.ts';
+import { ServicePrograms } from './service-programs.ts';
 import { PackageWorkers } from './package-action.ts';
 import { expandPath } from './paths.ts';
 import { cleanEnv } from './env.ts';
@@ -169,6 +170,7 @@ export class Agent {
   readonly dirs: Dirs;
   readonly logger: Logger;
   readonly hc: TerminalCore;
+  readonly programs = new ServicePrograms();
   private readonly features = new Map<string, Running>();
   /** The ops features serve (Served.ops). */
   private readonly ops = new Map<string, OpHandler>();
@@ -214,6 +216,7 @@ export class Agent {
         everyMs: o.housekeepMs,
         extra: [
           async (now) => {
+            await this.programs.housekeep(now);
             await Promise.all(this.liveSessions().map((session) => session.packages.housekeep(now)));
           },
           ...[...this.features.values()].flatMap((f) => (f.served.housekeep ? [f.served.housekeep.bind(f.served)] : [])),
@@ -222,7 +225,7 @@ export class Agent {
     );
     // The node's log and the logs of what features
     // start in sessions of their own grow while those run.
-    this.spawn(boundLogs({ paths: () => logs, signal, logger: o.logger, everyMs: o.logCheckMs }));
+    this.spawn(boundLogs({ paths: () => [...logs, ...this.programs.logs()], signal, logger: o.logger, everyMs: o.logCheckMs }));
     this.spawn(serveOpen(this, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
   }
 
@@ -249,12 +252,21 @@ export class Agent {
         open.delete(id);
       }
     });
+    open.add('services');
+    ends.push(
+      this.programs
+        .close()
+        .catch((error) => this.logger('services: close: ' + String(error)))
+        .finally(() => {
+          open.delete('services');
+        }),
+    );
     if (!(await raceTimeout(Promise.all(ends), this.closeMs)))
       this.logger(`close: ${[...open].join(', ')} did not end within ${this.closeMs / 1000} s`);
   }
 
   async canSuspend(signal: AbortSignal): Promise<boolean> {
-    if (this.hc.handedOver) return false;
+    if (this.hc.handedOver || !(await this.programs.canSuspend())) return false;
     for (const { served } of this.features.values()) {
       if (served.canSuspend && !(await served.canSuspend())) return false;
     }
@@ -270,7 +282,7 @@ export class Agent {
   }
 
   /** What the machine sides of features get. */
-  env(pluginId?: string): MachineEnv {
+  env(pluginId?: string): Omit<MachineEnv, 'sessions'> & { sessions(): AgentSession[] } {
     const loadNativeAddon = pluginId
       ? createPluginNativeLoader({ pluginId })
       : <T = Record<string, unknown>>(): T => {
@@ -340,6 +352,7 @@ export class Agent {
    * machine resources now belong to another generation. */
   retire(next: NodeInfo): void {
     this.hc.retire();
+    this.programs.retire(next);
     for (const [id, f] of this.features) {
       try {
         f.served.handOver?.(next);
@@ -351,7 +364,16 @@ export class Agent {
 
   private ctx(s: AgentSession, signal: AbortSignal, taskTrace?: string, pluginId?: string): ActionContext {
     const { signal: _, ...env } = this.env(pluginId);
-    return { ...env, client: s.client, session: s, signal, taskTrace };
+    const binding = pluginId ? s.packages.services.get(pluginId) : undefined;
+    return {
+      ...env,
+      loadNativeAddon: binding?.loadNativeAddon ?? env.loadNativeAddon,
+      sessions: binding?.sessions ?? env.sessions,
+      client: s.client,
+      session: s,
+      signal,
+      taskTrace,
+    };
   }
 
   private async handle(s: AgentSession, stream: MuxStream, ended: AbortSignal): Promise<void> {
@@ -372,7 +394,8 @@ export class Agent {
     } finally {
       clearTimeout(t);
     }
-    const signal = AbortSignal.any([ended, this.stop.signal]);
+    const selected = s.packages.services.get(h.op === Op.Plugin ? (h.plugin ?? '') : (FEATURE_OPS.get(h.op) ?? ''));
+    const signal = AbortSignal.any([ended, this.stop.signal, ...(selected ? [selected.withdraw.signal] : [])]);
     const fail = (e: unknown) => writeLine(stream, { ok: false, error: e instanceof Error ? e.message : String(e) } satisfies Reply);
     let close = true;
     try {
@@ -397,15 +420,16 @@ export class Agent {
         case Op.Plugin: {
           close = false;
           const context = (sig: AbortSignal) => this.ctx(s, sig, h.task_trace, h.plugin);
-          await servePlugin(conn, h, this.features, context, signal, this.logger, { programs: s.packages, context });
+          const services = selected ? s.packages.services : this.features;
+          await servePlugin(conn, h, services, context, signal, this.logger, { programs: s.packages, context });
           break;
         }
         case Op.Logs:
-          await serveLogs(conn, h, this.logPaths);
+          await serveLogs(conn, h, [...this.logPaths, ...[...s.packages.services.values()].flatMap((f) => f.served.logs ?? [])]);
           break;
         default: {
-          const op = this.ops.get(h.op);
-          if (op) await op(conn, h, this.ctx(s, signal));
+          const op = this.ops.get(h.op) ?? selected?.served.ops?.[h.op];
+          if (op) await op(conn, h, this.ctx(s, signal, undefined, selected?.protocol.id));
           else if (FEATURE_OPS.has(h.op)) await writeLine(stream, unknownPlugin(FEATURE_OPS.get(h.op)!));
           else await fail(`unknown op ${JSON.stringify(h.op)}`);
         }

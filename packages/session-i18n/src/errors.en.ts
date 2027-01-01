@@ -203,6 +203,7 @@ export const errorsEn = {
   'error.off': 'It is turned off.',
   'error.offline': 'The machine is not connected.',
   'error.offset_mismatch': 'The resumed upload offset does not match the machine’s staged file; retry from the latest offset.',
+  'error.op_gone': 'The operation has already ended.',
   'error.opt_in_required': 'Turn on opt-in agent subscriptions on this agent’s page in Settings › AI Providers to use it.',
   'error.origin_not_allowed': 'The request’s origin is not allowed.',
   'error.outdated': 'The machine’s node is older than the app and cannot do this yet; reconnect the machine.',

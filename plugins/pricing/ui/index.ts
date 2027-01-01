@@ -4,6 +4,7 @@ import { notifyPricingChanged } from './api';
 import { pricingManifest } from './manifest';
 import { PricesEditor } from './PricesEditor';
 import { PricingSettingsPage } from './SettingsPage';
+import { bindPricingWork } from './work';
 import './pricing.css';
 
 export const pricingPlugin: PluginDef = {
@@ -11,6 +12,9 @@ export const pricingPlugin: PluginDef = {
     layout: PricingSettingsPage,
     controls: { 'pricing.prices': PricesEditor },
   }),
+  activate(ctx) {
+    bindPricingWork(ctx.signal);
+  },
   onMessage() {
     notifyPricingChanged();
   },

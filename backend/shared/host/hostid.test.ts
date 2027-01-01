@@ -1,8 +1,12 @@
-import { expect, test } from 'bun:test';
+import { afterEach, expect, test } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as hostid from './hostid.ts';
+
+afterEach(() => {
+  hostid.resetHostIDCache();
+});
 
 // The id stays when the name changes, differs between machine ids, and
 // without an id is the name, or a hash of a long one.
@@ -27,8 +31,28 @@ test('the hashes are fixed', () => {
   expect(hostid.keyOf('node01', 'id-1')).toBe('node01-2024ba5b');
   expect(hostid.idOf('node01', ' id-1\n')).toBe('565c11db');
   expect(hostid.idOf('x'.repeat(30), '')).toBe('e9359ab8');
+  // Windows MachineGuid uses the same "host id\0" prefix as Unix machine ids.
+  expect(hostid.idOf('WIN-BOX', '0b6e2f4a-1c3d-4e5f-8a9b-0c1d2e3f4a5b')).toBe('8a492348');
   // A machine id of bytes that are not UTF-8 is hashed as bytes.
   expect(hostid.keyOf('h', Buffer.from([0xff, 0x00, 0x7f, 0xc3]))).toBe('h-aeb3881b');
+});
+
+test('machineID is cached once per process and bindHostID overrides id()', () => {
+  let reads = 0;
+  hostid.resetHostIDCache(() => {
+    reads++;
+    return 'id-1';
+  });
+  expect(hostid.machineID()).toBe('id-1');
+  expect(hostid.id()).toBe('565c11db');
+  expect(hostid.keySuffix()).toBe('-2024ba5b');
+  expect(hostid.fileKey()).toBe('565c11db');
+  expect(hostid.key()).toEndWith('-2024ba5b');
+  expect(reads).toBe(1);
+
+  hostid.bindHostID('deadbeef');
+  expect(hostid.id()).toBe('deadbeef');
+  expect(() => hostid.bindHostID('../bad')).toThrow('invalid host id');
 });
 
 // The machine id is the system's own: macOS's platform UUID as ioreg
@@ -76,7 +100,7 @@ test('machine id files', () => {
     writeFileSync(empty, ' \n');
     writeFileSync(long, 'x'.repeat(257));
     writeFileSync(good, '0123abcd\n');
-    writeFileSync(binary, Buffer.from([0x0a, 0xff, 0x01, 0x20]));
+    writeFileSync(binary, Buffer.from([0x0b, 0x0a, 0xff, 0x01, 0x0b, 0x20]));
     expect(hostid.machineIDOfFiles([join(dir, 'missing'), empty, long, good])).toBe('0123abcd');
     expect(hostid.machineIDOfFiles([binary])).toEqual(Buffer.from([0xff, 0x01]));
     expect(hostid.machineIDOfFiles([empty])).toBe('');

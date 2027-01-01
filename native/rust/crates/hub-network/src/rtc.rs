@@ -122,10 +122,14 @@ impl Network {
             .map(|s| s.peer.clone())
             .ok_or("rtc_closed".into())
     }
-    fn publish_rtc(&self, url: Option<String>) -> Result<Reply> {
+    pub(super) fn publish_rtc(&self, url: Option<String>) -> Result<Reply> {
+        let url = url.filter(|u| !u.is_empty());
         let mut state = self.state.lock().unwrap();
-        if matches!(state.listeners.get(&RTC),Some(Listener::Rtc{url:current,..}) if Some(current)==url.as_ref())
-        {
+        if matches!(
+            state.listeners.get(&RTC),
+            Some(Listener::Rtc { url: current, stop })
+                if !stop.is_cancelled() && Some(current) == url.as_ref()
+        ) {
             return Ok(Value::Null.into());
         }
         state.withdraw(RTC);

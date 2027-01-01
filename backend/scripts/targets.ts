@@ -5,6 +5,7 @@ import { PLATFORMS } from './hcdist.ts';
 
 export function compileTarget(key: string): string {
   if (key === 'windows-amd64') return 'bun-windows-x64-baseline';
+  if (key === 'windows-arm64') return 'bun-windows-arm64';
   if (!Object.hasOwn(MACHINE_TARGETS, key)) throw new Error(`unsupported build platform: ${key}`);
   return MACHINE_TARGETS[key]!;
 }

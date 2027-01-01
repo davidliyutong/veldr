@@ -9,10 +9,7 @@
   ],
   "ui": "core",
   "hub": {
-    "toggle": false,
-    "uses": [
-      "vault"
-    ]
+    "toggle": false
   },
   "operation": "machines",
   "shortcuts": [
@@ -25,7 +22,8 @@
   ],
   "exports": {
     "hub": [
-      "shared/contract.ts"
+      "shared/contract.ts",
+      "hub/contract.ts"
     ]
   }
 }

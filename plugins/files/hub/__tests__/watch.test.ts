@@ -166,18 +166,16 @@ describe('file watches', () => {
 
 describe('the page channel', () => {
   test('files.watch follows a path for a page that may read it', async () => {
-    const opened: Array<{ commands: WatchCommand[]; conn: AgentStream }> = [];
+    const removed: string[] = [];
     const h = await filesHub({
       plugin: async (action, _params, conn) => {
         if (action !== 'watch')
           return void (await writeLine(conn.stream, { ok: false, code: 'bad_params', error: 'unknown action' } satisfies Reply));
         await writeLine(conn.stream, { ok: true } satisfies Reply);
-        const s = { commands: [] as WatchCommand[], conn };
-        opened.push(s);
         try {
           for (;;) {
             const cmd = await readLine<WatchCommand>(conn.reader);
-            s.commands.push(cmd);
+            removed.push(...(cmd.remove ?? []));
             for (const p of cmd.add ?? []) await writeLine(conn.stream, { path: p, exists: true, size: 5, mtime: 9 });
           }
         } catch {
@@ -200,9 +198,14 @@ describe('the page channel', () => {
         { t: 'plugin', plugin: 'files', m, data: { t: 'watch', path: '/srv/a.pdf', state: 'watching' } },
         { t: 'plugin', plugin: 'files', m, data: { t: 'change', path: '/srv/a.pdf', exists: true, size: 5, mtime: 9 } },
       ]);
-      // The page goes: the stream ends with its last path.
+      // Keep the stream open so a close cannot overtake the final remove.
+      const other = connect();
+      other.send({ t: 'files.watch', m, paths: ['/srv/b.pdf'] });
+      await waitFor('the other page watching', () => other.sent.some((x) => x.t === 'plugin' && (x.data as WatchMessage).t === 'change'));
       p.close();
-      await waitFor('the node told', () => opened[0].commands.some((c) => c.remove?.includes('/srv/a.pdf')));
+      await waitFor('the node told', () => removed.includes('/srv/a.pdf'));
+      expect(removed).toEqual(['/srv/a.pdf']);
+      other.close();
     } finally {
       await h.stop();
     }

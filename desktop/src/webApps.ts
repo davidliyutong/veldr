@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ProfilePartitionReclaimer, type PartitionConfirmResult, type PartitionReclaimDecision } from './partition';
-import { sniffWebAppIconMime } from '../../plugins/webapps/shared/contract';
+import { sniffWebAppIconMime } from '@workspace/desktop-contract/contract/webApps';
 import type { BrowserViewError, EndpointParams, WebAppsCatalogSnapshot } from '@workspace/desktop-contract';
 import { BROWSER_PARTITION, DEFAULT_BROWSER_USER_AGENT_MODE, profilePartition, safeWebUrl, type BrowserUserAgentMode } from './policy';
 

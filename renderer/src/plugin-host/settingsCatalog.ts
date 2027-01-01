@@ -24,6 +24,7 @@ export const KEYS_PAGE = 'keys';
 export const MACHINE_PAGE = 'machine';
 /** The plugins and their switches (the section of plugins.<id>.enabled). */
 export const PLUGINS_PAGE = 'plugins';
+export const MARKET_PAGE = 'plugin-market';
 /** The page the user's settings open at. */
 export const FIRST_PAGE = 'appearance';
 
@@ -106,7 +107,7 @@ export const { store: useCorePages, register: registerCorePage } = pages;
 // The navigation and deep links share one namespace, including pages
 // supplied by the shell before any optional implementation is loaded.
 export function reserveSettingsPages(plan: ResidentPlan, plugins: readonly Pick<PluginDef, 'settings'>[]) {
-  pages.reserve(plan, [KEYS_PAGE, PLUGINS_PAGE]);
+  pages.reserve(plan, [KEYS_PAGE, PLUGINS_PAGE, MARKET_PAGE]);
   for (const { settings } of plugins) {
     if (settings) pages.reserve(plan, [settings.section, ...(settings.aliases ?? [])]);
   }
@@ -129,7 +130,7 @@ interface SectionExtension {
   };
   header?: ComponentType;
   overview?: ComponentType<{ m: import('../lib/machine').MachineState; onReplaced: (id: string) => void }>;
-  footer?: ComponentType;
+  footer?: ComponentType<{ machine?: string }>;
   items?: readonly SettingsItem[];
   refreshOnSave?: (key: string) => boolean;
 }
@@ -285,14 +286,15 @@ export function settingsPages(o: {
   const core = o.machine ? [] : o.core.filter((p) => p.visible?.() ?? true);
   const claimed = new Set(core.flatMap((p) => p.sections ?? []));
   const shown = o.shown.filter((s) => !claimed.has(s.id));
-  const own = (s: Section) => s.id !== PLUGINS_PAGE && !sectionOwnerPlugin(s.id, o.all, o.plugins);
+  const own = (s: Section) => s.id !== PLUGINS_PAGE && s.id !== MARKET_PAGE && !sectionOwnerPlugin(s.id, o.all, o.plugins);
   const raw: Page[] = [
     ...shown.filter(own).map((s) => sectionPage(s.id, o.all)),
     ...core.map((p) => corePage(p, o.all)),
     ...(o.machine
       ? []
       : [
-          { id: PLUGINS_PAGE, domain: 'plugins' as const, order: -1 },
+          { id: PLUGINS_PAGE, domain: 'plugins' as const, order: -2 },
+          { id: MARKET_PAGE, domain: 'plugins' as const, order: -1 },
           { id: KEYS_PAGE, ...KEYS_PLACEMENT },
         ]),
     ...pluginPages(shown, o.all, o.plugins, o.machine),

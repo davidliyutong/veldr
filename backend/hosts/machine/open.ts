@@ -1,6 +1,6 @@
 // `<slug> open [-g] PATH...`, and `<slug> PATH...` for a PATH that names
-// no command (hosts/bun/main.ts): shows files and folders in the window
-// that shows the terminal the command runs in, as VS Code's `code FILE` in
+// no command (hosts/bun/main.ts): shows files, and opens folders as
+// workspaces, in the window that shows the terminal the command runs in, as VS Code's `code FILE` in
 // its integrated terminal (docs/features/49-terminal-command.md). Paths are
 // resolved against the shell's working directory and must exist; the
 // request goes to the node of the terminal's core over <run>/open.sock,
@@ -29,7 +29,7 @@ import {
 
 export const OPEN_USAGE = `usage: ${HUB_BIN} open [-g | --goto] [--] PATH[:LINE[:COL]]...
        ${HUB_BIN} PATH...
-Shows files in the editor, and folders in the file explorer, of the window
+Shows files in the editor, and folders as workspaces, of the window
 that shows this terminal (a terminal ${NAME} started). PATH is relative to the
 current directory; one named as a command of ${HUB_BIN} is given as ./PATH or
 after "open". -g takes :LINE[:COL] at the end of PATH as the place to show.

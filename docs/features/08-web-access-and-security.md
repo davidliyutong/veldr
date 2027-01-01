@@ -10,7 +10,7 @@ Only private desktop stdio or an authenticated [hublink session](46-remote-mode.
 
 ## Local layout delegation
 
-A [local launcher](../reference.md#local-layout-inspection) needs `--layout-stdio` or `--layout-mcp` on its launch pipes and one native confirmation to inspect the active workspace on the built-in or a paired hub. Once approved, all layout inspection operations (layout, activity, plugins, timing, masked screenshots and layout preferences) remain available until the user stops sharing, the pipe closes, the window or workspace changes, or the paired session disconnects or is revoked. A pane can move while the shell waits; discard results outside the approved window, connection and layout revision.
+A [local launcher](../reference.md#local-layout-inspection) needs `--layout-stdio` or `--layout-mcp` on its launch pipes and one native confirmation to inspect the active workspace on the built-in or a paired hub. Once approved, all layout inspection operations (layout, activity, plugins, timing, masked screenshots and layout preferences) remain available until the grant is revoked or sharing stops permanently. Hiding or minimizing the window, locking or suspending the OS, switching workspace, machine, settings, or hub, or losing the paired session revokes only the active grant (rejecting further requests until the user confirms again); each authorization round carries its own grant identity so late callbacks or replies from a revoked grant cannot affect a newer one. Only explicit Stop, declining the confirmation prompt, quitting, or closing the launch pipes ends the channel permanently. A pane can move while the shell waits; discard results outside the approved window, connection and layout revision.
 
 ## Test window inspection
 

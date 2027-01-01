@@ -13,7 +13,8 @@ import { defineMachine, type MachineEnv } from '../../../backend/machine/feature
 import { env as brandEnv } from '../../../backend/shared/lib/brand.ts';
 import { computeBundleDigest, detectExecutableMcp, scanCredentials, sha256Hex, validateConfigPath } from '../shared/managedConfig.ts';
 import { serveCollabSocket, type CollabSocketOptions } from './mcp.ts';
-import { collabProtocol, MANAGED_CONFIG_DIR, MANAGED_CONFIG_VERSION_RE } from '../protocol.ts';
+import { collabProtocol } from '../protocol.ts';
+import { MANAGED_CONFIG_DIR, MANAGED_CONFIG_VERSION_RE } from '../../../backend/shared/contracts/managedMcp.ts';
 import { MAX_RETAINED_CONFIG_VERSIONS } from '../shared/types.ts';
 
 const VERSION_RE = MANAGED_CONFIG_VERSION_RE;

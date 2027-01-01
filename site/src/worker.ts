@@ -1,3 +1,4 @@
+import { pluginPage } from './plugins';
 import { DOMAIN } from '../../backend/shared/lib/brand';
 
 export interface SiteEnv {
@@ -5,9 +6,11 @@ export interface SiteEnv {
   GITHUB_REPO?: string;
 }
 
+const contentPolicy = (forms: 'self' | 'none') =>
+  `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action '${forms}'; frame-ancestors 'none'; object-src 'none'`;
+
 const SECURITY_HEADERS: Record<string, string> = {
-  'Content-Security-Policy':
-    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'",
+  'Content-Security-Policy': contentPolicy('none'),
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'strict-origin-when-cross-origin',
   'X-Frame-Options': 'DENY',
@@ -35,12 +38,20 @@ function withSecurityHeaders(res: Response, extra: Record<string, string> = {}):
   });
 }
 
-export async function handleSiteRequest(request: Request, env: SiteEnv, installScript: string): Promise<Response> {
+export async function handleSiteRequest(request: Request, env: SiteEnv, installScript: string, directory = pluginPage): Promise<Response> {
   const url = new URL(request.url);
 
   if (url.hostname === `www.${DOMAIN}`) {
     url.hostname = DOMAIN;
     return withSecurityHeaders(Response.redirect(url.toString(), 308));
+  }
+
+  if (url.pathname === '/plugins' || url.pathname.startsWith('/plugins/')) {
+    const page = await directory(request, env);
+    return withSecurityHeaders(
+      page,
+      page.headers.get('Content-Type')?.startsWith('text/html') ? { 'Content-Security-Policy': contentPolicy('self') } : {},
+    );
   }
 
   if (url.pathname === INSTALL_ROUTE) {

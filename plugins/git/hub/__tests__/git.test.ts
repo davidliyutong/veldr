@@ -5,6 +5,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { extended } from '../../../../backend/shared/testdata/extended.ts';
 import { estimateCacheBytes } from '../../../../backend/shared/lib/cache.ts';
 import { write } from '../../../../backend/shared/lib/streamio.ts';
 import {
@@ -30,6 +31,8 @@ import {
   waitFor,
 } from '../../../../backend/kernel/testing.ts';
 import { auditFields, blobTag, gitPlugin, MAX_BODY, MAX_WRITE_INDEX_BODY, queryParams } from '../index.ts';
+import type { RemoteStep } from '../../shared/contract.ts';
+import { GitRemoteOps } from '../remoteOps.ts';
 import { BODY_READS, gitProtocol, MAX_RAW, READ_MS, READS, STREAM_READS, WRITE_MS, WRITES } from '../../protocol.ts';
 import { settings } from '../settings.ts';
 
@@ -99,7 +102,14 @@ test('routes', async () => {
   const tc = offlineHub();
   const { problems, checked } = await checkGuarded(tc, { machine: 'x' });
   expect(problems).toEqual([]);
-  expect(checked.sort()).toEqual([...WRITES.map((w) => `POST /api/m/:id/p/git/${w}`), ...bodyReads].sort());
+  expect(checked.sort()).toEqual(
+    [
+      ...WRITES.map((w) => `POST /api/m/:id/p/git/${w}`),
+      ...bodyReads,
+      'POST /api/m/:id/p/git/remote',
+      'DELETE /api/m/:id/p/git/remote/:op',
+    ].sort(),
+  );
   const reads = tc.hub.http.app.routes
     .filter((r) => r.method === 'GET' && r.path.startsWith('/api/m/:id/p/git/'))
     .map((r) => r.path.slice('/api/m/:id/p/git/'.length));
@@ -651,4 +661,233 @@ test('bounds read cache memory with maxBytes so large blobs evict LRU and oversi
   const verified = await tc.request('GET', index + '&verify=1');
   expect(await verified.json()).toEqual({ verifiedIndex: true, blob: makeBlob('d', 300) });
   expect(blobCalls.filter((p) => p === 'd')).toHaveLength(2);
+});
+
+test('interactive remote operations relay SSH prompts, validate host keys, enforce bounds, invalidate cache, and never log secrets', async () => {
+  const fp = 'SHA256:' + 'C'.repeat(43);
+  let statusCalls = 0;
+  let heldStreams: AgentStream['stream'][] = [];
+  const receivedCmds: Array<Record<string, unknown>> = [];
+
+  const serve = async (h: Header, conn: AgentStream) => {
+    try {
+      const p = (h.params_length ? await readBody(conn.reader, h.params_length) : (h.params ?? {})) as Record<string, unknown>;
+      if (h.action === 'status') {
+        statusCalls++;
+        await writeLine(conn.stream, { ok: true, plugin: { ahead: statusCalls, behind: 0, files: [] } });
+        return;
+      }
+      if (h.action !== 'remoteRun') {
+        await writeLine(conn.stream, { ok: true, plugin: {} });
+        return;
+      }
+      await writeLine(conn.stream, { ok: true, plugin: { started: true } });
+      if (p.remote === 'hold') {
+        heldStreams.push(conn.stream);
+        await writeLine(conn.stream, { t: 'prompt', id: 'p-hold', kind: 'passphrase', text: 'Enter passphrase:' });
+        await conn.reader.line(16 << 10).catch(() => {});
+        return;
+      }
+      if (p.remote === 'hostkey') {
+        await writeLine(conn.stream, {
+          t: 'prompt',
+          id: 'hk-1',
+          kind: 'hostkey',
+          text: 'The authenticity of host...',
+          host: 'git.example.com',
+          fingerprint: fp,
+        });
+        const cmd = JSON.parse(await conn.reader.line(16 << 10)) as Record<string, unknown>;
+        receivedCmds.push(cmd);
+        await writeLine(conn.stream, { t: 'done', ok: cmd.t === 'acceptHostKey' && cmd.fingerprint === fp });
+        return;
+      }
+      // Two-step passphrase flow (wrong then right).
+      await writeLine(conn.stream, { t: 'prompt', id: 'p1', kind: 'passphrase', text: "Enter passphrase for key '/k':" });
+      const cmd1 = JSON.parse(await conn.reader.line(16 << 10)) as Record<string, unknown>;
+      receivedCmds.push(cmd1);
+      await writeLine(conn.stream, { t: 'prompt', id: 'p2', kind: 'passphrase', text: 'Bad passphrase, try again for /k:' });
+      const cmd2 = JSON.parse(await conn.reader.line(16 << 10)) as Record<string, unknown>;
+      receivedCmds.push(cmd2);
+      await writeLine(conn.stream, { t: 'done', ok: true, output: 'pushed' });
+    } finally {
+      conn.reader.releaseRaw();
+      closeStream(conn.stream);
+    }
+  };
+
+  const machines = testMachines([sshSpec('x')], { dial: agentDialer({ serve }) });
+  const tc = testHub({ catalog: [gitPlugin({ remoteOps: { maxOps: 2 } })], machines, settings: { ...ON } });
+  stops.push(running(tc.hub));
+  await waitFor('x ready', () => machines.get('x')!.ready);
+
+  // Seed read cache so we can verify invalidation on remote completion.
+  expect((await tc.request('GET', '/api/m/x/p/git/status?repo=/r')).status).toBe(200);
+  expect(statusCalls).toBe(1);
+
+  // Validation: unsupported action or branchDelete without remote fails bad_params.
+  expect((await tc.request('POST', '/api/m/x/p/git/remote', { body: '{"action":"commit","repo":"/r"}' })).status).toBe(400);
+  expect((await tc.request('POST', '/api/m/x/p/git/remote', { body: '{"action":"branchDelete","repo":"/r","name":"feat"}' })).status).toBe(
+    400,
+  );
+
+  async function start(action: string, remote: string) {
+    const response = await tc.request('POST', '/api/m/x/p/git/remote', { body: JSON.stringify({ action, repo: '/r', remote }) });
+    expect(response.headers.get('content-type')).toContain('application/x-ndjson');
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    let text = '';
+    const read = async () => {
+      while (!text.includes('\n')) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error('missing remote step');
+        text += decoder.decode(value, { stream: true });
+      }
+      const i = text.indexOf('\n');
+      const step = JSON.parse(text.slice(0, i)) as RemoteStep;
+      text = text.slice(i + 1);
+      return step;
+    };
+    const first = await read();
+    if (!('op' in first) || !first.prompt) throw new Error('missing prompt');
+    return { op: first.op, prompt: first.prompt, read };
+  }
+  const reply = async (body: Record<string, unknown>) => {
+    const res = await tc.request('POST', '/api/m/x/p/git/remote', { body: JSON.stringify(body) });
+    expect(await res.json()).toEqual({ accepted: true });
+  };
+
+  // Passphrase flow: wrong then right; secret never appears in audit log.
+  const secret1 = 'SUPER-SECRET-WRONG-1';
+  const secret2 = 'SUPER-SECRET-RIGHT-2';
+  const s1 = await start('push', 'origin');
+  expect(s1.prompt).toMatchObject({ id: 'p1', kind: 'passphrase' });
+
+  // Answer exceeding MAX_ANSWER (4096) rejected before forwarding.
+  const over = await tc.request('POST', '/api/m/x/p/git/remote', {
+    body: JSON.stringify({ op: s1.op, id: 'p1', value: 'x'.repeat(4097) }),
+  });
+  expect([over.status, ((await over.json()) as { error: string }).error]).toEqual([400, 'bad_params']);
+
+  await reply({ op: s1.op, id: 'p1', value: secret1 });
+  expect(await s1.read()).toEqual({ op: s1.op, prompt: null });
+  expect(await s1.read()).toMatchObject({ prompt: { id: 'p2' } });
+  await reply({ op: s1.op, id: 'p2', value: secret2 });
+  expect(await s1.read()).toEqual({ op: s1.op, prompt: null });
+  const s3 = await s1.read();
+  expect(s3).toEqual({ done: true, ok: true, output: 'pushed' });
+  expect(receivedCmds.slice(0, 2)).toEqual([
+    { t: 'answer', id: 'p1', value: secret1 },
+    { t: 'answer', id: 'p2', value: secret2 },
+  ]);
+  expect(tc.audit.text()).not.toContain('SUPER-SECRET');
+  expect(tc.audit.records().some((r) => r.event === 'git.push.done' && r.ok === true)).toBe(true);
+
+  // Cache was invalidated by remote completion.
+  expect((await tc.request('GET', '/api/m/x/p/git/status?repo=/r')).status).toBe(200);
+  expect(statusCalls).toBe(2);
+
+  // Unseen host key flow: mismatched fingerprint returns 409 host_key_mismatch; exact fingerprint succeeds & audits.
+  const hk1 = await start('fetch', 'hostkey');
+  expect(hk1.prompt).toMatchObject({ id: 'hk-1', kind: 'hostkey', fingerprint: fp });
+
+  const badFingerprint = 'MISMATCHED-SECRET-FP-DO-NOT-LOG';
+  const mismatch = await tc.request('POST', '/api/m/x/p/git/remote', {
+    body: JSON.stringify({ op: hk1.op, id: 'hk-1', acceptHostKey: badFingerprint }),
+  });
+  expect([mismatch.status, ((await mismatch.json()) as { error: string }).error]).toEqual([409, 'host_key_mismatch']);
+  expect(tc.audit.text()).not.toContain(badFingerprint);
+
+  // Oversized acceptHostKey (> 128 chars) is rejected with 400 bad_params before reaching remoteOps or audit.
+  const oversizedFp = 'OVERSIZED-FP-' + 'X'.repeat(130);
+  const oversized = await tc.request('POST', '/api/m/x/p/git/remote', {
+    body: JSON.stringify({ op: hk1.op, id: 'hk-1', acceptHostKey: oversizedFp }),
+  });
+  expect([oversized.status, ((await oversized.json()) as { error: string }).error]).toEqual([400, 'bad_params']);
+  expect(tc.audit.text()).not.toContain('OVERSIZED-FP-');
+
+  await reply({ op: hk1.op, id: 'hk-1', acceptHostKey: fp });
+  expect(await hk1.read()).toEqual({ op: hk1.op, prompt: null });
+  const hkDone = await hk1.read();
+  expect(hkDone).toEqual({ done: true, ok: true });
+  expect(
+    tc.audit.records().some((r) => r.event === 'git.ssh.hostkey_accepted' && r.fingerprint === fp && r.host === 'git.example.com'),
+  ).toBe(true);
+
+  // Concurrency cap (maxOps = 2 -> 3rd returns 503 busy) and DELETE cancel -> 409 op_gone.
+  const h1 = await start('fetch', 'hold');
+  const h2 = await start('fetch', 'hold');
+  const busy = await tc.request('POST', '/api/m/x/p/git/remote', {
+    body: JSON.stringify({ action: 'fetch', repo: '/r', remote: 'hold' }),
+  });
+  expect([busy.status, ((await busy.json()) as { error: string }).error]).toEqual([503, 'busy']);
+
+  const del = await tc.request('DELETE', `/api/m/x/p/git/remote/${h1.op}`);
+  expect([del.status, await del.json()]).toEqual([200, { cancelled: true }]);
+  const gone = await tc.request('POST', '/api/m/x/p/git/remote', {
+    body: JSON.stringify({ op: h1.op, id: 'p-hold', value: 'late' }),
+  });
+  expect([gone.status, ((await gone.json()) as { error: string }).error]).toEqual([409, 'op_gone']);
+
+  // Disabling the plugin disposes remaining ops cleanly.
+  await tc.setSetting('plugins.git.enabled', false);
+  await waitFor('held streams closed on deactivate', () => heldStreams.every((s) => s.destroyed));
+  expect(h2.op).toBeTruthy();
+});
+
+extended(
+  'an unattended SSH prompt expires on the hub and the initiating request receives the final result',
+  async () => {
+    const serve = async (_h: Header, conn: AgentStream) => {
+      try {
+        await writeLine(conn.stream, { ok: true, plugin: { started: true } });
+        await writeLine(conn.stream, { t: 'prompt', id: 'pw', kind: 'password', text: 'Password:' });
+        const cmd = JSON.parse(await conn.reader.line(16 << 10));
+        await writeLine(conn.stream, { t: 'done', ok: cmd.t === 'decline' && cmd.id === 'pw' });
+      } finally {
+        conn.reader.releaseRaw();
+        closeStream(conn.stream);
+      }
+    };
+    const machines = testMachines([sshSpec('x')], { dial: agentDialer({ serve }) });
+    const tc = testHub({ catalog: [gitPlugin({ remoteOps: { promptTimeoutMs: 50 } })], machines, settings: { ...ON } });
+    stops.push(running(tc.hub));
+    await waitFor('x ready', () => machines.get('x')!.ready);
+    const response = await tc.request('POST', '/api/m/x/p/git/remote', { body: JSON.stringify({ action: 'push', repo: '/r' }) });
+    const events = (await response.text())
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    expect(events).toMatchObject([{ prompt: { id: 'pw' } }, { prompt: null }, { done: true, ok: true }]);
+  },
+  10_000,
+);
+
+test('GitRemoteOps.start cancelled while open() is in flight logs audit and invokes onDone exactly once with cancelled', async () => {
+  const audits: Array<{ event: string; fields?: Record<string, unknown> }> = [];
+  const doneCalls: Array<{ ok: boolean; code?: string }> = [];
+  const ops = new GitRemoteOps({
+    open: (_m, _p, signal) =>
+      new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      }),
+    audit: {
+      log: (_who: unknown, event: string, fields?: Record<string, unknown>) => {
+        audits.push({ event, fields });
+      },
+    } as never,
+    onDone: (_m, _repo, _action, ok, code) => {
+      doneCalls.push({ ok, code });
+    },
+  });
+
+  const ac = new AbortController();
+  const pending = ops.start({ id: 'm1' } as never, 'push', { repo: '/r' }, null, { repo: '/r' }, ac.signal);
+  ac.abort();
+  await expect(pending).rejects.toThrow();
+
+  expect(audits).toHaveLength(1);
+  expect(audits[0]).toMatchObject({ event: 'git.push.done', fields: { machine: 'm1', ok: false, code: 'cancelled' } });
+  expect(doneCalls).toEqual([{ ok: false, code: 'cancelled' }]);
+  expect(ops.activeCount).toBe(0);
 });

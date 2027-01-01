@@ -1,6 +1,7 @@
 import type { en } from './en';
 
 export const zhCN: Record<keyof typeof en, string> = {
+  'webapps.description': '使用独立身份登录 Web Apps，分别保存各应用的浏览数据。',
   'settings.section.webapps': 'Web Apps 与身份',
   'webapps.settingsTitle': 'Web Apps 与身份',
   'webapps.page': '网页',

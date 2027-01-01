@@ -33,9 +33,12 @@ for (const entry of readdirSync(join(REPO_ROOT, 'renderer/src'), { withFileTypes
 // manifest may add so a new export cannot pull desktop IPC into both clients.
 const exposed = workspaceExports(REPO_ROOT);
 const rendererPrefix = 'renderer/src/';
+const WORK_INTERNAL = new Set(['renderer/src/lib/workOwner.ts', 'renderer/src/lib/workView.ts', 'renderer/src/lib/workAdapters.ts']);
 for (const [name, target] of exposed) {
   if (name.startsWith('@host/') && !hostLayer(target.slice(rendererPrefix.length)))
     throw Error(name + ' exposes an application entry to plugins: ' + target);
+  if (name.startsWith('@host/') && WORK_INTERNAL.has(target))
+    throw Error(name + ' must not expose internal work module directly (use @host/workOwner): ' + target);
 }
 // The config consumes a generated catalog, never a hand-picked feature.
 for (const file of ['renderer/vite.config.ts', 'renderer/build.ts']) {
@@ -137,6 +140,22 @@ for (const dir of ['renderer', 'mobile', 'desktop', 'cloud/web', 'plugins', 'plu
         process.exitCode = 1;
       }
       const resolvedTarget = exposed.get(specifier) ?? targetPath;
+      // Pure workOwner core must remain free of React, UI widgets/dialogs/tasks, and components.
+      if (
+        source === 'renderer/src/lib/workOwner.ts' &&
+        (specifier === 'react' ||
+          specifier.startsWith('react/') ||
+          specifier === 'react-dom' ||
+          specifier.startsWith('react-dom/') ||
+          specifier === '@workspace/ui' ||
+          specifier.startsWith('@workspace/ui/') ||
+          resolvedTarget.startsWith('packages/ui/') ||
+          resolvedTarget.startsWith('renderer/src/components/'))
+      ) {
+        console.error(source, line, 'pure workOwner core cannot import React, UI widgets or components', specifier);
+        process.exitCode = 1;
+        continue;
+      }
       if (dir === 'renderer' && !testModule(source) && resolvedTarget.startsWith(rendererPrefix)) {
         const target = resolvedTarget.slice(rendererPrefix.length);
         if (upwardRendererEdge(file, target)) {

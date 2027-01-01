@@ -147,9 +147,13 @@ pub const HolderVt = struct {
         if ((mask & 2) != 0) {
             const bg: vt.color.RGB = .{ .r = payload[7], .g = payload[8], .b = payload[9] };
             const luma: u32 = 299 * @as(u32, bg.r) + 587 * @as(u32, bg.g) + 114 * @as(u32, bg.b);
+            const previous = self.scheme;
             self.scheme = if (luma < 128_000) .dark else .light;
             self.terminal.colors.background.default = bg;
             self.terminal.flags.dirty.palette = true;
+            if (previous != self.scheme and self.terminal.modes.get(.report_color_scheme)) {
+                self.stream.handler.vt(.device_status, .{ .request = .color_scheme });
+            }
         }
         if ((mask & 4) != 0) {
             self.terminal.colors.cursor.default = .{ .r = payload[10], .g = payload[11], .b = payload[12] };
@@ -225,8 +229,23 @@ test "HolderVt replies to DA1/DA2/DA3, DSR/color scheme/size queries and suppres
     disp[9] = 0xff;
     disp[13] = 2;
     hv.applyDisplay(&disp);
+    try std.testing.expectEqualStrings("", cap.buf.items);
     hv.write("\x1b[?996n");
     try std.testing.expect(std.mem.indexOf(u8, cap.buf.items, "\x1b[?997;2n") != null);
+
+    // A subscriber gets one report per transition, even across repeated viewer updates.
+    cap.buf.clearRetainingCapacity();
+    hv.write("\x1b[?2031h");
+    @memset(disp[7..10], 0x10);
+    hv.applyDisplay(&disp);
+    @memset(disp[7..10], 0x20);
+    hv.applyDisplay(&disp);
+    @memset(disp[7..10], 0xff);
+    hv.applyDisplay(&disp);
+    hv.write("\x1b[?2031l");
+    @memset(disp[7..10], 0);
+    hv.applyDisplay(&disp);
+    try std.testing.expectEqualStrings("\x1b[?997;1n\x1b[?997;2n", cap.buf.items);
 
     // OSC 7501 ; ? and ENQ (0x05) MUST NOT elicit replies (callbacks are null).
     cap.buf.clearRetainingCapacity();

@@ -15,8 +15,8 @@ import {
   waitFor,
 } from '../../../../backend/kernel/testing.ts';
 import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
-import { MAX_BODY, problem, searchPlugin, withExcludes, type SearchOptions } from '../index.ts';
-import { MAX_GLOBS, MAX_QUERY, searchProtocol } from '../../protocol.ts';
+import { MAX_BODY, problem, searchPlugin, withExcludes, withoutDenied, type SearchOptions } from '../index.ts';
+import { MAX_CURSOR_LINE, MAX_GLOBS, MAX_QUERY, searchProtocol } from '../../protocol.ts';
 
 const ON = { 'plugins.search.enabled': true };
 const offlineHub = () =>
@@ -54,6 +54,10 @@ test('params', async () => {
     `{"dir":"~","query":"a","include":"${'x'.repeat(MAX_GLOBS + 1)}"}`,
     '{"dir":"~","query":"a","maxResults":-1}',
     '{"dir":"~","query":"a","maxResults":5001}',
+    '{"dir":"~","query":"a","cursor":{"path":"","line":0}}',
+    '{"dir":"~","query":"a","cursor":{"path":"/abs","line":0}}',
+    '{"dir":"~","query":"a","cursor":{"path":"a/../b","line":0}}',
+    '{"dir":"~","query":"a","cursor":{"path":"a.txt","line":-1}}',
     '{"dir":"~","query":"a","regex":"yes"}',
     '{"dir":"~","query":"a","noIgnore":"yes"}',
     `{"dir":"~","query":"${'x'.repeat(MAX_BODY)}"}`,
@@ -65,6 +69,7 @@ test('params', async () => {
     ]);
   }
   expect(problem({ dir: '~', query: 'a', include: '*.go', maxResults: 10 })).toBeUndefined();
+  expect(problem({ dir: '~', query: 'a', cursor: { path: 'src/a.go', line: 12 } })).toBeUndefined();
   // A machine without an agent session answers offline.
   expect(await errorOf(await tc.request('POST', '/api/m/far/p/search/search', { body: '{"dir":"~","query":"a"}' }))).toEqual([
     409,
@@ -105,6 +110,7 @@ test('through the machine', async () => {
     matchCount: 1,
     truncated: true,
     reason: 'max_results',
+    nextCursor: { path: 'a.go', line: 1 },
   };
   const { tc, calls } = await withMachine((p) =>
     p.query === 'bad('
@@ -116,7 +122,7 @@ test('through the machine', async () => {
   });
   expect([res.status, res.headers.get('Cache-Control'), await res.json()]).toEqual([200, 'no-store', result]);
   res = await tc.request('POST', '/api/m/x/p/search/search', {
-    body: '{"dir":"~/p","query":"ab","noIgnore":true}',
+    body: '{"dir":"~/p","query":"ab","noIgnore":true,"cursor":{"path":"a.go","line":1}}',
   });
   expect(res.status).toBe(200);
   res = await tc.request('POST', '/api/m/x/p/search/search', { body: '{"dir":"~","query":"bad(","regex":true,"maxResults":10}' });
@@ -124,9 +130,31 @@ test('through the machine', async () => {
   expect([res.status, await res.json()]).toEqual([400, { error: 'bad_regex', message: 'bad_regex: missing )', detail: 'missing )' }]);
   expect(calls).toEqual([
     { dir: '~/p', query: 'ab', caseSensitive: true },
-    { dir: '~/p', query: 'ab', noIgnore: true },
+    { dir: '~/p', query: 'ab', noIgnore: true, cursor: { path: 'a.go', line: 1 } },
     { dir: '~', query: 'bad(', regex: true, maxResults: 10 },
   ]);
+});
+
+test('withoutDenied skips past a denied nextCursor without leaking its line number', () => {
+  const { answer, dropped } = withoutDenied(
+    {
+      engine: 'native',
+      dir: '/home/u',
+      files: [
+        { path: 'ok.txt', matches: [{ line: 1, col: 1, preview: 'sk', ranges: [[0, 2]] }] },
+        { path: 'proj/creds.json', matches: [{ line: 42, col: 1, preview: 'sk', ranges: [[0, 2]] }] },
+      ],
+      matchCount: 2,
+      truncated: true,
+      reason: 'max_results',
+      nextCursor: { path: 'proj/creds.json', line: 42 },
+    },
+    (abs) => abs === '/home/u/proj/creds.json',
+  );
+  expect(dropped).toBe(1);
+  expect(answer.files.map((f) => f.path)).toEqual(['ok.txt']);
+  expect(answer.matchCount).toBe(1);
+  expect(answer.nextCursor).toEqual({ path: 'proj/creds.json', line: MAX_CURSOR_LINE });
 });
 
 // A node of v0.7 or earlier sends null for a line without ranges in its

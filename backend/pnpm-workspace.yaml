@@ -1,3 +1,7 @@
+# The plugin signer only needs ssh2's JS agent client and key parser.
+allowBuilds:
+  cpu-features: false
+  ssh2: false
 # Claude Code's own executables, which the Agent SDK carries as optional
 # packages: the chat host runs the user's claude, never one of these.
 ignoredOptionalDependencies:

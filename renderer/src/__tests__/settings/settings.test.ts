@@ -399,7 +399,7 @@ describe('settings navigation', () => {
   it('keeps plugin pages together even when a hub gives them a core domain', () => {
     const sections: Section[] = [{ id: 'chat', plugin: 'chat', domain: 'ai', order: 1 }];
     const pages = settingsPages({ shown: sections, all: sections, plugins: [], core: [] });
-    expect(pages.filter((p) => p.domain === 'plugins').map((p) => p.id)).toEqual(['plugins', 'chat']);
+    expect(pages.filter((p) => p.domain === 'plugins').map((p) => p.id)).toEqual(['plugins', 'plugin-market', 'chat']);
   });
 
   it('places sections without builtin metadata by kind', () => {

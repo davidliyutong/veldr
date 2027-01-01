@@ -8,7 +8,7 @@ import { waitFor } from '../../../../../backend/kernel/testing.ts';
 import * as chat from '../../../../../backend/shared/proto/chatproto/index.ts';
 import { ChatProtoError } from '../../../../../backend/shared/proto/chatproto/index.ts';
 import { noticeMethod, Notice } from '../../../../../backend/shared/proto/agentproto/index.ts';
-import { COLLAB_MCP_SERVER_NAME } from '../../../../collab/protocol.ts';
+import { COLLAB_MCP_SERVER_NAME } from '../../../../../backend/shared/contracts/managedMcp.ts';
 import { extended } from '../../../../../backend/shared/testdata/extended.ts';
 import type { Adapter, PromptParams, Session } from '../../adapter.ts';
 import { acpAdapter } from '../../acp/adapter.ts';

@@ -12,54 +12,18 @@ import subprocess
 import sys
 import tempfile
 import time
-from dial import ping, close, HEADER, frame
+from dial import ping, close, services, Streams
 
 
-class Client:
+class Client(Streams):
     def __init__(self, exe, home, env, name):
-        self.number = 1
-        self.pending = bytearray()
-        self.proc = subprocess.Popen([exe, "node", "dial", "--instance", "dev", "--client", name],
-                                     cwd=home, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        super().__init__(subprocess.Popen([exe, "node", "dial", "--instance", "dev", "--client", name],
+                                     cwd=home, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
         try:
             ping(self.proc, 1)
         except BaseException:
             close(self.proc)
             raise
-
-    def send(self, flags, data):
-        self.proc.stdin.write(HEADER.pack(0, 0 if data else 1, flags, self.number, len(data)) + data)
-        self.proc.stdin.flush()
-
-    def receive(self):
-        body = self.pending
-        end = time.monotonic() + 15
-        while b"\n" not in body:
-            _, flags, stream, _, data = frame(self.proc, end)
-            if stream != self.number:
-                continue
-            if flags & 8 or (flags & 4 and not data):
-                raise ConnectionError("stream ended before receipt")
-            body.extend(data)
-        line, _, self.pending = body.partition(b"\n")
-        return json.loads(line)
-
-    def finish(self, abort=False):
-        self.send(8 if abort else 4, b"")
-        self.pending.clear()
-        self.number += 2
-
-    def payload(self, count):
-        end = time.monotonic() + 15
-        while len(self.pending) < count:
-            _, flags, stream, _, data = frame(self.proc, end)
-            if stream != self.number:
-                continue
-            if flags & 8 or (flags & 4 and not data):
-                raise ConnectionError("short body")
-            self.pending.extend(data)
-        body, self.pending = self.pending[:count], self.pending[count:]
-        return body
 
     def open_chat(self, start):
         header = dict(op="plugin", plugin="chat", action="open", transfer="service", service_start=start)
@@ -75,24 +39,12 @@ class Client:
         assert result["ok"], result
         return result
 
-    def call(self, header, body=b"", module=None):
-        self.send(1, json.dumps(header).encode() + b"\n" + body)
-        try:
-            reply = self.receive()
-            if module is not None and reply.get("plugin") == ["sample"]:
-                self.send(0, struct.pack("!I", len(module)) + module + bytes(4))
-                return self.receive()
-            return reply
-        finally:
-            self.finish()
-
     def install(self, release, value):
         module = ('export const actions={read:()=> ' + json.dumps(value) + '};').encode()
         entry = dict(id="sample", version="1.0.0", engines=dict(host="^1"), actions=["read"],
                      integrity=hashlib.sha256(module).hexdigest(), size=len(module), digest=release)
         catalog = json.dumps(dict(owner=release, entries=[entry])).encode()
-        receipt = self.call(dict(op="plugin.sync", params_length=len(catalog)), catalog, module)
-        assert receipt == {"ok": True, "plugin": []}, receipt
+        self.select(catalog, {"sample": module})
 
     def read(self, release):
         return self.call(dict(op="plugin", plugin="sample", action="read", digest=release))
@@ -181,6 +133,11 @@ def run(source, home):
             if time.monotonic() >= deadline:
                 raise AssertionError("cold node left its own build eligible for deletion")
             time.sleep(0.05)
+        # Each connection keeps its owner across changes of selection.
+        x, y = "a" * 64, "b" * 64
+        catalog, modules = services(exe, home, "chat", "git")
+        for client, owner in ((a, x), (b, y)):
+            client.select(json.dumps(dict(json.loads(catalog), owner=owner)).encode(), modules)
         passive = a.call(dict(op="plugin", plugin="chat", action="open", transfer="service", service_start=False))
         assert passive["code"] == "not_running" and not (run_dir / "chat.sock").exists()
         chat_pid = a.open_chat(True)
@@ -198,7 +155,6 @@ def run(source, home):
         assert b.open_chat(False) == chat_pid
         b.finish_chat("shutdown")
         assert not (run_dir / "hc.sock").exists()
-        x, y = "a" * 64, "b" * 64
         a.install(x, "one")
         b.install(y, "two")
         assert a.read(x)["plugin"] == "one" and b.read(y)["plugin"] == "two"

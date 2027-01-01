@@ -3,7 +3,7 @@
 import { mkdirSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { format } from 'prettier';
-import { ordered } from './contributions.ts';
+import { distribution, distributionPath, ordered } from './contributions.ts';
 
 export async function createBuiltin(root: string, id: string, kind: string, write = false) {
   if (kind !== 'command' && kind !== 'panel') throw new Error('Expected command or panel');
@@ -23,6 +23,10 @@ export async function createBuiltin(root: string, id: string, kind: string, writ
       throw new Error('Occupied contribution name in plugins');
   };
   check();
+  const selection = distribution(base);
+  selection.linked.push(id);
+  selection.linked.sort();
+  const policy = await format(JSON.stringify(selection), { parser: 'json', printWidth: 140 });
   const ui = 'plugins/' + id + '/ui';
   const files = new Map<string, string>();
   const add = async (path: string, source: string) => {
@@ -103,12 +107,13 @@ export async function createBuiltin(root: string, id: string, kind: string, writ
     check();
     for (const dir of ['plugins/' + id, ui, ui + '/__tests__', ui + '/i18n']) mkdirSync(join(base, dir));
     for (const [path, body] of files) writeFileSync(join(base, path), body, { flag: 'wx' });
+    writeFileSync(join(base, distributionPath), policy);
   }
   return {
     id,
     kind,
     written: write,
-    files: [...files.keys()],
+    files: [...files.keys(), distributionPath],
     verify: ['make tokens', 'make check', 'pnpm -C renderer test ../plugins/' + id + '/ui/__tests__'],
   };
 }

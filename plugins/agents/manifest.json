@@ -5,8 +5,8 @@
   "ui": "startup",
   "hub": {
     "reload": false,
-    "provides": [
-      "observation"
+    "uses": [
+      "terminals"
     ]
   },
   "operation": "attention",
@@ -27,9 +27,16 @@
       ]
     }
   ],
-  "exports": {
-    "hub": [
-      "hub/contract.ts"
-    ]
-  }
+  "version": "1.0.1",
+  "engines": {
+    "host": "^1.0.0"
+  },
+  "api": "workbench",
+  "category": "ai",
+  "entrypoints": {
+    "hub": "hub/package.ts",
+    "machine": "machine/package.ts",
+    "ui": "ui/package.ts"
+  },
+  "service": true
 }

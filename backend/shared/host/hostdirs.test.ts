@@ -196,10 +196,24 @@ test('dirsFor', () => {
     expect(d.home).toBe(home);
     expect(d.base).toBe(join(home, brand.dataDir('dev')));
     expect(() => dirsFor('Not/Valid')).toThrow('invalid instance name');
+
+    // Non-absolute HOME/USERPROFILE is rejected to match Rust paths::home().
+    process.env.HOME = 'relative/home';
+    process.env.USERPROFILE = 'relative\\home';
+    expect(() => dirsFor('dev')).toThrow('must be absolute');
   } finally {
     setEnv('HOME', was);
     setEnv('USERPROFILE', wasProfile);
   }
+});
+
+test.skipIf(process.platform === 'win32')('runDir lexically normalizes missing home paths to match Rust paths::run', () => {
+  const root = temp();
+  withRuntimeRoot(root);
+  const user = join(root, String(process.geteuid?.() ?? process.getuid!()));
+  mkdirSync(user, { mode: 0o700 });
+  const missing = join(temp(), 'not-created-yet');
+  expect(runDir(`${missing}//./.app-dev`)).toBe(runDir(join(missing, '.app-dev')));
 });
 
 function setEnv(name: string, value: string | undefined) {

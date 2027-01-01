@@ -22,9 +22,9 @@ import { walkQueue } from '../../../backend/machine/sys/project.ts';
 import { receiveSave, type UploadFill } from './stage.ts';
 import { MAX_WRITE, filesProtocol, watchCommand, type FindResult, type Result, type Usage } from '../protocol.ts';
 import { Revealer, revealCommand } from './reveal.ts';
-import { precondition, saveErr, target, writeFile } from './save.ts';
+import { commitSave, prepareSave, saveErr } from './save.ts';
 import { Stater, entryOf } from './stat.ts';
-import { findFiles, type FindOptions } from './find.ts';
+import { filterFiles, findFiles, type FindOptions } from './find.ts';
 import { trash, trashInfoOf, unlinkTrashInfo } from './trash.ts';
 import { copyTree, exists, moveNoReplace, removeTree } from './tree.ts';
 import { measure, type UsageOptions } from './usage.ts';
@@ -94,6 +94,8 @@ export const filesMachine = (o: FilesOptions = {}) =>
     const maxWrite = o.maxWrite ?? MAX_WRITE;
     const findWaitMs = o.findSlotWaitMs ?? 3_000;
     const find = walkQueue(Math.max(1, o.maxFinding ?? 4), findWaitMs, 429);
+    // Apart from the completions, which would wait for a filter's long walk.
+    const filter = walkQueue(Math.max(1, o.maxFinding ?? 4), findWaitMs, 429);
     const usage = walkQueue(Math.max(1, o.maxMeasuring ?? 2), findWaitMs, 429);
     const runFind = o.find ?? findFiles;
     const runMeasure = o.measure ?? measure;
@@ -156,11 +158,9 @@ export const filesMachine = (o: FilesOptions = {}) =>
     const answer = (s: ActionStream, r: Result | Fail): Promise<void> =>
       writeLine(s.stream, r instanceof Fail ? refusal(r) : ({ ok: true, plugin: r } satisfies Reply));
 
-    const write: Handlers<typeof filesProtocol>['write'] = async (p, ctx, s) => {
+    const save: Handlers<typeof filesProtocol>['save'] = async (p, ctx, s) => {
       const g = guardOf(ctx);
-      const abs = g.resolveSave(await target(g.resolveSave(p.path)));
-      const w = { expect: p.expect, force: p.force };
-      await precondition(abs, w);
+      const plan = await prepareSave(g, p);
       let replied = false;
       try {
         const stat = await receiveSave(
@@ -171,9 +171,9 @@ export const filesMachine = (o: FilesOptions = {}) =>
             await s.reply();
             replied = true;
           },
-          (src) => writeFile(g.resolveSave(abs), src, w, o.fill),
+          (src) => commitSave(g, plan, src, o.fill),
         );
-        return answer(s, { paths: [abs], entry: entryOf(abs, stat) });
+        return answer(s, { paths: [plan.path], entry: entryOf(plan.path, stat) });
       } catch (err) {
         if (!replied) throw saveErr(err);
         return answer(s, saveErr(err));
@@ -191,15 +191,33 @@ export const filesMachine = (o: FilesOptions = {}) =>
               dir: ctx.expand(p.dir),
               query: p.query,
               limit: p.limit,
-              match: p.match,
-              regex: p.regex,
-              noIgnore: p.noIgnore,
               hidden: p.hidden,
               exclude: p.exclude,
               signal: ctx.signal,
               pending,
             }),
           ),
+
+        filter: async (p, ctx, s) => {
+          // The hub sends nothing more: the end of its side is its leaving.
+          const left = new AbortController();
+          void s.reader.line(1).then(
+            () => left.abort(),
+            () => left.abort(),
+          );
+          const signal = AbortSignal.any([ctx.signal, left.signal]);
+          const end = await filter(signal, (pending) =>
+            filterFiles({
+              ...p,
+              dir: ctx.expand(p.dir),
+              signal,
+              pending,
+              started: () => s.reply(),
+              found: (matches) => writeLine(s.stream, { matches }),
+            }),
+          );
+          await writeLine(s.stream, { end });
+        },
 
         usage: (p, ctx) =>
           usage(ctx.signal, (pending) => {
@@ -325,8 +343,7 @@ export const filesMachine = (o: FilesOptions = {}) =>
           });
         },
 
-        write,
-        writeChecked: write,
+        save,
 
         watch: async (_p, ctx, s) => {
           // The reply, then command lines from the hub and event lines to

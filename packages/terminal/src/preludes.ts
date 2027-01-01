@@ -3,7 +3,7 @@
 import { scopedKey, inClientScope, onForgetClientScope } from '@workspace/client-core/clientScope';
 // What a terminal's pane shows above everything its terminal core paints:
 // output saved of the terminal before its program was replaced (the
-// terminal history plugin, plugins/history), replayed into each new
+// terminal history plugin, plugins/terminals), replayed into each new
 // emulator of the pane before the first byte of its stream (vt/pane.ts), at
 // the grid it was painted at, so that it is in the same scrollback as the
 // live terminal's history, above it. Kept in the page's memory only, by

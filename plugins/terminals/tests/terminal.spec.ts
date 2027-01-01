@@ -1,6 +1,8 @@
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { HUB_BIN } from '../../../backend/shared/lib/brand.ts';
 import { test, expect } from '../../../e2e/harness/fixtures';
-import { newTerminalTab, terminalOfPane, startTerminalProbe, expectTerminalProbe } from '../../../e2e/harness/ui';
+import { cdInTerminal, newTerminalTab, terminalOfPane, startTerminalProbe, expectTerminalProbe } from '../../../e2e/harness/ui';
 
 test('a new tab runs a shell whose input and output go through the page', async ({ app, term }) => {
   await newTerminalTab(app);
@@ -25,6 +27,32 @@ test('a new tab runs a shell whose input and output go through the page', async 
   await app.getByRole('menuitem', { name: 'Other Terminals (1)' }).hover();
   await app.getByRole('menuitem', { name: 'other shell' }).click();
   await expect(app.locator('.pane-header.focused .pane-title')).toHaveText('other shell');
+});
+
+test('the command opens a folder as a workspace, once', async ({ app, instance, term }) => {
+  const dir = join(instance.work, 'project');
+  mkdirSync(dir, { recursive: true });
+  await newTerminalTab(app);
+  const from = await terminalOfPane(term, 1);
+  await cdInTerminal(app, term, from, instance.work);
+  const workspaces = async () => (await term.layout()).workspaces?.map((w) => w.cwd) ?? [];
+  const before = (await workspaces()).length;
+  await app.keyboard.type(`${HUB_BIN} project`);
+  await app.keyboard.press('Enter');
+  await expect.poll(async () => (await workspaces()).slice(before)).toEqual([dir]);
+  await expect(app.locator('.pane-header.focused .pane-cwd')).toHaveAttribute('data-path', dir);
+  // Again from the new workspace's own terminal: it is that workspace already.
+  await expect(app.locator('.pane:has(> .pane-header.focused) .term-host textarea')).toBeFocused();
+  await app.keyboard.type(`${HUB_BIN} . && echo opened-$((40+2))`);
+  await app.keyboard.press('Enter');
+  await expect
+    .poll(async () => {
+      const own = (await term.terminals()).filter((t) => t.address !== from);
+      const screens = await Promise.all(own.map((t) => term.call<{ text: string }>('terminal.read', { terminal: t.address })));
+      return screens.some((s) => s.text.includes('opened-42'));
+    })
+    .toBe(true);
+  expect((await workspaces()).slice(before)).toEqual([dir]);
 });
 
 test('reopening an idle alternate screen delivers the first wheel event as an SGR mouse report', async ({ app, term, remoteClient }) => {

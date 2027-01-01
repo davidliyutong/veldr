@@ -11,11 +11,17 @@ use tokio::{
     time::timeout,
 };
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 struct Grant {
     socket: String,
     pid: i32,
     token: String,
+    #[serde(default = "default_true")]
+    cacheable: bool,
 }
 
 impl Grant {
@@ -56,7 +62,7 @@ pub(super) struct Descriptor {
 
 pub(super) struct Service {
     descriptor: Descriptor,
-    grant: Mutex<Option<Grant>>,
+    grant: Mutex<Option<(String, Grant)>>,
     slots: Arc<Semaphore>,
 }
 
@@ -86,38 +92,42 @@ impl Service {
         Ok(socket)
     }
 
-    async fn open(
+    async fn open_with<F, Fut>(
         &self,
-        services: &Services,
-        id: &str,
-        raw: &[u8],
+        run: &Path,
+        digest: &str,
         start: bool,
         client: &mut (impl AsyncWrite + Unpin),
-    ) -> Result<Option<UnixStream>> {
+        activate: F,
+    ) -> Result<Option<UnixStream>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<UnixStream>>,
+    {
         let mut cached = self.grant.lock().await;
-        if let Some(previous) = cached.as_ref() {
-            if let Ok(socket) = previous.connect(&services.run).await {
+        if let Some((_, previous)) = cached.as_ref().filter(|(key, _)| key == digest) {
+            if let Ok(socket) = previous.connect(run).await {
                 client.write_all(b"{\"ok\":true,\"plugin\":{}}\n").await?;
                 return Ok(Some(socket));
             }
             *cached = None;
         }
-        if !start && !services.run.join(&self.descriptor.socket).try_exists()? {
+        if !start && !tokio::fs::try_exists(run.join(&self.descriptor.socket)).await? {
             client
                 .write_all(b"{\"ok\":false,\"code\":\"not_running\",\"error\":\"not_running\"}\n")
                 .await?;
             client.shutdown().await?;
             return Ok(None);
         }
-        let control = self.activate(services, id, raw).await?;
-        let Some((socket, grant)) =
-            admit(&services.run, &self.descriptor.socket, control, client).await?
+        let control = activate().await?;
+        let Some((socket, grant)) = admit(run, &self.descriptor.socket, control, client).await?
         else {
             return Ok(None);
         };
-        // An observer is not authorized to approve a later upgrade.
-        if start {
-            *cached = Some(grant);
+        // An observer is not authorized to approve a later upgrade, and an
+        // activator may decline caching while an older host still awaits replacement.
+        if start && grant.cacheable {
+            *cached = Some((digest.to_owned(), grant));
         }
         Ok(Some(socket))
     }
@@ -126,7 +136,9 @@ impl Service {
         &self,
         services: &Services,
         id: &str,
+        digest: &str,
         raw: &[u8],
+        envelope: &[u8],
         client: &mut (impl AsyncRead + AsyncWrite + Unpin),
     ) -> Result<()> {
         // Only the connect operation has a fixed infrastructure envelope.
@@ -139,7 +151,7 @@ impl Service {
             params_length: Option<u64>,
             params: Option<serde::de::IgnoredAny>,
         }
-        let op: Operation = serde_json::from_slice(raw)?;
+        let op: Operation = serde_json::from_slice(envelope)?;
         if op.action != self.descriptor.connect {
             if op.transfer.is_some() || op.service_start.is_some() {
                 return Err("invalid service request".into());
@@ -161,7 +173,9 @@ impl Service {
         let start = op.service_start.ok_or("missing service policy")?;
         if let Some(mut socket) = timeout(
             Duration::from_secs(90),
-            self.open(services, id, raw, start, client),
+            self.open_with(&services.run, digest, start, client, || {
+                self.activate(services, id, raw)
+            }),
         )
         .await??
         {
@@ -253,10 +267,88 @@ mod tests {
         };
         tokio::join!(relay, exchange);
         let mut stale: Grant = serde_json::from_value(msg).unwrap();
+        assert!(stale.cacheable);
         stale.token.push('x');
         assert_eq!(
             stale.connect(&run).await.unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
+    }
+
+    #[tokio::test]
+    async fn uncacheable_grant_is_not_cached_across_opens() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let run = std::env::temp_dir().join(format!(
+            "ms-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&run).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(run.clone());
+        let listener = UnixListener::bind(run.join("chat.sock")).unwrap();
+        let accept = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let pid = std::process::id() as i32;
+        let token = machine_sys::start_token(pid).unwrap();
+        let svc = Service::new(Descriptor {
+            socket: "chat.sock".into(),
+            connect: "open".into(),
+        });
+        let activations = Arc::new(AtomicUsize::new(0));
+        let run_open = |digest: &'static str, cacheable: Option<bool>| {
+            let activations = activations.clone();
+            let token = token.clone();
+            let svc = &svc;
+            let run = &run;
+            async move {
+                let mut client = Vec::new();
+                let stream = svc
+                    .open_with(run, digest, true, &mut client, || async move {
+                        activations.fetch_add(1, Ordering::SeqCst);
+                        let (mut plugin, control) = UnixStream::pair()?;
+                        let mut msg =
+                            serde_json::json!({"socket":"chat.sock","pid":pid,"token":token});
+                        if let Some(c) = cacheable {
+                            msg["cacheable"] = c.into();
+                        }
+                        plugin
+                            .write_all(format!("\0{msg}\n{{\"ok\":true}}\n").as_bytes())
+                            .await?;
+                        Ok(control)
+                    })
+                    .await
+                    .unwrap();
+                assert!(stream.is_some());
+                assert!(!client.is_empty());
+            }
+        };
+
+        // cacheable: false must never populate the grant cache.
+        run_open("a", Some(false)).await;
+        run_open("a", Some(false)).await;
+        assert_eq!(activations.load(Ordering::SeqCst), 2);
+
+        // Omitted cacheable defaults to true and caches for subsequent opens.
+        run_open("a", None).await;
+        assert_eq!(activations.load(Ordering::SeqCst), 3);
+        run_open("a", None).await;
+        assert_eq!(activations.load(Ordering::SeqCst), 3);
+
+        run_open("b", None).await;
+        assert_eq!(activations.load(Ordering::SeqCst), 4);
+        accept.abort();
     }
 }

@@ -11,17 +11,9 @@
 // rewritten (re2Spelling).
 import { RE2JS } from '../../../../backend/shared/vendor/re2.ts';
 import { z } from '../../../../backend/shared/vendor/zod.ts';
+import { State } from '../../../../backend/shared/agents/status.ts';
 
-/** The states of an agent, as rules and the terminal core report them. */
-export const State = {
-  Idle: 'idle',
-  Working: 'working',
-  Blocked: 'blocked',
-  Unknown: 'unknown',
-  /** Reported once when working or blocked became idle (a turn that
-   * ended); no rule's state. */
-  Done: 'done',
-} as const;
+export { State };
 
 /** s with each character lowered by itself, never by the ones around it
  * (toLowerCase makes a final Σ ς), so that a lowered contains is found in

@@ -54,9 +54,13 @@ import { host, hostCaps, isWebAppIcon } from '@host/desktop';
 import type { IconComponent } from '@host/contributions';
 import type { WebApp } from './webApps';
 
-import { MAX_WEB_APP_ICON_BYTES, sniffWebAppIconMime as sniffIconType, type WebAppIconName } from '../shared/contract.ts';
+import {
+  MAX_WEB_APP_ICON_BYTES,
+  sniffWebAppIconMime as sniffIconType,
+  type WebAppIconName,
+} from '@workspace/desktop-contract/contract/webApps';
 export { MAX_WEB_APP_ICON_BYTES, sniffIconType };
-export { WEB_APP_ICON_MIMES as WEB_APP_ICON_FILE_TYPES } from '../shared/contract.ts';
+export { WEB_APP_ICON_MIMES as WEB_APP_ICON_FILE_TYPES } from '@workspace/desktop-contract/contract/webApps';
 
 export const WEB_APP_LUCIDE_ICONS: Readonly<Record<string, IconComponent>> = {
   globe: Globe,

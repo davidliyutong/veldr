@@ -12,7 +12,7 @@ The features need transactions and crash safety without a compiled addon, on hom
 
 In installed hubs Rust owns the namespace lock and the only connections to `hub-<host>.db` and the host’s `plugins.db`. Features version their own tables and retain their transaction callbacks. Their [store adapter](../../backend/shared/store/service.ts) submits operations on a scoped connection over the private host channel. The service determines the database from its namespace. It drains accepted operations and rolls back uncommitted transactions before replacing a host. An interrupted caller must read back durable state before another write.
 
-Only the native device registry can change pairing rows. It consumes a pending request and commits the pairing in one transaction. Revocation excludes final admission until the delete commits and all sessions of that pairing are retired. No workspace acknowledgement is needed to make revocation effective.
+Only the native device registry changes or migrates `paired_devices` and `access_pending_pair_requests` ([state ownership](../state-ownership.md#related-state-with-separate-owners)); workspace SQL storage reserves both tables against DML, DDL and triggers. Pending-request approval and pair-code registration consume matching pending requests atomically in the registration transaction, and only membership mutations hold the revocation write lock so pending requests, `Touch` and push updates do not block Noise handshakes. Revocation excludes final admission until the delete commits and all sessions of that pairing are retired. No workspace acknowledgement is needed to make revocation effective.
 
 The machine, Chat Host and terminal core can all outlive a hub. Each owns its private database and commits independently.
 

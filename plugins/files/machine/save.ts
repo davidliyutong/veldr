@@ -6,8 +6,9 @@ import { lstat, readlink, realpath, stat } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { promisify } from 'node:util';
 import { Fail } from '../../../backend/shared/lib/fail.ts';
-import { codeOf, errCode } from '../../../backend/machine/guard.ts';
-import { withFileWrite } from '../../../backend/machine/sys/file-identity.ts';
+import { codeOf, errCode, type Guard } from '../../../backend/machine/guard.ts';
+import { sameFile, type FileId } from '../../../backend/shared/host/regular.ts';
+import { isOwnPath, withFileWrite } from '../../../backend/machine/sys/file-identity.ts';
 import {
   PartialWriteError,
   conflictFail as conflict,
@@ -19,18 +20,15 @@ import {
   type UploadFill,
   type UploadSource,
 } from './stage.ts';
-import { MAX_WRITE, type Entry } from '../protocol.ts';
+import { MAX_WRITE, type SaveParams } from '../protocol.ts';
 
 const { basename, dirname, join } = posix;
 const fstatAsync = promisify(fstat);
 const closeAsync = promisify(close);
 
-/** What a save expects: the file as the editor loaded it (expect; none:
- * the file must not exist), unless force. */
-interface Expect {
-  expect?: Entry;
-  force?: boolean;
-}
+type Baseline = Extract<SaveParams, { mode: 'updateOrCreate' }>['expect'];
+type Target = { path: string; parent: FileId; directory: string };
+type SavePlan = Target & ({ kind: 'create' | 'recreate' } | { kind: 'rewrite'; baseline?: Baseline });
 
 /** The failure of a save as the plugin answers it: partial_write with the
  * cause's code (no_space…) as its message, which the UIs show with it. */
@@ -39,72 +37,70 @@ export function saveErr(e: unknown): Fail {
   return codeOf(e);
 }
 
-/** Checks that the file p, which is there as fi, is what a save expects. */
-function expected(p: string, fi: Stats, w: Expect): void {
-  if (w.force) return;
-  if (!w.expect?.exists) throw conflict(p, fi); // a new file was expected
-  if (fi.size !== w.expect.size || Math.floor(fi.mtimeMs) !== w.expect.mtime) throw conflict(p, fi);
+function expected(path: string, fi: Stats, baseline?: Baseline): void {
+  if (baseline && (fi.size !== baseline.size || Math.floor(fi.mtimeMs) !== baseline.mtime)) throw conflict(path, fi);
 }
 
-/** Checks the file at p before the text is received; the save checks it
- * again on the file it opens. */
-export async function precondition(p: string, w: Expect): Promise<void> {
-  if (w.force) return;
-  let fi: Stats;
-  try {
-    fi = await stat(p);
-  } catch (e) {
-    if (errCode(e) !== 'ENOENT') throw codeOf(e);
-    if (w.expect?.exists) throw conflict(p, null);
-    return;
-  }
-  if (fi.isDirectory()) throw new Fail('bad_params', 400, `${p} is a directory`);
-  expected(p, fi, w);
+/** Resolve the parent even for a missing file. On macOS resolving the
+ * final name with realpath can substitute another hard link's name. */
+async function target(p: string): Promise<Target & { file: Stats | null }> {
+  const directory = dirname(p);
+  const dir = await realpath(directory);
+  const parent = await lstat(dir, { bigint: true });
+  const path = join(dir, basename(p));
+  if (!parent.isDirectory()) throw conflict(path, null);
+  const file = await lstatOrNull(path);
+  if (!file?.isSymbolicLink()) return { path, parent, directory, file };
+  await stat(path); // Refuse dangling links and loops.
+  const link = await readlink(path);
+  // Resolve .. after directory links, without lexical normalization.
+  return target(posix.isAbsolute(link) ? link : `${dir}/${link}`);
 }
 
-/** Resolves directories and symbolic links while preserving the final name.
- * On macOS realpath on a file can give another hard link's name. */
-export async function target(p: string): Promise<string> {
-  let real: string;
-  let entry: Stats;
+/** Decide before accepting the body. Once absent, the name may only be
+ * acquired exclusively, even if a later occupant matches the baseline. */
+export async function prepareSave(g: Guard, request: SaveParams): Promise<SavePlan> {
   try {
-    real = join(await realpath(dirname(p)), basename(p));
-    entry = await lstat(real);
-  } catch (e) {
-    if (errCode(e) === 'ENOENT') return p; // a new file
-    throw codeOf(e);
-  }
-  if (!entry.isSymbolicLink()) return real;
-  try {
-    await stat(real); // Refuse dangling links and loops before resolving the target.
-    const link = await readlink(real);
-    // Leave `..` in the link text for the filesystem to resolve after directory links.
-    return target(posix.isAbsolute(link) ? link : `${dirname(real)}/${link}`);
+    const { file, ...resolved } = await target(g.resolveSave(request.path));
+    const path = g.resolveSave(resolved.path);
+    if (!file) return { ...resolved, kind: request.mode === 'create' ? 'create' : 'recreate' };
+    if (!file.isFile()) throw new Fail('bad_params', 400, `${path} is not a regular file`);
+    if (request.mode === 'create') throw conflict(path, file);
+    const baseline = request.mode === 'updateOrCreate' ? request.expect : undefined;
+    expected(path, file, baseline);
+    return { ...resolved, kind: 'rewrite', baseline };
   } catch (e) {
     throw codeOf(e);
   }
 }
 
-export async function writeFile(path: string, src: UploadSource, w: Expect, fill?: UploadFill): Promise<Stats> {
-  const digest = w.force ? undefined : w.expect?.sha256;
-  let fd = await openWriteTarget(path, !!digest);
-  if (fd === null) {
-    if (!w.force && w.expect?.exists) throw conflict(path, null);
-    const real = join(await realpath(dirname(path)), basename(path));
+export async function commitSave(g: Guard, plan: SavePlan, src: UploadSource, fill?: UploadFill): Promise<Stats> {
+  const { path, parent, directory } = plan;
+  g.resolveSave(path);
+  // A path through a directory alias must still name the original parent.
+  // Open only the canonical path, with links refused in every component.
+  const dir = dirname(path);
+  if (dir !== directory && !sameFile(await stat(directory, { bigint: true }), parent)) throw conflict(path, null);
+  const checkParent = () => {
+    if (!isOwnPath(dir, parent)) throw conflict(path, null);
+  };
+  const baseline = plan.kind === 'rewrite' ? plan.baseline : undefined;
+  const digest = baseline?.sha256;
+  const file = plan.kind === 'rewrite' ? await openWriteTarget(path, !!digest) : null;
+  if (file === null) {
+    // Only an explicitly new file inherits ordinary creation permissions.
+    checkParent();
     try {
-      return await createFile(real, src, { fill });
+      return await createFile(path, src, { fill, mode: plan.kind === 'create' ? 0o666 : 0o600 });
     } catch (e) {
-      // Another creator won. A forced save can try that file once.
-      if (errCode(e) === 'EEXIST' && w.force) fd = await openWriteTarget(real);
-      else if (errCode(e) !== 'EEXIST' && errCode(e) !== 'ELOOP') throw codeOf(e);
-      if (fd === null) throw conflict(path, await lstatOrNull(real));
+      if (errCode(e) === 'EEXIST' || errCode(e) === 'ELOOP') throw conflict(path, await lstatOrNull(path));
+      throw e;
     }
   }
-  const file = fd;
   try {
     return await withFileWrite(path, file, async () => {
       const fi = await fstatAsync(file);
-      expected(path, fi, w);
+      expected(path, fi, baseline);
       if (digest) {
         if (fi.size > MAX_WRITE) throw conflict(path, fi);
         const hash = await prefixSha256(file, fi.size).catch((e) => {
@@ -112,8 +108,9 @@ export async function writeFile(path: string, src: UploadSource, w: Expect, fill
           throw e;
         });
         if (hash !== digest) throw conflict(path, fi);
-        expected(path, await fstatAsync(file), w);
+        expected(path, await fstatAsync(file), baseline);
       }
+      checkParent();
       return rewriteFile(path, file, src, { fill });
     });
   } finally {

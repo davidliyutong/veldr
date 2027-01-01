@@ -227,6 +227,21 @@ describe('the Hub’s own name', () => {
     expect(hubLabel(pairing)).toBe(t('hubs.unnamed', { fingerprint: shortHubFingerprint(rig.offer().key) }));
     expect(told).toEqual([hubLabel(pairing)]);
   });
+  it('shows the fallback local machine label in the Hub Switcher when a legacy Hub omits hub_name in both offer and config', async () => {
+    const rig = hubRig(cleanups, {
+      hubName: null,
+      localLabel: 'legacy-workstation (local)',
+    });
+    const { container } = await phoneOf(rig, '');
+    await until(() => shownName(container) === 'legacy-workstation');
+    expect(shownName(container)).toBe('legacy-workstation');
+    expect(shownName(container)).not.toContain(rig.identity.hubId);
+    // Open the Hub Switcher and confirm the legacy Hub row displays the fallback name.
+    act(() => navigate({ page: 'hubSwitcher' }));
+    const hubRow = row(container, `hub:${rig.identity.hubId}`);
+    expect(hubRow?.textContent).toContain('legacy-workstation');
+    expect(hubRow?.textContent).not.toContain(rig.identity.hubId);
+  });
 });
 
 describe('the user’s name for a Hub', () => {

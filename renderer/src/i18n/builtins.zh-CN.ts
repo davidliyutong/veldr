@@ -23,7 +23,6 @@ import { zhCN as messages_usage } from '../../../plugins/usage/ui/i18n/zh-CN';
 import { zhCN as messages_vault } from '../../../plugins/vault/ui/i18n/zh-CN';
 import { zhCN as messages_agents } from '../../../plugins/agents/ui/i18n/zh-CN';
 import { zhCN as messages_chat } from '../../../plugins/chat/ui/i18n/zh-CN';
-import { zhCN as messages_history } from '../../../plugins/history/ui/i18n/zh-CN';
 import { zhCN as messages_ai } from '../../../plugins/ai/ui/i18n/zh-CN';
 import { zhCN as messages_whiteboard } from '../../../plugins/whiteboard/ui/i18n/zh-CN';
 import { zhCN as messages_databases } from '../../../plugins/databases/ui/i18n/zh-CN';
@@ -42,26 +41,25 @@ export const builtinMessages = {
   ...(import.meta.env.PROD ? ({} as typeof messages_performance) : messages_performance),
   ...(import.meta.env.PROD ? ({} as typeof messages_pdf) : messages_pdf),
   ...(import.meta.env.PROD ? ({} as typeof messages_quicklook) : messages_quicklook),
-  ...messages_inspection,
+  ...(import.meta.env.PROD ? ({} as typeof messages_inspection) : messages_inspection),
   ...messages_gui,
-  ...messages_vscode,
-  ...messages_browser,
-  ...messages_webapps,
-  ...messages_files,
+  ...(import.meta.env.PROD ? ({} as typeof messages_vscode) : messages_vscode),
+  ...(import.meta.env.PROD ? ({} as typeof messages_browser) : messages_browser),
+  ...(import.meta.env.PROD ? ({} as typeof messages_webapps) : messages_webapps),
+  ...(import.meta.env.PROD ? ({} as typeof messages_files) : messages_files),
   ...(import.meta.env.PROD ? ({} as typeof messages_mdpreview) : messages_mdpreview),
   ...(import.meta.env.PROD ? ({} as typeof messages_search) : messages_search),
-  ...messages_git,
+  ...(import.meta.env.PROD ? ({} as typeof messages_git) : messages_git),
   ...(import.meta.env.PROD ? ({} as typeof messages_monitor) : messages_monitor),
-  ...messages_pricing,
-  ...messages_usage,
-  ...messages_vault,
-  ...messages_agents,
-  ...messages_chat,
-  ...messages_history,
+  ...(import.meta.env.PROD ? ({} as typeof messages_pricing) : messages_pricing),
+  ...(import.meta.env.PROD ? ({} as typeof messages_usage) : messages_usage),
+  ...(import.meta.env.PROD ? ({} as typeof messages_vault) : messages_vault),
+  ...(import.meta.env.PROD ? ({} as typeof messages_agents) : messages_agents),
+  ...(import.meta.env.PROD ? ({} as typeof messages_chat) : messages_chat),
   ...messages_ai,
   ...(import.meta.env.PROD ? ({} as typeof messages_whiteboard) : messages_whiteboard),
   ...(import.meta.env.PROD ? ({} as typeof messages_databases) : messages_databases),
-  ...messages_collab,
+  ...(import.meta.env.PROD ? ({} as typeof messages_collab) : messages_collab),
   ...(import.meta.env.PROD ? ({} as typeof messages_latex) : messages_latex),
   ...(import.meta.env.PROD ? ({} as typeof messages_statistics) : messages_statistics),
   ...(import.meta.env.PROD ? ({} as typeof messages_basket) : messages_basket),

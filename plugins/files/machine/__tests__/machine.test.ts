@@ -36,7 +36,16 @@ import { E, SysError } from '../../../../backend/machine/sys/libc.ts';
 import { fileStamp } from '../../../../backend/machine/sys/file-stamp.ts';
 import { linkGuard } from '../../../../backend/machine/sys/fs.ts';
 import { machineOf, rig, tempHome, until, type Rig } from '../../../../backend/machine/testing.ts';
-import { MAX_STAT, MAX_WRITE, filesProtocol, type Entry, type Result, type Usage } from '../../protocol.ts';
+import {
+  MAX_STAT,
+  MAX_WRITE,
+  filesProtocol,
+  type Entry,
+  type FilterEvent,
+  type Result,
+  type SaveParams,
+  type Usage,
+} from '../../protocol.ts';
 import { filesMachine, type FilesOptions } from '../index.ts';
 import { withFileWrite } from '../../../../backend/machine/sys/file-identity.ts';
 import { copyUploadSource } from '../stage.ts';
@@ -50,7 +59,7 @@ interface Files {
   code: (action: keyof typeof filesProtocol.actions & string, params: object) => Promise<string>;
   /** Runs a save: the reply, the text as chunks (with its end
    * marker unless cut), the second line. */
-  send: (action: 'write' | 'writeChecked', params: object, text: string | Buffer, beforeFinish?: 'cut' | (() => void)) => Promise<Reply>;
+  send: (params: SaveParams, text: string | Buffer, beforeFinish?: 'cut' | (() => void)) => Promise<Reply>;
   close(): Promise<void>;
 }
 
@@ -74,10 +83,10 @@ function wrap(home: string, base: string, s: Session, close: () => Promise<void>
         return e instanceof Fail ? e.code : String(e);
       }
     },
-    async send(action, params, text, beforeFinish) {
+    async send(params, text, beforeFinish) {
       let conn;
       try {
-        ({ conn } = await open(m, filesProtocol, action, params as never));
+        ({ conn } = await open(m, filesProtocol, 'save', params));
       } catch (e) {
         if (e instanceof Fail) return { ok: false, code: e.code, error: e.message };
         throw e;
@@ -322,7 +331,7 @@ describe('protected paths', () => {
     expect(await f.code('rename', { path: `${f.home}/f`, to: `${f.base}/f` })).toBe('refused');
     // A link to a protected file is not written through.
     symlinkSync(inBase, `${f.home}/link`);
-    expect((await f.send('write', { path: `${f.home}/link`, force: true }, '[]')).code).toBe('refused');
+    expect((await f.send({ path: `${f.home}/link`, mode: 'overwrite' }, '[]')).code).toBe('refused');
     // Nor copied into through a link to the data directory.
     symlinkSync(f.base, `${f.home}/base-link`);
     expect(await f.code('copy', { paths: [`${f.home}/f`], dir: `${f.home}/base-link` })).toBe('refused');
@@ -335,13 +344,13 @@ describe('protected paths', () => {
     const settings = join(f.base, 'settings.json');
     write(settings, '{}');
     chmodSync(settings, 0o600);
-    const saved = await f.send('write', { path: settings, force: true }, '{"a": 1}');
+    const saved = await f.send({ path: settings, mode: 'overwrite' }, '{"a": 1}');
     expect(saved.ok).toBe(true);
     expect(read(settings)).toBe('{"a": 1}');
     if (process.platform !== 'win32') expect(statSync(settings).mode & 0o777).toBe(0o600);
     // Through a link to it, too (the link stays).
     symlinkSync(settings, `${f.home}/settings-link`);
-    expect((await f.send('write', { path: `${f.home}/settings-link`, force: true }, '{"a": 2}')).ok).toBe(true);
+    expect((await f.send({ path: `${f.home}/settings-link`, mode: 'overwrite' }, '{"a": 2}')).ok).toBe(true);
     expect(read(settings)).toBe('{"a": 2}');
     // Not another file, one in a folder of it, a link by its name, one not
     // there yet, nor anything but a save.
@@ -350,7 +359,7 @@ describe('protected paths', () => {
     write(join(f.base, 'sub', 'settings.json'), '{}');
     symlinkSync(join(f.base, 'vault.json'), join(f.base, 'keybindings.json'));
     for (const p of ['vault.json', 'sub/settings.json', 'keybindings.json', 'machines.json'])
-      expect(`${p} ${(await f.send('write', { path: join(f.base, p), force: true }, '[]')).code}`).toBe(`${p} refused`);
+      expect(`${p} ${(await f.send({ path: join(f.base, p), mode: 'overwrite' }, '[]')).code}`).toBe(`${p} refused`);
     expect(read(join(f.base, 'vault.json'))).toBe('{}');
     for (const action of ['trash', 'remove'] as const) expect(await f.code(action, { paths: [settings] })).toBe('refused');
     expect(await f.code('rename', { path: settings, to: `${f.home}/x` })).toBe('refused');
@@ -523,6 +532,32 @@ test('find and Properties have independent limits and hold their places through 
   expect(await Promise.all([find(), measure()])).toEqual(['ok', 'ok']);
 });
 
+test('a filter tells matches as lines; its caller leaving gives its place to the next', async () => {
+  const f = await files({ maxFinding: 1, findSlotWaitMs: 5_000 });
+  mkdirSync(`${f.home}/proj`, { recursive: true });
+  for (let i = 0; i < 5_000; i++) writeFileSync(`${f.home}/proj/hit-${'x'.repeat(200)}-${i}`, '');
+  const start = () => open(machineOf(f.r.session), filesProtocol, 'filter', { dir: '~/proj', query: 'hit' });
+  // Not read, the lines fill the stream: the walk waits for its caller.
+  const left = await start();
+  left.conn.reader.release();
+  left.conn.stream.destroy();
+
+  const { conn } = await start();
+  let found = 0;
+  for (;;) {
+    const ev = await readLine<FilterEvent>(conn.reader);
+    if ('end' in ev) {
+      expect(ev.end).toBe('done');
+      break;
+    }
+    found += ev.matches.length;
+  }
+  expect(found).toBe(5_000);
+  conn.reader.release();
+  closeStream(conn.stream);
+  expect(await f.code('filter', { dir: '~/proj', query: '(', regex: true })).toBe('bad_regex');
+});
+
 describe('usage', () => {
   test("what paths hold, through the wire: the home directory and the data directory are measured, as they are stat'ed", async () => {
     const f = await files();
@@ -551,10 +586,10 @@ describe('saving', () => {
     const [st] = await f.act('stat', { paths: [p] });
     expect(st).toEqual({ path: p, exists: true, size: 3, mtime: before1970.getTime(), stamp: fileStamp(statSync(p)) });
     expect(st.mtime).toBeLessThan(0);
-    ok(await f.send('write', { path: p, expect: st }, 'two'));
+    ok(await f.send({ mode: 'updateOrCreate', path: p, expect: st }, 'two'));
     expect(read(p)).toBe('two');
     // Changed since (its time now): a conflict as for any file.
-    const r = await f.send('write', { path: p, expect: st }, 'three');
+    const r = await f.send({ mode: 'updateOrCreate', path: p, expect: st }, 'three');
     expect([r.ok, r.code]).toEqual([false, 'conflict']);
   });
 
@@ -563,27 +598,27 @@ describe('saving', () => {
     const p = join(f.home, 'f.txt');
     write(p, 'one');
     chmodSync(p, 0o600);
-    const r = ok(await f.send('write', { path: p, expect: loaded(p) }, 'two'));
+    const r = ok(await f.send({ mode: 'updateOrCreate', path: p, expect: loaded(p) }, 'two'));
     expect(read(p)).toBe('two');
     expect(r.entry?.size).toBe(3);
     expect(r.paths).toEqual([p]);
     expect(statSync(p).mode & 0o777).toBe(0o600);
     write(p, 'changed elsewhere');
-    const rep = await f.send('write', { path: p, expect: r.entry }, 'three');
+    const rep = await f.send({ mode: 'updateOrCreate', path: p, expect: r.entry! }, 'three');
     expect(rep.code).toBe('conflict');
     expect(read(p)).toBe('changed elsewhere');
     expect(rep.error?.startsWith('conflict: ')).toBe(true);
     expect((JSON.parse(rep.error!.slice('conflict: '.length)) as Entry).size).toBe(17);
     rmSync(p);
-    const gone = await f.send('write', { path: p, expect: r.entry }, 'x');
-    expect(gone.code).toBe('conflict');
-    expect(JSON.parse(gone.error!.slice('conflict: '.length))).toEqual({ path: p, exists: false, size: 0, mtime: 0 });
-    ok(await f.send('write', { path: p }, 'new'));
-    expect((await f.send('write', { path: p }, 'again')).code).toBe('conflict');
-    ok(await f.send('write', { path: p, force: true }, 'forced'));
+    ok(await f.send({ mode: 'updateOrCreate', path: p, expect: r.entry! }, 'recreated'));
+    expect(read(p)).toBe('recreated');
+    rmSync(p);
+    ok(await f.send({ mode: 'create', path: p }, 'new'));
+    expect((await f.send({ mode: 'create', path: p }, 'again')).code).toBe('conflict');
+    ok(await f.send({ path: p, mode: 'overwrite' }, 'forced'));
     expect(read(p)).toBe('forced');
     symlinkSync('f.txt', `${f.home}/link`);
-    ok(await f.send('write', { path: `${f.home}/link`, force: true }, 'via link'));
+    ok(await f.send({ path: `${f.home}/link`, mode: 'overwrite' }, 'via link'));
     expect(readlinkSync(`${f.home}/link`)).toBe('f.txt');
     expect(read(p)).toBe('via link');
     expect(MAX_WRITE).toBe(32 << 20);
@@ -592,7 +627,7 @@ describe('saving', () => {
     const bigPayload = Buffer.alloc((9 << 20) + 123, 0x61);
     bigPayload[0] = 0x53; // 'S'
     bigPayload[bigPayload.length - 1] = 0x45; // 'E'
-    const bigRes = ok(await f.send('write', { path: big }, bigPayload));
+    const bigRes = ok(await f.send({ mode: 'create', path: big }, bigPayload));
     expect(bigRes.entry?.size).toBe(bigPayload.length);
     expect(readFileSync(big).equals(bigPayload)).toBe(true);
     rmSync(big);
@@ -601,9 +636,9 @@ describe('saving', () => {
     const capped = await files({ maxWrite: 64 });
     const cp = join(capped.home, 'cap.txt');
     write(cp, 'keep');
-    expect((await capped.send('write', { path: cp, force: true }, 'x'.repeat(65))).code).toBe('too_large');
+    expect((await capped.send({ path: cp, mode: 'overwrite' }, 'x'.repeat(65))).code).toBe('too_large');
     expect(read(cp)).toBe('keep');
-    await capped.send('write', { path: cp, force: true }, 'partial', 'cut');
+    await capped.send({ path: cp, mode: 'overwrite' }, 'partial', 'cut');
     expect(read(cp)).toBe('keep');
     expect(readdirSync(f.home).filter((n) => n.includes('-save-') || n.includes('upload'))).toEqual([]);
   });
@@ -617,15 +652,15 @@ describe('saving', () => {
     linkSync(p, other);
     const ino = inode(p);
     const before = readdirSync(f.home).sort();
-    const r = ok(await f.send('write', { path: p, expect: loaded(p) }, 'two, longer'));
+    const r = ok(await f.send({ mode: 'updateOrCreate', path: p, expect: loaded(p) }, 'two, longer'));
     expect([read(p), read(other), inode(p)]).toEqual(['two, longer', 'two, longer', ino]);
     expect(r.entry).toEqual(loaded(p));
     expect(statSync(p).mode & 0o777).toBe(0o640);
-    ok(await f.send('write', { path: p, force: true }, '3'));
+    ok(await f.send({ path: p, mode: 'overwrite' }, '3'));
     expect(read(other)).toBe('3');
     const link = join(f.home, 'link');
     symlinkSync('other.txt', link);
-    const via = ok(await f.send('write', { path: link, force: true }, 'via link'));
+    const via = ok(await f.send({ path: link, mode: 'overwrite' }, 'via link'));
     expect(via.paths).toEqual([other]);
     expect([readlinkSync(link), read(other), inode(p)]).toEqual(['other.txt', 'via link', ino]);
     expect(readdirSync(f.home).sort()).toEqual([...before, 'link'].sort());
@@ -639,7 +674,7 @@ describe('saving', () => {
     symlinkSync('real/nested', join(f.home, 'dir-link'));
     const link = join(f.home, 'file-link');
     symlinkSync('dir-link/../note.txt', link);
-    const r = ok(await f.send('write', { path: link, force: true }, 'two'));
+    const r = ok(await f.send({ path: link, mode: 'overwrite' }, 'two'));
     expect(r.paths).toEqual([file]);
     expect(read(file)).toBe('two');
   });
@@ -651,8 +686,8 @@ describe('saving', () => {
     const loop = join(f.home, 'loop');
     symlinkSync('missing', dangling);
     symlinkSync('loop', loop);
-    expect((await f.send('write', { force: true, path: dangling }, 'text')).code).toBe('not_found');
-    const r = await f.send('write', { force: true, path: loop }, 'text');
+    expect((await f.send({ mode: 'overwrite', path: dangling }, 'text')).code).toBe('not_found');
+    const r = await f.send({ mode: 'overwrite', path: loop }, 'text');
     expect(r.code).toBe('failed');
     expect(r.error).toContain('ELOOP');
     expect(existsSync(missing)).toBe(false);
@@ -662,7 +697,7 @@ describe('saving', () => {
     const f = await files();
     const old = process.umask(0o027);
     try {
-      ok(await f.send('write', { path: join(f.home, 'new.txt') }, 'new'));
+      ok(await f.send({ mode: 'create', path: join(f.home, 'new.txt') }, 'new'));
     } finally {
       process.umask(old);
     }
@@ -678,14 +713,14 @@ describe('saving', () => {
     write(p, 'one');
     chmodSync(dir, 0o555);
     try {
-      ok(await f.send('write', { path: p, expect: loaded(p) }, 'two'));
+      ok(await f.send({ mode: 'updateOrCreate', path: p, expect: loaded(p) }, 'two'));
       expect(read(p)).toBe('two');
-      expect((await f.send('write', { path: join(dir, 'new.txt') }, 'x')).code).toBe('denied');
+      expect((await f.send({ mode: 'create', path: join(dir, 'new.txt') }, 'x')).code).toBe('denied');
     } finally {
       chmodSync(dir, 0o755);
     }
     chmodSync(p, 0o444);
-    expect((await f.send('write', { path: p, force: true }, 'three')).code).toBe('denied');
+    expect((await f.send({ path: p, mode: 'overwrite' }, 'three')).code).toBe('denied');
     expect(read(p)).toBe('two');
     expect(statSync(p).mode & 0o777).toBe(0o444);
   });
@@ -693,17 +728,58 @@ describe('saving', () => {
   test('a directory is not written', async () => {
     const f = await files();
     mkdirSync(join(f.home, 'dir'));
-    expect((await f.send('write', { path: join(f.home, 'dir'), force: true }, 'x')).code).toBe('bad_params');
+    expect((await f.send({ path: join(f.home, 'dir'), mode: 'overwrite' }, 'x')).code).toBe('bad_params');
   });
 
   extended('a FIFO is not written, and a FIFO does not hold the save', async () => {
     const f = await files();
     const fifo = join(f.home, 'fifo');
     if (Bun.spawnSync(['mkfifo', fifo]).exitCode !== 0) return;
-    expect((await f.send('write', { path: fifo, force: true }, 'x')).code).toBe('bad_params');
+    expect((await f.send({ path: fifo, mode: 'overwrite' }, 'x')).code).toBe('bad_params');
   });
 
-  test.each(['write', 'writeChecked'] as const)('%s refuses a same-length rewrite with the original timestamp', async (action) => {
+  test.each([false, true])('missing at preflight stays exclusive even for a matching baseline (digest %s)', async (digest) => {
+    const f = await files();
+    const path = join(f.home, 'file');
+    write(path, 'orig');
+    chmodSync(path, 0o600);
+    utimesSync(path, 1000, 1000);
+    const base = { ...loaded(path), ...(digest ? { sha256: createHash('sha256').update('orig').digest('hex') } : {}) };
+    const params = { path, mode: 'updateOrCreate', expect: base } as const;
+    rmSync(path);
+    const competing = digest ? 'orig' : 'peer';
+    const raced = await f.send(params, 'mine', () => {
+      write(path, competing);
+      utimesSync(path, 1000, 1000);
+    });
+    expect(raced.code).toBe('conflict');
+    expect(read(path)).toBe(competing);
+    rmSync(path);
+    ok(await f.send(params, 'recreated'));
+    expect(read(path)).toBe('recreated');
+    expect(statSync(path).mode & 0o077).toBe(0);
+  });
+
+  test('a deletion during the save can only be recreated privately in the original directory', async () => {
+    const f = await files();
+    const dir = join(f.home, 'docs');
+    const other = join(f.home, 'other');
+    mkdirSync(dir);
+    mkdirSync(other);
+    const path = join(dir, 'notes');
+    write(path, 'one');
+    ok(await f.send({ path, mode: 'updateOrCreate', expect: loaded(path) }, 'two', () => rmSync(path)));
+    expect(statSync(path).mode & 0o077).toBe(0);
+    const swapped = await f.send({ path, mode: 'updateOrCreate', expect: loaded(path) }, 'private', () => {
+      renameSync(dir, dir + '.old');
+      symlinkSync(other, dir);
+    });
+    expect(swapped.code).toBe('conflict');
+    expect(readdirSync(other)).toEqual([]);
+    expect(read(join(dir + '.old', 'notes'))).toBe('two');
+  });
+
+  test('a digest refuses a same-length rewrite with the original timestamp', async () => {
     const f = await files();
     const path = join(f.home, 'file');
     write(path, 'orig');
@@ -711,10 +787,13 @@ describe('saving', () => {
     const base = { ...loaded(path), sha256: createHash('sha256').update('orig').digest('hex') };
     write(path, 'peer');
     utimesSync(path, 1000, 1000);
-    expect(await f.send(action, { path, expect: base }, 'edit')).toMatchObject({ ok: false, code: 'conflict' });
+    expect(await f.send({ mode: 'updateOrCreate', path, expect: base }, 'edit')).toMatchObject({ ok: false, code: 'conflict' });
     expect(read(path)).toBe('peer');
     expect(
-      await f.send(action, { path, expect: { ...base, sha256: createHash('sha256').update('peer').digest('hex') } }, 'edit'),
+      await f.send(
+        { mode: 'updateOrCreate', path, expect: { ...base, sha256: createHash('sha256').update('peer').digest('hex') } },
+        'edit',
+      ),
     ).toMatchObject({ ok: true });
   });
 
@@ -729,8 +808,8 @@ describe('saving', () => {
     write(secret, 'secret');
     const send = async (swap: () => void) => {
       write(path, 'notes');
-      const params = kind === 'force' ? { force: true } : { expect: loaded(path) };
-      const rep = await f.send('write', { path, ...params }, 'mine', swap);
+      const params: SaveParams = kind === 'force' ? { path, mode: 'overwrite' } : { path, mode: 'updateOrCreate', expect: loaded(path) };
+      const rep = await f.send(params, 'mine', swap);
       expect(rep.code).toBe('conflict');
       expect(read(secret)).toBe('secret');
     };
@@ -753,8 +832,20 @@ describe('saving', () => {
     const real = join(f.home, 'real');
     mkdirSync(real);
     symlinkSync(real, join(f.home, 'via'));
-    ok(await f.send('write', { path: join(f.home, 'via', 'new.txt') }, 'n'));
+    ok(await f.send({ mode: 'create', path: join(f.home, 'via', 'new.txt') }, 'n'));
     expect(read(join(real, 'new.txt'))).toBe('n');
+    const via = join(f.home, 'via');
+    const other = join(f.home, 'other');
+    mkdirSync(other);
+    const path = join(via, 'notes.txt');
+    write(path, 'notes');
+    const redirected = await f.send({ path, mode: 'updateOrCreate', expect: loaded(path) }, 'mine', () => {
+      rmSync(via);
+      symlinkSync(other, via);
+    });
+    expect(redirected.code).toBe('conflict');
+    expect(read(join(real, 'notes.txt'))).toBe('notes');
+    expect(readdirSync(other)).toEqual([]);
   });
 
   test('a write that fails after the file was cut says so (partial_write with the cause); a new file it failed for is removed', async () => {
@@ -773,16 +864,16 @@ describe('saving', () => {
     const p = join(f.home, 'f.txt');
     write(p, 'the old text');
     failures = 1;
-    const rep = await f.send('write', { path: p, expect: loaded(p) }, 'the new text');
+    const rep = await f.send({ mode: 'updateOrCreate', path: p, expect: loaded(p) }, 'the new text');
     expect(rep.code).toBe('partial_write');
     expect(rep.error).toBe('partial_write: no_space');
     expect(read(p)).toBe('the ne');
-    ok(await f.send('write', { path: p, force: true }, 'the new text'));
+    ok(await f.send({ path: p, mode: 'overwrite' }, 'the new text'));
     expect(read(p)).toBe('the new text');
     errno = 'EIO';
     failures = 1;
     const n = join(f.home, 'new.txt');
-    const rep2 = await f.send('write', { path: n }, 'new');
+    const rep2 = await f.send({ mode: 'create', path: n }, 'new');
     expect(rep2.ok).toBe(false);
     expect(rep2.code).not.toBe('partial_write');
     expect(existsSync(n)).toBe(false);
@@ -806,7 +897,7 @@ describe('file ownership', () => {
     linkSync(path, alias);
     const other = openSync(alias, 'r+');
     try {
-      ok(await f.send('write', { path, force: true }, 'write'));
+      ok(await f.send({ path, mode: 'overwrite' }, 'write'));
       expect(await Promise.all(observed)).toEqual(['write']);
     } finally {
       closeSync(other);

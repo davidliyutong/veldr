@@ -39,6 +39,10 @@ export interface BuildPayload {
   bytes: Buffer;
 }
 
+/** Local installation payload: uncompressed executable bytes when available
+ * on the same host (avoiding a gzip+gunzip round-trip), else a wire payload. */
+export type LocalBuildPayload = BuildPayload | { kind: 'raw'; bytes: Buffer };
+
 /** A machine build for a machine's platform. */
 export interface MachineBuild {
   /** The platform (MACHINE_KEYS). */
@@ -55,6 +59,9 @@ export interface MachineBuild {
   /** What the hub uploads when the machine cannot download it, checked
    * against d; fails with Unsupported build_unavailable. */
   load(d: BuildDigests, signal?: AbortSignal): Promise<BuildPayload>;
+  /** Local-only loader that returns uncompressed bytes directly when the
+   * hub already holds the verified executable locally (local.ts). */
+  loadLocal?(d: BuildDigests, signal?: AbortSignal): Promise<LocalBuildPayload>;
 }
 
 /** The machine build for a machine. */

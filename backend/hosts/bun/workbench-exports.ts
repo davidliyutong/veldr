@@ -62,6 +62,7 @@ export const workbenchExports: ReadonlySet<string> = new Set([
   '@host/notify',
   '@host/objectDrops',
   '@host/openLink',
+  '@host/owned/agents',
   '@host/paneHistory',
   '@host/panelPanes',
   '@host/panelScope',
@@ -115,6 +116,7 @@ export const workbenchExports: ReadonlySet<string> = new Set([
   '@host/visibility',
   '@host/windowMode',
   '@host/windowState',
+  '@host/workOwner',
   '@host/workspace',
   '@host/workspaceBanners',
   '@host/writeContext',
@@ -166,6 +168,7 @@ export const workbenchExports: ReadonlySet<string> = new Set([
   '@workspace/desktop-contract/contract/schema',
   '@workspace/desktop-contract/contract/shell',
   '@workspace/desktop-contract/contract/vscode',
+  '@workspace/desktop-contract/contract/webApps',
   '@workspace/desktop-contract/contract/window',
   '@workspace/desktop-contract/detachedMenu',
   '@workspace/desktop-contract/portSocket',
@@ -372,6 +375,7 @@ export const workbenchExports: ReadonlySet<string> = new Set([
   'react-dom/client',
   'react/jsx-runtime',
   'zustand',
+  'zustand/react/shallow',
   'zustand/vanilla',
 ]);
 export const workbenchLibraries: ReadonlySet<string> = new Set([

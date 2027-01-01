@@ -54,13 +54,26 @@ export interface CloudRtcBridgeDeps {
   readonly onStateChange: () => void;
 }
 
+interface TrackedRtcPeer extends ActiveRtcPeer {
+  restoredClose?: (reason: string) => void;
+  cleanup?: () => void;
+}
+
+export interface RestoredRtcSession {
+  readonly remote?: string;
+  readonly cloudDeviceId?: string | null;
+  readonly signal: AbortSignal;
+  close(reason: string): void;
+}
+
 export class CloudRtcBridge {
   private readonly d: CloudRtcBridgeDeps;
   private readonly rtcHelper?: CloudRtcHelper;
   private lastTurn?: TurnCredentials;
-  private readonly rtcPeers = new Map<string, ActiveRtcPeer>();
+  private readonly rtcPeers = new Map<string, TrackedRtcPeer>();
   /** The peers whose connection failed, each ended when its grace runs out. */
   private readonly failedTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private restoredSeq = 0;
 
   constructor(deps: CloudRtcBridgeDeps) {
     this.d = deps;
@@ -137,6 +150,40 @@ export class CloudRtcBridge {
     for (const peer of [...this.rtcPeers.values()]) {
       this.closePeer(peer, reason);
     }
+  }
+
+  /** Adopts an already-authenticated RTC session restored after workspace restart
+   * so activeSessionCount, revocation, peer-left and shutdown manage it. */
+  adoptRestored(session: RestoredRtcSession): void {
+    if (session.signal.aborted || this.d.isClosed()) return;
+    const seq = ++this.restoredSeq;
+    const key = `restored\0${seq}`;
+    const remoteTag = session.remote?.startsWith('cloud:') ? session.remote.slice('cloud:'.length) : '';
+    const peerId = remoteTag || `restored-${seq}`;
+    const cloudDeviceId = session.cloudDeviceId ?? (remoteTag || null);
+    const entry: TrackedRtcPeer = {
+      key,
+      peerId,
+      sessionId: `restored-${seq}`,
+      cloudDeviceId,
+      remoteDescSet: true,
+      opened: true,
+      closed: false,
+      pendingIce: [],
+      opChain: Promise.resolve(),
+      restoredClose: (reason) => session.close(reason),
+    };
+    const onAbort = () => {
+      entry.cleanup = undefined;
+      if (this.rtcPeers.delete(entry.key)) {
+        entry.closed = true;
+        this.d.onStateChange();
+      }
+    };
+    entry.cleanup = () => session.signal.removeEventListener('abort', onAbort);
+    session.signal.addEventListener('abort', onAbort, { once: true });
+    this.rtcPeers.set(key, entry);
+    this.d.onStateChange();
   }
 
   async handleIncomingOffer(fromPeerId: string, sessionId: string, sdp: string, fromDeviceId: string | null): Promise<void> {
@@ -457,15 +504,18 @@ export class CloudRtcBridge {
     }
   }
 
-  private closePeer(entry: ActiveRtcPeer, reason: string): void {
+  private closePeer(entry: TrackedRtcPeer, reason: string): void {
     if (entry.closed) return;
     this.clearTimers(entry);
+    entry.cleanup?.();
+    entry.cleanup = undefined;
     entry.closed = true;
     entry.pendingIce.length = 0;
     const removed = this.rtcPeers.delete(entry.key);
     try {
       entry.fused?.close(reason);
       entry.transport?.close(reason);
+      entry.restoredClose?.(reason);
     } catch {
       // ignore close errors
     }

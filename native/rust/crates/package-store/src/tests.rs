@@ -108,6 +108,8 @@ async fn rejects_the_entire_catalog_before_writing_any_release() {
         json!({"engines":{"host":"^99"}}),
         json!({"integrity":"incomplete"}),
         json!({"actions":["bad/path"]}),
+        json!({"service":true,"api":"workbench"}),
+        json!({"service":true,"actions":["service.activate"]}),
         json!({"native":{"../other":{"size":1,"integrity":owner}}}),
         json!({"size":0}),
         json!({"id":"sample"}),
@@ -125,6 +127,32 @@ async fn rejects_the_entire_catalog_before_writing_any_release() {
     symlink(&temp.0, &store.root).unwrap();
     assert!(sync(&session, &owner, vec![module()], &[]).await.is_err());
     assert!(!temp.0.join(&owner).exists());
+}
+
+#[tokio::test]
+async fn services_are_private_to_their_selecting_session_and_not_action_workers() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let session = store.session();
+    let owner = "a".repeat(64);
+    let mut plugin = module();
+    plugin["api"] = "workbench".into();
+    plugin["service"] = true.into();
+    plugin["actions"] = json!(["service.activate"]);
+    sync(&session, &owner, vec![plugin.clone()], &[b"code", b"addon"])
+        .await
+        .unwrap();
+    assert_eq!(session.services().await.programs[0]["module"], plugin);
+    assert!(store.session().services().await.programs.is_empty());
+    assert!(session
+        .grant("sample", &"c".repeat(64), "service.activate")
+        .await
+        .is_err());
+    assert_eq!(
+        sync(&session, &owner, vec![], &[]).await.unwrap(),
+        ["sample"]
+    );
+    assert!(session.services().await.programs.is_empty());
 }
 
 #[tokio::test]
@@ -206,5 +234,34 @@ async fn repairs_only_missing_artifacts_and_retains_active_owners_across_generat
     assert_eq!(fs::read(&path).unwrap(), b"addon");
     drop(peer);
     store.reap(later).unwrap();
+    assert!(!dir.exists());
+}
+
+#[tokio::test]
+async fn inaccessible_obsolete_release_cannot_reject_a_committed_selection() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let session = store.session();
+    let owner = "a".repeat(64);
+    sync(&session, &owner, vec![module()], &[b"code", b"addon"])
+        .await
+        .unwrap();
+    let dir = store
+        .root
+        .join(&owner)
+        .join("sample/1.0.0")
+        .join("c".repeat(64));
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        sync(&session, &owner, vec![], &[]).await.unwrap(),
+        ["sample"]
+    );
+    assert!(session
+        .grant("sample", &"c".repeat(64), "read")
+        .await
+        .is_err());
+    assert!(dir.exists());
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    sync(&session, &owner, vec![], &[]).await.unwrap();
     assert!(!dir.exists());
 }

@@ -79,6 +79,7 @@ export interface Hello {
 
 /** Names a chat host. */
 export interface HostInfo {
+  pluginVersion?: string;
   proto: number;
   version: string;
   pid: number;

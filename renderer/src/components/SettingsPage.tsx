@@ -9,7 +9,7 @@ import { SETTINGS_FIND_KEY, useFindTarget } from '../workbench/findTarget';
 import { t } from '../i18n';
 import { useKeys } from '../commands/keybindings';
 import { FileOpenerService, serviceRegistry } from '../plugin-host/platform';
-import { enableSetting, pluginEnabled, PluginSettingsBoundary, usePluginList } from '../plugin-host/registry';
+import { enableSetting, pluginEnabled, PluginSettingsBoundary, useEnabledPlugins, usePluginList } from '../plugin-host/registry';
 import { captureWrite } from '../state/writeContext';
 import { machineScoped, removeUnknownSettings, useSettings, type SettingProblem } from '../core/settings';
 import { canOpenSettingsFile, hubMachine, openSettingsFile } from '../actions/settingsFile';
@@ -35,6 +35,7 @@ import {
   MACHINE_PAGE,
   pageOf,
   PLUGINS_PAGE,
+  MARKET_PAGE,
   settingsExtra,
   settingsNavigation,
   settingsPages,
@@ -99,7 +100,7 @@ function SettingsBody({ view }: { view: SettingsView }) {
   };
   const { defs, routes } = catalogFor(machine);
   // Suspended plugins still need their settings boundary to offer recovery.
-  const active = plugins.filter((p) => pluginEnabled(p, st.values, scope));
+  const active = useEnabledPlugins(scope);
   const { pages, hidden } = settingsNavigation(routes, active);
   const navGroups = useMemo(() => groupSettingsPages(machine ? pages.filter((p) => p.id !== MACHINE_PAGE) : pages), [pages, machine]);
   const current = routes.some((p) => p.id === page) ? page : pages[0]?.id;
@@ -268,8 +269,8 @@ function SettingsBody({ view }: { view: SettingsView }) {
               <Suspense fallback={null}>
                 <Overview m={machine} onReplaced={(id) => setView({ machine: id, page: MACHINE_PAGE })} />
               </Suspense>
-            ) : current === PLUGINS_PAGE && !machine ? (
-              <PluginsPage onOpen={go} />
+            ) : (current === PLUGINS_PAGE || current === MARKET_PAGE) && !machine ? (
+              <PluginsPage market={current === MARKET_PAGE} onOpen={go} />
             ) : Core ? (
               <Suspense fallback={null}>
                 <Core visit={visit} section={sectionRows} />
@@ -311,7 +312,7 @@ function SettingsBody({ view }: { view: SettingsView }) {
                   )) ||
                   (Footer && (
                     <Suspense fallback={null}>
-                      <Footer key={footerRev} />
+                      <Footer key={footerRev} machine={machine?.id} />
                     </Suspense>
                   ))
                 }

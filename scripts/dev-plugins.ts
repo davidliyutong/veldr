@@ -103,7 +103,7 @@ export function copyInputs(root: string, dest: string, withHost = false) {
       'licenses/ghostty',
       'scripts/platform.sh',
       'scripts/install-client-packages.sh',
-      ...(withHost ? ['native/build.sh', 'native/scripts', 'native/rust'] : []),
+      ...(withHost ? ['scripts/plugin-assets.sh', 'native/build.sh', 'native/scripts', 'native/rust'] : []),
       'backend',
       'desktop/package.json',
       'desktop/src/pluginHost.ts',
@@ -143,7 +143,7 @@ export function linkPackages(root: string, dest: string) {
   const packages = readdirSync(join(root, 'packages'))
     .filter((name) => existsSync(join(root, 'packages', name, 'pnpm-lock.yaml')))
     .map((name) => 'packages/' + name);
-  for (const pkg of [...packages, 'renderer', 'backend', ...clients]) {
+  for (const pkg of [...packages, 'desktop', 'renderer', 'backend', ...clients]) {
     const installed = join(root, pkg, 'node_modules');
     const modules = join(dest, pkg, 'node_modules');
     mkdirSync(modules);

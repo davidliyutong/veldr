@@ -37,8 +37,9 @@ export const copyUploadSource: UploadFill = async (fd, src) => {
 export const lstatOrNull = async (p: string): Promise<Stats | null> => {
   try {
     return await lstat(p);
-  } catch {
-    return null;
+  } catch (e) {
+    if (errCode(e) === 'ENOENT') return null;
+    throw e;
   }
 };
 
@@ -161,11 +162,11 @@ export async function rewriteFile(path: string, fd: number, src: UploadSource, o
 
 /** Exclusive creation for editor saves. Never
  * reopen the name to write it or remove a replacement on failure. */
-export async function createFile(path: string, src: UploadSource, opts: WriteOptions): Promise<Stats> {
+export async function createFile(path: string, src: UploadSource, opts: WriteOptions & { mode: number }): Promise<Stats> {
   const fd = openNoLinks(
     path,
     constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | constants.O_NOCTTY,
-    0o666,
+    opts.mode,
   );
   try {
     return await withFileWrite(path, fd, async () => {

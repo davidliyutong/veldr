@@ -32,7 +32,7 @@ import {
   boundedWebAppUrl,
   webAppName,
   type WebAppUserAgent,
-} from '../shared/contract.ts';
+} from '@workspace/desktop-contract/contract/webApps';
 export { WEBAPPS_ID_RE, WEBAPPS_VERSION, DEFAULT_WEB_APP_USER_AGENT, type WebAppUserAgent };
 export {
   MAX_WEB_APPS,
@@ -40,7 +40,7 @@ export {
   MAX_NAME_LEN as MAX_WEBAPP_NAME_LEN,
   COLOR_RE as WEBAPPS_COLOR_RE,
   WEB_APP_USER_AGENTS,
-} from '../shared/contract.ts';
+} from '@workspace/desktop-contract/contract/webApps';
 
 /** Settings core page id for "Web Apps & Profiles". */
 export const WEBAPPS_PAGE = 'webapps';

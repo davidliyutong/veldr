@@ -82,6 +82,7 @@ export class MachineProgram {
 }
 
 export class PackageWorkers {
+  readonly services = new Map<string, import('./service-programs.ts').SessionService>();
   #programs = new Map<string, MachineProgram>();
   /** Only the private node channel can supply a verified release. Keep
    * workers that were actually used, never a copy of the transport catalog. */

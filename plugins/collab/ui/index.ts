@@ -9,11 +9,14 @@ import { CollabPanel } from './CollabPanel';
 import { collabManifest } from './manifest';
 import { ChatMcpIndicator } from './McpIndicator';
 import { followOpenings } from './openings';
+import { bindCollabWork, followConfigPublication } from './work';
 
 export const collabPlugin: PluginDef = {
   ...manifestBase(collabManifest),
   activate(ctx) {
     ctx.onDeactivate(bindCollab(ctx.signal));
+    ctx.onDeactivate(bindCollabWork(ctx.signal));
+    ctx.onDeactivate(followConfigPublication(ctx.signal));
     ctx.onDeactivate(followOpenings(ctx.signal));
     ctx.services.provide(CollabLinkService, {
       ChatIndicator: ChatMcpIndicator,

@@ -10,6 +10,7 @@ import { memoryAudit, waitFor } from '../testing.ts';
 import { PairedDevices } from './index.ts';
 import {
   DEFAULT_ACTIVE_LEASE_MS,
+  FOREGROUND_LEASE_MS,
   normalizeDesktopUser,
   normalizeMobilePushPolicy,
   PresenceArbitrator,
@@ -197,7 +198,7 @@ describe('PresenceArbitrator & HubPushNotifier', () => {
     }
   });
 
-  test('2. active desktop holds blocked alerts; read on desktop drops them; 90s idle or screenLocked flushes unread alerts', async () => {
+  test('2. active desktop holds blocked alerts; read on desktop drops them; a long idle or screenLocked flushes unread alerts', async () => {
     const r = await createRig();
     try {
       r.presence.reportDesktop({
@@ -220,12 +221,12 @@ describe('PresenceArbitrator & HubPushNotifier', () => {
       r.notifier.chatStates('m1', [{ id: 'c_read', seq: 10, seen: 10, status: 'blocked' }]);
       r.termNote('%handled', 'working');
 
-      // 89s since last input: still active (still zero pushes).
-      r.clock.advance(69_000);
+      // The app is in front: reading it without input still counts as being there.
+      r.clock.advance(FOREGROUND_LEASE_MS - 21_000);
       await r.notifier.idle();
       expect(r.sent).toEqual([]);
 
-      // 90s reached: active lease expires -> only unhandled items flush to phone.
+      // The lease expires -> only unhandled items flush to phone.
       r.clock.advance(1_000);
       await r.notifier.idle();
       expect(r.sent.map((s) => s.eventId)).toEqual([
@@ -263,52 +264,83 @@ describe('PresenceArbitrator & HubPushNotifier', () => {
     }
   });
 
-  test('3. long active session (>10m) still flushes on departure; repeated blocks keep only latest; 24h cap evicts', async () => {
-    const r = await createRig();
+  test('3. using the app drops what waits; input elsewhere only puts it off; the next block is told again', async () => {
+    const r = await createRig({ users: ['owner', 'alice'] });
+    const report = (o: Partial<Parameters<typeof r.presence.reportDesktop>[0]> = {}) =>
+      r.presence.reportDesktop({ sessionId: 'main', client: 'desktop', idleMs: 0, focused: true, ...o });
+    const owner = () => r.sent.filter((s) => s.routingId === 'rt_owner').map((s) => s.eventId);
     try {
-      // 10:00 — user starts active at desktop and agent c_long blocks.
-      r.presence.reportDesktop({ sessionId: 'main', client: 'desktop', idleMs: 0, focused: true });
-      r.chatNote('c_long', 'blocked', 1, 0);
-      r.chatNote('c_repeat', 'blocked', 1, 0);
+      report();
+      r.presence.reportDesktop({ sessionId: 'alice', client: 'remote', user: 'alice', idleMs: 0, focused: true });
+      r.clock.advance(1000);
+      r.chatNote('c1', 'blocked', 1, 0);
+      await r.notifier.idle();
+
+      // A poll that tells of the input before the block, and input in another
+      // app, drop nothing.
+      r.clock.advance(1000);
+      report({ idleMs: 2000 });
+      report({ focused: false });
+      r.clock.advance(DEFAULT_ACTIVE_LEASE_MS - 1);
       await r.notifier.idle();
       expect(r.sent).toEqual([]);
-
-      // User stays continuously active for 15 minutes (renewing lease every 60s).
-      for (let min = 1; min <= 15; min++) {
-        r.clock.advance(60_000);
-        r.presence.reportDesktop({ sessionId: 'main', client: 'desktop', idleMs: 0, focused: true });
-        if (min === 11) {
-          // After REALERT_MS (10m), c_repeat blocks again at a newer seq -> replaces seq 1.
-          r.chatNote('c_repeat', 'blocked', 2, 0);
-          await r.notifier.idle();
-        }
-        if (min === 13) {
-          // c_repeat is seen/answered and then blocks a third time -> replaces seq 2 with seq 5.
-          r.notifier.chatStates('m1', [{ id: 'c_repeat', seq: 3, seen: 3, status: 'working' }]);
-          r.chatNote('c_repeat', 'blocked', 5, 3);
-          await r.notifier.idle();
-        }
-      }
-      expect(r.sent).toEqual([]);
-
-      // 10:15 — user steps away for 90s -> c_long (held 15m > 10m TTL!) AND latest c_repeat@5 flush!
-      r.clock.advance(DEFAULT_ACTIVE_LEASE_MS);
+      r.clock.advance(1);
       await r.notifier.idle();
-      expect(r.sent.map((s) => s.eventId)).toEqual(['chat.hub_1.m1.c_long.blocked.1', 'chat.hub_1.m1.c_repeat.blocked.5']);
+      expect(owner()).toEqual(['chat.hub_1.m1.c1.blocked.1']);
 
-      // 24h safety cap evicts stale desktopHeld items if desktop never goes inactive.
-      r.presence.reportDesktop({ sessionId: 'main', client: 'desktop', idleMs: 0, focused: true });
+      // Used after the block: dropped for this user, whatever becomes of the desktop.
+      report();
+      r.clock.advance(1000);
+      r.chatNote('c2', 'blocked', 1, 0);
+      await r.notifier.idle();
+      r.clock.advance(1000);
+      report();
+      report({ focused: false, screenLocked: true });
+      await r.notifier.idle();
+      expect(owner()).toHaveLength(1);
+      // Alice did not touch hers since: she is told of both.
+      r.clock.advance(FOREGROUND_LEASE_MS);
+      await r.notifier.idle();
+      expect(r.sent.filter((s) => s.routingId === 'rt_alice').map((s) => s.eventId)).toEqual([
+        'chat.hub_1.m1.c1.blocked.1',
+        'chat.hub_1.m1.c2.blocked.1',
+      ]);
+
+      // Dropped is looked at: c2's next block is told, not throttled.
+      r.chatNote('c2', 'blocked', 2, 0);
+      await r.notifier.idle();
+      expect(owner()).toEqual(['chat.hub_1.m1.c1.blocked.1', 'chat.hub_1.m1.c2.blocked.2']);
+
+      // Typing in a terminal is using the app.
+      report();
+      r.clock.advance(1000);
+      r.chatNote('c3', 'done', 1, 0);
+      await r.notifier.idle();
+      r.clock.advance(1000);
+      r.presence.touchImplicitDesktopInput({ client: 'desktop', sessionId: 'term' });
+      r.clock.advance(FOREGROUND_LEASE_MS);
+      await r.notifier.idle();
+      expect(owner()).toHaveLength(2);
+    } finally {
+      r.notifier.close();
+      r.presence.close();
+    }
+  });
+
+  test('3b. what waits longer than a day is not told', async () => {
+    const r = await createRig();
+    const elsewhere = () => r.presence.reportDesktop({ sessionId: 'main', client: 'desktop', idleMs: 0, focused: false });
+    try {
+      elsewhere();
       r.chatNote('c_stale', 'blocked', 1, 0);
       await r.notifier.idle();
-      // Keep renewing across 24 hours.
-      const steps = Math.ceil(DESKTOP_HELD_MAX_AGE_MS / 60_000) + 1;
-      for (let i = 0; i < steps; i++) {
+      for (let i = 0; i <= DESKTOP_HELD_MAX_AGE_MS / 60_000; i++) {
         r.clock.advance(60_000);
-        r.presence.reportDesktop({ sessionId: 'main', client: 'desktop', idleMs: 0, focused: true });
+        elsewhere();
       }
       r.presence.reportDesktop({ sessionId: 'main', client: 'desktop', idleMs: 0, focused: false, screenLocked: true });
       await r.notifier.idle();
-      expect(r.sent).toHaveLength(2);
+      expect(r.sent).toEqual([]);
     } finally {
       r.notifier.close();
       r.presence.close();

@@ -15,7 +15,7 @@ import {
   validateConfigPath,
 } from '../../shared/managedConfig.ts';
 import { COLLAB_TOOLS } from '../mcp.ts';
-import { COLLAB_MCP_SERVER_NAME, COLLAB_TOOL_NAMES, VAULT_MCP_SERVER_NAME } from '../../protocol.ts';
+import { COLLAB_MCP_SERVER_NAME, COLLAB_TOOL_NAMES, VAULT_MCP_SERVER_NAME } from '../../../../backend/shared/contracts/managedMcp.ts';
 
 const repository = () => new ManagedConfigRepo(join(tempDir('collab-config-'), 'repo'));
 const placeholder = {

@@ -39,9 +39,11 @@ Deliberate differences across find surfaces:
 - Git's `info/exclude` and global excludes are not read.
 - Past the limits on ignore rules the search stops and answers `rules`. Rejected: going on without the remaining rules, which presents ignored files as results.
 
-### Bounded, not streamed
+### Paginated, not streamed
 
-A search stops at a number of matches, a time limit, or a file count and answers what it found marked incomplete; overlong matching lines (minified bundles) are skipped and reported in `skippedLongLines`. A bounded JSON result arrives within the search's time, so streaming was rejected. Searches per machine are limited, and closing the hub's stream cancels the native search task via its cancellation token.
+Each request returns one bounded page of whole matching lines in deterministic UTF-8 path order, together with a stateless `nextCursor` (`{ path, line }`) when the page filled up before the end of the tree, and immediately releases its machine slot and thread. Scrolling near the end of the panel fetches the next page using `cursor`; the walker prunes subtrees strictly before the cursor while still reading ancestor ignore files, so there is no fixed total result limit across pages. Streaming over a long-lived connection or holding a paused search thread between scrolls was rejected because it would tie up the machine's bounded search slots while the user reads results.
+
+A page still stops early on a time limit, a file count per page, or too many ignore rules and answers what it found marked incomplete (without a continuation cursor); overlong matching lines (minified bundles) are skipped and reported in `skippedLongLines`. Searches per machine are limited, and closing the hub's stream cancels the native search task via its cancellation token.
 
 A search runs on a thread of its own, not on the runtime's shared pool, which also serves the node's file I/O. A filesystem call on a stalled mount cannot be interrupted, so the caller gets what was found once the time is up, while the thread keeps its place until it ends. The places are counted in the addon for the whole process: neither repeated searches nor a restarted plugin worker can accumulate threads, and once all are held the machine answers `busy`.
 

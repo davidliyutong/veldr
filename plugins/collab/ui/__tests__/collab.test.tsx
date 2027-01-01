@@ -6,6 +6,7 @@ import { withTestRoot } from '@test/teardown';
 import { en as collabEn } from '../i18n/en';
 import { zhCN as collabZhCN } from '../i18n/zh-CN';
 import { CollabError, collabErrorText, collabMessage, loadCollab, saveManagedConfig, useCollab } from '../api';
+import { collabWork, followConfigPublication } from '../work';
 import { actionText, CollabOverlays, reasonText } from '../Approvals';
 import { CollabPanel } from '../CollabPanel';
 import { inPanel } from '@test/panel';
@@ -88,6 +89,7 @@ describe('collab web plugin', () => {
 
   afterEach(() => {
     ui.unmount();
+    collabWork.retire();
     vi.unstubAllGlobals();
     useTerms.setState({ machines: {} });
     useRevealable.setState({}, true);
@@ -236,136 +238,153 @@ describe('collab web plugin', () => {
   });
 
   it('supports workspace toggles, turning auto-wake off, the messages viewer, and executable MCP publisher confirmation', async () => {
-    const working = { files: [{ path: 'mcp/tool.json', state: 'added' }], removed: [], problems: [], dirty: true };
-    const calls = stubCollab({ workspaces: [workspace({ mcpEnabled: false })], sessions: [SESSION] }, ({ url, body }) => {
-      if (url === '/api/p/collab/config') return jsonResponse({ releases: [], activations: [], working });
-      if (url === '/api/p/collab/workspaces/local/ws1')
-        return jsonResponse({ workspace: workspace({ updatedAt: 2 }), cancelledApprovals: [], cancelledQuestions: [] });
-      if (url === '/api/p/collab/sessions/sess_1/wake') {
-        return jsonResponse({ session: { ...useCollab.getState().sessions[0]!, wakeEnabled: false } });
-      }
-      if (url === '/api/p/collab/messages/sess_1') {
-        return jsonResponse({
-          sessionId: 'sess_1',
-          received: [{ ...MESSAGE, id: 'msg_1', subject: 'Sync', body: 'Please verify API', priority: 'priority', awaitsReply: true }],
-          sent: [
-            { ...MESSAGE, id: 'msg_2', fromSessionId: 'sess_1', toSessionId: 'sess_0', body: 'Done', status: 'delivered', via: 'steer' },
-          ],
-        });
-      }
-      if (url === '/api/p/collab/config/save') {
-        if (!body?.confirmExecutableMcp) {
-          return jsonResponse(
-            {
-              error: 'executable_mcp_confirmation_required',
-              confirmationToken: 'cfm_abc123',
-              bundleDigest: 'deadbeef',
-              executableMcp: [{ path: 'mcp/tool.json', serverName: 'x', command: 'npx', args: ['tool'] }],
-            },
-            409,
-          );
+    const ac = new AbortController();
+    const stopPub = followConfigPublication(ac.signal);
+    try {
+      const working = { files: [{ path: 'mcp/tool.json', state: 'added' }], removed: [], problems: [], dirty: true };
+      const calls = stubCollab({ workspaces: [workspace({ mcpEnabled: false })], sessions: [SESSION] }, ({ url, body }) => {
+        if (url === '/api/p/collab/config') return jsonResponse({ releases: [], activations: [], working });
+        if (url === '/api/p/collab/workspaces/local/ws1')
+          return jsonResponse({ workspace: workspace({ updatedAt: 2 }), cancelledApprovals: [], cancelledQuestions: [] });
+        if (url === '/api/p/collab/sessions/sess_1/wake') {
+          return jsonResponse({ session: { ...useCollab.getState().sessions[0]!, wakeEnabled: false } });
         }
-        return jsonResponse({
-          status: 'published',
-          working: { ...working, files: [{ path: 'mcp/tool.json', state: 'same' }], dirty: false },
-          release: {
-            version: 'v1-12345678',
-            commitSha: '12345678',
-            bundleDigest: 'deadbeef',
-            summary: 'confirmed',
-            hasExecutableMcp: true,
-            executableMcp: [{ path: 'mcp/tool.json', serverName: 'x', command: 'npx', args: ['tool'] }],
-            publisher: 'desktop',
-            confirmed: true,
-            fileCount: 1,
-            createdAt: 10,
+        if (url === '/api/p/collab/messages/sess_1') {
+          return jsonResponse({
+            sessionId: 'sess_1',
+            received: [{ ...MESSAGE, id: 'msg_1', subject: 'Sync', body: 'Please verify API', priority: 'priority', awaitsReply: true }],
+            sent: [
+              { ...MESSAGE, id: 'msg_2', fromSessionId: 'sess_1', toSessionId: 'sess_0', body: 'Done', status: 'delivered', via: 'steer' },
+            ],
+          });
+        }
+        if (url === '/api/p/collab/config/save') {
+          if (!body?.confirmExecutableMcp) {
+            return jsonResponse(
+              {
+                error: 'executable_mcp_confirmation_required',
+                confirmationToken: 'cfm_abc123',
+                bundleDigest: 'deadbeef',
+                executableMcp: [{ path: 'mcp/tool.json', serverName: 'x', command: 'npx', args: ['tool'] }],
+              },
+              409,
+            );
+          }
+          return jsonResponse({
+            status: 'published',
+            working: { ...working, files: [{ path: 'mcp/tool.json', state: 'same' }], dirty: false },
+            release: {
+              version: 'v1-12345678',
+              commitSha: '12345678',
+              bundleDigest: 'deadbeef',
+              summary: 'confirmed',
+              hasExecutableMcp: true,
+              executableMcp: [{ path: 'mcp/tool.json', serverName: 'x', command: 'npx', args: ['tool'] }],
+              publisher: 'desktop',
+              confirmed: true,
+              fileCount: 1,
+              createdAt: 10,
+            },
+          });
+        }
+      });
+
+      await ui.renderAsync(inPanel(CollabPanel));
+
+      // 1. Toggle MCP ON in Workspaces tab.
+      const mcpToggle = ui.host.querySelector(
+        '[data-workspace="hub_1/local/ws1"] [data-toggle="mcp"] [role="switch"]',
+      ) as HTMLButtonElement;
+      expect(mcpToggle.getAttribute('role')).toBe('switch');
+      expect(mcpToggle.getAttribute('aria-checked')).toBe('false');
+      await act(async () => {
+        mcpToggle.click();
+      });
+      expect(calls.some((c) => c.url === '/api/p/collab/workspaces/local/ws1' && c.body?.mcpEnabled === true)).toBe(true);
+      expect(
+        ui.host.querySelector('[data-workspace="hub_1/local/ws1"] [data-toggle="mcp"] [role="switch"]')?.getAttribute('aria-checked'),
+      ).toBe('true');
+
+      // 2. Switch to Agents & Wake tab and turn its auto-wake off (among the
+      // agent's permissions, shown on demand): on by default.
+      await act(async () => {
+        (ui.host.querySelector('[role="tab"][data-value="agents"]') as HTMLButtonElement).click();
+      });
+      expect(ui.host.querySelector('[data-session="sess_1"] [data-toggle="wake"]')).toBeNull();
+      await act(async () => {
+        (ui.host.querySelector('[data-session="sess_1"] [data-action="settings"]') as HTMLButtonElement).click();
+      });
+      const wakeToggle = ui.host.querySelector('[data-session="sess_1"] [data-toggle="wake"] [role="switch"]') as HTMLButtonElement;
+      expect(wakeToggle.getAttribute('aria-checked')).toBe('true');
+      expect(ui.host.querySelector('[data-session="sess_1"]')?.textContent).not.toContain(t('collab.agents.wakeOff'));
+      await act(async () => {
+        wakeToggle.click();
+      });
+      expect(calls.some((c) => c.url === '/api/p/collab/sessions/sess_1/wake' && c.body?.enabled === false)).toBe(true);
+      expect(ui.host.querySelector('[data-session="sess_1"]')?.textContent).toContain(t('collab.agents.wakeOff'));
+
+      // 3. The Messages tab: what the agent received (still queued, how
+      // urgent), kept current by the hub's events, and what it sent.
+      await act(async () => {
+        (ui.host.querySelector('[role="tab"][data-value="messages"]') as HTMLButtonElement).click();
+      });
+      const received = () => ui.host.querySelector('[data-message="msg_1"]')!;
+      expect(received().textContent).toContain('Please verify API');
+      expect(received().getAttribute('data-status')).toBe('queued');
+      expect(received().textContent).toContain(t('collab.messages.priority.priority'));
+      expect(received().textContent).toContain(t('collab.messages.awaitsReply'));
+      await act(async () => {
+        collabMessage('', {
+          kind: 'message',
+          message: {
+            ...MESSAGE,
+            id: 'msg_1',
+            subject: 'Sync',
+            body: 'Please verify API',
+            status: 'delivered',
+            via: 'call',
+            deliveredAt: 3,
           },
         });
-      }
-    });
-
-    await ui.renderAsync(inPanel(CollabPanel));
-
-    // 1. Toggle MCP ON in Workspaces tab.
-    const mcpToggle = ui.host.querySelector('[data-workspace="hub_1/local/ws1"] [data-toggle="mcp"] [role="switch"]') as HTMLButtonElement;
-    expect(mcpToggle.getAttribute('role')).toBe('switch');
-    expect(mcpToggle.getAttribute('aria-checked')).toBe('false');
-    await act(async () => {
-      mcpToggle.click();
-    });
-    expect(calls.some((c) => c.url === '/api/p/collab/workspaces/local/ws1' && c.body?.mcpEnabled === true)).toBe(true);
-    expect(
-      ui.host.querySelector('[data-workspace="hub_1/local/ws1"] [data-toggle="mcp"] [role="switch"]')?.getAttribute('aria-checked'),
-    ).toBe('true');
-
-    // 2. Switch to Agents & Wake tab and turn its auto-wake off (among the
-    // agent's permissions, shown on demand): on by default.
-    await act(async () => {
-      (ui.host.querySelector('[role="tab"][data-value="agents"]') as HTMLButtonElement).click();
-    });
-    expect(ui.host.querySelector('[data-session="sess_1"] [data-toggle="wake"]')).toBeNull();
-    await act(async () => {
-      (ui.host.querySelector('[data-session="sess_1"] [data-action="settings"]') as HTMLButtonElement).click();
-    });
-    const wakeToggle = ui.host.querySelector('[data-session="sess_1"] [data-toggle="wake"] [role="switch"]') as HTMLButtonElement;
-    expect(wakeToggle.getAttribute('aria-checked')).toBe('true');
-    expect(ui.host.querySelector('[data-session="sess_1"]')?.textContent).not.toContain(t('collab.agents.wakeOff'));
-    await act(async () => {
-      wakeToggle.click();
-    });
-    expect(calls.some((c) => c.url === '/api/p/collab/sessions/sess_1/wake' && c.body?.enabled === false)).toBe(true);
-    expect(ui.host.querySelector('[data-session="sess_1"]')?.textContent).toContain(t('collab.agents.wakeOff'));
-
-    // 3. The Messages tab: what the agent received (still queued, how
-    // urgent), kept current by the hub's events, and what it sent.
-    await act(async () => {
-      (ui.host.querySelector('[role="tab"][data-value="messages"]') as HTMLButtonElement).click();
-    });
-    const received = () => ui.host.querySelector('[data-message="msg_1"]')!;
-    expect(received().textContent).toContain('Please verify API');
-    expect(received().getAttribute('data-status')).toBe('queued');
-    expect(received().textContent).toContain(t('collab.messages.priority.priority'));
-    expect(received().textContent).toContain(t('collab.messages.awaitsReply'));
-    await act(async () => {
-      collabMessage('', {
-        kind: 'message',
-        message: { ...MESSAGE, id: 'msg_1', subject: 'Sync', body: 'Please verify API', status: 'delivered', via: 'call', deliveredAt: 3 },
       });
-    });
-    expect(received().getAttribute('data-status')).toBe('delivered');
-    expect(received().textContent).toContain(t('collab.messages.via.call'));
-    await act(async () => {
-      (ui.host.querySelector('[role="radio"][data-value="sent"]') as HTMLButtonElement).click();
-    });
-    const sent = ui.host.querySelector('[data-message="msg_2"]')!;
-    expect(sent.textContent).toContain(t('collab.messages.to', { name: 'sess_0' }));
-    expect(sent.textContent).toContain(t('collab.messages.via.steer'));
+      expect(received().getAttribute('data-status')).toBe('delivered');
+      expect(received().textContent).toContain(t('collab.messages.via.call'));
+      await act(async () => {
+        (ui.host.querySelector('[role="radio"][data-value="sent"]') as HTMLButtonElement).click();
+      });
+      const sent = ui.host.querySelector('[data-message="msg_2"]')!;
+      expect(sent.textContent).toContain(t('collab.messages.to', { name: 'sess_0' }));
+      expect(sent.textContent).toContain(t('collab.messages.via.steer'));
 
-    // 4. The Managed Config tab makes a version of what was saved in its
-    // folders: one that runs MCP programs asks first (a dialog), then is made.
-    await act(async () => {
-      (ui.host.querySelector('[role="tab"][data-value="config"]') as HTMLButtonElement).click();
-    });
-    await act(async () => {});
-    expect(ui.host.querySelector('[data-config-file="mcp/tool.json"]')?.getAttribute('data-state')).toBe('added');
-    expect(document.querySelector('[data-exec-mcp-confirm]')).not.toBeNull();
-    expect(document.querySelector('[data-exec-mcp-confirm]')?.textContent).toContain('npx');
+      // 4. The Managed Config tab makes a version of what was saved in its
+      // folders: one that runs MCP programs asks first (a dialog), then is made.
+      await act(async () => {
+        (ui.host.querySelector('[role="tab"][data-value="config"]') as HTMLButtonElement).click();
+      });
+      await act(async () => {});
+      expect(ui.host.querySelector('[data-config-file="mcp/tool.json"]')?.getAttribute('data-state')).toBe('added');
+      expect(document.querySelector('[data-exec-mcp-confirm]')).not.toBeNull();
+      expect(document.querySelector('[data-exec-mcp-confirm]')?.textContent).toContain('npx');
 
-    await act(async () => {
-      (document.querySelector('[data-confirm-exec-mcp]') as HTMLButtonElement).click();
-    });
-    expect(
-      calls.some(
-        (c) =>
-          c.url === '/api/p/collab/config/save' &&
-          (c.body as { confirmExecutableMcp?: boolean; confirmationToken?: string })?.confirmExecutableMcp === true &&
-          (c.body as { confirmationToken?: string })?.confirmationToken === 'cfm_abc123',
-      ),
-    ).toBe(true);
-    expect(ui.host.querySelector('[data-release="v1-12345678"]')).not.toBeNull();
-    expect(document.querySelector('[data-exec-mcp-confirm]')).toBeNull();
-    expect(ui.host.querySelector('[data-config-file="mcp/tool.json"]')?.getAttribute('data-state')).toBe('same');
-    expect(ui.host.querySelector('[data-config-dirty]')).toBeNull();
+      await act(async () => {
+        (document.querySelector('[data-confirm-exec-mcp]') as HTMLButtonElement).click();
+      });
+      expect(
+        calls.some(
+          (c) =>
+            c.url === '/api/p/collab/config/save' &&
+            (c.body as { confirmExecutableMcp?: boolean; confirmationToken?: string })?.confirmExecutableMcp === true &&
+            (c.body as { confirmationToken?: string })?.confirmationToken === 'cfm_abc123',
+        ),
+      ).toBe(true);
+      expect(ui.host.querySelector('[data-release="v1-12345678"]')).not.toBeNull();
+      expect(document.querySelector('[data-exec-mcp-confirm]')).toBeNull();
+      expect(ui.host.querySelector('[data-config-file="mcp/tool.json"]')?.getAttribute('data-state')).toBe('same');
+      expect(ui.host.querySelector('[data-config-dirty]')).toBeNull();
+    } finally {
+      ac.abort();
+      stopPub();
+    }
   });
 
   it("configures a workspace by choosing among every machine and that machine's workspaces, by name", async () => {

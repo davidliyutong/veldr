@@ -28,6 +28,7 @@ import { useEditorPreview } from '@host/registry';
 import { PluginBoundary } from '@host/pluginBoundary';
 
 import { terms } from '@host/terminals';
+import { actions, usePaneNavHistory } from '@host/workspace';
 import type { PaneViewProps } from '@host/contributions';
 import type { EditorViewState } from '@host/editor';
 import { monacoFindKey, useMonacoFind } from '@host/editorFind';
@@ -84,6 +85,8 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
   const provider = preview?.provider;
   const isMarkdown = !!provider;
   const hasLineTarget = typeof view.line === 'number' && view.line > 0;
+  const { canBack, canForward } = usePaneNavHistory(m, pane, path);
+  const onBack = view.preview === true && canBack ? () => actions.goPaneInPane(m, pane, -1) : undefined;
 
   const wordWrap = useWordWrap();
   // A file that mixes line endings (eol.ts): Monaco shows one kind; a
@@ -287,7 +290,8 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
         path={path}
         dirty={file.dirty}
         locked={file.locked}
-
+        canBack={canBack}
+        canForward={canForward}
         saving={file.saving}
         isTextReady={file.isTextReady}
         statusKind={file.status.kind}
@@ -310,6 +314,10 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
         eolMode={eolMode}
         isTextReady={file.isTextReady}
         showEditor={showEditor}
+        onBack={onBack}
+        onCreateMissing={() => {
+          if (file.createMissing() && isMarkdown) md.switchMdMode('source');
+        }}
         onReload={() => void reload()}
         onOverwrite={() => void file.save(true)}
         onSaveAs={() => {

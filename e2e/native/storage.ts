@@ -20,6 +20,9 @@ function largePlugin(home: string, instance: string) {
     assert.equal(result.status, 0, result.stderr);
     return JSON.parse(result.stdout);
   };
+  const board = join(home, 'whiteboard.zip');
+  const packed = run('pack', join(import.meta.dir, '../../plugins/whiteboard'), '--out', board);
+  run('install', board, '--allow-unsigned', packed.sha256, '--instance', instance);
   const dir = 'largeprobe';
   run('init', dir);
   for (const side of ['ui', 'extension']) {
@@ -61,7 +64,7 @@ try {
   let pluginBytes = 0;
   const hub = await Instance.start({
     args: ['--offline'],
-    settings: { 'plugins.ai.enabled': true, 'purpose.ai.explain': 'codex/' },
+    settings: { 'purpose.ai.explain': 'codex/' },
     prepare(instance) {
       pluginBytes = largePlugin(instance.home, instance.name);
       const base = join(instance.home, '.' + paths.slug + '-' + instance.name);

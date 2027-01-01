@@ -676,11 +676,17 @@ export class Forwards {
     }
   }
 
-  private attach(f: Entry): void {
+  private attach(f: Entry): Error | undefined {
     // A failure that passes is the runtime's to retry; any other ends the
     // forward, which would else stay listed with a listener nobody serves.
+    let live = false;
+    let early: Error | undefined;
     const failed = (err: Error) => {
       if (temporary(err)) return;
+      if (!live) {
+        early = err;
+        return;
+      }
       const k = key(f.m, f.port);
       if (this.entries.get(k) !== f) return;
       // A kept forward stays listed, not made, and is tried again.
@@ -712,6 +718,8 @@ export class Forwards {
         },
       });
     }
+    live = true;
+    return early;
   }
 
   private async dialLocal(f: Entry) {
@@ -773,10 +781,14 @@ export class Forwards {
       label: o.label,
       created: o.created,
     });
+    const early = this.attach(f);
+    if (early) {
+      f.end();
+      throw new Fail('listen', 400, early.message, { detail: early.message });
+    }
     this.entries.set(key(m, port), f);
     this.dropWaiting(key(m, port));
     this.off.delete(key(m, port));
-    this.attach(f);
     this.save(f);
     this.notify();
     return f;
@@ -805,8 +817,12 @@ export class Forwards {
           label: nextLabel,
           created: have.created,
         });
+        const early = this.attach(next);
+        if (early) {
+          next.end();
+          throw new Fail('listen', 400, early.message, { detail: early.message });
+        }
         this.entries.set(k, next);
-        this.attach(next);
         have.end();
         this.save(next);
         this.notify();

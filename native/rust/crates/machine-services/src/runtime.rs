@@ -341,9 +341,24 @@ impl Services {
             }
         });
         let node = self.clone();
+        let mut retire_rx = self.terminal.retire_rx();
         let maintain = tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                if *retire_rx.borrow() {
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    res = retire_rx.changed() => {
+                        if res.is_err() || *retire_rx.borrow() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
+                if *retire_rx.borrow() {
+                    return;
+                }
                 node.terminal.maintain().await;
             }
         });

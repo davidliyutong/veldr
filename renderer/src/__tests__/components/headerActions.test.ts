@@ -23,7 +23,7 @@ const Button = ({ m, terminal, leaf }: TerminalHeaderProps) => {
   return createElement('button', { className: 'header-button', 'data-for': `${m}/${terminal}/${leaf.terminal}` }, terminal);
 };
 const withButtons: PluginDef = { id: 'buttons', title: 'agents.title', icon: Bot, headerActions: [Button] };
-const plain: PluginDef = { id: 'plain', title: 'history.title', icon: Bot };
+const plain: PluginDef = { id: 'plain', title: 'settings.section.history', icon: Bot };
 
 describe('terminal header actions', () => {
   const ui = withTestRoot();
@@ -72,7 +72,7 @@ describe('terminal header actions', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const other: PluginDef = {
       id: 'other',
-      title: 'history.title',
+      title: 'settings.section.history',
       icon: Bot,
       headerActions: [() => createElement('button', { className: 'fine' })],
     };

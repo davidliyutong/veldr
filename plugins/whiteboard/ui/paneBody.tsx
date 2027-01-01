@@ -1,3 +1,5 @@
+// @state whiteboard-pane-bind | Empty whiteboard landing pane initial binding | access or hub change | keep in-flight board creation binding its landing pane across tab switches | dedupe per pane and discard stale bindings on authority loss | Whiteboard layout binding
+// @state-input write-context | Window access changes retire pending landing-pane bindings
 import { useWindow } from '@workspace/ui/window';
 // Whiteboard tab pane ({view: {id, plugin: 'whiteboard', kind: 'board', boardId}}):
 // a view of the window's connection to the board's live session on the hub
@@ -24,6 +26,7 @@ import { saveHandlers } from '@host/saveKey';
 import { terms, useTerms } from '@host/terminals';
 import { useStore } from '@host/windowState';
 import { captureWrite } from '@host/writeContext';
+import { workOwner } from '@host/workOwner';
 import type { PairedDevicesSnapshot } from '@workspace/hub-contract/remote';
 import {
   Dropdown,
@@ -82,6 +85,7 @@ const PRIORITY = {
 const EMPTY_SNAPSHOT: BoardSnapshot = Object.freeze<BoardSnapshot>({ status: { kind: 'loading' } });
 const NOOP_UNSUB = () => {};
 const EMPTY_ITEMS: readonly DropdownItem[] = [];
+const whiteboardBindWork = workOwner<string, void, string>({ maxSettled: 0 });
 
 type TermMachines = ReturnType<typeof useTerms.getState>['machines'];
 type StoreMachines = ReturnType<typeof useStore.getState>['machines'];
@@ -318,15 +322,6 @@ function BoardPaneView({ m, pane, view, focused, shown, user }: PaneViewProps & 
     else if (!initial) setInitial(board.scene());
   }, [board, status.kind, initial]);
 
-  const mountedRef = useRef(true);
-  const bindingRef = useRef(false);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
   // Cmd/Ctrl+S sends what is drawn at once; boards need no saving.
   const flush = useCallback(() => boardRef.current?.flush(), []);
   const [rootKeys] = useState(() => saveHandlers(() => flush()));
@@ -339,20 +334,23 @@ function BoardPaneView({ m, pane, view, focused, shown, user }: PaneViewProps & 
   );
   const handleApiReady = useCallback((canvas: CanvasHandle | undefined) => boardRef.current?.attach(canvas), []);
 
-  /** Binds a board to this empty landing pane (never switches a bound pane). */
+  /** Binds a board to this empty landing pane (never switches a bound pane).
+   * Survives tab switches / unmounts while creation is in flight so a newly
+   * created board still binds its landing pane instead of being orphaned. */
   const bindInitialBoard = useCallback(
     async (next: () => string | undefined | Promise<string | undefined>) => {
-      if (boardId || bindingRef.current) return;
-      bindingRef.current = true;
+      if (boardId) return;
       const writable = captureWrite();
-      try {
-        if (!writable() || !mountedRef.current) return;
-        const id = await next();
-        if (!id || !writable() || !mountedRef.current) return;
-        terms.mutate(m, (l) => bindWhiteboardPane(l, pane, id));
-      } finally {
-        bindingRef.current = false;
-      }
+      if (!writable()) return;
+      await whiteboardBindWork.run(
+        `${m}\0${pane}`,
+        async ({ permitted }) => {
+          const id = await next();
+          if (!id || !permitted()) return;
+          terms.mutate(m, (l) => bindWhiteboardPane(l, pane, id));
+        },
+        { authority: writable, retain: 'none' },
+      );
     },
     [m, pane, boardId],
   );

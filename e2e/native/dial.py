@@ -62,25 +62,93 @@ def ping(proc, nonce, finish=False):
             return
 
 
-def plugin(proc, dataset):
-    request = dict(op="plugin", plugin="git", action="repos", params=dict(dir=str(dataset)))
-    body = json.dumps(request).encode() + b"\n"
-    proc.stdin.write(HEADER.pack(0, 0, 1, 1, len(body)) + body)
-    proc.stdin.flush()
-    result = bytearray()
-    end = time.monotonic() + 20
-    while b"\n" not in result:
-        kind, flags, stream, _, data = frame(proc, end)
-        if stream != 1 or flags & 8:
-            raise RuntimeError("unexpected plugin stream")
-        result.extend(data)
-        if not data and flags & 4:
-            raise RuntimeError("missing plugin reply")
-    reply = json.loads(result)
-    if not reply.get("ok") or not isinstance(reply.get("plugin"), dict):
-        raise RuntimeError("plugin failed: " + str(reply.get("code")))
-    proc.stdin.write(HEADER.pack(0, 1, 4, 1, 0))
-    proc.stdin.flush()
+def services(exe, home, *ids):
+    catalog = subprocess.check_output(["bun", Path(__file__).with_name("machine-fixtures.ts"), exe, home, *ids])
+    return catalog, {key: (home / f"{key}.mjs").read_bytes() for key in ids}
+
+
+class Streams:
+    def __init__(self, proc):
+        self.number = 1
+        self.pending = bytearray()
+        self.proc = proc
+
+    def send(self, flags, data):
+        if flags & 1:
+            self.credit = 256 << 10
+        self.credit -= len(data)
+        self.proc.stdin.write(HEADER.pack(0, 0 if data else 1, flags, self.number, len(data)) + data)
+        self.proc.stdin.flush()
+
+    def receive(self):
+        body = self.pending
+        end = time.monotonic() + 15
+        while b"\n" not in body:
+            kind, flags, stream, value, data = frame(self.proc, end)
+            if stream != self.number:
+                continue
+            if kind == 1:
+                self.credit += value
+            if flags & 8 or (flags & 4 and not data):
+                raise ConnectionError("stream ended before receipt")
+            body.extend(data)
+        line, _, self.pending = body.partition(b"\n")
+        return json.loads(line)
+
+    def finish(self, abort=False):
+        self.send(8 if abort else 4, b"")
+        self.pending.clear()
+        self.number += 2
+
+    def payload(self, count):
+        end = time.monotonic() + 15
+        while len(self.pending) < count:
+            kind, flags, stream, value, data = frame(self.proc, end)
+            if stream != self.number:
+                continue
+            if kind == 1:
+                self.credit += value
+            if flags & 8 or (flags & 4 and not data):
+                raise ConnectionError("short body")
+            self.pending.extend(data)
+        body, self.pending = self.pending[:count], self.pending[count:]
+        return body
+
+    def call(self, header, body=b""):
+        self.send(1, json.dumps(header).encode() + b"\n" + body)
+        try:
+            return self.receive()
+        finally:
+            self.finish()
+
+    def select(self, catalog, modules):
+        header = dict(op="plugin.sync", params_length=len(catalog))
+        self.send(1, json.dumps(header).encode() + b"\n" + catalog)
+        try:
+            receipt = self.receive()
+            assert receipt["ok"], receipt
+            if not receipt["plugin"]:
+                return
+            # Keep each frame within the peer's advertised Yamux window.
+            deadline = time.monotonic() + 30
+            for key in receipt["plugin"]:
+                data = modules[key]
+                for i in range(0, len(data), 32768):
+                    part = data[i:i + 32768]
+                    chunk = struct.pack("!I", len(part)) + part
+                    if i + len(part) == len(data):
+                        chunk += bytes(4)
+                    while self.credit < len(chunk):
+                        kind, flags, stream, value, _ = frame(self.proc, deadline)
+                        if stream == self.number:
+                            if kind != 1 or flags & 12:
+                                raise ConnectionError("module transfer rejected")
+                            self.credit += value
+                    self.send(0, chunk)
+            receipt = self.receive()
+            assert receipt == {"ok": True, "plugin": []}, receipt
+        finally:
+            self.finish()
 
 
 def processes(home):
@@ -148,6 +216,7 @@ def measure(exe, home, samples, idle=0, tail=False):
     command = [exe, "node", "dial", "--instance", "dev", "--client", "probe"]
     dataset = home / "dataset"
     dataset.mkdir()
+    git = services(exe, home, "git")
     raw, plugins, hot = [], [], []
     anchor_tree = None
     hot_pid = None
@@ -159,7 +228,11 @@ def measure(exe, home, samples, idle=0, tail=False):
             try:
                 ping(proc, 0x17000000 + i)
                 raw.append((time.monotonic_ns() - start) / 1e6)
-                plugin(proc, dataset)
+                client = Streams(proc)
+                client.select(*git)
+                reply = client.call(dict(op="plugin", plugin="git", action="repos", params=dict(dir=str(dataset))))
+                if not reply.get("ok") or not isinstance(reply.get("plugin"), dict):
+                    raise RuntimeError(f"plugin failed: {reply}")
                 plugins.append((time.monotonic_ns() - start) / 1e6)
                 if i == 0:
                     anchor = proc

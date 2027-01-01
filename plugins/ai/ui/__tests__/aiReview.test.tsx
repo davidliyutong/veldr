@@ -15,6 +15,7 @@ import { gitApi } from '../../../git/ui/api';
 import { aiPlugin } from '..';
 import { GitRepoService, serviceRegistry } from '../../../../renderer/src/plugin-host/platform';
 import { BatchReviewButton, loadBatchBlobPair } from '../BatchReview';
+import { bindRepoTasks } from '../repoTasks';
 import { useOverlay } from '@workspace/ui/overlay';
 import {
   CARD_ORDINAL,
@@ -87,7 +88,9 @@ const cachedItem = (h: ReviewHunk, summary: string, createdAt = Date.now() - 3 *
   createdAt,
 });
 
+let endTasks: () => void;
 beforeEach(() => {
+  endTasks = bindRepoTasks();
   seedSettings({ 'plugins.ai.enabled': true });
   useAi.setState({ status, statusLoading: false, statusError: undefined, overlay: undefined });
   FakeResizeObserver.all = [];
@@ -99,6 +102,7 @@ afterEach(() =>
   teardown(
     unmountRoot,
     () => resetDiffReviews(),
+    () => endTasks(),
     () => vi.useRealTimers(),
     () => vi.unstubAllGlobals(),
     () => vi.restoreAllMocks(),
@@ -869,6 +873,52 @@ describe('hunk header rows', () => {
 });
 
 describe('the batch review drawer', () => {
+  it('goes on while the Git panel is away and shows what it found when it is back; closing it stops it', async () => {
+    vi.spyOn(gitApi, 'blob').mockImplementation(async (_m, _r, _p, source) => ({
+      exists: true,
+      text: source === 'index' ? 'a\nold\n' : 'a\nnew\n',
+      size: 1,
+    }));
+    const asked: Array<{ signal: AbortSignal; answer(): void }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      if (!init?.body) return filesResponse();
+      const body = JSON.parse(String(init.body));
+      const items = (status: string, more: object) =>
+        body.files[0].hunks.map((h: ReviewHunk) => ({ path: 'src/a.ts', hunkId: h.hunkId, contentHash: h.contentHash, status, ...more }));
+      if (body.cacheOnly) return reviewResponse(items('unavailable', { reason: 'cache_miss' }));
+      return new Promise<Response>((resolve) =>
+        asked.push({
+          signal: init.signal as AbortSignal,
+          answer: () => resolve(reviewResponse(items('ok', { summary: 'Found meanwhile', model: 'm' }))),
+        }),
+      );
+    });
+    const show = (untracked = false) =>
+      act(async () =>
+        root.render(
+          createElement(BatchReviewButton, { machine: 'local', repo: '/repo', mode: 'worktree', files: [{ path: 'src/a.ts', untracked }] }),
+        ),
+      );
+    const dialog = () => document.body.querySelector('[role="dialog"]') as HTMLElement | null;
+    await show();
+    await act(async () => (host.querySelector('button') as HTMLButtonElement).click());
+    await waitUntil(() => expect(asked).toHaveLength(1));
+    await act(async () => root.render(null));
+    expect(asked[0]!.signal.aborted).toBe(false);
+    // The untracked files' button is another comparison's.
+    await show(true);
+    expect(dialog()).toBeNull();
+    await act(async () => root.render(null));
+    await act(async () => asked[0]!.answer());
+    await show();
+    await waitUntil(() => expect(dialog()?.textContent).toContain('Found meanwhile'));
+
+    await act(async () => (host.querySelector('button') as HTMLButtonElement).click());
+    await waitUntil(() => expect(asked).toHaveLength(2));
+    await act(async () => (dialog()!.querySelector('[data-ai-batch-close]') as HTMLButtonElement).click());
+    expect(asked[1]!.signal.aborted).toBe(true);
+  });
+
   it('closes on Escape as the other floats do, not while a menu takes the key; a cancelled batch says so', async () => {
     vi.spyOn(gitApi, 'blob').mockImplementation(async (_m, _r, _p, source) => ({
       exists: true,

@@ -15,11 +15,15 @@ import { t } from '@workspace/session-i18n';
 import type { MarkdownBase } from '../markdown/links';
 import { selectScope } from '../selectionScope';
 import { ContentHints } from '@workspace/ui/ContentHints';
+import { isPageVisible } from '@workspace/ui/scheduler';
+import { showToast } from '@workspace/ui/toast';
+import { addToDraft, appendDraftText, draftOf, keepDraft } from '@workspace/conversation/drafts';
 import { AgentQueue } from './AgentQueue';
 import { activeBackgroundTasks, BackgroundTasksBar } from './BackgroundTasksBar';
 import { Composer, type ComposerHandle } from './Composer';
 import { conversationHost } from './host';
 import { ItemView } from './items';
+import { RewindFeedbackContext, type RewindFeedback } from './UserMessage';
 import { agentKind, chatAdapter } from '@workspace/client-core/agents';
 import { Minimap } from './Minimap';
 import {
@@ -93,6 +97,9 @@ export interface ConversationProps extends ConversationExtras {
    * terminal preview's Send to Terminal bar; the composer gets them
    * itself). */
   onUserPrompts?(prompts: readonly string[]): void;
+  /** Optional sink for rewind/fork errors when the inline message panel is
+   * unmounted or hidden (defaults to showToast). */
+  onRewindError?(error: string): void;
   ref?: Ref<ConversationHandle>;
 }
 
@@ -120,6 +127,7 @@ export const Conversation = memo(function Conversation({
   onSideChat,
   findKey,
   onUserPrompts,
+  onRewindError,
   ref,
 }: ConversationProps) {
   const agent = agentKind(kind)?.title ?? t('conversation.agent');
@@ -145,10 +153,20 @@ export const Conversation = memo(function Conversation({
 
   // What the items call: the same functions for the view's life, calling
   // the parent's latest ones.
-  const latest = useRef({ onOpenFile, onOpenChat, onFork, onSideChat, source });
+  const latest = useRef({ onOpenFile, onOpenChat, onFork, onSideChat, onRewindError, source, isShown });
   useLayoutEffect(() => {
-    latest.current = { onOpenFile, onOpenChat, onFork, onSideChat, source };
+    latest.current = { onOpenFile, onOpenChat, onFork, onSideChat, onRewindError, source, isShown };
   });
+  const rewindFeedback = useMemo<RewindFeedback>(
+    () => ({
+      isShown: () => latest.current.isShown && isPageVisible(),
+      reportError: (error) => {
+        if (latest.current.onRewindError) latest.current.onRewindError(error);
+        else showToast(error, 'error');
+      },
+    }),
+    [],
+  );
   const canOpen = !!onOpenFile;
   const canOpenChat = !!onOpenChat;
   const canTrust = !viewOnly && !!source.trust;
@@ -238,7 +256,17 @@ export const Conversation = memo(function Conversation({
 
   const prefillComposer = useCallback(
     (value: string) => {
-      if (latest.current.source === source) composerRef.current?.append(value);
+      if (!value) return;
+      if (latest.current.source === source && composerRef.current) {
+        composerRef.current.append(value);
+        return;
+      }
+      if (source.id) {
+        addToDraft(source.id, { text: value });
+        return;
+      }
+      const cur = draftOf(source);
+      keepDraft(source, { ...cur, text: appendDraftText(cur.text, value) });
     },
     [source],
   );
@@ -417,11 +445,13 @@ export const Conversation = memo(function Conversation({
               {topSpacer > 0 && <div className="conv-spacer conv-spacer-top" style={{ height: topSpacer }} aria-hidden="true" />}
               <AnsweringContext.Provider value={answering}>
                 <TimelineActionsContext.Provider key={sourceKey(source)} value={timelineActions}>
-                  <OpenItemsContext.Provider value={openItems}>
-                    {visibleItems.map((it) => (
-                      <ItemView key={it.id} item={it} ctx={ctx} />
-                    ))}
-                  </OpenItemsContext.Provider>
+                  <RewindFeedbackContext.Provider value={rewindFeedback}>
+                    <OpenItemsContext.Provider value={openItems}>
+                      {visibleItems.map((it) => (
+                        <ItemView key={it.id} item={it} ctx={ctx} />
+                      ))}
+                    </OpenItemsContext.Provider>
+                  </RewindFeedbackContext.Provider>
                 </TimelineActionsContext.Provider>
               </AnsweringContext.Provider>
               {bottomSpacer > 0 && <div className="conv-spacer conv-spacer-bottom" style={{ height: bottomSpacer }} aria-hidden="true" />}

@@ -610,3 +610,72 @@ test('a stale forward writer never overwrites an intervening edit or a same-cont
   assert.equal(readFileSync(file, 'utf8'), original);
   assert.deepEqual(readdirSync(dir).sort(), [COMMIT_LOCK_NAME, 'remote-forwards.json']);
 });
+
+test('strict rebind on the same key waits for a retiring bind to close its listener before rebinding', async () => {
+  const occupied = new Set<number>();
+  const gate = new EventEmitter();
+  const firstEntered = once(gate, 'entered');
+  const releaseFirst = once(gate, 'release');
+  let calls = 0;
+  let closedFirst = false;
+
+  const { mgr, session, replaceSession, wait } = manager({
+    store: memoryStore([saved(4000, { local: 4000 })]),
+    listen: async (port, opts) => {
+      calls++;
+      if (calls === 1) {
+        occupied.add(port);
+        gate.emit('entered');
+        await releaseFirst;
+        return {
+          local: port,
+          servers: [
+            {
+              accept: async () => null,
+              close: () => {
+                closedFirst = true;
+                occupied.delete(port);
+              },
+            },
+          ],
+        };
+      }
+      if (opts?.strict && occupied.has(port)) {
+        throw Object.assign(new Error(`local port ${port} is already in use`), { code: 'port_in_use' });
+      }
+      occupied.add(port);
+      return {
+        local: port,
+        servers: [
+          {
+            accept: async () => null,
+            close: () => {
+              occupied.delete(port);
+            },
+          },
+        ],
+      };
+    },
+  });
+  try {
+    // 1. Start restoring saved port 4000 on session 1, then replace session while bind 1 is still in flight.
+    mgr.onHubReconnected('hub-1', session());
+    await firstEntered;
+    mgr.onHubDisconnected('hub-1');
+    const next = replaceSession();
+    mgr.onHubReconnected('hub-1', next);
+    await new Promise<void>((r) => setImmediate(r));
+    // Second bind must NOT have started while first is still retiring.
+    assert.equal(calls, 1);
+
+    // Release first bind: its cancelled listener closes BEFORE bind 2 calls listen(4000, { strict: true }).
+    gate.emit('release');
+    await wait(() => mgr.list('hub-1').forwards.length === 1);
+    assert.equal(closedFirst, true);
+    assert.equal(calls, 2);
+    assert.equal(mgr.list('hub-1').unrestored, undefined);
+    assert.equal(mgr.list('hub-1').forwards[0]?.local, 4000);
+  } finally {
+    mgr.closeAll();
+  }
+});

@@ -137,3 +137,52 @@ describe('a WebRTC peer whose connection failed', () => {
     b.closeAll('test done');
   });
 });
+
+describe('adopted restored RTC sessions', () => {
+  test('counts activeSessions and responds to closeForCloudDevice, handlePeerLeft, closeUnopened, closeAll, and external close', () => {
+    const { b } = bridge(40);
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const ac3 = new AbortController();
+    const closed1: string[] = [];
+    const closed2: string[] = [];
+    const closed3: string[] = [];
+
+    b.adoptRestored({ remote: 'cloud:dev-1', signal: ac1.signal, close: (r) => closed1.push(r) });
+    b.adoptRestored({ remote: 'cloud:peer-2', cloudDeviceId: 'dev-2', signal: ac2.signal, close: (r) => closed2.push(r) });
+    b.adoptRestored({ remote: 'cloud:dev-3', signal: ac3.signal, close: (r) => closed3.push(r) });
+    expect(b.activeSessionCount).toBe(3);
+
+    // Signaling close does not tear down already-opened restored sessions.
+    b.closeUnopened('signaling_closed');
+    expect(b.activeSessionCount).toBe(3);
+
+    // Non-revoked peer-left keeps opened restored sessions alive.
+    b.handlePeerLeft('peer-2', 'dev-2', 'peer_left', false);
+    expect(b.activeSessionCount).toBe(3);
+
+    // Revoked peer-left closes matching restored session.
+    b.handlePeerLeft('peer-2', 'dev-2', 'device_revoked', true);
+    expect(closed2).toEqual(['device_revoked']);
+    expect(b.activeSessionCount).toBe(2);
+
+    // closeForCloudDevice closes matching restored session.
+    b.closeForCloudDevice('dev-1', 'pairing_revoked');
+    expect(closed1).toEqual(['pairing_revoked']);
+    expect(b.activeSessionCount).toBe(1);
+
+    // External session abort removes it from activeSessionCount without double-closing.
+    ac3.abort();
+    expect(b.activeSessionCount).toBe(0);
+    expect(closed3).toEqual([]);
+
+    // closeAll closes any remaining restored sessions.
+    const ac4 = new AbortController();
+    const closed4: string[] = [];
+    b.adoptRestored({ remote: 'cloud:dev-4', signal: ac4.signal, close: (r) => closed4.push(r) });
+    expect(b.activeSessionCount).toBe(1);
+    b.closeAll('server_shutdown');
+    expect(closed4).toEqual(['server_shutdown']);
+    expect(b.activeSessionCount).toBe(0);
+  });
+});

@@ -4,8 +4,8 @@ import { commandWindow } from '@workspace/ui/window';
 // @state-input effective-settings | Use the current configured address and lock state
 import { cloudUrlRefusal, normalizeCloudUrl, parseListenAddress } from '@workspace/hub-contract/remote';
 import { confirmDialog } from '@workspace/ui/dialogState';
-import { IconButton, List, ListRow, Segmented, Switch, useAsyncAction } from '@workspace/ui';
-import { Fragment, useEffect, useState, type ReactNode } from 'react';
+import { IconButton, List, ListRow, Segmented, Switch } from '@workspace/ui';
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ExternalLink, Lock, X } from 'lucide-react';
 import { APP_SLUG } from '@workspace/client-core/brand';
 import { t, type MessageKey } from '@host/i18n';
@@ -18,6 +18,7 @@ import { SettingItem } from '@host/settingItem';
 import { CopyButton, CopyValue } from './CopyButton';
 import { formatCountdown, formatTime } from './labels';
 import { Callout, useNow, useRemoteTarget, useRemoteValue, type RemoteTarget } from './ui';
+import { remoteWork, useRemoteWork } from './work';
 import {
   cancelCloudLogin,
   DEFAULT_WSS_LISTEN,
@@ -155,22 +156,44 @@ async function confirmInterruption(action: Interruption, { signal, current }: Re
   return accepted && current();
 }
 
-/** Saves a setting and asks the hub's status again; the error's text, if any. */
-function useSave(onChanged: () => void): [string | undefined, (key: RemoteSetting, value: SettingValue) => Promise<void>] {
+/** Saves a setting through remoteWork so switching tabs or closing Settings
+ * never drops an error or skips refreshing the hub's status. */
+function useSave(
+  workKey: string,
+  onChanged: () => void,
+): [string | undefined, (key: RemoteSetting, value: SettingValue) => Promise<void>, boolean] {
   const [err, setErr] = useState<string>();
+  const workState = useRemoteWork(workKey);
+  const busy = workState?.kind === 'running';
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const save = async (key: RemoteSetting, value: SettingValue) => {
-    const e = await setSetting(key, value);
-    setErr(e);
-    if (!e) onChanged();
+    setErr(undefined);
+    const settled = await remoteWork.run(
+      workKey,
+      async () => {
+        const e = await setSetting(key, value);
+        if (e) throw new Error(e);
+        onChanged();
+      },
+      { retain: 'none' },
+    );
+    if (!mountedRef.current) return;
+    if (settled?.kind === 'failed') setErr(settled.error);
   };
-  return [err, save];
+  return [err, save, busy];
 }
 
 /** The longest name a Hub has (the backend's MAX_OFFER_NAME). */
 const MAX_HUB_NAME = 64;
 
 function IdentityCard({ status, onChanged }: { status: RemoteStatus; onChanged(): void }) {
-  const [err, save] = useSave(onChanged);
+  const [err, save] = useSave('publishing:identity', onChanged);
   const name = useRemoteValue<string>(RemoteSetting.Name, '');
   return (
     <Card title={t('remote.identity.title')} desc={t('remote.identity.desc')} testId="remote-identity">
@@ -211,7 +234,7 @@ function IdentityCard({ status, onChanged }: { status: RemoteStatus; onChanged()
 function SshCard({ status, onChanged }: { status: RemoteStatus; onChanged(): void }) {
   const { ssh } = status;
   const setting = useRemoteValue<string>(RemoteSetting.Ssh, ssh.setting);
-  const [err, save] = useSave(onChanged);
+  const [err, save] = useSave('publishing:ssh', onChanged);
   const capture = useRemoteTarget(status.hubId, setting.value, setting.locked, ssh.activeSessions, ssh.supported, status.headless);
   const badge = !ssh.supported ? (
     <span className="tag">{t('remote.unavailable')}</span>
@@ -370,7 +393,9 @@ function WssCard({ status, onChanged }: { status: RemoteStatus; onChanged(): voi
   const cert = useRemoteValue<string>(RemoteSetting.WssCert, '');
   const key = useRemoteValue<string>(RemoteSetting.WssKey, '');
   const advertise = useRemoteValue<string[]>(RemoteSetting.WssAdvertise, []);
-  const [err, save] = useSave(onChanged);
+  const [err, save, saving] = useSave('publishing:wss', onChanged);
+  const [confirming, setConfirming] = useState(false);
+  const busy = confirming || saving;
   const locked = wss.locked || listen.locked;
   const on = listen.value !== '';
   // While WSS is off, the address it turns on with: the default, or the one
@@ -409,16 +434,21 @@ function WssCard({ status, onChanged }: { status: RemoteStatus; onChanged(): voi
   );
   // These three settings replace the listener. Advertised URLs only affect offers.
   const endpoint = { listen, cert, key };
-  const [change, { busy }] = useAsyncAction(async (part: keyof typeof endpoint, value: string) => {
+  const change = async (part: keyof typeof endpoint, value: string) => {
     const field = endpoint[part];
-    if (locked || field.locked || value === field.value) return;
+    if (busy || locked || field.locked || value === field.value) return;
     if (wss.listening && wss.activeSessions > 0) {
       const action = part === 'listen' && !value ? 'wss.disable' : 'wss.restart';
       const details = { n: wss.activeSessions, field: t(`remote.wss.${part}`), value: value || t('remote.wss.unset') };
-      if (!(await confirmInterruption(action, capture(), details))) return;
+      setConfirming(true);
+      try {
+        if (!(await confirmInterruption(action, capture(), details))) return;
+      } finally {
+        setConfirming(false);
+      }
     }
     await save(field.key, value);
-  }, String);
+  };
   return (
     <Card title={t('remote.wss.title')} badges={badges} desc={t('remote.wss.desc')} testId="remote-wss">
       <SettingItem
@@ -641,11 +671,31 @@ function CloudCard({ status, onChanged }: { status: RemoteStatus; onChanged(): v
     publishOn,
     publishLocked,
   );
-  const [run, { busy, error }] = useAsyncAction(async (action: 'save' | 'clear' | 'publish' | 'login' | 'cancel' | 'logout') => {
+  const workState = useRemoteWork('publishing:cloud');
+  const [confirming, setConfirming] = useState(false);
+  const [error, setError] = useState<string>();
+  const busy = confirming || workState?.kind === 'running';
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const run = async (action: 'save' | 'clear' | 'publish' | 'login' | 'cancel' | 'logout') => {
+    if (busy) return;
+    setError(undefined);
     const target = capture();
     const live = cloud.activeSessions > 0;
-    const ask = (what: Interruption, details?: Record<string, string>) =>
-      confirmInterruption(what, target, { n: cloud.activeSessions, url: cloud.url || configuredUrl, ...details });
+    const ask = async (what: Interruption, details?: Record<string, string>) => {
+      setConfirming(true);
+      try {
+        return await confirmInterruption(what, target, { n: cloud.activeSessions, url: cloud.url || configuredUrl, ...details });
+      } finally {
+        setConfirming(false);
+      }
+    };
+    let exec: (ctx: { permitted: () => boolean }) => Promise<void>;
     if (action === 'save' || action === 'clear') {
       const value = action === 'clear' ? '' : trimmedUrl;
       if (locked || (value && urlProblem)) return;
@@ -663,26 +713,43 @@ function CloudCard({ status, onChanged }: { status: RemoteStatus; onChanged(): v
           .join(' ');
         if (effect && !(await ask(value ? 'cloud.changeUrl' : 'cloud.clearUrl', { value, effect }))) return;
       }
-      const failure = await setSetting(RemoteSetting.CloudUrl, value);
-      if (failure) throw failure;
+      exec = async () => {
+        const failure = await setSetting(RemoteSetting.CloudUrl, value);
+        if (failure) throw new Error(failure);
+        onChanged();
+      };
     } else if (action === 'publish') {
       if (publishLocked || (publishOn && live && !(await ask('cloud.unpublish')))) return;
-      const failure = await setSetting(RemoteSetting.CloudPublish, !publishOn);
-      if (failure) throw failure;
+      const nextPublish = !publishOn;
+      exec = async () => {
+        const failure = await setSetting(RemoteSetting.CloudPublish, nextPublish);
+        if (failure) throw new Error(failure);
+        onChanged();
+      };
     } else if (builtin) {
       if (!local || action !== 'logout') return;
-      const result = await signOutDesktopCloud();
-      if (!result || !target.current()) return;
-      if (result.phase === 'error') throw codeText(result.error);
+      exec = async ({ permitted }) => {
+        const result = await signOutDesktopCloud();
+        if (!result || !permitted()) return;
+        if (result.phase === 'error') throw new Error(codeText(result.error));
+        onChanged();
+      };
     } else {
       if (action === 'logout' && (cloud.published || live) && !(await ask('cloud.signOut'))) return;
-      const res = await (action === 'login' ? startCloudLogin() : action === 'cancel' ? cancelCloudLogin() : logoutCloud());
-      if (!target.current()) return;
-      if (!res.ok) throw codeText(res.error);
-      setLogin({ owner: cloud, pending: 'userCode' in res.data ? res.data : undefined });
+      const ownerCloud = cloud;
+      exec = async ({ permitted }) => {
+        const res = await (action === 'login' ? startCloudLogin() : action === 'cancel' ? cancelCloudLogin() : logoutCloud());
+        if (!permitted()) return;
+        if (!res.ok) throw new Error(codeText(res.error));
+        if (mountedRef.current && target.current()) {
+          setLogin({ owner: ownerCloud, pending: 'userCode' in res.data ? res.data : undefined });
+        }
+        onChanged();
+      };
     }
-    onChanged();
-  }, String);
+    const settled = await remoteWork.run('publishing:cloud', exec, { retain: 'none' });
+    if (mountedRef.current && settled?.kind === 'failed') setError(settled.error);
+  };
   const canSaveUrl = !locked && !busy && !urlProblem && trimmedUrl !== configuredUrl;
   const canClearUrl = !locked && !busy && (configuredUrl !== '' || urlDraft !== '');
   const signIn = (

@@ -6,9 +6,12 @@ import { extended } from '../../../../../backend/shared/testdata/extended.ts';
 import { afterEach, expect, setDefaultTimeout, test } from 'bun:test';
 import { chatSpec } from '../../../../../backend/shared/agents/kinds.ts';
 import * as chat from '../../../../../backend/shared/proto/chatproto/index.ts';
-import { testHosts, eventually, text } from './testing.ts';
+import { testHosts, eventually, text, Client } from './testing.ts';
 import { chatHostCommand } from '../../../../../backend/hosts/machine/chathost.ts';
 import { chatAdapters } from '../../../../../backend/hosts/machine/features.ts';
+import { detectHostRuntime } from '../../host/host.ts';
+import { tempDir } from '../../../../../backend/shared/testdata/tempdir.ts';
+import { mkdirSync } from 'node:fs';
 
 setDefaultTimeout(30_000);
 
@@ -61,9 +64,59 @@ test('chat-host: a wrong command line is status 2', async () => {
     expect(await chatHostCommand([])).toBe(2);
     expect(await chatHostCommand(['--base', '/b'])).toBe(2);
     expect(await chatHostCommand(['--base', '/b', '--run', '/r', 'extra'])).toBe(2);
+    expect(await chatHostCommand(['--base', '/b', '--run', '/r', '--host', ''])).toBe(2);
+    expect(await chatHostCommand(['--base', '/b', '--run', '/r', '--host', 'relative/host'])).toBe(2);
     expect(await chatHostCommand(['--nope'])).toBe(2);
   } finally {
     process.stderr.write = write;
+  }
+});
+
+test('detectHostRuntime derives builtin, bun, and node metadata accurately and serveHost surfaces Hello.runtime', async () => {
+  expect(detectHostRuntime({ bun: '1.3.11', node: '22.14.0' }, true)).toEqual({ kind: 'builtin', version: '1.3.11' });
+  expect(detectHostRuntime({ bun: '1.4.2', node: '22.14.0' }, false)).toEqual({ kind: 'bun', version: '1.4.2' });
+  expect(detectHostRuntime({ node: '22.14.0' }, false)).toEqual({ kind: 'node', version: '22.14.0' });
+
+  const h = createHost();
+  h.o = { ...h.o, runtime: { kind: 'node', version: '22.14.0' } };
+  await h.serve();
+  const c = await Client.dial(h.sock);
+  try {
+    expect(c.hello?.runtime).toEqual({ kind: 'node', version: '22.14.0' });
+    expect(h.log.some((l) => l.includes('runtime node 22.14.0'))).toBe(true);
+  } finally {
+    c.close();
+  }
+});
+
+test.skipIf(process.platform === 'win32')('chatHostCommand reports Hello.runtime on chat.sock', async () => {
+  const run = tempDir('/tmp/chcmd');
+  const root = tempDir('chcmd-base-');
+  const base = join(root, 'base');
+  const host = join(root, 'host');
+  mkdirSync(base, { recursive: true, mode: 0o700 });
+  mkdirSync(host, { recursive: true, mode: 0o700 });
+  const sock = join(run, chat.SOCKET_NAME);
+
+  const running = chatHostCommand(['--base', base, '--run', run, '--host', host]);
+  let c: Client | undefined;
+  try {
+    await eventually('chatHostCommand serves', async () => {
+      try {
+        c = await Client.dial(sock);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    expect(c!.hello?.runtime).toEqual(detectHostRuntime(process.versions, Bun.isStandaloneExecutable));
+    await c!.send({ op: chat.Op.Shutdown });
+    expect(await c!.next()).toEqual({ ok: true });
+    c!.close();
+    c = undefined;
+    expect(await running).toBe(0);
+  } finally {
+    c?.close();
   }
 });
 

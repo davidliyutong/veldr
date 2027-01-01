@@ -109,10 +109,18 @@ describe('keybindings', () => {
   const withHistory = (current: 'editor' | 'settings') => {
     withTabs(3);
     if (current === 'settings') useStore.setState({ settingsTab: { active: true, view: { page: 'keys' } } });
+    else
+      useTerms.setState((s) => ({
+        machines: { local: { ...s.machines.local, layout: { ...s.machines.local.layout!, selected: 2 } } },
+      }));
     noteFocus({ m: 'local', pane: 't2' });
     noteFocus(current === 'settings' ? { settings: 'keys' } : { m: 'local', pane: 't1' });
     noteFocus({ m: 'local', pane: 't3' });
     go(-1, placeOpen);
+    if (current === 'editor')
+      useTerms.setState((s) => ({
+        machines: { local: { ...s.machines.local, layout: { ...s.machines.local.layout!, selected: 0 } } },
+      }));
   };
 
   afterEach(() => {

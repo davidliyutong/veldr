@@ -3,7 +3,7 @@ export const manifest = {
   id: 'gui',
   order: 12,
   ui: 'lazy',
-  hub: { toggle: false, requires: ['terminals'], uses: ['chat'] },
+  hub: { toggle: false, requires: ['terminals'] },
   operation: 'gui',
   machine: 'options',
   machineOrder: 180,

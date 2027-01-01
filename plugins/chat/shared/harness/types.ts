@@ -2,7 +2,7 @@
 // compilation inputs, per-agent compiled payloads, and transparent per-feature
 // applied reports.
 import type * as chat from '../../../../backend/shared/contracts/chatproto.ts';
-import type { ManagedMcpServerDef } from '../../../collab/protocol.ts';
+import type { ManagedMcpServerDef } from '../../../../backend/shared/contracts/managedMcp.ts';
 
 /** Stdio MCP server passed to or emitted by AgentHarnessCompiler.
  * Structurally identical to adapter.McpServer without importing machine/ Bun

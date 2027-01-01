@@ -165,7 +165,7 @@ describe('native addon resolution and loading', () => {
     expect(detectLinuxMusl({ platform: 'linux', readMaps: () => null })).toBe(false);
   });
 
-  test('nativeDevFile maps all 7 supported platforms and rejects unsupported ones', () => {
+  test('nativeDevFile maps all 8 supported platforms and rejects unsupported ones', () => {
     expect(nativeDevFile('native', 'darwin', 'arm64')).toBe('native-darwin-arm64.node');
     expect(nativeDevFile('native', 'darwin', 'x64')).toBe('native-darwin-amd64.node');
     expect(nativeDevFile('native', 'linux', 'x64', false)).toBe('native-linux-amd64.node');
@@ -173,7 +173,9 @@ describe('native addon resolution and loading', () => {
     expect(nativeDevFile('native', 'linux', 'x64', true)).toBe('native-linux-amd64-musl.node');
     expect(nativeDevFile('native', 'linux', 'arm64', true)).toBe('native-linux-arm64-musl.node');
     expect(nativeDevFile('native', 'win32', 'x64')).toBe('native-windows-amd64.node');
-    expect(nativeDevFile('native', 'win32', 'arm64')).toBe('');
+    expect(nativeDevFile('native', 'win32', 'arm64')).toBe('native-windows-arm64.node');
+    expect(nativeDevFile('native', 'win32', 'ia32')).toBe('');
+    expect(nativeDevFile('native', 'freebsd', 'x64')).toBe('');
   });
 
   test('extractEmbeddedAddon verifies SHA-256, reuses valid files, replaces tampered files, and prunes stale temps', () => {

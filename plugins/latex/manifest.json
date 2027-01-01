@@ -5,7 +5,7 @@
     "host": "^1.0.0"
   },
   "api": "workbench",
-  "defaultInstall": true,
+  "category": "documents",
   "dependencies": {
     "files": "*",
     "pdf": "^1.0.0"

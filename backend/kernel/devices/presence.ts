@@ -12,14 +12,17 @@
 //   - Selects the most recently used desktop page for notification sounds
 //     (replacing Pages's isolated soundPage tracking).
 //   - Arbitrates each mobile push target into deliver_now, hold_mobile_foreground,
-//     hold_desktop_active, or drop_desktop_open, and notifies listeners when a
+//     hold_desktop_active, or drop_desktop_open. Listeners hear when the user
+//     interacts with the app (what was held is then dropped) and when a
 //     user's desktop transitions from active to inactive (lock screen, lease
 //     expiry, disconnect, or policy change) so held alerts re-validate and flush.
 import { OWNER_USER, type DeviceClass } from '../access/types.ts';
 import type { PairedDevice } from './store.ts';
 
-/** Default sliding activity lease for desktop presence (90 seconds). */
+/** How long after the last input the user still counts as at the desktop. */
 export const DEFAULT_ACTIVE_LEASE_MS = 90_000;
+/** The same while the app is in front: its output is read without input. */
+export const FOREGROUND_LEASE_MS = 5 * 60_000;
 
 /** Upper bound for clamping client-reported idle durations (30 days). */
 export const MAX_PRESENCE_IDLE_MS = 30 * 24 * 3600_000;
@@ -161,6 +164,10 @@ export class PresenceArbitrator {
   /** Per-user lease expiry timer, rescheduled lazily to avoid per-keystroke churn. */
   private readonly userTimers = new Map<string, UserTimer>();
 
+  /** When each user last interacted with the app at a desktop (ms). */
+  private readonly interactedAt = new Map<string, number>();
+
+  private readonly interactionListeners = new Set<(user: string, at: number) => void>();
   private readonly desktopInactiveListeners = new Set<(user: string) => void>();
   private readonly mobilePresenceListeners = new Set<(deviceId: string) => void>();
 
@@ -255,7 +262,12 @@ export class PresenceArbitrator {
       }
     }
 
-    if (user) this.reconcileUser(user, now);
+    if (user) {
+      // Input elsewhere on the computer (the app not in front) shows only that
+      // the user is there, not that they saw the app.
+      if (focused) this.interacted(user, session.lastActiveAt);
+      this.reconcileUser(user, now);
+    }
   }
 
   /** Removes a closed desktop session (or implicit input connection) and
@@ -316,6 +328,7 @@ export class PresenceArbitrator {
       anonymous,
       at: now,
     });
+    this.interacted(user, now);
     this.reconcileUser(user, now);
   }
 
@@ -377,6 +390,13 @@ export class PresenceArbitrator {
     return expiresAt !== undefined && expiresAt > now ? 'hold_desktop_active' : 'deliver_now';
   }
 
+  /** Subscribes to a user's interactions with the app at a desktop, with when
+   * each happened. */
+  onDesktopInteraction(fn: (user: string, at: number) => void): () => void {
+    this.interactionListeners.add(fn);
+    return () => void this.interactionListeners.delete(fn);
+  }
+
   /** Subscribes to transitions where a user's desktop leaves active suppression
    * (screen lock, lease expiry, disconnect, or policy change). */
   onDesktopInactive(fn: (user: string) => void): () => void {
@@ -397,8 +417,22 @@ export class PresenceArbitrator {
     for (const t of this.userTimers.values()) t.cancel();
     this.userTimers.clear();
     this.holdingUsers.clear();
+    this.interactedAt.clear();
+    this.interactionListeners.clear();
     this.desktopInactiveListeners.clear();
     this.mobilePresenceListeners.clear();
+  }
+
+  private interacted(user: string, at: number): void {
+    if (at <= (this.interactedAt.get(user) ?? 0)) return;
+    this.interactedAt.set(user, at);
+    for (const fn of [...this.interactionListeners]) {
+      try {
+        fn(user, at);
+      } catch {
+        // listener failure is isolated
+      }
+    }
   }
 
   private desktopSessionsOf(user: string): DesktopSession[] {
@@ -424,7 +458,7 @@ export class PresenceArbitrator {
     let maxExpiry: number | undefined;
     for (const s of sessions) {
       if (!s.reported || s.screenLocked) continue;
-      const exp = s.lastActiveAt + this.activeLeaseMs;
+      const exp = s.lastActiveAt + (s.focused ? Math.max(FOREGROUND_LEASE_MS, this.activeLeaseMs) : this.activeLeaseMs);
       if (exp > now && (maxExpiry === undefined || exp > maxExpiry)) maxExpiry = exp;
     }
     for (const [k, entry] of [...this.implicitInputs.entries()]) {

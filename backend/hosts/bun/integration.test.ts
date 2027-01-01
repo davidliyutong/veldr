@@ -1,3 +1,7 @@
+import { followMachinePackages } from '#kernel/machines/package-sync.ts';
+import { readPackage } from '#shared/plugins/archive.ts';
+import { shippedArchive } from './distributions.ts';
+import { agentsPlugin } from '../../../plugins/agents/hub/index.ts';
 import { terminalEnv } from '../../../plugins/terminals/tests/fixtures/testing.ts';
 // From a client of /api/v1/term to programs in a real terminal core, through
 // the local machine's node of the machine build (AGENT_TEST_BIN, else built
@@ -27,7 +31,7 @@ import { dialNode, localPlatform } from '#kernel/machines/transport/local.ts';
 import { bareName, machineKey, type MachineBuild } from '#kernel/machines/transport/builds.ts';
 import { localSpec, running, testHub, testMachines, waitFor, type TestHub } from '#kernel/testing.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
-import { historyProtocol } from '../../../plugins/history/protocol.ts';
+import { historyProtocol } from '../../../plugins/terminals/protocol.ts';
 import { loadCache } from '../../../plugins/usage/machine/cache.ts';
 import { usageProtocol } from '../../../plugins/usage/protocol.ts';
 import { terminalsPlugin, type TerminalsPlugin } from '../../../plugins/terminals/hub/index.ts';
@@ -58,6 +62,7 @@ describe.skipIf(!RUN)(`a real terminal core (${CORE})`, () => {
   let feature: TerminalsPlugin;
   let machines: Machines;
   let stop: () => Promise<void>;
+  let packages: ReturnType<typeof followMachinePackages> | undefined;
   let workspaceEnvHook:
     ((ws: string) => Promise<{ env: Record<string, string>; names: string[]; presets: string[] } | undefined>) | undefined;
   const clients: TestClient[] = [];
@@ -128,10 +133,13 @@ describe.skipIf(!RUN)(`a real terminal core (${CORE})`, () => {
       ...(hc ? { hc: async () => hc } : {}),
     });
     tc = testHub({
-      catalog: [feature, terminalEnv({ workspace: async (_m, ws) => workspaceEnvHook?.(ws) })],
+      catalog: [feature, agentsPlugin(), terminalEnv({ workspace: async (_m, ws) => workspaceEnvHook?.(ws) })],
       machines,
       settings: { 'terminal.sshEnv': true, 'plugins.agents.enabled': true },
     });
+    // The source test hub selects only the machine services used below.
+    packages = followMachinePackages(machines, INSTANCE, discard);
+    packages.update(await Promise.all(['agents', 'browser', 'usage'].map(async (id) => readPackage(await shippedArchive(id)))));
     stop = running(tc.hub);
     await waitFor('the local machine', () => machines.get(M)!.ready, 30_000);
   }, 180_000);
@@ -143,6 +151,7 @@ describe.skipIf(!RUN)(`a real terminal core (${CORE})`, () => {
     } catch {
       // stopped below
     }
+    packages?.close();
     await stop?.();
     if (home) {
       try {
@@ -224,7 +233,7 @@ describe.skipIf(!RUN)(`a real terminal core (${CORE})`, () => {
     await expect(m.request({ op: Op.FsRead, path, max_size: 1 })).rejects.toMatchObject({ reply: { code: 'too_large' } });
   }, 30000);
 
-  test('the compiled node serves history and persists usage from its embedded workers', async () => {
+  test('the compiled node serves terminal history and persists usage from a synchronized package', async () => {
     const m = machines.get(M)!;
     expect((await call(m, historyProtocol, 'list', {})).terminals).toEqual([]);
     const projects = join(home, '.claude', 'projects', '-work');
