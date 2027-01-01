@@ -242,6 +242,9 @@ export interface PluginSource {
 export type SourceRequest =
   { action: 'sources'; registry?: boolean } | { action: 'addSource'; directory: string } | { action: 'removeSource'; source: string };
 
+// Leave room in the review header for the target and approval.
+export const maxPackageSelection = 32;
+export type PackagePick = Pick<SourcePackage, 'source' | 'digest'>;
 export interface PackagePlan {
   add: (SourcePackage & { location: string })[];
   approval: string;
@@ -257,16 +260,18 @@ export interface PackageApproval {
   pending: 'remove' | string | null;
   digest: string | null;
 }
+export type PackageRemoval = Pick<PackageApproval, 'id' | 'previous' | 'pending'>;
 export type PackageChange = PackageApproval &
   (
     | {
         action: 'install' | 'update';
+        also?: PackagePick[];
         digest: string;
         unsigned?: string;
         source?: string;
         approval?: string;
       }
-    | { action: 'uninstall'; digest: null }
+    | { action: 'uninstall'; digest: null; also?: PackageRemoval[] }
   );
 
 export interface InstalledPackage extends PluginRequirement {

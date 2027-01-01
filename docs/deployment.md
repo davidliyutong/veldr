@@ -68,7 +68,7 @@ The deb installs into `/opt/veldr/`, adds the `veldr` command and a desktop entr
 
 ## Installing plugins
 
-In **Settings › Plugins**, choose **Install from ZIP** for a single file or **Browse official plugins** for compatible downloads or **Plugin sources** to browse local packages. On a paired desktop select **Workspace Hub** or **This device** first. You can manage a headless hub remotely. A hub published by another desktop accepts package changes on that desktop. Open **Details** to update or uninstall a plugin, check its version and processes, or see which Nodes have confirmed it. **Node sync** also shows removals while a Node catches up.
+In **Settings › Plugin marketplace**, choose **Local & bundled** for folders on the selected host or **Official directory** for compatible downloads. Filter by **All**, **Installed** or **Not installed**. Check new plugins and choose **Install selected** to review all packages and dependencies together. In **Installed** or **Plugin management**, select packages and choose **Uninstall selected**. Include any plugins that require them. Changing a filter clears hidden selections. If a removal needs a plugin restart, the whole batch waits for it. The marketplace stays open after each change. Use **Install from ZIP** for a single file. On a paired desktop select **Workspace Hub** or **This device** first. You can manage a headless hub remotely. A hub published by another desktop accepts package changes on that desktop. In **Plugin management**, open **Details** to update or uninstall a plugin, check its version and processes, or see which Nodes have confirmed it. **Node sync** also shows removals while a Node catches up.
 
 The selected host verifies the official catalog when you open it and downloads the reviewed packages from GitHub Releases after confirmation. Official signing key changes are checked automatically. If a plugin is marked revoked, update to a trusted newer version or uninstall it. Offline installations can use a ZIP saved from the [plugin directory](https://veldr.app/plugins).
 
@@ -359,7 +359,7 @@ The [Playground inspector](reference.md#synthetic-command-inspection) owns an ep
 
 ### Processes and connections
 
-**Restart Plugins** in **Settings › Plugins** briefly interrupts plugin connections for every device on the selected hub. The hub process, paired sessions and machine connections stay up. Ordinary terminal programs continue under their terminal core. If a plugin that switches immediately fails to start, turn it off and back on. For a failed restart, review the current switches before choosing **Retry Plugin Restart**. If the hub cannot confirm cleanup, including release of code-server, it can block reactivation until the process restarts. Quit and reopen the desktop app for its built-in hub, or restart the headless service on its host.
+**Restart Plugins** in **Settings › Plugin management** briefly interrupts plugin connections for every device on the selected hub. The hub process, paired sessions and machine connections stay up. Ordinary terminal programs continue under their terminal core. If a plugin that switches immediately fails to start, turn it off and back on. For a failed restart, review the current switches before choosing **Retry Plugin Restart**. If the hub cannot confirm cleanup, including release of code-server, it can block reactivation until the process restarts. Quit and reopen the desktop app for its built-in hub, or restart the headless service on its host.
 
 On machines:
 

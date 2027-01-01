@@ -11,7 +11,7 @@ import { useStore } from '../../state/store';
 import { captureWrite } from '../../state/writeContext';
 
 function pending(doc: PluginsDocument) {
-  return doc.plugins.filter((p) => p.reload && (p.pending || p.desired !== p.applied));
+  return doc.plugins.filter((p) => p.pending || (p.reload && p.desired !== p.applied));
 }
 
 const names = (rows: readonly { id: string }[]) => rows.map((row) => pluginName(row.id)).join(', ');

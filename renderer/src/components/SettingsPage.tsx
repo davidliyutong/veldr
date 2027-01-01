@@ -35,6 +35,7 @@ import {
   MACHINE_PAGE,
   pageOf,
   PLUGINS_PAGE,
+  MARKET_PAGE,
   settingsExtra,
   settingsNavigation,
   settingsPages,
@@ -268,8 +269,8 @@ function SettingsBody({ view }: { view: SettingsView }) {
               <Suspense fallback={null}>
                 <Overview m={machine} onReplaced={(id) => setView({ machine: id, page: MACHINE_PAGE })} />
               </Suspense>
-            ) : current === PLUGINS_PAGE && !machine ? (
-              <PluginsPage onOpen={go} />
+            ) : (current === PLUGINS_PAGE || current === MARKET_PAGE) && !machine ? (
+              <PluginsPage market={current === MARKET_PAGE} onOpen={go} />
             ) : Core ? (
               <Suspense fallback={null}>
                 <Core visit={visit} section={sectionRows} />

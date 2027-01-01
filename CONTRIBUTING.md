@@ -48,6 +48,8 @@ Use `tsc -p welcome` for a type check. Packing bundles local imports and install
 
 ### Developing a shipped plugin
 
+Run `make plugins-dev` after installing dependencies to build unsigned optional ZIPs in `dist/plugin-test/`. In **Settings › Plugin marketplace › Local & bundled**, add that directory once, then rescan after rebuilding. Bump the plugin version to test an update. This target leaves the application's preinstalled packages alone and ignores release signing credentials.
+
 Generate a standalone TypeScript workspace with `bun scripts/dev.ts plugin sdk /tmp/my-project --id search`. Choose a new output directory. Omit `--id search` for all standalone SDK projects. Build packages with service or desktop entries in the repository because they use host contracts. Run `bash scripts/plugin-assets.sh` first when packaging Chat or VS Code. The directory includes the declarations of the public SDK and each selected project's runtime sources. You can move it outside the checkout. Run `pnpm install --ignore-scripts` there for editor support. Run `pnpm typecheck` to refresh manifest types and check the sources. Pack one project with `veldr plugin pack plugins/search`. The generated workspace does not include the repository’s test fixtures.
 
 Declare required plugins under `dependencies` in `manifest.json`. Use a SemVer range for each ZIP ID and `"*"` for a linked service. The [LaTeX package](plugins/latex/manifest.json) uses both. Keep optional integrations in the service registry. UI ordering alone belongs in `uiRequires`. Test against a separate folder with `veldr plugin source add DIR --instance dev` and `veldr plugin sources --instance dev`.

@@ -19,19 +19,14 @@ import { pluginSettings } from '../../../spec/generated/registry.json';
 import type { CatalogEntry } from '#kernel/plugins/catalog.ts';
 import { sdk } from './workbench-sdk.ts';
 import { prepareService, packageEntry } from '#kernel/plugins/packages/entry.ts';
-import {
-  PackageFailure,
-  describePackage,
-  installAction,
-  sourceRequest,
-  type PackageApproval,
-} from '#kernel/plugins/packages/management.ts';
+import { PackageFailure, describePackage, installAction, sourceRequest, type PackageChange } from '#kernel/plugins/packages/management.ts';
 import type { PluginRuntime } from '#kernel/plugins/runtime.ts';
 import {
   restartRequest,
   type InstalledPackage,
   type SourceRequest,
   type PackageSpec,
+  type PackagePick,
   type PluginSource,
 } from '../../../packages/hub-contract/src/plugins.ts';
 import { packageIds, distributedIds } from './distributions.ts';
@@ -421,10 +416,10 @@ export class PluginPackages {
     });
   }
 
-  plan(spec: PackageSpec) {
+  plan(spec: PackageSpec, also?: PackagePick[]) {
     return this.#queue.run(async () => {
       await this.#ensureReady();
-      return (await this.#resolve(spec)).plan;
+      return (await this.#resolve(spec, undefined, also)).plan;
     });
   }
 
@@ -432,10 +427,20 @@ export class PluginPackages {
     return (await this.#sources.scan(source)).flatMap((s) => s.candidates);
   }
 
-  async #resolve(spec: PackageSpec, candidates?: Candidate[]) {
+  async #resolve(spec: PackageSpec, candidates?: Candidate[], also: PackagePick[] = []) {
     const target = graph(this.#builtins, this.#target());
     const reserved = new Set([...this.#store.list(), ...this.#store.pending()].map((p) => p.id));
-    const resolve = (choices: Candidate[]) => resolveDependencies(spec, target, choices, reserved);
+    // Pin every explicit choice before resolving dependencies. A preferred
+    // release of the same ID must never replace a selected ZIP.
+    if (also.length) candidates ??= await this.#candidates();
+    const selected: Candidate[] = [];
+    for (const pick of also) {
+      const item = candidates?.find((p) => p.source === pick.source && p.digest === pick.digest);
+      if (!item || item.id === spec.id || reserved.has(item.id) || selected.some((p) => p.id === item.id))
+        throw new PackageFailure('changed');
+      selected.push(item);
+    }
+    const resolve = (choices: Candidate[]) => resolveDependencies(spec, target, choices, reserved, selected);
     let result = resolve(candidates ?? []);
     if (!candidates && 'problem' in result && result.problem.kind === 'missing') result = resolve(await this.#candidates());
     if ('problem' in result) throw dependencyFailure(result.problem);
@@ -456,10 +461,12 @@ export class PluginPackages {
     return { add, plan: describePlan(spec, add, [...disabled]) };
   }
 
-  async #install(request: Install, archive?: Uint8Array, review?: PackageApproval) {
+  async #install(request: Install, archive?: Uint8Array, review?: PackageChange) {
     let candidates: Candidate[] | undefined;
     let input: Release;
+    const also = 'id' in request ? request.also : undefined;
     if ('id' in request) {
+      if (request.source !== 'registry' && also?.some((p) => p.source === 'registry')) await this.#candidates('registry');
       candidates = await this.#candidates(request.source);
       const matches = candidates
         .filter(
@@ -478,7 +485,7 @@ export class PluginPackages {
     }
     const spec = describePackage(input.dist);
     const check = this.#checkChange(spec.id, request.action, input, review);
-    const { plan, add } = await this.#resolve(spec, 'id' in request && request.source ? undefined : candidates);
+    const { plan, add } = await this.#resolve(spec, 'id' in request && request.source ? undefined : candidates, also);
     requireApproval(input, plan, request);
     const releases: Release[] = [];
     for (const candidate of add) releases.push(await candidate.open());
@@ -486,10 +493,10 @@ export class PluginPackages {
     check();
     for (const { dist } of releases) this.#sources.registry.check(dist);
     for (const release of releases) await prepareService(release.dist, sdk);
-    return this.#change(spec.id, releases, check);
+    return this.#change([spec.id], releases, check);
   }
 
-  run(request: PackageAction, archive?: Uint8Array, review?: PackageApproval) {
+  run(request: PackageAction, archive?: Uint8Array, review?: PackageChange) {
     return this.#queue.run(async () => {
       await this.#ensureReady();
       const runtime = this.#live;
@@ -501,16 +508,18 @@ export class PluginPackages {
         await runtime.idle();
         this.#publish();
       } else if (request.action === 'uninstall') {
-        const { id } = request;
-        this.#reserved(id);
-        const check = this.#checkChange(id, request.action, undefined, review);
+        const ids = [request.id, ...(review?.action === 'uninstall' ? (review.also ?? []) : []).map((item) => item.id)];
+        const removing = new Set(ids);
+        if (removing.size !== ids.length) throw new PackageFailure('changed');
+        for (const id of removing) this.#reserved(id);
+        const check = this.#checkChange(request.id, request.action, undefined, review);
         for (const catalog of [this.#current, this.#target()]) {
           const index = graph(this.#builtins, catalog);
-          index.delete(id);
-          const problem = dependencyProblem(index, new Set([id]));
+          for (const id of removing) index.delete(id);
+          const problem = dependencyProblem(index, removing);
           if (problem) throw dependencyFailure(problem);
         }
-        await this.#change(id, [], check);
+        await this.#change(ids, [], check);
       } else if (request.action === 'install' || request.action === 'update') {
         await this.#install(request, archive, review);
       } else if (request.action === 'sources' || request.action === 'addSource' || request.action === 'removeSource') {
@@ -520,9 +529,9 @@ export class PluginPackages {
     });
   }
 
-  #checkChange(id: string, action: 'install' | 'update' | 'uninstall', input?: Release, review?: PackageApproval) {
-    const stored = this.#store.list().find((p) => p.id === id);
-    const pending = this.#store.pending().find((p) => p.id === id);
+  #checkChange(id: string, action: 'install' | 'update' | 'uninstall', input?: Release, review?: PackageChange) {
+    const active = new Map(this.#store.list().map((p) => [p.id, p]));
+    const queued = new Map(this.#store.pending().map((p) => [p.id, p]));
     const checkReview = () => {
       if (!review) return;
       const live = this.#live?.document();
@@ -531,34 +540,44 @@ export class PluginPackages {
         live.hubId !== review.hubId ||
         live.bootId !== review.bootId ||
         live.catalogRevision !== review.catalogRevision ||
+        action !== review.action ||
         id !== review.id ||
-        (stored?.digest ?? null) !== review.previous ||
-        (input?.dist.digest ?? null) !== review.digest ||
-        (pending?.digest ?? (pending ? 'remove' : null)) !== review.pending
+        (input?.dist.digest ?? null) !== review.digest
       )
         throw new PackageFailure('changed');
+      for (const item of [review, ...(review.action === 'uninstall' ? (review.also ?? []) : [])]) {
+        const pending = queued.get(item.id);
+        if (
+          (active.get(item.id)?.digest ?? null) !== item.previous ||
+          (pending?.digest ?? (pending ? 'remove' : null)) !== item.pending ||
+          (action === 'uninstall' && ((!active.has(item.id) && !pending) || item.pending === 'remove'))
+        )
+          throw new PackageFailure('changed');
+      }
     };
     checkReview();
+    const stored = active.get(id),
+      pending = queued.get(id);
     if (action === 'install' && (stored || pending)) throw new PackageFailure('exists', 'plugin already installed: ' + id);
     if (action !== 'install' && !stored && !pending) throw new PackageFailure('missing', 'plugin not installed: ' + id);
-    const prior = this.#versions().get(id);
+    const prior = pending?.version && pending.digest ? { ...pending, version: pending.version } : stored;
     const issue = input && updateIssue(this.#sources.registry.trust, { ...describePackage(input.dist), source: input.source }, prior);
     if (issue === 'signer_changed') throw new PackageFailure(issue, 'plugin signing key differs from the installed version: ' + id);
     if (issue === 'version') throw new PackageFailure(issue, 'plugin update requires a newer version than ' + prior?.version);
     return checkReview;
   }
 
-  async #change(id: string, releases: Release[], check: () => void) {
+  async #change(ids: string[], releases: Release[], check: () => void) {
     const runtime = this.#live;
-    const writes: PackageWrite[] = releases.length ? releases.map(writeRelease) : [this.#removal(id)];
+    const writes: PackageWrite[] = releases.length ? releases.map(writeRelease) : ids.map((id) => this.#removal(id));
     const changes = new Map<string, Distribution | null>();
-    if (!releases.length) changes.set(id, null);
+    if (!releases.length) for (const id of ids) changes.set(id, null);
     for (const { dist } of releases) {
       dist.shipped = this.#sources.shipped(dist.manifest.id, dist.digest);
       changes.set(dist.manifest.id, dist);
     }
-    const before = runtime?.distribution(id);
-    if (!runtime || (!before && !releases.length)) {
+    const remove = ids.filter((id) => runtime?.distribution(id));
+    if (!runtime || (!remove.length && !releases.length)) {
       if (releases.length) {
         const target = this.#target();
         for (const { dist } of releases) target.set(dist.manifest.id, dist);
@@ -577,7 +596,7 @@ export class PluginPackages {
     }
     try {
       await runtime.change(
-        { remove: before ? [id] : [], add: releases.map(({ dist }) => packageEntry(dist)) },
+        { remove, add: releases.map(({ dist }) => packageEntry(dist)) },
         {
           stage: () => {
             check();

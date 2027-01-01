@@ -130,7 +130,13 @@ async function index(
     if (seen.has(dist.digest)) continue;
     seen.add(dist.digest);
     verified.set(dist.digest, dist);
-    const preview = { ...describePackage(dist), source: id, defaultInstall: !!pin?.defaultInstall };
+    const preview = {
+      ...describePackage(dist),
+      category: dist.manifest.category,
+      description: dist.manifest.description,
+      source: id,
+      defaultInstall: !!pin?.defaultInstall,
+    };
     info.packages.push(preview);
     candidates.push({
       ...preview,

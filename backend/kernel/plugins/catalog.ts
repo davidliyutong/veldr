@@ -200,9 +200,12 @@ export function planChange(
     if (!entry || removed.has(id)) throw Error('unknown or duplicate plugin removal: ' + id);
     removed.add(id);
     if (defer(entry)) deferred.add(id);
-    else live.delete(id);
     target.delete(id);
   }
+  // Removing a batch together keeps its providers available until the last
+  // reload-only consumer releases them. Never leave half a batch running.
+  if (!add.length && deferred.size) for (const id of removed) deferred.add(id);
+  for (const id of removed) if (!deferred.has(id)) live.delete(id);
   for (const input of add) {
     const { id } = input.manifest;
     if (target.has(id) || (current.byId.has(id) && !removed.has(id))) throw Error('duplicate hub plugin: ' + id);

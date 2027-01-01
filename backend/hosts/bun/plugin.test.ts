@@ -323,6 +323,65 @@ test('cleanup keeps absent plugin settings in shared sections and machine overri
   }
 });
 
+test('one stale or required member blocks the whole removal and a reload defers the reviewed set together', async () => {
+  const base = tempDir('pkg-batch-remove-');
+  const { hub, packages, close } = await live(base);
+  const store = installationStore(base);
+  try {
+    const provider = await archive('1.0.0', { id: 'provider', reload: true });
+    const client = await archive('1.0.0', { dependencies: { provider: '*' } });
+    const other = await archive('1.0.0', { id: 'other' });
+    for (const zip of [provider, client, other]) await packages.run({ action: 'install' }, zip);
+    const replacement = await archive('2.0.0', { id: 'provider', reload: true });
+    await packages.run({ action: 'update' }, replacement);
+    const { hubId, bootId, catalogRevision } = hub.plugins.document();
+    const remove = (also: unknown[]) =>
+      hub.fetch(
+        new Request(TEST_ORIGIN + packageRoutes.workspace, {
+          method: 'POST',
+          headers: {
+            Host: TEST_HOST,
+            'X-Plugin-Review': JSON.stringify({
+              hubId,
+              bootId,
+              catalogRevision,
+              action: 'uninstall',
+              id: 'other',
+              previous: digest(other),
+              pending: null,
+              digest: null,
+              also,
+            }),
+          },
+        }),
+        testPeer({ desktop: true }),
+      );
+    const p = { id: 'provider', previous: digest(provider), pending: digest(replacement) };
+    const c = { id: 'sample', previous: digest(client), pending: null };
+    expect(await (await remove([p])).json()).toMatchObject({ error: 'dependency', problem: { consumer: 'sample' } });
+    for (const invalid of [
+      [p, c, c],
+      [{ ...p, pending: null }, c],
+      [p, { ...c, previous: digest(other) }],
+      [p, c, { id: 'missing', previous: null, pending: null }],
+    ]) {
+      expect(await (await remove(invalid)).json()).toEqual({ error: 'changed' });
+    }
+    expect(store.pending().map((p) => p.digest)).toEqual([digest(replacement)]);
+    expect(store.list()).toHaveLength(3);
+    expect(await (await remove([p, c])).json()).toEqual({ ok: true });
+    expect(packages.installed().map((p) => p.pending)).toEqual(['remove', 'remove', 'remove']);
+    expect(store.list()).toHaveLength(3);
+    await packages.run({ action: 'restart' });
+    expect(packages.installed()).toEqual([]);
+    expect(store.list()).toEqual([]);
+    expect(store.pending()).toEqual([]);
+    expect(store.removedSettings().get('sample')).toContain('sample.enabled');
+  } finally {
+    await close();
+  }
+});
+
 test('reload keeps the approved ZIP until the matching restart and retains explicit removals through a cold start', async () => {
   const base = tempDir('pkg-reload-');
   const first = await archive('1.0.0', { reload: true });
@@ -647,6 +706,56 @@ extended('the local manager rejects an incorrect credential before touching the 
   }
   expect(existsSync(key)).toBe(false);
 });
+test('a marketplace selection pins every requested ZIP, resolves shared dependencies once and rolls back together', async () => {
+  const base = tempDir('pkg-market-');
+  const dir = tempDir('pkg-offers-');
+  const primary = await archive('1.0.0', { dependencies: { provider: '^1' } });
+  const other = await archive('1.0.0', { id: 'second', key: null, dependencies: { provider: '*' } });
+  const provider = await archive('1.0.0', { id: 'provider', dependencies: { transitive: '^2' } });
+  const files = {
+    sample: primary,
+    second: other,
+    provider,
+    newer: await archive('1.1.0', { id: 'provider' }),
+    transitive: await archive('2.0.0', { id: 'transitive' }),
+  };
+  for (const [id, bytes] of Object.entries(files)) writeFileSync(join(dir, id + '.zip'), bytes);
+  const { packages, close } = await live(base);
+  try {
+    const [folder] = await packages.sources({ action: 'addSource', directory: dir });
+    const source = folder!.id;
+    const spec = await packages.inspect(primary);
+    const pick = (zip: Buffer) => ({ source, digest: digest(zip) });
+    const also = [pick(other), pick(provider)];
+    const root = { action: 'install', id: spec.id, ...pick(primary) } as const;
+    const plan = await packages.plan(spec, also);
+    expect(plan.add.map((p) => [p.id, p.version])).toEqual([
+      ['second', '1.0.0'],
+      ['provider', '1.0.0'],
+      ['transitive', '2.0.0'],
+    ]);
+    await rejects(packages.plan(spec, [...also, pick(files.newer)]), { issue: 'changed' });
+    await rejects(packages.plan(spec, [pick(primary)]), { issue: 'changed' });
+    const approved = { ...root, also, approval: plan.approval };
+    await rejects(packages.run(approved), { issue: 'unsigned' });
+    const confirm = { ...approved, unsigned: plan.approval };
+    await rejects(packages.run({ ...confirm, also: [pick(other), pick(files.newer)] }), { issue: 'changed' });
+    const broken = await archive('1.1.0', { id: 'second', code: 'export function activate(){throw Error("broken")}' });
+    writeFileSync(join(dir, 'second.zip'), broken);
+    await rejects(packages.run(confirm), { issue: 'changed' });
+    const replacement = [pick(broken), pick(provider)];
+    const reviewed = await packages.plan(spec, replacement);
+    await rejects(packages.run({ ...root, also: replacement, approval: reviewed.approval }), { issue: 'activation' });
+    expect(packages.installed()).toEqual([]);
+    writeFileSync(join(dir, 'second.zip'), other);
+    await packages.run(confirm);
+    expect(packages.installed().map((p) => p.id)).toEqual(['provider', 'sample', 'second', 'transitive']);
+    await rejects(packages.plan(await packages.inspect(await archive('1.0.0', { id: 'third' })), [pick(provider)]), { issue: 'changed' });
+  } finally {
+    await close();
+  }
+});
+
 test('directory sources discover independently, bind every ZIP to the review and never own installed copies', async () => {
   const base = tempDir('pkg-sources-');
   const a = tempDir('pkg-one-');

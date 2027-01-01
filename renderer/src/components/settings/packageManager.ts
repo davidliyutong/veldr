@@ -15,6 +15,7 @@ import {
   type InstalledPackage,
   type DependencyProblem,
   type PackagePlan,
+  type PackagePick,
   type PluginSource,
   type SourceRequest,
   type SourcePackage,
@@ -41,9 +42,9 @@ type Selection = {
 export type Review = Selection &
   (
     | ({ action: 'install' | 'update'; pack: PackagePreview; plan: PackagePlan; previous?: InstalledPackage } & (
-        { from: 'file'; bytes: ArrayBuffer } | { from: 'source'; source: string; location: string }
+        { from: 'file'; bytes: ArrayBuffer } | { from: 'source'; source: string; location: string; also?: PackagePick[] }
       ))
-    | { action: 'uninstall'; pack: InstalledPackage }
+    | { action: 'uninstall'; pack: InstalledPackage; others: InstalledPackage[] }
   );
 type Issue = PackageIssue | 'read' | 'mismatch' | 'unknown';
 type Operation =
@@ -59,9 +60,7 @@ interface PackageFailure {
 }
 
 type PackageWorkValue =
-  | { readonly kind: 'sources'; readonly bootId: string; readonly items: PluginSource[] }
-  | { readonly kind: 'review'; readonly review: Review }
-  | { readonly kind: 'committed'; readonly id: string };
+  { readonly kind: 'sources' } | { readonly kind: 'review'; readonly review: Review } | { readonly kind: 'committed'; readonly id: string };
 
 type RunningMeta =
   | { readonly step: 'scanning' }
@@ -97,6 +96,11 @@ async function readFailure(response: Response, fallback: Issue): Promise<Package
   return new PackageWorkError(packageIssues.find((code) => code === json?.error) ?? fallback, readDependencyProblem(json?.problem));
 }
 
+export function batchSize(review: Review) {
+  if (review.action === 'uninstall') return review.others.length ? 1 + review.others.length : 0;
+  return review.action === 'install' && review.from === 'source' && review.also ? 1 + review.plan.add.length : 0;
+}
+
 export function needsWarning(review: Review) {
   return review.action !== 'uninstall' && (!review.pack.signer || review.plan.add.some((p) => !p.signer));
 }
@@ -112,6 +116,14 @@ function matches(target: Target, snapshot: PackageSnapshot) {
   );
 }
 
+export function installedSelection(pack: InstalledPackage) {
+  return {
+    id: pack.id,
+    previous: pack.digest ?? null,
+    pending: pack.pending === 'remove' ? ('remove' as const) : (pack.nextDigest ?? null),
+  };
+}
+
 function approval(review: Review, confirmed: boolean): PackageChange {
   const { snapshot, pack, action } = review;
   const previous = action === 'uninstall' ? pack : review.previous;
@@ -119,17 +131,16 @@ function approval(review: Review, confirmed: boolean): PackageChange {
     hubId: snapshot.hubId,
     bootId: snapshot.bootId,
     catalogRevision: snapshot.catalogRevision,
-    id: pack.id,
-    previous: previous?.digest ?? null,
-    pending: previous?.pending === 'remove' ? 'remove' : (previous?.nextDigest ?? null),
+    ...(previous ? installedSelection(previous) : { id: pack.id, previous: null, pending: null }),
   };
-  if (review.action === 'uninstall') return { ...base, action: 'uninstall', digest: null };
+  if (review.action === 'uninstall')
+    return { ...base, action: 'uninstall', digest: null, also: review.others.length ? review.others.map(installedSelection) : undefined };
   return {
     ...base,
     action: review.action,
     digest: review.pack.digest,
     approval: review.plan.approval,
-    ...(review.from === 'source' && { source: review.source }),
+    ...(review.from === 'source' && { source: review.source, also: review.also }),
     ...(confirmed && { unsigned: review.plan.approval }),
   };
 }
@@ -148,12 +159,6 @@ const reloadListeners = new Map<Target, Set<() => void>>();
 
 function notifyListings() {
   for (const fn of [...listingListeners]) if (listingListeners.has(fn)) fn();
-}
-
-function setListingFor(target: Target, next: { readonly bootId: string; readonly items: PluginSource[] } | undefined) {
-  if (next) listings.set(target, next);
-  else listings.delete(target);
-  notifyListings();
 }
 
 function subscribeListings(fn: () => void) {
@@ -244,7 +249,7 @@ if (import.meta.env?.MODE === 'test') globalThis.registerRendererReset?.('state'
 function querySources(
   target: Target,
   { snapshot }: Selection,
-  input: SourceRequest | { action: 'plan'; spec: Pick<PackagePreview, 'id' | 'version' | 'digest' | 'dependencies'> },
+  input: SourceRequest | { action: 'plan'; also?: PackagePick[]; spec: Pick<PackagePreview, 'id' | 'version' | 'digest' | 'dependencies'> },
   signal: AbortSignal,
 ) {
   const { hubId, bootId, catalogRevision } = snapshot;
@@ -341,11 +346,11 @@ export function usePackageManager(target: Target) {
     picking.current = { ...selection, expected };
     file.current?.click();
   }
-  function uninstall(pack: InstalledPackage) {
+  function uninstall(pack: InstalledPackage, others: InstalledPackage[] = []) {
     const selection = select();
     if (!selection) return;
     packageWork.dismiss(target);
-    setLocalOp({ step: 'review', review: { ...selection, action: 'uninstall', pack } });
+    setLocalOp({ step: 'review', review: { ...selection, action: 'uninstall', pack, others } });
   }
 
   async function sources(input: SourceRequest = { action: 'sources' }) {
@@ -360,8 +365,9 @@ export function usePackageManager(target: Target) {
         const items = readPluginSources(await response.json());
         signal.throwIfAborted();
         if (!selection.current()) throw new PackageWorkError('changed');
-        setListingFor(target, { bootId: selection.snapshot.bootId, items });
-        return { kind: 'sources', bootId: selection.snapshot.bootId, items };
+        listings.set(target, { bootId: selection.snapshot.bootId, items });
+        notifyListings();
+        return { kind: 'sources' };
       } catch (err) {
         if (err instanceof PackageWorkError) throw err;
         if (signal.aborted) throw err;
@@ -372,7 +378,7 @@ export function usePackageManager(target: Target) {
     return settled?.kind === 'done';
   }
 
-  async function inspect(source: File | { pack: SourcePackage; location: string }) {
+  async function inspect(source: File | { pack: SourcePackage; location: string; also?: PackagePick[] }) {
     const fromSource = 'pack' in source;
     const selection = fromSource ? select() : picking.current;
     picking.current = undefined;
@@ -388,10 +394,10 @@ export function usePackageManager(target: Target) {
     const settled = await packageWork.run(target, async ({ signal }) => {
       try {
         let pack: PackagePreview;
-        let input: { from: 'file'; bytes: ArrayBuffer } | { from: 'source'; source: string; location: string };
+        let input: { from: 'file'; bytes: ArrayBuffer } | { from: 'source'; source: string; location: string; also?: PackagePick[] };
         if (fromSource) {
           pack = source.pack;
-          input = { from: 'source', source: source.pack.source, location: source.location };
+          input = { from: 'source', source: source.pack.source, location: source.location, also: source.also };
         } else {
           const bytes = await source.arrayBuffer();
           signal.throwIfAborted();
@@ -409,14 +415,21 @@ export function usePackageManager(target: Target) {
         if (!selection.current()) throw new PackageWorkError('changed');
         const { id, version, digest, dependencies } = pack;
         const previous = selection.snapshot.plugins.find((p) => p.id === id);
+        const also = input.from === 'source' ? input.also : undefined;
+        if (also && previous) throw new PackageWorkError('changed');
         const signer = previous?.nextSigner ?? previous?.signer;
         if (signer && signer !== pack.signer && !(fromSource && (source.pack.source === 'registry' || source.pack.source === 'builtin')))
           throw new PackageWorkError('signer_changed');
         if (version === (previous?.nextVersion ?? previous?.version)) throw new PackageWorkError('version');
         // Only the version constraints go to a remote resolver before approval.
         let plan: PackagePlan = { add: [], approval: digest, disabled: [] };
-        if (Object.keys(dependencies ?? {}).length || previous?.requiredBy?.length) {
-          const result = await querySources(target, selection, { action: 'plan', spec: { id, version, digest, dependencies } }, signal);
+        if (also || Object.keys(dependencies ?? {}).length || previous?.requiredBy?.length) {
+          const result = await querySources(
+            target,
+            selection,
+            { action: 'plan', also, spec: { id, version, digest, dependencies } },
+            signal,
+          );
           if (!result.ok) throw await readFailure(result, 'dependency');
           plan = readPackagePlan(await result.json());
         }
@@ -465,8 +478,14 @@ export function usePackageManager(target: Target) {
         });
         if (!response.ok) throw await readFailure(response, 'unknown');
         if ((await response.json())?.ok !== true) throw new PackageWorkError('unknown');
-        setListingFor(target, undefined);
-        useStore.getState().toast(t('plugins.pack.done', { id: review.pack.id }));
+        const n = batchSize(review);
+        useStore
+          .getState()
+          .toast(
+            n
+              ? t(review.action === 'uninstall' ? 'plugins.market.removeDone' : 'plugins.market.done', { n })
+              : t('plugins.pack.done', { id: review.pack.id }),
+          );
         return { kind: 'committed', id: review.pack.id };
       } catch (err) {
         if (err instanceof PackageWorkError) throw err;
@@ -487,7 +506,6 @@ export function usePackageManager(target: Target) {
     file,
     sources,
     listing: listing && listing.bootId === data?.snapshot.bootId ? listing.items : undefined,
-    hideSources: () => setListingFor(target, undefined),
     operation,
     busy,
     pick,
