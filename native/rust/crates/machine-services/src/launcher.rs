@@ -318,10 +318,11 @@ mod tests {
 
     fn test_launcher() -> Launcher {
         let factory: CommandFactory = Arc::new(|| {
-            let mut cmd = Command::new("/bin/sh");
+            // Ubuntu's /bin/sh rejects descriptors above 9 in redirections.
+            let mut cmd = Command::new("/bin/bash");
             cmd.args([
                 "-c",
-                "IFS= read -r line <&\"$CORE_CONTROL_FD\"; printf '%s\\n' \"$line\"",
+                "IFS= read -r -u \"$CORE_CONTROL_FD\" line && printf '%s\\n' \"$line\"",
                 "--",
             ]);
             Ok(cmd)
