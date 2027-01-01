@@ -9,7 +9,7 @@ import { droppedItems } from '../../workbench/drop';
 import { oneOf, useSettingsMemory } from './memory';
 import { matchesText } from './helpers';
 import { packageName, requirementText } from './PackageDetails';
-import type { PackageManager } from './packageManager';
+import { installedSelection, type PackageManager } from './packageManager';
 import { usePackageSelection, useRemovalSelection } from './PackageSelection';
 import { SettingItem } from './SettingItem';
 
@@ -26,10 +26,10 @@ export function PackageSources({ manager, query, remote }: { manager: PackageMan
   const { listing = [], busy, failed, data, operation } = manager;
   const registry = mode === 'registry';
   const locked = busy || failed;
-  const revision = data?.snapshot.catalogRevision;
-  const scanned = useRef<{ mode: Market; revision: number } | undefined>(undefined);
-  // A new catalog changes which versions are installable. Keep the previous
-  // listing mounted while reading it again, without recontacting the site.
+  // Unavailable packages can leave storage without changing the live catalog.
+  // Exclude volatile process and node status from the rescan decision.
+  const revision = data && JSON.stringify([data.snapshot.catalogRevision, data.snapshot.plugins.map(installedSelection)]);
+  const scanned = useRef<{ mode: Market; revision: string } | undefined>(undefined);
   useEffect(() => {
     if (failed || revision === undefined || operation.step !== 'idle') return;
     const prior = scanned.current;

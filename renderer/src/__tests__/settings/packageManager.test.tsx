@@ -9,6 +9,7 @@ import { useSettings } from '../../core/settings';
 import { t } from '../../i18n';
 import { useAccess } from '../../platform/access';
 import { useStore } from '../../state/store';
+import { PackageSources } from '../../components/settings/PackageSources';
 import { PackageReview } from '../../components/settings/PackageReview';
 import { PluginsPage } from '../../components/settings/PluginsPage';
 import { resetPackageWork, usePackageManager, type PackageManager } from '../../components/settings/packageManager';
@@ -113,6 +114,38 @@ describe('packageManager workOwner persistence', () => {
     useHubPlugins.setState(initialHubPlugins, true);
     useStore.setState({ toasts: [] });
     vi.unstubAllGlobals();
+  });
+
+  it('offers the same version again after an unavailable ZIP leaves storage without a catalog revision', async () => {
+    const installed = { ...makePreview({ digest: 'd'.repeat(64) }), applied: false, shipped: false, state: 'unavailable' as const };
+    let present = true;
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url === packageRoutes.workspace + '/sources') {
+        const sources = makeSources();
+        if (present) sources[0]!.packages[0]!.blocked = 'version';
+        return Response.json(sources);
+      }
+      if (url !== packageRoutes.workspace) return new Response(null, { status: 404 });
+      if (init?.method === 'POST') {
+        present = false;
+        return Response.json({ ok: true });
+      }
+      return Response.json(makeSnapshot({ plugins: present ? [installed] : [] }));
+    });
+    let manager!: PackageManager;
+    function Harness() {
+      manager = usePackageManager('workspace');
+      return createElement(PackageSources, { manager, query: '', remote: false });
+    }
+    await ui.renderAsync(createElement(Harness));
+    await flush();
+    const row = () => ui.host.querySelector('[data-source-package="sample"]');
+    expect(row()?.textContent).toContain(t('plugins.sources.noUpdate'));
+    act(() => manager.uninstall(installed));
+    await act(async () => manager.confirm());
+    await flush();
+    expect(manager.data?.snapshot.plugins).toEqual([]);
+    expect(row()?.querySelector('[data-source-install]')?.textContent).toContain(t('plugins.pack.install'));
   });
 
   it('reviews an authorized registry key change once and submits the exact approved digest', async () => {

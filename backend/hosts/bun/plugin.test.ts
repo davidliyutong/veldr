@@ -38,6 +38,7 @@ const archive = (
     host?: string;
     dependencies?: Record<string, string>;
     reload?: boolean;
+    defaultOff?: boolean;
     code?: string;
     routes?: string[];
     capabilities?: string[];
@@ -58,7 +59,7 @@ const archive = (
     version,
     engines: { host: options.host ?? '^1' },
     dependencies: options.dependencies,
-    hub: { host: 'extension', reload: options.reload ?? false },
+    hub: { host: 'extension', reload: options.reload ?? false, defaultOff: options.defaultOff },
     entrypoints: { hub: 'dist/hub.mjs' },
     integrity: { hub: digest(code) },
     contributes: {
@@ -325,8 +326,11 @@ test('cleanup keeps absent plugin settings in shared sections and machine overri
 
 test('one stale or required member blocks the whole removal and a reload defers the reviewed set together', async () => {
   const base = tempDir('pkg-batch-remove-');
-  const { hub, packages, close } = await live(base);
   const store = installationStore(base);
+  const broken = digest(await archive('1.0.0', { id: 'broken' }));
+  store.install([{ id: 'broken', record: { id: 'broken', version: '1.0.0', digest: broken, archive: new Uint8Array([0]) } }]);
+  const { hub, packages, close } = await live(base);
+  expect(packages.installed()[0]).toMatchObject({ id: 'broken', state: 'unavailable' });
   try {
     const provider = await archive('1.0.0', { id: 'provider', reload: true });
     const client = await archive('1.0.0', { dependencies: { provider: '*' } });
@@ -368,10 +372,14 @@ test('one stale or required member blocks the whole removal and a reload defers 
       expect(await (await remove(invalid)).json()).toEqual({ error: 'changed' });
     }
     expect(store.pending().map((p) => p.digest)).toEqual([digest(replacement)]);
-    expect(store.list()).toHaveLength(3);
-    expect(await (await remove([p, c])).json()).toEqual({ ok: true });
-    expect(packages.installed().map((p) => p.pending)).toEqual(['remove', 'remove', 'remove']);
-    expect(store.list()).toHaveLength(3);
+    expect(store.list()).toHaveLength(4);
+    expect(await (await remove([p, c, { id: 'broken', previous: broken, pending: null }])).json()).toEqual({ ok: true });
+    expect(packages.installed().map((p) => p.pending)).toEqual(['remove', 'remove', 'remove', 'remove']);
+    expect(store.list()).toHaveLength(4);
+    // Another live catalog publication must not release the unavailable member.
+    await packages.run({ action: 'install' }, await archive('1.0.0', { id: 'separate' }));
+    await packages.run({ action: 'uninstall', id: 'separate' });
+    expect(store.list().map((p) => p.id)).toEqual(['broken', 'other', 'provider', 'sample']);
     await packages.run({ action: 'restart' });
     expect(packages.installed()).toEqual([]);
     expect(store.list()).toEqual([]);
@@ -706,6 +714,24 @@ extended('the local manager rejects an incorrect credential before touching the 
   }
   expect(existsSync(key)).toBe(false);
 });
+test('batch planning reports a default-off provider regardless of which ZIP was selected first', async () => {
+  const packages = manager(tempDir('pkg-disabled-'));
+  const dir = tempDir('pkg-disabled-src-');
+  const provider = await archive('1.0.0', { id: 'provider', defaultOff: true });
+  const client = await archive('1.0.0', { dependencies: { provider: '*' } });
+  writeFileSync(join(dir, 'provider.zip'), provider);
+  writeFileSync(join(dir, 'sample.zip'), client);
+  const [folder] = await packages.sources({ action: 'addSource', directory: dir });
+  for (const [first, second] of [
+    [client, provider],
+    [provider, client],
+  ] as const) {
+    const { id, version, digest: sha, dependencies } = await packages.inspect(first);
+    const plan = await packages.plan({ id, version, digest: sha, dependencies }, [{ source: folder!.id, digest: digest(second) }]);
+    expect(plan.disabled).toEqual(['provider']);
+  }
+});
+
 test('a marketplace selection pins every requested ZIP, resolves shared dependencies once and rolls back together', async () => {
   const base = tempDir('pkg-market-');
   const dir = tempDir('pkg-offers-');

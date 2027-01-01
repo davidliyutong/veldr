@@ -51,6 +51,7 @@ export const packageAction = z.union([
 ]);
 export type PackageAction = z.output<typeof packageAction>;
 type Install = Extract<PackageAction, { action: 'install' | 'update' }>;
+type PendingPackage = { dist: Distribution } | { dist: null; batch: readonly string[] };
 
 /** The hub lock excludes offline writers. The command queue covers source
  * discovery, signature verification, installation and any rollback. Only
@@ -71,7 +72,7 @@ export class PluginPackages {
   }
   #live?: PluginRuntime;
   readonly #current = new Map<string, Distribution>();
-  readonly #pending = new Map<string, Distribution | null>();
+  readonly #pending = new Map<string, PendingPackage>();
 
   constructor(
     base: string,
@@ -109,7 +110,7 @@ export class PluginPackages {
 
   #target() {
     const target = new Map(this.#current);
-    for (const [id, dist] of this.#pending) {
+    for (const [id, { dist }] of this.#pending) {
       if (dist) target.set(id, dist);
       else target.delete(id);
     }
@@ -183,7 +184,7 @@ export class PluginPackages {
     );
     for (const outcome of loaded) {
       if (outcome.ok) {
-        if (outcome.staged) this.#pending.set(outcome.id, outcome.dist);
+        if (outcome.staged) this.#pending.set(outcome.id, outcome.dist ? { dist: outcome.dist } : { dist: null, batch: [outcome.id] });
         else if (outcome.dist) this.#current.set(outcome.id, outcome.dist);
       } else if (
         !outcome.staged &&
@@ -251,7 +252,7 @@ export class PluginPackages {
     const discard: string[] = [];
     for (const id of new Set([...this.#current.keys(), ...this.#pending.keys()])) {
       const current = this.#current.get(id);
-      const next = this.#pending.get(id);
+      const next = this.#pending.get(id)?.dist;
       const unsafe = current && revoked(trust, current);
       const cancelled = next && revoked(trust, next);
       if (!unsafe && !cancelled) continue;
@@ -274,7 +275,8 @@ export class PluginPackages {
       try {
         await this.#queue.run(async () => {
           await this.#ensureReady();
-          if ([...this.#current.values(), ...this.#pending.values()].some((p) => p?.signer)) await this.#sources.refreshRoots(signal);
+          if ([...this.#current.values()].some((p) => p.signer) || [...this.#pending.values()].some((p) => p.dist?.signer))
+            await this.#sources.refreshRoots(signal);
         }, signal);
       } catch (error) {
         if (!signal.aborted) report(error);
@@ -290,9 +292,14 @@ export class PluginPackages {
   // Only a committed catalog may replace the machine's approved code.
   // Active reload entries keep their original bytes until that moment.
   #publish = () => {
-    const ready = [...this.#pending].filter(([id, next]) => this.#live?.distribution(id)?.digest === next?.digest);
-    this.#store.commit(ready.map(([id, dist]) => (dist ? { id } : this.#removal(id))));
-    for (const [id, dist] of ready) {
+    const ready = [...this.#pending].filter(([id, change]) => {
+      if (change.dist) return this.#live?.distribution(id)?.digest === change.dist.digest;
+      // An unavailable member has no live distribution even before removal.
+      // Commit only when every still-selected member has left the catalog.
+      return change.batch.every((member) => this.#pending.get(member) !== change || !this.#live?.distribution(member));
+    });
+    this.#store.commit(ready.map(([id, { dist }]) => (dist ? { id } : this.#removal(id))));
+    for (const [id, { dist }] of ready) {
       this.#pending.delete(id);
       if (dist) this.#current.set(id, dist);
       else {
@@ -309,8 +316,8 @@ export class PluginPackages {
     const removedSettings = new Map([...Object.entries(pluginSettings), ...this.#store.removedSettings()]);
     // A queued uninstall can take effect on this first catalog, before
     // publish commits the pending row to the removal list.
-    for (const [id, next] of this.#pending) {
-      if (next) continue;
+    for (const [id, { dist }] of this.#pending) {
+      if (dist) continue;
       const { settingKeys } = this.#removal(id);
       if (settingKeys) removedSettings.set(id, settingKeys);
     }
@@ -430,9 +437,15 @@ export class PluginPackages {
   async #resolve(spec: PackageSpec, candidates?: Candidate[], also: PackagePick[] = []) {
     const target = graph(this.#builtins, this.#target());
     const reserved = new Set([...this.#store.list(), ...this.#store.pending()].map((p) => p.id));
-    // Pin every explicit choice before resolving dependencies. A preferred
-    // release of the same ID must never replace a selected ZIP.
-    if (also.length) candidates ??= await this.#candidates();
+    // The first pick arrives as version constraints. Resolve every explicit
+    // ZIP by digest before considering alternative dependency versions.
+    let primary: Candidate | undefined;
+    if (also.length) {
+      candidates ??= await this.#candidates();
+      primary = candidates.find((p) => p.id === spec.id && p.digest === spec.digest);
+      if (!primary) throw new PackageFailure('changed');
+      spec = primary;
+    }
     const selected: Candidate[] = [];
     for (const pick of also) {
       const item = candidates?.find((p) => p.source === pick.source && p.digest === pick.digest);
@@ -452,7 +465,7 @@ export class PluginPackages {
     for (const item of changes) current.set(item.id, item);
     const problem = dependencyProblem(current, new Set(changes.map((p) => p.id)));
     if (problem) throw dependencyFailure(problem);
-    const disabled = new Set(add.filter((p) => p.defaultOff).map((p) => p.id));
+    const disabled = new Set((primary ? [primary, ...add] : add).filter((p) => p.defaultOff).map((p) => p.id));
     for (const item of [spec, ...add]) {
       for (const id of Object.keys(item.dependencies ?? {})) {
         if (rows.some((p) => p.id === id && !p.desired)) disabled.add(id);
@@ -612,7 +625,8 @@ export class PluginPackages {
       if (error instanceof PackageFailure) throw error;
       throw new PackageFailure('conflict', error instanceof Error ? error.message : 'plugin conflict');
     }
-    for (const [key, dist] of changes) this.#pending.set(key, dist);
+    const removal = { dist: null, batch: ids };
+    for (const [key, dist] of changes) this.#pending.set(key, dist ? { dist } : removal);
     this.#publish();
   }
 }
