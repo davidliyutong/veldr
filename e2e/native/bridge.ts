@@ -93,9 +93,11 @@ export const check: DesktopProbe = async (home, request, signal, _channel, core)
   assert.equal(events.at(-1).t, 'done', JSON.stringify(events.at(-1)));
   assert.equal(events.filter((e) => e.t === 'sent').length, 1);
   assert.equal(hash(readFileSync(copy)), expected);
-  const truncated = await request('POST', upload(partial), source.subarray(0, 37), [['content-length', String(source.length)]]);
-  assert.equal(truncated.ok, false);
-  await truncated.text();
+  // Once the native writer owns the body, truncation cancels the stream.
+  await assert.rejects(request('POST', upload(partial), source.subarray(0, 37), [['content-length', String(source.length)]]), {
+    code: 'closed',
+    message: /transfer_failed/,
+  });
   assert.equal(existsSync(partial), false);
   const conflict = await request('POST', path + 'p/files/write?' + new URLSearchParams({ path: file, new: '1' }), source.subarray(0, 123));
   assert.equal(conflict.status, 409);
@@ -113,7 +115,7 @@ export const check: DesktopProbe = async (home, request, signal, _channel, core)
       sha256: expected,
       range: 524296,
       copy: true,
-      truncated: truncated.status,
+      truncated: 'transfer_failed',
       conflict: conflict.status,
     }),
   );

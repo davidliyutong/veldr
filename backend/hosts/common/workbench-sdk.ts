@@ -21,15 +21,18 @@ import * as module18 from '../../plugin-api/errors.ts';
 import * as module19 from '../../plugin-api/filesystem.ts';
 import * as module20 from '../../plugin-api/http.ts';
 import * as module21 from '../../plugin-api/log.ts';
-import * as module22 from '../../plugin-api/network.ts';
-import * as module23 from '../../plugin-api/plugin.ts';
-import * as module24 from '../../plugin-api/settings.ts';
-import * as module25 from '../../plugin-api/store.ts';
-import * as module26 from '../../plugin-api/userfile.ts';
-import * as module27 from '../../plugin-api/worker.ts';
-import * as module28 from '../../shared/vendor/mongodb.ts';
-import * as module29 from '../../shared/vendor/mysql.ts';
-import * as module30 from '../../shared/vendor/pg.ts';
+import * as module22 from '../../plugin-api/loopback.ts';
+import * as module23 from '../../plugin-api/machines.ts';
+import * as module24 from '../../plugin-api/network.ts';
+import * as module25 from '../../plugin-api/plugin.ts';
+import * as module26 from '../../plugin-api/settings.ts';
+import * as module27 from '../../plugin-api/store.ts';
+import * as module28 from '../../plugin-api/transfer.ts';
+import * as module29 from '../../plugin-api/userfile.ts';
+import * as module30 from '../../plugin-api/worker.ts';
+import * as module31 from '../../shared/vendor/mongodb.ts';
+import * as module32 from '../../shared/vendor/mysql.ts';
+import * as module33 from '../../shared/vendor/pg.ts';
 export const sdk: ReadonlyMap<string, unknown> = new Map<string, unknown>([
   ['plugin-api/schema', module0],
   ['shared/contracts/errors', module1],
@@ -53,13 +56,16 @@ export const sdk: ReadonlyMap<string, unknown> = new Map<string, unknown>([
   ['plugin-api/filesystem', module19],
   ['plugin-api/http', module20],
   ['plugin-api/log', module21],
-  ['plugin-api/network', module22],
-  ['plugin-api/plugin', module23],
-  ['plugin-api/settings', module24],
-  ['plugin-api/store', module25],
-  ['plugin-api/userfile', module26],
-  ['plugin-api/worker', module27],
-  ['shared/vendor/mongodb', module28],
-  ['shared/vendor/mysql', module29],
-  ['shared/vendor/pg', module30],
+  ['plugin-api/loopback', module22],
+  ['plugin-api/machines', module23],
+  ['plugin-api/network', module24],
+  ['plugin-api/plugin', module25],
+  ['plugin-api/settings', module26],
+  ['plugin-api/store', module27],
+  ['plugin-api/transfer', module28],
+  ['plugin-api/userfile', module29],
+  ['plugin-api/worker', module30],
+  ['shared/vendor/mongodb', module31],
+  ['shared/vendor/mysql', module32],
+  ['shared/vendor/pg', module33],
 ]);
