@@ -6,7 +6,7 @@ import { constants, fstatSync, lstatSync, readSync, realpathSync, unlinkSync, wr
 import { isAbsolute, join } from 'node:path';
 import { closeQuietly, openNoLinks } from '../../../../backend/machine/sys/fs.ts';
 import { Code } from '../../../../backend/shared/proto/chatproto/index.ts';
-import { COLLAB_MCP_SERVER_NAME } from '../../../collab/protocol.ts';
+import { COLLAB_MCP_SERVER_NAME } from '../../../../backend/shared/contracts/managedMcp.ts';
 import type { StartParams } from '../adapter.ts';
 import { failure, object } from './rpc.ts';
 

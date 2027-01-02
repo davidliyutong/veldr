@@ -4,7 +4,7 @@
 // menu mark them all read and show only those waiting for an answer (this
 // browser keeps that). While none waits, the section is its title alone,
 // which says so (or how many work), so it takes one line from the tree.
-import { memo, useMemo, useState, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { BellOff, Check, CheckCheck, Ellipsis, ExternalLink, X } from 'lucide-react';
 import { useStore } from '@host/windowState';
 import { terms, useTerms } from '@host/terminals';
@@ -25,23 +25,17 @@ import { captureTab } from '@host/actionContext';
 import { captureWrite } from '@host/writeContext';
 import { attentionFingerprint, useDismissedVersion } from '@host/dismissedAttention';
 import { shortPath, type MachineState } from '@host/machine';
-import { useViewsOf, useViewStatusOf } from '@host/registry';
-import type { MenuEntry } from '@workspace/ui/contextMenu';
+import { getViewChangeVersion, getViewStatusVersion, useViewsOf, useViewStatusOf } from '@host/registry';
+import { openMenu, openMenuAt, type MenuEntry } from '@workspace/ui/contextMenu';
 import { t } from '@host/i18n';
 import { agentKey, useSidebarPick } from '@host/swipe';
 import { usePersistentState } from '@workspace/ui/persistentState';
 import { clickSelection, targetsOf, type Selection } from '@workspace/ui/selection';
-import {
-  EmptyState,
-  IconButton,
-  List,
-  openMenu,
-  openMenuAt,
-  SelectToggle,
-  Tooltip,
-  useContextMenuTrigger,
-  useSelectionMode,
-} from '@workspace/ui';
+import { List, SelectToggle, useSelectionMode } from '@workspace/ui/Collection';
+import { IconButton } from '@workspace/ui/IconButton';
+import { EmptyState } from '@workspace/ui/States';
+import { Tooltip } from '@workspace/ui/Tooltip';
+import { useContextMenuTrigger } from '@workspace/ui/useContextMenuTrigger';
 import { StatusDot, statusLabel } from '@workspace/session-views/components/StatusDot';
 import './inbox.css';
 
@@ -186,28 +180,113 @@ function InboxRow({ item, picked, selecting }: { item: AttentionItem; picked: bo
   );
 }
 
-export const Inbox = memo(function Inbox() {
-  const order = useStore((s) => s.order);
-  const machines = useStore((s) => s.machines);
+interface InboxSnapshot {
+  tm: ReturnType<typeof useTerms.getState>['machines'];
+  machineKey: string;
+  waitingOnly: boolean;
+  dismissedVer: number;
+  statusVer: number;
+  viewVer: number;
+  shown: AttentionItem[];
+  pending: number;
+  working: number;
+  sig: string;
+}
 
-  useDismissedVersion();
+let cachedInbox: InboxSnapshot | undefined;
+
+function readInboxSnapshot(
+  tm: ReturnType<typeof useTerms.getState>['machines'],
+  machineKey: string,
+  waitingOnly: boolean,
+  dismissedVer: number,
+  statusVer: number,
+  viewVer: number,
+): InboxSnapshot {
+  if (
+    cachedInbox &&
+    cachedInbox.tm === tm &&
+    cachedInbox.machineKey === machineKey &&
+    cachedInbox.waitingOnly === waitingOnly &&
+    cachedInbox.dismissedVer === dismissedVer &&
+    cachedInbox.statusVer === statusVer &&
+    cachedInbox.viewVer === viewVer
+  ) {
+    return cachedInbox;
+  }
+  const { order, machines } = useStore.getState();
+  const all = attentionList({ tm, order, machines });
+  let pendingCount = 0;
+  let working = 0;
+  const shown: AttentionItem[] = [];
+  for (const item of all) {
+    if (item.status === 'working') {
+      working++;
+    } else if (item.status === 'blocked' || item.status === 'done') {
+      pendingCount++;
+      if (!waitingOnly || item.status === 'blocked') shown.push(item);
+    }
+  }
+  // Fast path when no pending items are shown: skip rowText and JSON.stringify.
+  const sig =
+    shown.length === 0
+      ? `${pendingCount}:${working}`
+      : `${pendingCount}:${working}:` + JSON.stringify(shown.map((i) => [idOf(i), attentionFingerprint(i), rowText(i, machines[i.m])]));
+  cachedInbox = { tm, machineKey, waitingOnly, dismissedVer, statusVer, viewVer, shown, pending: pendingCount, working, sig };
+  return cachedInbox;
+}
+
+function readInboxForSigs(
+  machineKey: string,
+  waitingOnly: boolean,
+  dismissedVer: number,
+  _termsSig: string,
+  _statusSig: string,
+  _viewSig: string,
+): InboxSnapshot {
+  return readInboxSnapshot(
+    useTerms.getState().machines,
+    machineKey,
+    waitingOnly,
+    dismissedVer,
+    getViewStatusVersion(),
+    getViewChangeVersion(),
+  );
+}
+
+export const Inbox = memo(function Inbox() {
+  const machineKey = useStore((s) =>
+    s.order
+      .map((id) => {
+        const m = s.machines[id];
+        return `${id}\0${m?.status === 'ready' ? 1 : 0}\0${m?.label ?? ''}\0${m?.info?.home ?? ''}`;
+      })
+      .join('\n'),
+  );
+  const dismissedVer = useDismissedVersion();
   const [waitingOnly, setWaitingOnly] = usePersistentState('sidebar.inbox.waitingOnly', false);
-  const read = (tm = useTerms.getState().machines) => {
-    const all = attentionList({ tm, order, machines });
-    const pending = all.filter((i) => i.status === 'blocked' || i.status === 'done');
-    const shown = waitingOnly ? pending.filter((i) => i.status === 'blocked') : pending;
-    return { shown, pending: pending.length, working: all.filter((i) => i.status === 'working').length };
-  };
+  useEffect(
+    () => () => {
+      cachedInbox = undefined;
+    },
+    [],
+  );
   // Terminal and plugin updates can both change a tooltip without changing
   // the alert. Follow the visible text and keep a new turn distinguishable.
-  const signature = (tm = useTerms.getState().machines) => {
-    const { shown, pending, working } = read(tm);
-    return JSON.stringify([pending, working, shown.map((i) => [idOf(i), attentionFingerprint(i), rowText(i, machines[i.m])])]);
-  };
-  useTerms((s) => signature(s.machines));
-  useViewStatusOf(signature);
-  useViewsOf(signature);
-  const { shown, pending, working } = read();
+  const termsSig = useTerms(
+    (s) => readInboxSnapshot(s.machines, machineKey, waitingOnly, dismissedVer, getViewStatusVersion(), getViewChangeVersion()).sig,
+  );
+  const statusSig = useViewStatusOf(
+    () =>
+      readInboxSnapshot(useTerms.getState().machines, machineKey, waitingOnly, dismissedVer, getViewStatusVersion(), getViewChangeVersion())
+        .sig,
+  );
+  const viewSig = useViewsOf(
+    () =>
+      readInboxSnapshot(useTerms.getState().machines, machineKey, waitingOnly, dismissedVer, getViewStatusVersion(), getViewChangeVersion())
+        .sig,
+  );
+  const { shown, pending, working } = readInboxForSigs(machineKey, waitingOnly, dismissedVer, termsSig, statusSig, viewSig);
   const swipePick = useSidebarPick();
   const keys = shown.map(idOf);
   // The selection, kept here so a row's × acts on the selection it is in.

@@ -112,6 +112,8 @@
   --ds-layer-tooltip: 100;
   --ds-motion-enter: 140ms;
   --ds-motion-exit: 100ms;
+  --ds-motion-easing-enter: cubic-bezier(0.2, 0, 0, 1);
+  --ds-motion-easing-exit: cubic-bezier(0.4, 0, 1, 1);
 }
 :root[data-theme='light'] {
   --ds-accent: #3a63c8;

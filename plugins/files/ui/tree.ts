@@ -21,11 +21,10 @@ import { mainWindow } from '@workspace/ui/window';
 // (pasted in any explorer of its machine), and a change on a machine lists
 // its folders again in every tree that shows them.
 
-import { compileExclude } from '../shared/contract.ts';
+import { compileExclude, MAX_FILTER_BYTES, type FilterEnd, type FilterMatch } from '../shared/contract.ts';
 import { fileRead } from './reads';
 import { create, type StoreApi, type UseBoundStore } from 'zustand';
 import type { PluginContext } from '@host/services';
-import { httpCode } from '@host/http';
 import { listDir, type RemoteStat } from '@host/files';
 import { baseName, crumbs, folderProblem, join, parentOf, relativePath, within } from '@host/paths';
 import { createViewHistory } from '@workspace/client-core/viewHistory';
@@ -43,7 +42,7 @@ import {
   type NavRow,
   type Selection,
 } from '@workspace/ui/selection';
-import { errorText, filesApi, FilesError, type Entry, type FindMatch } from './api';
+import { errorText, filesApi, FilesError, type Entry } from './api';
 import { attachTreeBridge, explorerRefreshed } from './decorations';
 import { followFile, isPushed } from './gone';
 import { FOLLOW_PREF, HIDDEN_PREF } from './overrides';
@@ -76,8 +75,9 @@ export interface Edit {
 /** Result of the whole-project recursive filename search for the active filter. */
 export interface FilterSearch {
   key: string;
-  matches?: FindMatch[];
-  truncated?: boolean;
+  matches?: readonly FilterMatch[];
+  /** Why not everything was searched. */
+  cut?: Exclude<FilterEnd, 'done'>;
   loading?: boolean;
   error?: string;
   errorCode?: string;
@@ -102,6 +102,7 @@ export interface TreeState {
   filter: string;
   /** Interpret filter as a case-insensitive regular expression. */
   filterRegex: boolean;
+  noIgnore: boolean;
   /** Whole-project recursive matches for the current filter, fetched from the machine. */
   filterSearch?: FilterSearch;
   /** Expanded directories, by path (also outside the root, so going back
@@ -146,6 +147,7 @@ const initialTree = (): TreeState => ({
   ...fromSettings(),
   filter: '',
   filterRegex: false,
+  noIgnore: false,
   expanded: {},
   dirs: {},
   mtimes: {},
@@ -325,9 +327,14 @@ const extOf = (name: string) => {
   return i > 0 ? name.slice(i + 1) : '';
 };
 
-/** A folder's entries in order. */
+const sortedCache = new WeakMap<readonly RemoteStat[], Partial<Record<SortOrder, RemoteStat[]>>>();
+
+/** A folder's entries in order (cached per entries array & sort order). */
 export function sortEntries(entries: readonly RemoteStat[], order: SortOrder = 'default'): RemoteStat[] {
-  return [...entries].sort((a, b) => {
+  let byOrder = sortedCache.get(entries);
+  const cached = byOrder?.[order];
+  if (cached) return cached;
+  const sorted = [...entries].sort((a, b) => {
     if (order !== 'mixed' && a.is_dir !== b.is_dir) return (a.is_dir ? -1 : 1) * (order === 'filesFirst' ? -1 : 1);
     if (order === 'type' && !a.is_dir && !b.is_dir) {
       const c = collator.compare(extOf(a.name), extOf(b.name));
@@ -336,6 +343,12 @@ export function sortEntries(entries: readonly RemoteStat[], order: SortOrder = '
     if (order === 'modified' && b.mtime !== a.mtime) return b.mtime - a.mtime;
     return collator.compare(a.name, b.name);
   });
+  if (!byOrder) {
+    byOrder = {};
+    sortedCache.set(entries, byOrder);
+  }
+  byOrder[order] = sorted;
+  return sorted;
 }
 
 const excluders = new WeakMap<readonly string[], (name: string) => boolean>();
@@ -356,7 +369,11 @@ export interface CompiledFilter {
   active: boolean;
   query: string;
   needle: string;
+  /** Basename segment used to highlight plain substring matches. */
+  highlightNeedle?: string;
   re?: RegExp;
+  /** Pre-compiled global case-insensitive RegExp reused across row highlights. */
+  highlightRe?: RegExp;
   matchPath: boolean;
   error?: string;
 }
@@ -367,10 +384,13 @@ export function compileFilter(filter: string, regex = false): CompiledFilter {
   const matchPath = query.includes('/');
   if (!regex) {
     const needle = query.replace(/^\.\//, '').toLowerCase();
-    return { active: needle !== '', query, needle, matchPath: needle.includes('/') };
+    const active = needle !== '';
+    const hasSlash = needle.includes('/');
+    const highlightNeedle = active ? (hasSlash ? (needle.split('/').filter(Boolean).pop() ?? '') : needle) : undefined;
+    return { active, query, needle, highlightNeedle, matchPath: hasSlash };
   }
   try {
-    return { active: true, query, needle: '', re: new RegExp(query, 'i'), matchPath };
+    return { active: true, query, needle: '', re: new RegExp(query, 'i'), highlightRe: new RegExp(query, 'gi'), matchPath };
   } catch (e) {
     return { active: true, query, needle: '', matchPath, error: e instanceof Error ? e.message : String(e) };
   }
@@ -385,24 +405,21 @@ function filterMatches(c: CompiledFilter, name: string, rel: string): boolean {
   return name.toLowerCase().includes(c.needle);
 }
 
-/** Character ranges in name matched by the active filter (for highlighting). */
-export function filterHighlight(name: string, filter: string, regex = false): Array<[number, number]> | undefined {
-  const c = compileFilter(filter, regex);
+/** Character ranges in name matched by the active filter (for highlighting).
+ * Accepts either a pre-compiled CompiledFilter (hot path: zero per-row RegExp
+ * allocations) or raw `(filter, regex)` strings. */
+export function filterHighlight(name: string, filter: string | CompiledFilter, regex = false): Array<[number, number]> | undefined {
+  const c = typeof filter === 'string' ? compileFilter(filter, regex) : filter;
   if (!c.active || c.error) return undefined;
-  if (!regex) {
-    const lower = name.toLowerCase();
-    const target = c.matchPath ? (c.needle.split('/').filter(Boolean).pop() ?? '') : c.needle;
+  if (!c.highlightRe) {
+    const target = c.highlightNeedle ?? (c.matchPath ? (c.needle.split('/').filter(Boolean).pop() ?? '') : c.needle);
     if (!target) return undefined;
-    const at = lower.indexOf(target);
+    const at = name.toLowerCase().indexOf(target);
     return at < 0 ? undefined : [[at, at + target.length]];
   }
   const ranges: Array<[number, number]> = [];
-  let g: RegExp;
-  try {
-    g = new RegExp(c.query, 'gi');
-  } catch {
-    return undefined;
-  }
+  const g = c.highlightRe;
+  g.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = g.exec(name)) !== null && ranges.length < 64) {
     if (m[0].length === 0) {
@@ -412,14 +429,15 @@ export function filterHighlight(name: string, filter: string, regex = false): Ar
     }
     ranges.push([m.index, m.index + m[0].length]);
   }
+  g.lastIndex = 0;
   return ranges.length ? ranges : undefined;
 }
 
 /** Stable cache key for whole-project recursive filter results. */
 export function filterSearchKey(
-  s: Pick<TreeState, 'root' | 'filter' | 'hidden' | 'exclude'> & Partial<Pick<TreeState, 'm' | 'filterRegex'>>,
+  s: Pick<TreeState, 'root' | 'filter' | 'hidden' | 'exclude'> & Partial<Pick<TreeState, 'm' | 'noIgnore' | 'filterRegex'>>,
 ): string {
-  return `${s.m ?? ''}\0${s.root ?? ''}\0${s.filterRegex ? '1' : '0'}\0${s.hidden ? '1' : '0'}\0${(s.exclude ?? []).join('\x1f')}\0${s.filter}`;
+  return `${s.m ?? ''}\0${s.root ?? ''}\0${s.noIgnore ? '1' : '0'}\0${s.filterRegex ? '1' : '0'}\0${s.hidden ? '1' : '0'}\0${(s.exclude ?? []).join('\x1f')}\0${s.filter}`;
 }
 
 /** The tree's rows: the root's entries and those of the expanded
@@ -429,7 +447,7 @@ export function filterSearchKey(
  * folders, keeping matching files/folders and auto-expanding their ancestors. */
 export function treeRows(
   s: Pick<TreeState, 'root' | 'dirs' | 'expanded' | 'hidden' | 'filter' | 'edit' | 'exclude' | 'sort'> &
-    Partial<Pick<TreeState, 'm' | 'filterRegex' | 'filterSearch'>>,
+    Partial<Pick<TreeState, 'm' | 'noIgnore' | 'filterRegex' | 'filterSearch'>>,
 ): Row[] {
   if (!s.root) return [];
   const root = s.root;
@@ -443,18 +461,20 @@ export function treeRows(
   if (compiled.active && s.filterSearch?.key === searchKey && s.filterSearch.errorCode === 'bad_regex') return [];
   if (compiled.active && s.filterSearch?.key === searchKey && s.filterSearch.matches) {
     const children = new Map<string, Map<string, RemoteStat>>();
+    const listed = new Map<string, Map<string, RemoteStat>>();
     const ensure = (parent: string, name: string, isDir: boolean) => {
       let map = children.get(parent);
       if (!map) {
         map = new Map();
         children.set(parent, map);
+        listed.set(parent, new Map(s.dirs[parent]?.entries?.map((e) => [e.name, e])));
       }
       const existing = map.get(name);
       if (existing) {
         if (isDir && !existing.is_dir) existing.is_dir = true;
         return;
       }
-      const loaded = s.dirs[parent]?.entries?.find((e) => e.name === name);
+      const loaded = listed.get(parent)?.get(name);
       map.set(name, loaded ? { ...loaded, is_dir: loaded.is_dir || isDir } : { name, is_dir: isDir, size: 0, mode: 0, mtime: 0 });
     };
     const hasMatchDescendant = new Set<string>();
@@ -680,24 +700,61 @@ export function getScrollMemory(m: string, root: string): number {
 }
 
 export function setScrollMemory(m: string, root: string, scrollTop: number) {
+  const k = memKey(m, root);
+  const existing = treeMemory.peek(k);
+  if (existing) {
+    // Update scrollTop in place without cloning/filtering up to MAX_EXPANDED entries.
+    existing.scrollTop = scrollTop;
+    const prevKept = kept.peek(k);
+    kept.set(k, {
+      expanded: prevKept ? prevKept.expanded : Object.keys(existing.expanded).slice(-MAX_KEPT_EXPANDED),
+      scrollTop,
+    });
+    return;
+  }
+  const prevKept = kept.peek(k);
+  if (prevKept) {
+    treeMemory.set(k, {
+      expanded: Object.fromEntries(prevKept.expanded.map((p) => [p, true as const])),
+      selection: [],
+      filter: '',
+      scrollTop,
+    });
+    kept.set(k, { expanded: prevKept.expanded, scrollTop });
+    return;
+  }
   const s = treeState();
   const same = s.m === m && s.root === root;
-  const prev = memoryOf(memKey(m, root));
   putMemory(m, root, {
-    expanded: same ? Object.fromEntries(Object.entries(s.expanded).filter(([p]) => within(p, root))) : (prev?.expanded ?? {}),
-    selection: same ? [...s.selection] : (prev?.selection ?? []),
-    cursor: same ? s.cursor : prev?.cursor,
-    anchor: same ? s.anchor : prev?.anchor,
-    filter: same ? s.filter : (prev?.filter ?? ''),
-    filterRegex: same ? s.filterRegex : prev?.filterRegex,
+    expanded: same ? Object.fromEntries(Object.entries(s.expanded).filter(([p]) => within(p, root))) : {},
+    selection: same ? [...s.selection] : [],
+    cursor: same ? s.cursor : undefined,
+    anchor: same ? s.anchor : undefined,
+    filter: same ? s.filter : '',
+    filterRegex: same ? s.filterRegex : undefined,
     scrollTop,
   });
 }
 
 /** Debounce delay before querying the machine for whole-project filename matches. */
 export const FILTER_SEARCH_MS = 150;
-/** Maximum matches fetched for the explorer's whole-project filename filter. */
-export const FILTER_FIND_LIMIT = 500;
+/** How often the matches found so far are drawn: at first this often, then
+ * more rarely the more there are, since each time draws the tree anew. */
+const FILTER_DRAW_MS = 200;
+
+/** About what a match takes here with its row, and each folder it is the
+ * first to show, while the tree is drawn (measured; the path's text apart). */
+const MATCH_BYTES = 700;
+const FOLDER_BYTES = 800;
+
+/** What path adds, told after prev: a walk tells a folder's matches together. */
+export function matchBytes(path: string, prev: string): number {
+  let i = 0;
+  while (i < path.length && path[i] === prev[i]) i++;
+  let folders = 0;
+  for (i = path.indexOf('/', i); i >= 0; i = path.indexOf('/', i + 1)) folders++;
+  return MATCH_BYTES + 2 * path.length + folders * FOLDER_BYTES;
+}
 
 function cancelTreeReads(tree: Tree) {
   tree.generation++;
@@ -740,6 +797,9 @@ function noteExternalTreeChange() {
   if (tr.externalFilterTimer !== undefined) clearTimeout(tr.externalFilterTimer);
   tr.externalFilterTimer = setTimeout(() => {
     tr.externalFilterTimer = undefined;
+    // A search that runs finishes first: a project that keeps changing
+    // would otherwise start it again and again.
+    if (tr.filterAbort) return inTree(tr, noteExternalTreeChange);
     const now = tr.store.getState();
     if (now.m && now.root && compileFilter(now.filter, now.filterRegex).active) inTree(tr, () => scheduleFilterSearch(false));
   }, 300);
@@ -774,30 +834,37 @@ export function scheduleFilterSearch(debounced = true) {
     const ac = new AbortController();
     tr.filterAbort = ac;
     try {
-      const res = await fileRead('filter', ac.signal, () =>
-        filesApi.find(
+      const matches: FilterMatch[] = [];
+      let drawn = Date.now();
+      let bytes = 0;
+      let last = root;
+      const current = () => !ac.signal.aborted && gen === tr.generation && filterSearchKey(tr.store.getState()) === key;
+      const end = await fileRead('filter', ac.signal, () =>
+        filesApi.filter(
           m,
-          {
-            dir: root,
-            query: compiled.query,
-            match: 'name',
-            regex: s.filterRegex,
-            hidden: s.hidden,
-            exclude: s.exclude,
-            limit: FILTER_FIND_LIMIT,
+          { dir: root, query: compiled.query, regex: s.filterRegex, noIgnore: s.noIgnore, hidden: s.hidden, exclude: s.exclude },
+          (found) => {
+            for (const f of found) {
+              bytes += matchBytes(f.path, last);
+              if (bytes > MAX_FILTER_BYTES) return false;
+              matches.push(f);
+              last = f.path;
+            }
+            // Searched again, what is shown stays until the new answer is whole.
+            if (prev?.key === key || Date.now() - drawn < FILTER_DRAW_MS + matches.length / 50 || !current()) return true;
+            put({ filterSearch: { key, matches: [...matches], loading: true } });
+            drawn = Date.now();
+            return true;
           },
           ac.signal,
         ),
       );
-      if (ac.signal.aborted || gen !== tr.generation) return;
-      if (filterSearchKey(tr.store.getState()) !== key) return;
-      put({ filterSearch: { key, matches: res.matches, truncated: res.truncated, loading: false } });
+      if (current()) put({ filterSearch: { key, matches, ...(end !== 'done' ? { cut: end } : {}), loading: false } });
     } catch (e) {
       if (ac.signal.aborted || gen !== tr.generation) return;
       if (filterSearchKey(tr.store.getState()) !== key) return;
       if (e instanceof FilesError) {
-        // Older agents without /find fall back silently to already-listed folders.
-        if (e.code === 'unknown_plugin' || e.code === 'plugin_disabled' || e.code === httpCode(404)) {
+        if (e.code === 'plugin_disabled') {
           put({ filterSearch: undefined });
           return;
         }
@@ -1250,6 +1317,11 @@ export function setHidden(hidden: boolean) {
 export function setFilter(filter: string) {
   set({ filter });
   scheduleFilterSearch(true);
+}
+
+export function setNoIgnore(noIgnore: boolean) {
+  set({ noIgnore });
+  scheduleFilterSearch(false);
 }
 
 export function setFilterRegex(filterRegex: boolean) {

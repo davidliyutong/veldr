@@ -14,7 +14,7 @@
 import { spawn } from 'node:child_process';
 import { appendFileSync, readFileSync, writeSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
-import { createInterface } from 'node:readline';
+import { lines, stdio, type ScriptIO } from '../../testdata/scriptIO.ts';
 
 type Msg = Record<string, unknown>;
 
@@ -23,16 +23,18 @@ type Msg = Record<string, unknown>;
  * ms), spawn (a process of the fake's group that holds its output and
  * standard error and sleeps; text "stubborn" ignores SIGTERM; its pid is
  * logged). */
-interface Line {
+export interface ScriptLine {
   dir: string;
   msg?: Msg;
   text?: string;
   n?: number;
   code?: number;
+  /** In-process only. Wait for a host action before delivering this line. */
+  after?: Promise<void>;
 }
 
-interface Script {
-  lines: Line[];
+export interface Script {
+  lines: ScriptLine[];
   /** --resume fails as a real newly initialized session does before its
    * first turn was saved. */
   noConversation?: boolean;
@@ -42,26 +44,19 @@ interface Script {
   silent?: string[];
 }
 
-if (process.env.FAKE_CLAUDE_ROLE === 'grandchild') {
+if (import.meta.main && process.env.FAKE_CLAUDE_ROLE === 'grandchild') {
   if (process.env.FAKE_CLAUDE_STUBBORN) process.on('SIGTERM', () => {});
   // Ready: the fake goes on.
   writeSync(3, 'x');
   setTimeout(() => {}, 3_600_000);
-} else await main();
-
-async function main(): Promise<void> {
+} else if (import.meta.main) {
   const args = process.argv.slice(2);
-  let file = process.env.FAKE_CLAUDE_SCRIPT ?? '';
-  if (args.includes('--allow-dangerously-skip-permissions') && process.env.FAKE_CLAUDE_FULL_SCRIPT)
-    file = process.env.FAKE_CLAUDE_FULL_SCRIPT;
-  if (args.some((a) => a.startsWith('--resume-session-at=')) && process.env.FAKE_CLAUDE_REWIND_SCRIPT)
-    file = process.env.FAKE_CLAUDE_REWIND_SCRIPT;
-  if (
-    process.env.FAKE_CLAUDE_FRESH_SCRIPT &&
-    process.env.FAKE_CLAUDE_INITIAL_SESSION &&
-    args.some((a) => a.startsWith('--session-id=') && a !== `--session-id=${process.env.FAKE_CLAUDE_INITIAL_SESSION}`)
-  )
-    file = process.env.FAKE_CLAUDE_FRESH_SCRIPT;
+  const file = selectScript(args, process.env.FAKE_CLAUDE_SCRIPT ?? '', {
+    full: process.env.FAKE_CLAUDE_FULL_SCRIPT,
+    rewind: process.env.FAKE_CLAUDE_REWIND_SCRIPT,
+    fresh: process.env.FAKE_CLAUDE_FRESH_SCRIPT,
+    initialSession: process.env.FAKE_CLAUDE_INITIAL_SESSION,
+  });
   let sc: Script;
   try {
     sc = JSON.parse(readFileSync(file, 'utf8')) as Script;
@@ -71,28 +66,6 @@ async function main(): Promise<void> {
   }
   const logFile = process.env.FAKE_CLAUDE_LOG ?? '';
   const record = (r: Msg) => appendFileSync(logFile, JSON.stringify(r) + '\n', { mode: 0o600 });
-  const env: Record<string, string> = {};
-  for (const k of [
-    'CLAUDE_CODE_ENTRYPOINT',
-    'CLAUDE_CODE_SDK_READS_SESSION_STATE',
-    'CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING',
-    'CLAUDE_AGENT_SDK_VERSION',
-    'NODE_OPTIONS',
-    'DEBUG',
-    'DEBUG_CLAUDE_AGENT_SDK',
-    'KEEP_ME',
-  ])
-    if (process.env[k] !== undefined) env[k] = process.env[k]!;
-  record({ argv: args, env, pid: process.pid });
-  if (sc.noConversation)
-    for (const a of args) {
-      const id = a.startsWith('--resume=') ? a.slice(9) : '';
-      if (id) {
-        process.stderr.write(`No conversation found with session ID: ${id}\n`);
-        process.exit(1);
-      }
-    }
-
   let sock: Socket | null = null;
   if (process.env.FAKE_CLAUDE_SOCK) {
     const s = connect(process.env.FAKE_CLAUDE_SOCK);
@@ -104,25 +77,62 @@ async function main(): Promise<void> {
   }
   const signal = (at: number, written: number) => sock?.write(JSON.stringify({ at, written }) + '\n');
 
-  // The adapter's lines, as they come.
-  const queue: string[] = [];
-  let ended = false;
-  let wake: (() => void) | null = null;
-  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  rl.on('line', (l) => {
-    queue.push(l);
-    wake?.();
-  });
-  rl.on('close', () => {
-    ended = true;
-    wake?.();
-  });
-  const next = async (): Promise<string | null> => {
-    while (queue.length === 0 && !ended) await new Promise<void>((r) => (wake = r));
-    wake = null;
-    return queue.shift() ?? null;
-  };
+  process.exit(await playClaude(sc, stdio(), args, process.env, process.pid, record, signal));
+}
 
+export function selectScript<T>(
+  args: string[],
+  initial: T,
+  other: {
+    full?: T;
+    rewind?: T;
+    fresh?: T;
+    initialSession?: string;
+  },
+): T {
+  if (
+    other.fresh &&
+    other.initialSession &&
+    args.some((a) => a.startsWith('--session-id=') && a !== '--session-id=' + other.initialSession)
+  )
+    return other.fresh;
+  if (other.rewind && args.some((a) => a.startsWith('--resume-session-at='))) return other.rewind;
+  if (other.full && args.includes('--allow-dangerously-skip-permissions')) return other.full;
+  return initial;
+}
+
+export async function playClaude(
+  sc: Script,
+  io: ScriptIO,
+  args: string[],
+  environ: NodeJS.ProcessEnv,
+  pid: number,
+  record: (message: Msg) => void,
+  signal: (at: number, written: number) => void,
+): Promise<number> {
+  const env: Record<string, string> = {};
+  for (const k of [
+    'CLAUDE_CODE_ENTRYPOINT',
+    'CLAUDE_CODE_SDK_READS_SESSION_STATE',
+    'CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING',
+    'CLAUDE_AGENT_SDK_VERSION',
+    'NODE_OPTIONS',
+    'DEBUG',
+    'DEBUG_CLAUDE_AGENT_SDK',
+    'KEEP_ME',
+  ])
+    if (environ[k] !== undefined) env[k] = environ[k]!;
+  record({ argv: args, env, pid });
+  if (sc.noConversation)
+    for (const a of args) {
+      const id = a.startsWith('--resume=') ? a.slice(9) : '';
+      if (id) {
+        io.error(`No conversation found with session ID: ${id}\n`);
+        return 1;
+      }
+    }
+
+  const next = lines(io.input);
   let written = 0;
   const ids = new Map<string, string>();
   const subst = (s: string) => {
@@ -130,7 +140,7 @@ async function main(): Promise<void> {
     return s;
   };
   const write = (s: string) => {
-    writeSync(1, s + '\n');
+    io.out(s);
     written++;
   };
 
@@ -163,6 +173,7 @@ async function main(): Promise<void> {
 
   for (let i = 0; i < sc.lines.length; i++) {
     const l = sc.lines[i]!;
+    if (l.after) await l.after;
     switch (l.dir) {
       case 'out':
         write(subst(JSON.stringify(l.msg)));
@@ -177,6 +188,7 @@ async function main(): Promise<void> {
         await new Promise((r) => setTimeout(r, l.n ?? 0));
         break;
       case 'spawn': {
+        if (!import.meta.main) throw Error('spawn requires the subprocess fixture');
         const child = spawn(process.execPath, [import.meta.path], {
           env: { ...process.env, FAKE_CLAUDE_ROLE: 'grandchild', ...(l.text === 'stubborn' ? { FAKE_CLAUDE_STUBBORN: '1' } : {}) },
           stdio: ['ignore', 'inherit', 'inherit', 'pipe'],
@@ -192,9 +204,8 @@ async function main(): Promise<void> {
         break;
       }
       case 'exit':
-        process.stderr.write(l.text ?? '', () => process.exit(l.code ?? 0));
-        await new Promise(() => {});
-        break;
+        io.error(l.text ?? '');
+        return l.code ?? 0;
       case 'in': {
         signal(i, written);
         const want = JSON.parse(subst(JSON.stringify(l.msg))) as Msg;
@@ -202,7 +213,7 @@ async function main(): Promise<void> {
           const got = await next();
           if (got === null) {
             record({ mismatch: `line ${i}: the input ended` });
-            process.exit(3);
+            return 3;
           }
           record({ got: JSON.parse(got) as unknown });
           const bind = match(want, got);
@@ -212,7 +223,7 @@ async function main(): Promise<void> {
           }
           if (auto(got)) continue;
           record({ mismatch: `line ${i}: want ${JSON.stringify(want)}` });
-          process.exit(4);
+          return 4;
         }
         break;
       }
@@ -223,7 +234,7 @@ async function main(): Promise<void> {
     record({ got: JSON.parse(got) as unknown });
     auto(got);
   }
-  process.exit(0);
+  return 0;
 }
 
 /** Whether got is the adapter's line that want stands for, and the ids of

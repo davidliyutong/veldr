@@ -7,8 +7,8 @@
 // (e2e/fakes/xclient.ts) draws all the time, or for a few seconds after a
 // key press after having been idle.
 //
-//   EXTENDED_TESTS=1 bun test ../plugins/gui/hub/__tests__/latency.test.ts   (Linux, Xvfb)
-//   scripts/gui-it.sh ../plugins/gui/hub/__tests__/latency.test.ts           (in Docker)
+//   EXTENDED_TESTS=1 GUI_LATENCY_TESTS=1 bun test ../plugins/gui/hub/__tests__/latency.test.ts   (Linux, Xvfb)
+//   make test-gui-latency   (in Docker)
 //
 // The video encoder is GUI_TEST_ENCODER (the gzip-compressed encoder of
 // veldr-encoder for the architecture), else a stand-in that takes
@@ -35,7 +35,8 @@ const { xclient, guiRig, track, server, close } = displaySuite();
 afterAll(close);
 
 const linux = process.platform === 'linux';
-const haveXvfb = linux && ((await lookPath('Xvfb')) !== null || existsSync('/usr/bin/Xvfb'));
+const enabled = process.env.GUI_LATENCY_TESTS === '1';
+const haveXvfb = enabled && linux && ((await lookPath('Xvfb')) !== null || existsSync('/usr/bin/Xvfb'));
 const haveHelper = existsSync(helperBin);
 const display = process.env.GUI_LATENCY_DISPLAY === GUIDisplay.Xwayland ? GUIDisplay.Xwayland : GUIDisplay.Xvfb;
 const codecs = (process.env.GUI_LATENCY_CODECS ?? 'vp8').split(',').filter(Boolean);
@@ -72,7 +73,7 @@ const report = (name: string, v: Record<string, unknown>) => {
 
 const round = (x: number) => Math.round(x);
 
-describe.skipIf(!process.env.EXTENDED_TESTS || !!why)('latency of program windows', () => {
+describe.skipIf(process.env.EXTENDED_TESTS !== '1' || !enabled || !!why)('latency of program windows', () => {
   /** A browser at the end of a link: frames arrive after the link carried
    * them (bandwidth) and half the round trip, are drawn, and acknowledged
    * (arriving half a round trip later). */

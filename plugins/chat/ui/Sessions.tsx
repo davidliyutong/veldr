@@ -296,7 +296,7 @@ function SessionLists({ m, cwd, filter }: PastSessionsProps): JSX.Element | null
   };
 
   const hasSessions = (kinds ?? []).some((k) => (lists[k]?.sessions.length ?? 0) > 0);
-  useMinuteClock(hasSessions);
+  const now = useMinuteClock(hasSessions);
 
   if (!dir || (kinds && !kinds.length)) return null;
   // What a kind lists: its hidden sessions only while they are shown, and
@@ -310,7 +310,6 @@ function SessionLists({ m, cwd, filter }: PastSessionsProps): JSX.Element | null
   const total = shown.reduce((n, k) => n + visible(k).length, 0);
   // Filtered to nothing: the panel says no chat matches.
   if (filter && !loading && !total) return null;
-  const now = Date.now();
   return (
     <Section
       id="chat.sessions"

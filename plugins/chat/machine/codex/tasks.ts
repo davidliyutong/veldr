@@ -7,10 +7,11 @@ import type { ReadonlySessionLifecycle } from '../session-lifecycle.ts';
 import type { ClientRequests, ThreadBackgroundTerminal } from './appserver.gen.ts';
 import { MAX_TITLE, cutText, isObj, shellScript, strOf } from './mapping.ts';
 import { RpcError } from './rpc.ts';
-import { BACKGROUND_POLL_MS, callError, errEnded, perr, type AppServer, type Child } from './protocol.ts';
+import { type CodexTiming, callError, errEnded, perr, type AppServer, type Child } from './protocol.ts';
 
 /** Narrow session surface needed for background task tracking and termination. */
 export interface TasksHost {
+  readonly timing: CodexTiming;
   readonly session: ReadonlySessionLifecycle;
   readonly thread: string;
   readonly srv: AppServer | null;
@@ -130,7 +131,7 @@ export class BackgroundTasks {
         if (again) void this.syncBackgroundTerminals();
         else if (this.bgTerminals.size > 0) {
           // A shell can exit between notifications, including after the turn ends.
-          const timer = setTimeout(() => void this.syncBackgroundTerminals(), BACKGROUND_POLL_MS).unref();
+          const timer = setTimeout(() => void this.syncBackgroundTerminals(), this.host.timing.backgroundPollMs).unref();
           this.poll = { kind: 'scheduled', timer };
         }
       }

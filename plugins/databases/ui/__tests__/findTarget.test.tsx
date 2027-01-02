@@ -54,5 +54,33 @@ describe('Databases Navigator findTarget', () => {
     const dbSearch = ui.host.querySelector<HTMLInputElement>('.db-search input')!;
     expect(document.activeElement).toBe(dbSearch);
     expect(dbSearch.value).toBe('user');
+
+    // Hiding the parent kept-alive DatabasePane disables the Navigator findTarget.
+    await ui.renderAsync(
+      createElement(Navigator, {
+        hidden: false,
+        paneShown: false,
+        sqlitePath: '/tmp/app.db',
+        sqliteAllowWrite: false,
+        connections: [],
+        connectionsError: null,
+        selectedConnId: '',
+        testingConnId: null,
+        onSelectConnection: () => {},
+        onNewConnection: () => {},
+        onEditConnection: () => {},
+        onDeleteConnection: () => {},
+        onDuplicateConnection: () => {},
+        onDisconnectConnection: () => {},
+        onTestConnection: () => {},
+        schema: { objects: [{ name: 'users', kind: 'table' }] } as never,
+        schemaLoading: false,
+        schemaError: null,
+        selectedObj: null,
+        onSelectObject: () => {},
+        onRefresh: () => {},
+      }),
+    );
+    expect(activeFindTarget()).toBeUndefined();
   });
 });

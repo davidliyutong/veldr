@@ -23,7 +23,15 @@ import { whiteboardPlugin } from '../index.ts';
 import { pluginPaths, forgetPluginMachine } from '../../../../backend/shared/plugins/storage.ts';
 import { MemoryWhiteboardStore, WhiteboardStore, prepareBoardStorage } from '../store.ts';
 import { WorkerWhiteboardStore } from '../store-worker.ts';
-import { WHITEBOARD_MAX_PAYLOAD_BYTES, WHITEBOARD_MAX_TITLE_CHARS, type WhiteboardRecord, type WhiteboardSummary } from '../types.ts';
+import {
+  boardFileSchema,
+  whiteboardDataSchema,
+  WHITEBOARD_MAX_PAYLOAD_BYTES,
+  WHITEBOARD_MAX_TITLE_CHARS,
+  type BoardFile,
+  type WhiteboardRecord,
+  type WhiteboardSummary,
+} from '../types.ts';
 
 const SWITCH = 'plugins.whiteboard.enabled';
 
@@ -527,6 +535,74 @@ describe('whiteboard SQLite persistence across restarts', () => {
     }
   });
 
+  test('verified digest fast-path skips full schema re-parse on repeat saves while still blocking same-length 1-byte corruption', () => {
+    const path = join(tempDir(), 'hub-verified.db');
+    const store = new WhiteboardStore(path, discard);
+    const parseSpy = spyOn(whiteboardDataSchema, 'safeParse');
+    const db = openShared(path);
+    try {
+      const made = store.create({ title: 'Fast', data: { elements: [{ id: 'e1' }], appState: {}, files: {} } });
+      if (!made.ok) throw Error('create failed');
+      const { id } = made.board;
+      expect(parseSpy).toHaveBeenCalledTimes(0);
+
+      // Repeated saves on the same store hit the verified digest fast-path (no full parseData).
+      const s2 = store.save(id, { version: 1, data: { elements: [{ id: 'e1' }, { id: 'e2' }], appState: {}, files: {} } });
+      expect(s2).toMatchObject({ ok: true, board: { version: 2 } });
+      const s3 = store.save(id, { version: 2, data: { elements: [{ id: 'e3' }], appState: {}, files: {} } });
+      expect(s3).toMatchObject({ ok: true, board: { version: 3 } });
+      expect(parseSpy).toHaveBeenCalledTimes(0);
+
+      // Cold store misses the digest cache once, verifies via parseData, then hits fast-path on next save.
+      const cold = new WhiteboardStore(path, discard);
+      const s4 = cold.save(id, { version: 3, data: { elements: [{ id: 'e4' }], appState: {}, files: {} } });
+      expect(s4).toMatchObject({ ok: true, board: { version: 4 } });
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+      const s5 = cold.save(id, { version: 4, data: { elements: [{ id: 'e5' }], appState: {}, files: {} } });
+      expect(s5).toMatchObject({ ok: true, board: { version: 5 } });
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+
+      // Same-length 1-byte external corruption keeping identical version AND bytes MUST miss digest
+      // and throw 'invalid stored whiteboard scene' without overwriting the corrupted row.
+      const before = db.get<{ data: string; bytes: number; version: number }>(
+        'SELECT data, bytes, version FROM whiteboards WHERE id = ?',
+        id,
+      )!;
+      expect(before.version).toBe(5);
+      // 1-byte semantic corruption ("elements" -> "xlements"): valid JSON, identical byte length and version.
+      const semanticCorrupt = before.data.replace('"elements"', '"xlements"');
+      expect(semanticCorrupt).not.toBe(before.data);
+      expect(Buffer.byteLength(semanticCorrupt, 'utf8')).toBe(before.bytes);
+      db.run('UPDATE whiteboards SET data = ? WHERE id = ?', semanticCorrupt, id);
+      expect(() => cold.save(id, { version: 5, data: { elements: [] } })).toThrow('invalid stored whiteboard scene');
+      expect(parseSpy).toHaveBeenCalledTimes(2);
+      expect(db.get<{ data: string; version: number }>('SELECT data, version FROM whiteboards WHERE id = ?', id)).toEqual({
+        data: semanticCorrupt,
+        version: 5,
+      });
+
+      // 1-byte syntax corruption (flip opening '{' to '['): identical byte length and version.
+      const syntaxCorrupt = '[' + before.data.slice(1);
+      expect(Buffer.byteLength(syntaxCorrupt, 'utf8')).toBe(before.bytes);
+      db.run('UPDATE whiteboards SET data = ? WHERE id = ?', syntaxCorrupt, id);
+      expect(() => cold.save(id, { version: 5, data: { elements: [] } })).toThrow('invalid stored whiteboard scene');
+      expect(db.get<{ data: string; version: number }>('SELECT data, version FROM whiteboards WHERE id = ?', id)).toEqual({
+        data: syntaxCorrupt,
+        version: 5,
+      });
+
+      // Repairing back to valid scene allows save to resume cleanly.
+      db.run('UPDATE whiteboards SET data = ? WHERE id = ?', before.data, id);
+      expect(cold.save(id, { version: 5, data: { elements: [{ id: 'repaired' }] } })).toMatchObject({
+        ok: true,
+        board: { version: 6 },
+      });
+    } finally {
+      parseSpy.mockRestore();
+      db.close();
+    }
+  });
+
   test('opens a database with a newer whiteboard schema version read-only', () => {
     const dbPath = join(tempDir(), 'hub-newer.db');
     const store1 = new WhiteboardStore(dbPath, discard);
@@ -549,5 +625,361 @@ describe('whiteboard SQLite persistence across restarts', () => {
     });
     expect(store2.rename(created.board.id, 'Blocked')).toEqual({ ok: false, reason: 'read_only' });
     expect(store2.delete(created.board.id)).toEqual({ ok: false, reason: 'read_only' });
+  });
+
+  test('whiteboard_files split: stroke save leaves file row untouched, unreferenced deletion prunes row, and 16 MiB cap includes file bytes', () => {
+    const dbPath = join(tempDir(), 'wb-tier2-split.db');
+    const store = new WhiteboardStore(dbPath, discard);
+    const img1: BoardFile = {
+      id: 'img1',
+      mimeType: 'image/png',
+      dataURL: 'data:image/png;base64,' + 'A'.repeat(2048),
+      created: 1000,
+    };
+    const img2: BoardFile = {
+      id: 'img2',
+      mimeType: 'image/png',
+      dataURL: 'data:image/png;base64,' + 'B'.repeat(1024),
+      created: 2000,
+    };
+
+    const created = store.create({
+      title: 'Images',
+      data: {
+        elements: [{ id: 'pic1', type: 'image', fileId: 'img1' }],
+        appState: {},
+        files: { img1 },
+      },
+      nowMs: 1000,
+    });
+    if (!created.ok) throw new Error('create failed');
+    const id = created.board.id;
+
+    const db = openShared(dbPath);
+    const sceneSpy = spyOn(whiteboardDataSchema, 'safeParse');
+    const fileSpy = spyOn(boardFileSchema, 'safeParse');
+    try {
+      // whiteboards.data is scene-only with files: {} and whiteboards.bytes === Buffer.byteLength(whiteboards.data).
+      const wbRow = db.get<{ data: string; bytes: number }>('SELECT data, bytes FROM whiteboards WHERE id = ?', id)!;
+      expect(JSON.parse(wbRow.data).files).toEqual({});
+      expect(wbRow.bytes).toBe(Buffer.byteLength(wbRow.data, 'utf8'));
+
+      const fileRowBefore = db.get<{ rowid: number; data: string; bytes: number }>(
+        'SELECT rowid, data, bytes FROM whiteboard_files WHERE board_id = ? AND file_id = ?',
+        id,
+        'img1',
+      )!;
+      expect(fileRowBefore.bytes).toBe(Buffer.byteLength(fileRowBefore.data, 'utf8'));
+      expect(created.board.bytes).toBe(wbRow.bytes + fileRowBefore.bytes);
+      expect(store.summary(id)?.bytes).toBe(wbRow.bytes + fileRowBefore.bytes);
+      expect(store.list()[0]?.bytes).toBe(wbRow.bytes + fileRowBefore.bytes);
+
+      // Stroke-only save with unchangedFiles hits both #verified and #verifiedFiles fast-paths (0 schema re-parses)
+      // and leaves the whiteboard_files row completely untouched (same rowid).
+      sceneSpy.mockClear();
+      fileSpy.mockClear();
+      const s2 = store.save(id, {
+        version: 1,
+        data: {
+          elements: [
+            { id: 'pic1', type: 'image', fileId: 'img1' },
+            { id: 'rect1', type: 'rectangle' },
+          ],
+          appState: {},
+          files: {},
+        },
+        unchangedFiles: ['img1'],
+        nowMs: 2000,
+      });
+      expect(s2.ok).toBe(true);
+      expect(sceneSpy).toHaveBeenCalledTimes(0);
+      expect(fileSpy).toHaveBeenCalledTimes(0);
+
+      const fileRowAfter = db.get<{ rowid: number; data: string; bytes: number }>(
+        'SELECT rowid, data, bytes FROM whiteboard_files WHERE board_id = ? AND file_id = ?',
+        id,
+        'img1',
+      )!;
+      expect(fileRowAfter).toEqual(fileRowBefore);
+
+      // Adding img2 inserts only img2 while keeping img1 untouched.
+      const s3 = store.save(id, {
+        version: 2,
+        data: {
+          elements: [
+            { id: 'pic1', type: 'image', fileId: 'img1' },
+            { id: 'pic2', type: 'image', fileId: 'img2' },
+          ],
+          appState: {},
+          files: { img2 },
+        },
+        unchangedFiles: ['img1'],
+        nowMs: 3000,
+      });
+      expect(s3.ok).toBe(true);
+      expect(db.all<{ file_id: string }>('SELECT file_id FROM whiteboard_files WHERE board_id = ? ORDER BY file_id', id)).toEqual([
+        { file_id: 'img1' },
+        { file_id: 'img2' },
+      ]);
+      expect(store.get(id)?.data.files).toEqual({ img1, img2 });
+
+      // Removing img1 prunes only img1 from whiteboard_files; removing img2 prunes all rows.
+      const s4 = store.save(id, {
+        version: 3,
+        data: { elements: [{ id: 'pic2', type: 'image', fileId: 'img2' }], appState: {}, files: {} },
+        unchangedFiles: ['img2'],
+        nowMs: 4000,
+      });
+      expect(s4.ok).toBe(true);
+      expect(db.all<{ file_id: string }>('SELECT file_id FROM whiteboard_files WHERE board_id = ?', id)).toEqual([{ file_id: 'img2' }]);
+
+      const s5 = store.save(id, {
+        version: 4,
+        data: { elements: [], appState: {}, files: {} },
+        nowMs: 5000,
+      });
+      expect(s5.ok).toBe(true);
+      expect(db.all('SELECT file_id FROM whiteboard_files WHERE board_id = ?', id)).toEqual([]);
+      const wbAfterPrune = db.get<{ bytes: number }>('SELECT bytes FROM whiteboards WHERE id = ?', id)!;
+      expect(store.summary(id)?.bytes).toBe(wbAfterPrune.bytes);
+
+      // Total bytes cap accounts for whiteboards.bytes + SUM(whiteboard_files.bytes).
+      const capped = new WhiteboardStore(join(tempDir(), 'wb-cap.db'), discard, { maxPayloadBytes: 500 });
+      const smallImg: BoardFile = { id: 'f1', mimeType: 'image/png', dataURL: 'data:image/png;base64,' + 'Z'.repeat(250), created: 1 };
+      const c1 = capped.create({
+        title: 'Capped',
+        data: { elements: [{ id: 'p', fileId: 'f1' }], appState: {}, files: { f1: smallImg } },
+      });
+      if (!c1.ok) throw new Error('expected capped create ok');
+      const over = capped.save(c1.board.id, {
+        version: 1,
+        data: {
+          elements: [
+            { id: 'p', fileId: 'f1' },
+            { id: 'big', text: 'x'.repeat(250) },
+          ],
+          appState: {},
+          files: {},
+        },
+        unchangedFiles: ['f1'],
+      });
+      expect(over).toMatchObject({ ok: false, reason: 'payload_too_large', maxBytes: 500 });
+    } finally {
+      sceneSpy.mockRestore();
+      fileSpy.mockRestore();
+      db.close();
+    }
+  });
+
+  test('corrupted whiteboard_files row blocks get, getFile, and save on that board while sibling boards stay usable', () => {
+    const dbPath = join(tempDir(), 'wb-corrupt-file.db');
+    const store = new WhiteboardStore(dbPath, discard);
+    const imgA: BoardFile = { id: 'imgA', mimeType: 'image/png', dataURL: 'data:image/png;base64,AAAA', created: 1 };
+    const imgB: BoardFile = { id: 'imgB', mimeType: 'image/png', dataURL: 'data:image/png;base64,BBBB', created: 2 };
+
+    const boardA = store.create({
+      title: 'Board A',
+      data: { elements: [{ id: 'ea', fileId: 'imgA' }], appState: {}, files: { imgA } },
+    });
+    const boardB = store.create({
+      title: 'Board B',
+      data: { elements: [{ id: 'eb', fileId: 'imgB' }], appState: {}, files: { imgB } },
+    });
+    if (!boardA.ok || !boardB.ok) throw new Error('create failed');
+    const idA = boardA.board.id;
+    const idB = boardB.board.id;
+
+    const db = openShared(dbPath);
+    try {
+      const orig = db.get<{ data: string; bytes: number }>(
+        'SELECT data, bytes FROM whiteboard_files WHERE board_id = ? AND file_id = ?',
+        idA,
+        'imgA',
+      )!;
+      // 1-byte same-length semantic corruption ("dataURL" -> "xataURL") plus syntax and byte-length mismatch cases.
+      const semanticCorrupt = orig.data.replace('"dataURL"', '"xataURL"');
+      expect(Buffer.byteLength(semanticCorrupt, 'utf8')).toBe(orig.bytes);
+
+      for (const [badData, badBytes] of [
+        ['{', 1],
+        [orig.data, orig.bytes + 7],
+        [semanticCorrupt, orig.bytes],
+      ] as const) {
+        db.run('UPDATE whiteboard_files SET data = ?, bytes = ? WHERE board_id = ? AND file_id = ?', badData, badBytes, idA, 'imgA');
+        expect(() => store.get(idA)).toThrow('invalid stored whiteboard scene');
+        expect(() => store.getFile(idA, 'imgA')).toThrow('invalid stored whiteboard scene');
+        expect(() =>
+          store.save(idA, {
+            version: 1,
+            data: { elements: [{ id: 'overwrite' }], appState: {}, files: {} },
+            unchangedFiles: ['imgA'],
+          }),
+        ).toThrow('invalid stored whiteboard scene');
+        // Corrupted file row and board version were NOT overwritten.
+        expect(
+          db.get<{ data: string; bytes: number }>(
+            'SELECT data, bytes FROM whiteboard_files WHERE board_id = ? AND file_id = ?',
+            idA,
+            'imgA',
+          ),
+        ).toEqual({ data: badData, bytes: badBytes });
+        expect(db.get<{ version: number }>('SELECT version FROM whiteboards WHERE id = ?', idA)?.version).toBe(1);
+
+        // Sibling board B remains completely readable and writable.
+        expect(store.get(idB)?.data.files).toEqual({ imgB });
+        expect(store.getFile(idB, 'imgB')).toEqual(imgB);
+      }
+
+      const savedB = store.save(idB, {
+        version: 1,
+        data: { elements: [{ id: 'eb', fileId: 'imgB' }, { id: 'eb2' }], appState: {}, files: {} },
+        unchangedFiles: ['imgB'],
+      });
+      expect(savedB).toMatchObject({ ok: true, board: { version: 2 } });
+
+      // Repairing Board A's file row restores get, getFile, and save cleanly.
+      db.run('UPDATE whiteboard_files SET data = ?, bytes = ? WHERE board_id = ? AND file_id = ?', orig.data, orig.bytes, idA, 'imgA');
+      expect(store.getFile(idA, 'imgA')).toEqual(imgA);
+      expect(store.get(idA)?.data.files).toEqual({ imgA });
+      expect(
+        store.save(idA, {
+          version: 1,
+          data: { elements: [{ id: 'ea', fileId: 'imgA' }, { id: 'ea2' }], appState: {}, files: {} },
+          unchangedFiles: ['imgA'],
+        }),
+      ).toMatchObject({ ok: true, board: { version: 2 } });
+    } finally {
+      db.close();
+    }
+  });
+
+  test('legacy pre-v3 inline files migrate cleanly via moveBoards and split into whiteboard_files on next save', () => {
+    const base = tempDir();
+    const settingsFile = join(base, 'settings.json');
+    const legacyHubDb = hubDBBeside(settingsFile, 'settings');
+    const { database } = pluginPaths(base, 'whiteboard')!;
+
+    const legacyImg: BoardFile = { id: 'legacy1', mimeType: 'image/png', dataURL: 'data:image/png;base64,TEVH', created: 42 };
+    const legacyPayload = JSON.stringify({
+      elements: [{ id: 'pic', type: 'image', fileId: 'legacy1' }],
+      appState: {},
+      files: { legacy1: legacyImg },
+    });
+    const legacyBytes = Buffer.byteLength(legacyPayload, 'utf8');
+
+    // Construct an authentic pre-v3 (version 2) whiteboard schema in hub-<host>.db (no whiteboard_files table).
+    withShared(legacyHubDb, (db) => {
+      db.migrate('whiteboard', [
+        `CREATE TABLE whiteboards (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          data TEXT NOT NULL,
+          bytes INTEGER NOT NULL,
+          version INTEGER NOT NULL DEFAULT 1,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE whiteboard_workspaces (
+          board_id TEXT NOT NULL,
+          machine TEXT NOT NULL,
+          workspace TEXT NOT NULL,
+          bound_at INTEGER NOT NULL,
+          PRIMARY KEY (board_id, machine, workspace),
+          FOREIGN KEY (board_id) REFERENCES whiteboards(id) ON DELETE CASCADE
+        );`,
+        `ALTER TABLE whiteboards ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
+         ALTER TABLE whiteboards ADD COLUMN bindings_version INTEGER NOT NULL DEFAULT 1;`,
+      ]);
+      db.run(
+        'INSERT INTO whiteboards (id, title, data, bytes, version, created_at, updated_at, revision, bindings_version) VALUES (?, ?, ?, ?, 1, 100, 100, 1, 1)',
+        'legacyboard0000000000001',
+        'Legacy',
+        legacyPayload,
+        legacyBytes,
+      );
+    });
+
+    // prepareBoardStorage runs moveBoards with MIGRATIONS.slice(0, 2) on legacyHubDb and inserts into v3 database.
+    prepareBoardStorage(settingsFile, database);
+    withShared(legacyHubDb, (db) => {
+      expect(db.get("SELECT name FROM sqlite_master WHERE name='whiteboards'")).toBeUndefined();
+      expect(db.get("SELECT name FROM sqlite_master WHERE name='whiteboard_files'")).toBeUndefined();
+    });
+
+    const store = new WhiteboardStore(database, discard);
+    // Transparent pre-v3 read via get() and getFile() before any save.
+    expect(store.get('legacyboard0000000000001')?.data.files).toEqual({ legacy1: legacyImg });
+    expect(store.getFile('legacyboard0000000000001', 'legacy1')).toEqual(legacyImg);
+    withShared(database, (db) => {
+      expect(db.all('SELECT * FROM whiteboard_files WHERE board_id = ?', 'legacyboard0000000000001')).toEqual([]);
+    });
+
+    // Next save (even with unchangedFiles from LiveBoard) migrates inline files into whiteboard_files!
+    const saved = store.save('legacyboard0000000000001', {
+      version: 1,
+      data: {
+        elements: [
+          { id: 'pic', type: 'image', fileId: 'legacy1' },
+          { id: 'stroke', type: 'rectangle' },
+        ],
+        appState: {},
+        files: {},
+      },
+      unchangedFiles: ['legacy1'],
+      nowMs: 200,
+    });
+    expect(saved.ok).toBe(true);
+    withShared(database, (db) => {
+      const wb = db.get<{ data: string; bytes: number }>('SELECT data, bytes FROM whiteboards WHERE id = ?', 'legacyboard0000000000001')!;
+      expect(JSON.parse(wb.data).files).toEqual({});
+      expect(wb.bytes).toBe(Buffer.byteLength(wb.data, 'utf8'));
+      const fRows = db.all<{ file_id: string }>('SELECT file_id FROM whiteboard_files WHERE board_id = ?', 'legacyboard0000000000001');
+      expect(fRows).toEqual([{ file_id: 'legacy1' }]);
+    });
+    expect(store.get('legacyboard0000000000001')?.data.files).toEqual({ legacy1: legacyImg });
+    expect(store.getFile('legacyboard0000000000001', 'legacy1')).toEqual(legacyImg);
+  });
+
+  test('getFile serves closed-board images directly without parsing whiteboards.data (direct, worker, and HTTP)', async () => {
+    const dbPath = join(tempDir(), 'wb-getfile.db');
+    const direct = new WhiteboardStore(dbPath, discard);
+    const img: BoardFile = {
+      id: 'photo1',
+      mimeType: 'image/png',
+      dataURL: 'data:image/png;base64,' + 'Q'.repeat(4096),
+      created: 555,
+    };
+    const made = direct.create({
+      title: 'Photo Board',
+      data: {
+        elements: [{ id: 'p1', type: 'image', fileId: 'photo1' }],
+        appState: {},
+        files: { photo1: img },
+      },
+    });
+    if (!made.ok) throw new Error('create failed');
+    const id = made.board.id;
+
+    // Direct store.getFile must never parse the scene JSON.
+    const sceneSpy = spyOn(whiteboardDataSchema, 'safeParse');
+    try {
+      expect(direct.getFile(id, 'photo1')).toEqual(img);
+      expect(direct.getFile(id, 'missing')).toBeUndefined();
+      expect(sceneSpy).toHaveBeenCalledTimes(0);
+    } finally {
+      sceneSpy.mockRestore();
+    }
+
+    // WorkerWhiteboardStore + HTTP route on closed board serves the image via getFile RPC.
+    const workerStore = new WorkerWhiteboardStore(dbPath, discard);
+    try {
+      const h = makeHub({ store: workerStore });
+      const res = await h.request('GET', `/api/p/whiteboard/boards/${id}/files/photo1`);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual(img);
+      expect((await h.request('GET', `/api/p/whiteboard/boards/${id}/files/missing`)).status).toBe(404);
+    } finally {
+      await workerStore.close();
+    }
   });
 });

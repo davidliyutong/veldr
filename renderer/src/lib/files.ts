@@ -126,12 +126,8 @@ export class UploadDisconnected extends ApiError {
   }
 }
 
-export interface UploadLeaseInfo {
-  readonly uploadId: string;
-  readonly offset: number;
-  readonly totalBytes: number;
-  readonly leaseExpiresAt: number;
-}
+import type { UploadLeaseInfo } from '@workspace/hub-contract/machine';
+export type { UploadLeaseInfo };
 
 export interface UploadOptions {
   /** Bytes of the body sent so far (total including any resumed offset). */
@@ -236,10 +232,18 @@ export async function queryUploadLease(basePath: string, uploadId: string, signa
   }
   try {
     const j = (await res.json()) as Partial<UploadLeaseInfo>;
-    if (typeof j.uploadId === 'string' && typeof j.offset === 'number' && j.offset >= 0) {
+    if (j.uploadId === uploadId && typeof j.offset === 'number' && Number.isSafeInteger(j.offset) && j.offset >= 0) {
       return {
         uploadId: j.uploadId,
         offset: j.offset,
+        ...(j.commit !== undefined
+          ? {
+              commit:
+                j.commit?.state === 'committed' && typeof j.commit.path === 'string' && j.commit.path
+                  ? { state: 'committed' as const, path: j.commit.path }
+                  : { state: 'unknown' as const },
+            }
+          : {}),
         totalBytes: typeof j.totalBytes === 'number' ? j.totalBytes : 0,
         leaseExpiresAt: typeof j.leaseExpiresAt === 'number' ? j.leaseExpiresAt : 0,
       };

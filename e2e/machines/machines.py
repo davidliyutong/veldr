@@ -556,7 +556,8 @@ def up_docker(img, payload=None, requested_arch=None):
     if docker_ids(img['name']):
         return False
     ref, arch = fetch(img, requested_arch=requested_arch)
-    argv = ['docker', 'run', '-d', '--rm', '--platform', f'linux/{arch}', '--name', cname(img),
+    # The TTL sleeper cannot reap daemonized terminal cores after migration.
+    argv = ['docker', 'run', '-d', '--rm', '--init', '--platform', f'linux/{arch}', '--name', cname(img),
             '--label', f"{LABEL}={img['name']}"]
     if payload:
         argv += ['-v', f'{payload}:/payload:ro']

@@ -189,6 +189,10 @@ export class GUI {
     this.endWM();
   }
 
+  canSuspend() {
+    return !this.running && !this.keepTimer;
+  }
+
   private endWM(): void {
     const r = this.running;
     if (!r) return;
@@ -483,6 +487,7 @@ export function guiMachine(o: GUIMachineOptions = {}) {
       // The display servers' and the keeper's output (display/server.ts,
       // startKeeper).
       logs: ['xvfb.log', 'xwayland.log', 'gui-keep.log'].map((f) => posix.join(env.host, f)),
+      canSuspend: () => gui.canSuspend(),
       handOver: () => gui.handOver(),
       close: () => gui.close(),
     };

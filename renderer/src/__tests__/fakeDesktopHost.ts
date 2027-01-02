@@ -1,3 +1,4 @@
+import type { ProxyRule } from '@workspace/desktop-contract';
 import {
   createDesktopHost,
   setHostForTest,
@@ -92,6 +93,9 @@ export interface FakeDesktopHost {
   liveBrowserViews: Set<string>;
   createResult: (opts: BrowserCreateOptions) => BrowserViewResult;
   emitNavState(st: BrowserNavState): void;
+  /** The shell's proxy rules; this window's hub is 'local'. */
+  proxyRules: ProxyRule[];
+  emitProxyRulesChanged(): void;
   emitPopupOpen(ev: BrowserPopupOpen): void;
   emitPopupClosed(ev: BrowserPopupClosed): void;
   emitViewFocus(ev: BrowserViewFocus): void;
@@ -107,6 +111,12 @@ export interface FakeDesktopHost {
  * and isolatedVscode enabled for deterministic unit testing. */
 export function createFakeDesktopHost(): FakeDesktopHost {
   const nav = event<BrowserNavState>();
+  const proxyChanged = event<void>();
+  const changeRules = async (next: ProxyRule[]) => {
+    fake.proxyRules = next;
+    proxyChanged.emit();
+    return { ok: true } as const;
+  };
   const popupOpen = event<BrowserPopupOpen>();
   const popupClosed = event<BrowserPopupClosed>();
   const viewFocus = event<BrowserViewFocus>();
@@ -160,6 +170,8 @@ export function createFakeDesktopHost(): FakeDesktopHost {
     liveBrowserViews: new Set<string>(),
     createResult: () => ({ ok: true }),
     emitNavState: nav.emit,
+    proxyRules: [],
+    emitProxyRulesChanged: proxyChanged.emit,
     emitPopupOpen: popupOpen.emit,
     emitPopupClosed: popupClosed.emit,
     emitViewFocus: viewFocus.emit,
@@ -233,6 +245,12 @@ export function createFakeDesktopHost(): FakeDesktopHost {
         onViewFocus: viewFocus.subscribe,
         onShortcut: shortcut.subscribe,
         onFoundInPage: foundInPage.subscribe,
+        proxyRules: async () => ({ ok: true, hubId: 'local', rules: [...fake.proxyRules] }),
+        setProxyRule: ({ replaces, ...rule }) =>
+          changeRules([...fake.proxyRules.filter((r) => r.pattern !== (replaces ?? rule.pattern)), { ...rule, hubId: 'local' }]),
+        enableProxyRule: (pattern, enabled) => changeRules(fake.proxyRules.map((r) => (r.pattern === pattern ? { ...r, enabled } : r))),
+        removeProxyRule: (pattern) => changeRules(fake.proxyRules.filter((r) => r.pattern !== pattern)),
+        onProxyRulesChanged: proxyChanged.subscribe,
       },
       profiles: {
         available: true,

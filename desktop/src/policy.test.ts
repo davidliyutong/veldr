@@ -136,14 +136,24 @@ test('permissions require both the requesting frame and top window to belong to 
   assert.equal(webPreferences.contextIsolation, true);
   assert.equal(webPreferences.nodeIntegration, false);
   assert.equal(webPreferences.webSecurity, true);
-  // The app's windows: its session, its preload in each frame (sandboxed,
-  // no Node); the main window only relaxes autoplay (notification sounds).
+  // The app's secondary windows (program/VS Code) keep subframe preload (frames.cjs).
   const app = appWindowPreferences('/app/frames.cjs');
   assert.deepEqual(app, { ...webPreferences, nodeIntegrationInSubFrames: true, partition: APP_PARTITION, preload: '/app/frames.cjs' });
   assert.equal(app.sandbox, true);
   assert.equal(app.nodeIntegration, false);
+  assert.equal('backgroundThrottling' in app, false);
+  // The main window keeps backgroundThrottling off (for shared-process detached
+  // portals), disables subframe preload (first-party UI has no iframes), and
+  // relaxes autoplay for notification sounds.
   const main = mainWindowPreferences('/app/preload.cjs');
-  assert.deepEqual({ ...main, autoplayPolicy: undefined }, { ...appWindowPreferences('/app/preload.cjs'), autoplayPolicy: undefined });
+  assert.deepEqual(main, {
+    ...webPreferences,
+    nodeIntegrationInSubFrames: false,
+    backgroundThrottling: false,
+    autoplayPolicy: 'no-user-gesture-required',
+    partition: APP_PARTITION,
+    preload: '/app/preload.cjs',
+  });
   // Native WebContentsView replaces <webview>, so webviewTag is disabled everywhere.
   assert.equal(main.webviewTag, false);
   assert.equal(webPreferences.webviewTag, false);
@@ -186,6 +196,7 @@ test('browserViewPreferences and vscodeViewPreferences harden native WebContents
   const codePrefs = vscodeViewPreferences('persist:code-local_gpu-1', '/app/frames.cjs');
   assert.equal(codePrefs.partition, 'persist:code-local_gpu-1');
   assert.equal(codePrefs.preload, '/app/frames.cjs');
+  assert.equal(codePrefs.nodeIntegrationInSubFrames, true);
   assert.equal(codePrefs.sandbox, true);
   assert.equal(codePrefs.contextIsolation, true);
   assert.equal(codePrefs.webviewTag, false);
@@ -260,6 +271,7 @@ test('browser switches disable FedCM + macOS passkeys', () => {
     },
     'darwin',
   );
+  assert.equal(switches.get('blink-settings'), 'dnsPrefetchingEnabled=false');
   assert.equal(mergedMac, 'ExistingFeature,FedCm,WebAuthenticationMacOsPasskeys,WebAuthenticationTouchIdAuthenticator');
 });
 
@@ -446,13 +458,7 @@ test('IPC endpoint table defines valid window, mode, platform, and schema rules 
     assert.ok(ep.modes.length > 0, ep.name);
   }
   // Local-only endpoints never allow remote mode.
-  for (const name of [
-    'folderQueue.open',
-    'folderQueue.wanted',
-    'fullDiskAccess.open',
-    'fullDiskAccess.revealTerminalCore',
-    'fullDiskAccess.relaunch',
-  ] as const) {
+  for (const name of ['folderQueue.open', 'folderQueue.wanted', 'privacy.grant', 'privacy.relaunch'] as const) {
     assert.deepEqual(HOST_ENDPOINTS[name].modes, ['local'], name);
   }
   // Detached-only endpoint excludes main window.
@@ -481,7 +487,7 @@ test('IPC validation checks sender top-level frame, window allowlist, mode, and 
   // Main-only endpoints reject detached windows.
   for (const [ch, kind, args] of [
     [channels.foldersWanted, 'send', [true]],
-    [channels.openFullDiskAccess, 'send', []],
+    [channels.grantPrivacy, 'send', [{ permission: 'accessibility', programs: [] }]],
     [channels.haptic, 'send', []],
     [channels.notifySupported, 'call', []],
     [channels.notifyShow, 'call', [{ title: 'hi' }]],
@@ -500,12 +506,20 @@ test('IPC validation checks sender top-level frame, window allowlist, mode, and 
   const okOver = validateIpcCall(channels.windowIsOverMain, 'call', f.mainEvent, f.forChild({ x: 10, y: 20 }), f.policy);
   assert.equal(okOver.ok, true);
 
+  // windows.ready is allowed for main and detached targets across local and remote modes, with void params.
+  assert.equal(validateIpcCall(channels.windowReady, 'send', f.mainEvent, [], f.policy).ok, true);
+  assert.equal(validateIpcCall(channels.windowReady, 'send', f.mainEvent, f.forChild(), f.policy).ok, true);
+  assert.equal(validateIpcCall(channels.windowReady, 'send', f.mainEvent, ['extra'], f.policy).ok, false);
+  assert.deepEqual(validateIpcCall(channels.windowReady, 'send', f.mainSubframeEvent, [], f.policy), {
+    ok: false,
+    code: 'invalid_sender',
+  });
+
   // Remote mode denies local-only endpoints while permitting remote-capable endpoints.
   const remote = ipcFixture({ mode: 'remote', platform: 'darwin' });
   for (const [ch, args] of [
     [channels.foldersWanted, [true]],
-    [channels.openFullDiskAccess, []],
-    [channels.revealTerminalCore, ['internal']],
+    [channels.grantPrivacy, [{ permission: 'accessibility', programs: [] }]],
     [channels.relaunch, []],
   ] as const) {
     assert.deepEqual(validateIpcCall(ch, 'send', remote.mainEvent, [...args], remote.policy), { ok: false, code: 'mode_not_allowed' }, ch);
@@ -513,17 +527,13 @@ test('IPC validation checks sender top-level frame, window allowlist, mode, and 
   assert.equal(validateIpcCall(channels.verifyProve, 'call', remote.mainEvent, ['n'.repeat(43)], remote.policy).ok, true);
   assert.equal(validateIpcCall(channels.notifyShow, 'call', remote.mainEvent, [{ title: 'remote alert' }], remote.policy).ok, true);
   assert.equal(validateIpcCall(channels.haptic, 'send', remote.mainEvent, [], remote.policy).ok, true);
+  assert.equal(validateIpcCall(channels.windowReady, 'send', remote.mainEvent, [], remote.policy).ok, true);
+  assert.equal(validateIpcCall(channels.windowReady, 'send', remote.mainEvent, remote.forChild(), remote.policy).ok, true);
 
   // Platform restrictions deny macOS-only channels on Linux and Windows.
   for (const plat of ['linux', 'win32'] as const) {
     const nonMac = ipcFixture({ mode: 'local', platform: plat });
-    for (const ch of [
-      channels.haptic,
-      channels.openFullDiskAccess,
-      channels.revealTerminalCore,
-      channels.relaunch,
-      channels.fullScreenQuery,
-    ]) {
+    for (const ch of [channels.haptic, channels.grantPrivacy, channels.relaunch, channels.fullScreenQuery]) {
       assert.deepEqual(
         validateIpcCall(ch, 'send', nonMac.mainEvent, [], nonMac.policy),
         { ok: false, code: 'platform_not_allowed' },

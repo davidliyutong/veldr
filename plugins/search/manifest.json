@@ -5,14 +5,13 @@
     "host": "^1.0.0"
   },
   "api": "workbench",
-  "defaultInstall": true,
+  "category": "development",
   "entrypoints": {
     "hub": "hub/index.ts",
     "machine": "machine/index.ts",
     "ui": "ui/package.ts"
   },
   "order": 28,
-  "build": true,
   "ui": "lazy",
   "hub": {
     "host": "extension",
@@ -21,6 +20,12 @@
   "operation": "search",
   "machine": true,
   "machineOrder": 125,
+  "native": {
+    "rust": "native",
+    "targets": [
+      "machine"
+    ]
+  },
   "shortcuts": [
     {
       "id": "view.panel.search",

@@ -183,6 +183,7 @@ export const databasesMachine = (o: DatabasesMachineOptions = {}) =>
     }
 
     return {
+      canSuspend: () => sessions.size === 0,
       housekeep: reap,
       close: closeAll,
       actions: {

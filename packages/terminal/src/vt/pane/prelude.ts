@@ -1,7 +1,7 @@
 // Prelude replay and scroll-position preservation helpers for TermPane.
 
 import type { Prelude } from '../../preludes';
-import { findPlace, noteScroll, takeScroll } from '../scrollMemory';
+import { findPlace, noteScroll, takeScroll, type Place } from '../scrollMemory';
 import { newFrame, type Frame, Terminal } from '../terminal';
 import type { Vt } from '../runtime';
 import { rowCols } from './types';
@@ -58,9 +58,9 @@ function replayPrelude(term: Terminal, p: Prelude) {
   term.resize(live.cols, live.rows);
 }
 
-/** The rows a frame shows, as trimmed text lines. */
+/** The visible rows a frame shows (excluding any below-overscan row), as trimmed text lines. */
 export function frameText(frame: Frame): string[] {
-  return frame.lines.map((r) => rowCols(r).text.trimEnd());
+  return frame.lines.slice(0, frame.rows).map((r) => rowCols(r).text.trimEnd());
 }
 
 /** Notes where the view is before its emulator goes (scrollMemory.ts). */
@@ -76,7 +76,11 @@ export function savePaneScroll(m: string, address: string, term: Terminal | unde
 /** Scrolls a new emulator, its first paint in, where the view was left. */
 export function restorePaneScroll(m: string, address: string, term: Terminal | undefined, frame: Frame) {
   const was = takeScroll(m, address);
-  if (!was || !term || term.altScreen) return;
+  if (was && term) restorePlace(was, term, frame);
+}
+
+export function restorePlace(was: Place, term: Terminal, frame: Frame) {
+  if (term.altScreen) return;
   const show = (offset: number) => term.scroll(offset - term.scrollbar().offset);
   const offset = findPlace(was, {
     bar: () => term.scrollbar(),
@@ -85,6 +89,8 @@ export function restorePaneScroll(m: string, address: string, term: Terminal | u
       term.update(frame);
       return frameText(frame);
     },
+    sliceRows: (startY, count) => term.screenRowsText(startY, count),
+    searchRows: (needle) => term.searchScreenRows(needle),
   });
   show(offset);
 }

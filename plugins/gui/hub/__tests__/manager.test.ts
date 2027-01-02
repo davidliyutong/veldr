@@ -25,6 +25,7 @@ afterEach(async () => {
 });
 
 interface SetupOptions {
+  offline?: boolean;
   flags?: Record<string, string>;
   status?: Partial<GUIStatus>;
   encoder?: (os: string, arch: string, libc?: string) => Promise<{ gz: Uint8Array; digest: string }>;
@@ -49,6 +50,7 @@ function setup(o: SetupOptions = {}) {
     logger: (l) => void logs.push(l),
     publish: (st) => void states.push(st),
     encoder: o.encoder,
+    offline: o.offline,
     timing: { retryMinMs: 10, retryMaxMs: 100, detachMs: 300, interruptPauseMs: 1, pendingMs: 10 },
   });
   stops.push(running(machines), running(mgr));
@@ -182,6 +184,13 @@ describe('preparing a display', () => {
     expect(t.disp.actions.slice(0, 3)).toEqual(['status', 'install', 'start auto']);
     expect(t.phases()).toEqual(['installing', 'starting', 'ready']);
     expect(t.audit.records().map((r) => r.event)).toContain('gui.install');
+  });
+
+  test('an offline hub can start an installed display but never requests a package download', async () => {
+    const missing = setup({ offline: true, status: { xvfb: undefined, installable: true } });
+    const installed = setup({ offline: true });
+    await Promise.all([missing.phase('unavailable'), installed.phase('ready')]);
+    expect(missing.disp.actions).toEqual(['status']);
   });
 
   test('unavailable and unsupported', async () => {

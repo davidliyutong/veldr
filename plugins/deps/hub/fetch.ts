@@ -1,6 +1,12 @@
-// Manifests use the public metadata policy. A confirmed manual SDK override
-// uses the operator's registry, which may be on a private network.
+// Manifests use the public metadata policy. The SDK's updates and overrides
+// use the operator's registry, which may be on a private network.
+import { execFile } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
+import { z } from '../../../backend/shared/vendor/zod.ts';
 import { Fail } from '../../../backend/plugin-api/errors.ts';
 import {
   isLoopbackHost,
@@ -11,7 +17,13 @@ import {
 } from '../../../backend/plugin-api/network.ts';
 import { createOutboundFetch } from '../../../backend/plugin-api/network.ts';
 import { receiveResponse } from '../../../backend/plugin-api/network.ts';
-import { MAX_MANIFEST_BYTES, MAX_SIG_BYTES, isValidSemver, type ManifestChannel } from '../../../backend/plugin-api/artifacts.ts';
+import {
+  MAX_MANIFEST_BYTES,
+  MAX_SIG_BYTES,
+  isValidSemver,
+  isValidSha512Sri,
+  type ManifestChannel,
+} from '../../../backend/plugin-api/artifacts.ts';
 import { sha256Hex, sha512Sri } from '../../../backend/plugin-api/downloads.ts';
 import { downloadURLRefusal, shownURL } from '../../../backend/plugin-api/network.ts';
 import { CLAUDE_SDK, MAX_SDK_TARBALL, MAX_SDK_UNPACKED, NPM_REGISTRY, tarballURL } from '../../../backend/plugin-api/sdk.ts';
@@ -20,6 +32,8 @@ import { CLAUDE_SDK, MAX_SDK_TARBALL, MAX_SDK_UNPACKED, NPM_REGISTRY, tarballURL
 const UPSTREAM = ['vel', 'dr'].join('');
 
 const REGISTRY_FETCH_TIMEOUT_MS = 60_000;
+const MAX_RELEASE_BYTES = 256 << 10;
+const TRY_MS = 30_000;
 
 export type { FetchLike };
 
@@ -146,25 +160,19 @@ export interface ResolvedSdkFromRegistry {
   readonly bytes: Buffer;
 }
 
-/** Downloads a specific version of `@anthropic-ai/claude-agent-sdk` from the
- * configured npm registry and computes both its SHA-512 SRI tarball digest and
- * its `sdk.mjs` SHA-256 digest in memory (zip-bomb bounded, zero temp files). */
-export async function resolveClaudeSdkFromRegistry(
-  version: string,
-  opts: {
-    readonly registry?: string;
-    readonly offline?: boolean;
-    readonly fetch?: FetchLike;
-    readonly allowLoopback?: boolean;
-    readonly signal?: AbortSignal;
-    readonly timeoutMs?: number;
-  } = {},
-): Promise<ResolvedSdkFromRegistry> {
+interface RegistryOptions {
+  readonly registry?: string;
+  readonly offline?: boolean;
+  readonly fetch?: FetchLike;
+  readonly allowLoopback?: boolean;
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+}
+
+/** A bounded GET of url(registry), without redirects or credentials. */
+async function fromRegistry(url: (registry: string) => string, max: number, opts: RegistryOptions): Promise<Buffer> {
   if (opts.offline) {
     throw new Fail('offline', 400, 'hub is offline; supply explicit integrity and entrySha256 digests instead');
-  }
-  if (!isValidSemver(version)) {
-    throw new Fail('bad_request', 400, 'version must be a valid semver string');
   }
   const registry = opts.registry || NPM_REGISTRY;
   const whyUrl = downloadURLRefusal(registry);
@@ -174,24 +182,105 @@ export async function resolveClaudeSdkFromRegistry(
   if (regUrl.protocol !== 'https:' && !(loopback && regUrl.protocol === 'http:')) {
     throw new Fail('bad_request', 400, 'npm registry must use https');
   }
-
-  const file = `claude-agent-sdk-${version}.tgz`;
-  const url = tarballURL({ ...CLAUDE_SDK, version, file }, registry);
-  const fetcher = opts.fetch ?? createOutboundFetch({ policy: { kind: 'metadata', offline: opts.offline } });
+  const target = url(registry);
+  const fetcher =
+    opts.fetch ??
+    createOutboundFetch({
+      policy: { kind: 'metadata', offline: opts.offline },
+    });
   const timeout = AbortSignal.timeout(opts.timeoutMs ?? REGISTRY_FETCH_TIMEOUT_MS);
   const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
-
-  let bytes: Buffer;
   try {
-    const res = await receiveResponse(() => fetcher(url, { method: 'GET', credentials: 'omit', redirect: 'manual', signal }), signal);
-    bytes = await readBoundedResponse(res, MAX_SDK_TARBALL, url, {}, signal);
+    const res = await receiveResponse(
+      () =>
+        fetcher(target, {
+          method: 'GET',
+          credentials: 'omit',
+          redirect: 'manual',
+          signal,
+        }),
+      signal,
+    );
+    const bytes = await readBoundedResponse(res, max, target, {}, signal);
     signal.throwIfAborted();
+    return bytes;
   } catch (error) {
     if (opts.signal?.aborted) throw new Fail('cancelled', 499);
     if (error instanceof Fail) throw error;
-    throw new Fail('registry_fetch_failed', 502, `failed to fetch ${shownURL(url)}`);
+    throw new Fail('registry_fetch_failed', 502, `failed to fetch ${shownURL(target)}`);
   }
+}
+
+const releaseSchema = z.object({
+  version: z.string().refine(isValidSemver),
+  dist: z.object({ integrity: z.string().refine(isValidSha512Sri) }),
+});
+
+/** The SDK's latest release, or the given one, as the registry describes it. */
+export async function sdkRelease(version: string | undefined, opts: RegistryOptions): Promise<{ version: string; integrity: string }> {
+  const path = `/${CLAUDE_SDK.name}/${version ?? 'latest'}`;
+  const bytes = await fromRegistry((registry) => registry.replace(/\/+$/, '') + path, MAX_RELEASE_BYTES, opts);
+  try {
+    const found = releaseSchema.parse(JSON.parse(bytes.toString('utf8')));
+    if (version !== undefined && found.version !== version) throw new Error(`it describes ${found.version}`);
+    return { version: found.version, integrity: found.dist.integrity };
+  } catch (e) {
+    throw new Fail('registry_fetch_failed', 502, `${path} of the npm registry is unusable: ${(e as Error).message}`);
+  }
+}
+
+/** Loads an SDK's entry in a process of its own: a release the adapter
+ * cannot use must not replace one it can. This executable runs it as Bun. */
+export async function trySdk(sdk: { readonly version: string; readonly bytes: Buffer }, signal?: AbortSignal): Promise<void> {
+  const entry = extractTarEntry(gunzipSync(sdk.bytes, { maxOutputLength: MAX_SDK_UNPACKED }), CLAUDE_SDK.entry);
+  const dir = await mkdtemp(join(tmpdir(), 'agent-sdk-'));
+  try {
+    await writeFile(join(dir, CLAUDE_SDK.entry), entry!, { mode: 0o600 });
+    await writeFile(
+      join(dir, 'try.mjs'),
+      `import { query } from './${CLAUDE_SDK.entry}';\nif (typeof query !== 'function') throw new Error('it exports no query()');\n`,
+    );
+    const { SystemRoot, PATH } = process.env;
+    await promisify(execFile)(process.execPath, ['--no-env-file', '--no-install', join(dir, 'try.mjs')], {
+      cwd: dir,
+      env: {
+        PATH,
+        HOME: dir,
+        USERPROFILE: dir,
+        TMPDIR: dir,
+        TEMP: dir,
+        ...(SystemRoot ? { SystemRoot } : {}),
+        BUN_BE_BUN: '1',
+      },
+      timeout: TRY_MS,
+      windowsHide: true,
+      signal,
+    });
+  } catch (e) {
+    if (signal?.aborted) throw new Fail('cancelled', 499);
+    throw new Fail('sdk_unusable', 502, `${CLAUDE_SDK.name} ${sdk.version} does not load: ${(e as Error).message}`);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+/** Downloads a version of `@anthropic-ai/claude-agent-sdk` from the
+ * configured npm registry and computes its tarball's SHA-512 (which must be
+ * the published one when integrity is given) and its entry's SHA-256 in
+ * memory (zip-bomb bounded, zero temp files). */
+export async function resolveClaudeSdkFromRegistry(
+  version: string,
+  opts: RegistryOptions & { readonly integrity?: string } = {},
+): Promise<ResolvedSdkFromRegistry> {
+  if (!opts.offline && !isValidSemver(version)) {
+    throw new Fail('bad_request', 400, 'version must be a valid semver string');
+  }
+  const file = `claude-agent-sdk-${version}.tgz`;
+  const bytes = await fromRegistry((registry) => tarballURL({ ...CLAUDE_SDK, version, file }, registry), MAX_SDK_TARBALL, opts);
   const integrity = sha512Sri(bytes);
+  if (opts.integrity !== undefined && integrity !== opts.integrity) {
+    throw new Fail('invalid_tarball', 502, `${file} is not the tarball the npm registry published`);
+  }
 
   let tarBuf: Buffer;
   try {

@@ -139,7 +139,7 @@ export class FakeChatHost {
       return reply({ ok: true, plugin: this.sdk === 'installed' ? { installed: true } : { installed: false, error: this.sdkError } });
     }
     if (h.op !== Op.Plugin || h.plugin !== 'chat' || h.action !== 'open') return reply({ ok: false, error: 'unsupported op' });
-    const start = (h.params as { start?: boolean } | undefined)?.start !== false;
+    const start = h.service_start !== false;
     this.opens.push(start);
     if (this.openErr) return reply({ ok: false, code: this.openErr, error: 'refused' });
     if (!this.running && !start) return reply({ ok: false, code: NOT_RUNNING, error: 'no chat host' });

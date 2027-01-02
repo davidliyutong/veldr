@@ -116,12 +116,11 @@ export class Conn {
    * broke, or close(). */
   readonly closed: Promise<void>;
   /** Lines that are no JSON-RPC message, longer than MAX_LINE, answers to
-   * requests not made, and notifications without a mapping (passedOver), by
-   * method. */
+   * requests not made, and notifications without a mapping (passedOver). */
   malformed = 0;
   oversized = 0;
   strayReplies = 0;
-  private readonly unknown = new Map<string, number>();
+  private unknown = 0;
   private readonly pending = new Map<number, Pending>();
   private next = 0;
   private done = false;
@@ -215,8 +214,8 @@ export class Conn {
     let m: unknown;
     try {
       m = JSON.parse(text);
-    } catch (e) {
-      if (++this.malformed === 1) this.logf(`passed over a line that is no JSON-RPC message: ${(e as Error).message}`);
+    } catch {
+      if (++this.malformed === 1) this.logf('passed over a line that is no JSON-RPC message');
       return;
     }
     if (typeof m !== 'object' || m === null || Array.isArray(m)) {
@@ -229,9 +228,8 @@ export class Conn {
       try {
         if (hasID) this.h.request(new ServerRequest(this, w.id, w.method, w.params));
         else this.h.notification(w.method, w.params, typeof w.emittedAtMs === 'number' && w.emittedAtMs > 0 ? w.emittedAtMs : Date.now());
-      } catch (e) {
-        // A message the session could not read is passed over.
-        this.passedOver(`${w.method} (${(e as Error).message})`);
+      } catch {
+        this.passedOver();
       }
       return;
     }
@@ -253,20 +251,13 @@ export class Conn {
     }
   }
 
-  /** Counts a notification the session has no mapping for, and logs its
-   * method the first time. */
-  passedOver(method: string): void {
-    const k = this.unknown.size >= 256 && !this.unknown.has(method) ? '(others)' : method;
-    const n = (this.unknown.get(k) ?? 0) + 1;
-    this.unknown.set(k, n);
-    if (n === 1) this.logf(`passing over the notification ${k}`);
+  /** Count unknown frames without retaining agent-supplied text. */
+  passedOver(): void {
+    if (++this.unknown === 1) this.logf('passed over an unknown notification');
   }
 
-  /** How many notifications were passed over. */
   unknownCount(): number {
-    let n = 0;
-    for (const v of this.unknown.values()) n += v;
-    return n;
+    return this.unknown;
   }
 
   /** Writes one message; its failure is the end of the app-server's input,

@@ -20,7 +20,8 @@ import {
   type HelloReply,
   type SessionMode,
 } from './hello';
-import { Multiplexer, type MuxOptions, type MuxStream } from './mux';
+import { Multiplexer, type MuxLike, type MuxOptions, type MuxStream } from './mux';
+import { acceptNativeServerSession, openNativeClientSession, tryGetBridgeNativeAddon } from './nativeSession';
 import { NoiseIKInitiator, NoiseIKResponder, derivePerLaneCiphers, wrapEncryptedTransport, type NoiseHandshakeResult } from './noise';
 import { firstControl, isSinglePipe, type Transport } from './transport';
 import { deriveSessionVerifyKey } from './verify';
@@ -84,9 +85,9 @@ export interface HublinkSession {
   /** 64-char hex vault verify key derived from the Noise handshake hash (PLAN.md §6.8). */
   readonly verifyKey?: string;
   /** Underlying L1 Multiplexer for streams, ping, goaway, and session messages. */
-  readonly mux: Multiplexer;
-  openStream: Multiplexer['openStream'];
-  ping: Multiplexer['ping'];
+  readonly mux: MuxLike;
+  openStream: MuxLike['openStream'];
+  ping: MuxLike['ping'];
   close(reason?: string): void;
 }
 
@@ -220,6 +221,16 @@ export async function openClientSession(transport: Transport, opts: ClientSessio
       ),
     );
   }
+  if (transport.kind !== 'memory' && !opts.ephemeralKeyPair && isSinglePipe(transport)) {
+    const addon = tryGetBridgeNativeAddon();
+    if (!addon)
+      throw abortHandshake(
+        transport,
+        'native session unavailable',
+        new HublinkHandshakeError('handshake_failed', 'native session unavailable'),
+      );
+    return openNativeClientSession(addon, transport, opts);
+  }
   const clientHelloBytes = encodeHello(opts.hello);
 
   const noise = new NoiseIKInitiator({
@@ -306,6 +317,16 @@ export async function acceptServerSession(transport: Transport, opts: ServerSess
         'hublink L2 session requires a Noise IK transport; stdio uses the L1 multiplexer directly',
       ),
     );
+  }
+  if (transport.kind !== 'memory' && !opts.ephemeralKeyPair && isSinglePipe(transport)) {
+    const addon = tryGetBridgeNativeAddon();
+    if (!addon)
+      throw abortHandshake(
+        transport,
+        'native session unavailable',
+        new HublinkHandshakeError('handshake_failed', 'native session unavailable'),
+      );
+    return acceptNativeServerSession(addon, transport, opts);
   }
 
   const noise = new NoiseIKResponder({

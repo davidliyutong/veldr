@@ -11,7 +11,30 @@ export {
   type DepsManifestV1,
 } from './manifest.ts';
 
-export { type NpmTarball } from './pins/index.ts';
+export {
+  JS_RUNTIME,
+  JS_RUNTIME_BIN_NAME,
+  JS_RUNTIME_DEFAULT_VERSION,
+  JS_RUNTIME_DIR,
+  JS_RUNTIME_MIN_BUN,
+  JS_RUNTIME_MIN_NODE,
+  JS_RUNTIME_PLATFORMS,
+  JS_RUNTIME_URL_TEMPLATE,
+  MAX_JS_RUNTIME_ARCHIVE,
+  MAX_JS_RUNTIME_UNPACKED,
+  detectHostJsRuntimePlatform,
+  isQualifiedRuntimeVersion,
+  jsRuntimeBin,
+  jsRuntimeDefaultArchiveName,
+  jsRuntimeDir,
+  jsRuntimePlatformFromMachine,
+  jsRuntimeUrlOf,
+  parseRuntimeVersionOutput,
+  type JsRuntimeArtifact,
+  type JsRuntimePlatform,
+  type JsRuntimeRelease,
+  type NpmTarball,
+} from './pins/index.ts';
 
 export {
   COMPILED_SUBSCRIPTION_GATES,
@@ -29,6 +52,7 @@ export {
   type EffectiveAiRuntimePin,
   type EffectiveCodeServerPin,
   type EffectiveDepStatusMap,
+  type EffectiveJsRuntimePin,
   type EffectiveModelCatalogPin,
   type EffectivePin,
   type ManagedDepDoctorItem,

@@ -1,26 +1,32 @@
-// Full Disk Access on macOS. The page's settings show whether the app's
-// processes and the local terminal core have it (GET /api/m/{id}/privacy)
-// and ask the shell for what only it can do: open System Settings at that
-// list, show the terminal core's executable in Finder (to drag it into the
-// list) and quit and open the app again. The page names nothing: the shell
-// opens one fixed URL, a path it works out itself, and its own bundle.
+// Full Disk Access and Accessibility on macOS. The page's settings show
+// whether the app's processes and the local terminal core have them (GET
+// /api/m/{id}/privacy) and ask the shell for what only it can do: open System
+// Settings at a permission's list with the programs to drag into it
+// (main/grantPanel.ts), and quit and open the app again. The page names no
+// path or URL: both are the shell's own.
 
 import * as nodeFs from 'node:fs';
 import { posix } from 'node:path';
-import { SLUG } from '../../backend/shared/lib/brand';
+import { HOLDER_BIN, SLUG } from '../../backend/shared/lib/brand';
+import type { PrivacyGrant } from '@workspace/desktop-contract';
 import type { Platform } from './platform';
 
 const { join, resolve } = posix;
 
-/** System Settings at Privacy & Security › Full Disk Access. */
-export const FULL_DISK_ACCESS_URL = 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles';
+export type Permission = PrivacyGrant['permission'];
+
+/** System Settings at Privacy & Security › a permission's list. */
+export const PERMISSION_URLS: Readonly<Record<Permission, string>> = {
+  fullDiskAccess: 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles',
+  accessibility: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
+};
 
 /** Which terminal core runs the terminals, as the hub reports it. */
-export type TerminalCoreKind = 'internal' | 'herdr-core';
+export type TerminalCoreKind = Exclude<PrivacyGrant['programs'][number], 'app'>;
 
-/** The program the terminals' Full Disk Access is granted to, of an
+/** The program the terminals' permissions are granted to, of an
  * instance on this computer, for the kind of core the hub reports: the node's
- * own core's pty-holder, ~/.<slug>[-<instance>]/hosts/<host>/pty-holder, or
+ * own core's veldr-holder, ~/.<slug>[-<instance>]/hosts/<host>/<slug>-holder, or
  * herdr-core's executable, hosts/<host>/hc/herdr-core, the fallback
  * (backend/shared/lib/brand.ts dataDir, shared/host/hostdirs.ts,
  * machine/core.ts): of the instance's hosts' the most recently changed (a
@@ -42,7 +48,7 @@ export function terminalCoreExecutable(
     return '';
   }
   for (const name of names) {
-    const p = kind === 'internal' ? join(hosts, name, 'pty-holder') : join(hosts, name, 'hc', 'herdr-core');
+    const p = kind === 'internal' ? join(hosts, name, HOLDER_BIN) : join(hosts, name, 'hc', 'herdr-core');
     try {
       const st = fs.statSync(p);
       if (st.isFile() && st.mtimeMs > at) [best, at] = [p, st.mtimeMs];
@@ -72,7 +78,8 @@ export function reopenCommand(pid: number, bundle: string): [string, string[]] {
 
 export interface PrivacyEffects {
   openExternal(url: string): void;
-  showItemInFolder(path: string): void;
+  /** Shows the programs to drag into a permission's list. */
+  showPanel(permission: Permission, paths: string[]): void;
   exists(path: string): boolean;
   /** Runs a detached helper. */
   spawnDetached(file: string, args: string[]): void;
@@ -96,23 +103,19 @@ export interface PrivacyOptions {
   log?: (line: string) => void;
 }
 
-/** What the shell does for the page's Full Disk Access requests: only on
- * macOS, taking from the page no more than which of two fixed programs to
- * show. */
+/** What the shell does for the page's permission requests: only on macOS,
+ * taking from the page no more than which of fixed programs to offer. */
 export function privacyActions(o: PrivacyOptions, effects: PrivacyEffects) {
   const mac = o.platform === 'darwin';
   return {
-    openFullDiskAccess() {
+    grant({ permission, programs }: PrivacyGrant) {
       if (!mac) return;
-      if (o.log) o.log(`open ${FULL_DISK_ACCESS_URL}`);
-      else effects.openExternal(FULL_DISK_ACCESS_URL);
-    },
-    revealTerminalCore(kind: TerminalCoreKind) {
-      if (kind !== 'internal' && kind !== 'herdr-core') return;
-      const exe = o.executable(kind);
-      if (!mac || !exe || !effects.exists(exe)) return;
-      if (o.log) o.log(`reveal ${exe}`);
-      else effects.showItemInFolder(exe);
+      // An unpackaged app is no program of its own to grant anything to.
+      const paths = [...new Set(programs)].map((p) => (p === 'app' ? o.bundle : o.executable(p))).filter((p) => p && effects.exists(p));
+      const url = PERMISSION_URLS[permission];
+      if (o.log) return o.log(['grant', url, ...paths].join(' '));
+      if (paths.length) effects.showPanel(permission, paths);
+      effects.openExternal(url);
     },
     relaunch() {
       if (!mac) return;

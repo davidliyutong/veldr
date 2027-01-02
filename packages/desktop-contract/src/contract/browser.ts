@@ -8,6 +8,7 @@ import {
   voidSchema,
   viewIdSchema,
   viewPlaceSchema,
+  decodeViewPlace,
   profileIdSchema,
   HEX64_RE,
   intRangeSchema,
@@ -22,7 +23,7 @@ import {
 } from './schema';
 
 /** The `data:` URL form of a Web App's icon: PNG, JPEG, ICO or WebP as plain
- * base64 (never SVG, which may carry script); plugins/webapps/shared/contract.ts. */
+ * base64 (never SVG, which may carry script); packages/desktop-contract/src/contract/webApps.ts. */
 export const WEB_APP_ICON_DATA_URL_RE = /^data:image\/(?:png|jpeg|x-icon|vnd\.microsoft\.icon|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
 
 /** Whether `icon` is a Web App icon the page may draw: '' (none) or a bounded raster `data:` URL. */
@@ -93,7 +94,7 @@ const webAppsSaveSchema = z.object({
 });
 // The stored form: the default user agent (`standard`), the detected icon
 // (`auto`) and being in the new-tab menu are no fields
-// (plugins/webapps/shared/contract.ts).
+// (packages/desktop-contract/src/contract/webApps.ts).
 const webAppSchema = z
   .strictObject({
     id: profileIdSchema,
@@ -188,6 +189,7 @@ export const BROWSER_CORE_ENDPOINTS = {
     windows: ALL_WINDOWS,
     modes: ALL_MODES,
     params: viewPlaceSchema,
+    decode: decodeViewPlace,
   },
   'browser.navigate': {
     name: 'browser.navigate',

@@ -9,7 +9,8 @@ import { closeStream } from '#kernel/machines/transport/session.ts';
 import { agentDialer, running, sshSpec, testHub, testMachines, waitFor } from '#kernel/testing.ts';
 import { restartRequest } from '../../../packages/hub-contract/src/plugins.ts';
 import { fileURLToPath } from 'node:url';
-import { extensionHostFor } from './extension-process.ts';
+import { extensionHost as processHost } from './testdata/sources.ts';
+import { extensionHostFor } from './testdata/process.ts';
 import { modules, sample } from './testdata/extension.ts';
 import { builtins } from './source-fixtures.ts';
 
@@ -41,6 +42,7 @@ extended(
     const machines = testMachines([sshSpec('box')], { dial });
     const t = testHub({
       catalog: [],
+      extensionHost: processHost,
       machines,
       storage: { hubId: 'instance', settingsPath: join(tempDir('extensions-'), 'settings.json') },
     });
@@ -59,11 +61,12 @@ extended(
     const get = async (path: string) => (await t.request('GET', path)).json();
     try {
       await t.hub.ready;
-      expect(plugins.extensionPid).toBeUndefined();
+      const initial = plugins.extensionPid!;
+      expect(initial).toBeGreaterThan(0);
       await plugins.change({ add: extensions() });
       await t.setSetting('plugins.databases.enabled', true);
       const pid = plugins.extensionPid!;
-      expect(pid).toBeGreaterThan(0);
+      expect(pid).toBe(initial);
       expect(pid).not.toBe(process.pid);
       await waitFor('node', () => machines.get('box')!.ready);
       expect(await get('/api/m/box/p/latex/tools')).toEqual({ available: ['pdflatex'] });
@@ -95,8 +98,9 @@ extended(
       expect(plugins.extensionPid).not.toBe(pid);
       expect(await get(boards + '/' + record.id)).toMatchObject({ title: 'isolated' });
       expect(await get('/api/p/databases/connections')).toMatchObject({ maxSessions: 3 });
+      const beforeRemoval = plugins.extensionPid;
       await plugins.change({ remove: extensions().map((e) => e.manifest.id) });
-      expect(plugins.extensionPid).toBeUndefined();
+      expect(plugins.extensionPid).toBe(beforeRemoval);
     } finally {
       b.close();
       await stop();
@@ -121,7 +125,7 @@ extended(
       }),
     });
     const consumer = defineHubPlugin({ id: 'consumer', order: 1, hub: { requires: ['latex'] } }, { id: 'consumer', routes: [] }, () => {});
-    const t = testHub({ catalog: [...extensions(), consumer], machines });
+    const t = testHub({ catalog: [...extensions(), consumer], machines, extensionHost: processHost });
     const stop = running(t.hub);
     const { plugins } = t.hub;
     try {
@@ -150,6 +154,15 @@ extended(
       expect(dependent()).not.toEqual(original);
       expect((await t.request('GET', '/api/p/whiteboard/boards')).status).toBe(200);
 
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const previous = plugins.extensionPid!;
+        process.kill(previous, 'SIGKILL');
+        await waitFor(
+          'automatic restart',
+          () => !!plugins.extensionPid && plugins.extensionPid !== previous && dependent().kind === 'active',
+          10000,
+        );
+      }
       const recovered = plugins.extensionPid!;
       expect(recovered).toBeGreaterThan(0);
       expect(recovered).not.toBe(process.pid);

@@ -13,7 +13,7 @@ import { isHtmlElement, isDomNode, useWindow } from '@workspace/ui/window';
 // says its own part of a header (Select, New, its actions); the panel's
 // part is the same for all.
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -44,13 +44,13 @@ import { confirmDialog } from '@workspace/ui/dialogState';
 import { dirtyGitIndexCopies } from './indexCopy';
 import type { WorkingCopy } from '@host/documents';
 import { captureWrite } from '@host/writeContext';
+import { useWork } from '@host/workOwner';
 import { askUnsaved } from '@host/unsaved';
 import { isMac } from '@workspace/input/keys';
 import { isDeleteKey } from '@host/rowKeys';
 import { t, type MessageKey } from '@host/i18n';
 import { setSetting, settingValue, useSettings } from '@host/settings';
 import { confirmOrStopAsking } from '@host/askAgain';
-import { startVisiblePolling } from '@workspace/ui/scheduler';
 import { useSize } from '@host/sizes';
 import { usePersistentChoice } from '@workspace/ui/persistentState';
 import { revealTop, useScrollView, visibleRange } from '@workspace/ui/windowed';
@@ -86,9 +86,11 @@ import { folderOf, leafName, letterColor, letterMark } from './shared';
 import { baseName, discard, join, openDiff, openGraph, openStatusDiff, short } from './ops';
 import { onChangeAction, showRepo } from './shownRepo';
 import { fileEntries } from './fileMenu';
+import { AUTO_FETCH } from './autoFetch';
+import { commitWorkKey, gitWork, gitWorkVisibility } from './gitWork';
 import { History } from './History';
 import { changed, forgetRepos, repoKey, runGit, useGit, useRepo, useReposOf, type RepoState } from './state';
-import { lastShown, panelMemory, useCommitDraft, useKept } from './memory';
+import { lastShown, panelMemory, useCommitAmend, useCommitDraft, useKept } from './memory';
 import { Remotes } from './Remotes';
 import { Stashes, useStashes } from './Stashes';
 import {
@@ -108,7 +110,9 @@ import {
   Tooltip,
   useMarquee,
   usePanelHeader,
+  usePanelShown,
   useSelectionMode,
+  useWhenShown,
   type ActionBarItem,
   type DisabledReason,
   type PanelHeaderConfig,
@@ -135,7 +139,9 @@ export interface GroupedFile {
 /** The settings of the panel (plugins/git). */
 export const CHANGES_VIEW = 'git.changesView';
 export const UNTRACKED_CHANGES = 'git.untrackedChanges';
-export const AUTO_FETCH = 'git.autoFetch';
+export { AUTO_FETCH };
+
+const settingsStore = useSettings;
 
 /** The status's files in VS Code's groups: conflicts, the index's changes,
  * the working tree's changes (untracked files among them, or apart when
@@ -244,20 +250,39 @@ export function rowFiles(rows: readonly ChangeRow[]): GroupedFile[] {
   return out;
 }
 
+function resolveShownRepos(
+  place: string,
+  found: { roots?: string[]; error?: string },
+  enabled: boolean,
+): { roots?: string[]; error?: string } {
+  const known = enabled && found.roots !== undefined && !found.error;
+  if (known) return found;
+  const last = place ? lastShown.get(place) : undefined;
+  return last ? { roots: last } : found;
+}
+
 /** The repositories of the directory the panel follows: the answer for
  * it, else (while it is asked, or after a failure that says nothing about
  * it) what the panel last showed in this workspace of this machine
  * (memory.ts lastShown), so a terminal's cd inside the repository changes
  * nothing and another workspace or machine never shows this one's. */
-function useShownRepos(m: string | undefined, place: string, dir: string | undefined): { roots?: string[]; error?: string } {
-  const found = useReposOf(m, dir);
-  const known = found.roots !== undefined && !found.error;
-  useEffect(() => {
+function useShownRepos(
+  m: string | undefined,
+  place: string,
+  dir: string | undefined,
+  enabled = true,
+): { roots?: string[]; error?: string } {
+  const found = useReposOf(enabled ? m : undefined, enabled ? dir : undefined);
+  const known = enabled && found.roots !== undefined && !found.error;
+  useLayoutEffect(() => {
     if (place && known) lastShown.set(place, found.roots!);
   }, [place, known, found.roots]);
-  if (known) return found;
-  const last = place ? lastShown.get(place) : undefined;
-  return last ? { roots: last } : found;
+  const active = resolveShownRepos(place, found, enabled);
+  const [frozen, setFrozen] = useState<{ roots?: string[]; error?: string }>(active);
+  if (enabled && (frozen.roots !== active.roots || frozen.error !== active.error)) {
+    setFrozen(active);
+  }
+  return enabled ? active : frozen;
 }
 
 /** The panel's view of a repository: its tab, kept in this browser. */
@@ -275,12 +300,16 @@ const CHANGE_LABELS: Record<string, [MessageKey, MessageKey]> = {
   'agent.handTo': ['git.change.handTo', 'git.change.handToMany'],
   'basket.add': ['git.change.addToBasket', 'git.change.addToBasketMany'],
 };
+const appStore = useStore;
+const gitStore = useGit;
+
 export function GitPanel() {
+  const shown = usePanelShown();
   // What it shows (docs/features/31-git.md): the repository of the pane it
   // follows (via unified WorkbenchTargetScope), or the one pinned in its
   // header's scope row (including repositories on other machines).
-  const scope = useWorkbenchTarget('git', { paneKinds: 'any', followOnly: true });
-  const machines = useStore((s) => s.machines);
+  const scope = useWorkbenchTarget('git', { paneKinds: 'any', followOnly: true, enabled: shown });
+  const machines = useWhenShown(appStore, (s) => s.machines, shown);
   // The machine followed: the pane's.
   const fm = scope.followed.m ?? undefined;
   const followHome = scope.home;
@@ -290,8 +319,8 @@ export function GitPanel() {
     if (!serviceRegistry.peek(FileExplorerService)) void resolveService(FileExplorerService);
   }, []);
   const shownDir = scope.cwd;
-  const { roots, error } = useShownRepos(fm, scope.place, shownDir);
-  const reposMap = useGit((s) => s.repos);
+  const { roots, error } = useShownRepos(fm, scope.place, shownDir, shown);
+  const reposMap = useWhenShown(gitStore, (s) => s.repos, shown);
   const { allRoots, worktreesMap } = useMemo(() => {
     if (!fm || !roots?.length) return { allRoots: roots, worktreesMap: {} as Record<string, WorktreeInfo> };
     const seen = new Set(roots);
@@ -328,7 +357,7 @@ export function GitPanel() {
   const m = pinnedRepo ? pinned!.m : fm;
   const followedRoot = allRoots?.[0];
   const root = pinnedRepo ?? followedRoot;
-  const st = useRepo(m, root);
+  const st = useRepo(m, root, shown);
   const pinnedValue = pinnedRepo && pinned ? (pinned.m === fm ? pinnedRepo : `${pinned.m}\0${pinnedRepo}`) : undefined;
   // The repositories it may be pinned to: the one followed with those
   // nested in it and its worktrees, known repositories on other connected
@@ -483,22 +512,27 @@ function RepoView({
   cutShort?: number;
 }) {
   const document = useWindow()?.document;
+  const shown = usePanelShown();
 
   const panelEl = useRef<HTMLDivElement>(null);
   // The repository the Git commands act on from the palette while this
-  // panel is the one used last (shownRepo.ts).
+  // panel is shown and used last (shownRepo.ts).
   const shownRepo = useRef<ReturnType<typeof showRepo>>(undefined);
   useEffect(() => {
+    if (!shown) {
+      shownRepo.current = undefined;
+      return;
+    }
     const s = showRepo({ kind: 'repo', m, repo: root });
     shownRepo.current = s;
     return () => s.end();
-  }, [m, root]);
+  }, [m, root, shown]);
   // The tab shown, the same for every repository, in this browser.
   const [tab, setTab] = usePersistentChoice(GIT_TAB_KEY, 'changes', TABS);
-  const separate = useSettings((s) => s.values[UNTRACKED_CHANGES]?.value) === 'separate';
+  const separate = useWhenShown(settingsStore, (s) => s.values[UNTRACKED_CHANGES]?.value, shown) === 'separate';
   const status = st?.status;
   const info = st?.info;
-  const stashes = useStashes(m, root, st?.refs ?? 0);
+  const stashes = useStashes(m, root, st?.refs ?? 0, shown);
   const groups = useMemo(() => groupFiles(status?.files ?? [], separate), [status, separate]);
   const changeCount = groups.merge.length + groups.staged.length + groups.changes.length + groups.untracked.length;
   // The status has the branch (none when detached/unborn); the info only
@@ -525,26 +559,7 @@ function RepoView({
       await runGit(m, root, 'push', force ? { forceWithLease: true } : {});
   };
 
-  // Fetches every remote now and then while the panel shows the
-  // repository and the page is visible (git.autoFetch, minutes); pauses
-  // completely when hidden and resumes cleanly on visible.
-  const autoFetch = Number(useSettings((s) => s.values[AUTO_FETCH]?.value) ?? 0);
   const hasRemotes = !!info?.remotes.length;
-  useEffect(() => {
-    if (!(autoFetch > 0) || !hasRemotes) return;
-    const intervalMs = autoFetch * 60_000;
-    return startVisiblePolling(
-      intervalMs,
-      () => {
-        if (useGit.getState().repos[repoKey(m, root)]?.busy) return;
-        return gitApi.run(m, root, 'fetch', { all: true, prune: true }).then(
-          () => changed(m, root),
-          () => undefined,
-        );
-      },
-      { maxBackoffMs: intervalMs, immediate: false, runOnShow: false },
-    );
-  }, [m, root, autoFetch, hasRemotes]);
 
   const refreshRepo = () => (forgetRepos(), void changed(m, root, { all: true }));
 
@@ -763,6 +778,7 @@ function RepoView({
         views={views}
         value={tab}
         onChange={setTab}
+        keepMounted
         header={{ ...newOf('git.branch.create', 'git.branch.create'), actions: headerActions, menu: panelMenu, scope }}
       />
     </div>
@@ -827,6 +843,193 @@ function useLastCommit(m: string, root: string, head: string | undefined, pendin
   );
 }
 
+/** Isolated commit box: owns draft text, @-mentions and AI commit action so
+ * typing a commit message never re-renders ChangesView or any file row. */
+const CommitBox = memo(function CommitBox({
+  m,
+  root,
+  branch,
+  head,
+  repoBusy,
+  repoVersion,
+  staged,
+  hasUnstaged,
+}: {
+  m: string;
+  root: string;
+  branch?: string;
+  head?: string;
+  repoBusy: boolean;
+  repoVersion: number;
+  staged: readonly GroupedFile[];
+  hasUnstaged: boolean;
+}) {
+  const shown = usePanelShown();
+  const box = useRef<HTMLTextAreaElement>(null);
+  const [boxHeight] = useState(() => panelMemory(m, root).draftHeight);
+  useLayoutEffect(() => {
+    // The box's height as dragged, kept when the view goes.
+    const el = box.current;
+    return () => {
+      if (el) panelMemory(m, root).draftHeight = el.style.height || undefined;
+    };
+  }, [m, root]);
+  const stagedFingerprint = useMemo(
+    () => `${repoVersion}\n${staged.map(({ file: f }) => `${f.x}:${f.orig ?? ''}:${f.path}:${f.mtime ?? ''}:${f.size ?? ''}`).join('\n')}`,
+    [repoVersion, staged],
+  );
+  const CommitAiAction = useGitAiHooks((s) => s.commitAction);
+  const { message, amend, edit, toggle, pending, submit } = useCommitDraft(m, root, head);
+  const commitJobKey = commitWorkKey(m, root);
+  const commitState = useWork(gitWork, commitJobKey, { visibility: gitWorkVisibility, shown });
+  const busy = repoBusy || pending || commitState?.kind === 'running';
+  const setDraft = (value: string) => {
+    if (box.current) edit(value);
+  };
+  // `@` in the message names a file of the repository, a machine or a
+  // terminal, as plain text (mentions/insert.ts): a commit is read long
+  // after the terminal is gone.
+  const mention = useMentionField({
+    text: message,
+    setText: setDraft,
+    inputRef: box,
+    ctx: { m, dir: root },
+    files: (q, signal) => findFiles(m, root, q, signal),
+    style: 'plain',
+    placement: 'bottom start',
+    onError: (msg) => useStore.getState().toast(msg, undefined, undefined, 'error'),
+  });
+
+  const commit = () => {
+    if (busy) return;
+    if (!message.trim() && !amend) {
+      useStore.getState().toast(t('git.commit.noMessage'));
+      return;
+    }
+    const permitted = captureWrite(m);
+    if (!permitted() || gitWork.isRunning(commitJobKey)) return;
+    return submit(async (ownsDraft) => {
+      const outcome = await gitWork.run(
+        commitJobKey,
+        async ({ permitted: workPermitted }) => {
+          // Bound to plugin/machine write authority and unchanged draft — never
+          // to textarea DOM identity, so hiding or unmounting during staging or
+          // dirty index saves never aborts the commit.
+          const current = () => workPermitted() && ownsDraft();
+          const dirtyStaged = dirtyGitIndexCopies(m, root);
+          let savedDirtyStaged = false;
+          if (dirtyStaged.length > 0) {
+            const guard = (copy: WorkingCopy) => ({
+              name: copy.name,
+              resource: copy.uri,
+              revision: () => copy.revision,
+              save: async () => {
+                if (!current() || !(await copy.save(false)) || copy.dirty) return false;
+                savedDirtyStaged = true;
+                return true;
+              },
+            });
+            // Keep the same guards for the prompt and each subsequent read.
+            const guards = new Map(dirtyStaged.map((copy) => [copy, guard(copy)]));
+            const read = () => dirtyGitIndexCopies(m, root).map((copy) => guards.get(copy) ?? guard(copy));
+            if (!(await askUnsaved([...guards.values()], read)) || !current()) return false;
+          }
+          if (!staged.length && !savedDirtyStaged && !amend) {
+            if (!hasUnstaged) {
+              useStore.getState().toast(t('git.commit.nothing'));
+              return false;
+            }
+            // Asked unless the setting no longer asks (stage all can be undone).
+            const ok =
+              settingValue(CONFIRM_COMMIT_ALL) === false ||
+              (await confirmOrStopAsking({
+                setting: CONFIRM_COMMIT_ALL,
+                page: 'git',
+                title: t('git.commit.stageAllTitle'),
+                message: t('git.commit.stageAll'),
+                confirm: t('git.commit.stageAllConfirm'),
+              }));
+            if (!ok || !current() || dirtyGitIndexCopies(m, root).length || !(await runGit(m, root, 'stage', { all: true }))) return false;
+            if (dirtyGitIndexCopies(m, root).length) return false;
+          }
+          if (!current()) return false;
+          return runGit(m, root, 'commit', { message, amend });
+        },
+        { authority: permitted, retain: 'none' },
+      );
+      return outcome?.kind === 'done' ? !!outcome.value : false;
+    });
+  };
+
+  const commitKey = isMac ? '⌘↵' : 'Ctrl+Enter';
+  // One line that never wraps, the amend box giving way first: what an AI
+  // action adds goes below it (its notes), never into it.
+  const commitRow = (aiButton?: ReactNode) => (
+    <div className="git-commit-row">
+      <label className="git-amend small">
+        <input type="checkbox" checked={amend} onChange={(e) => toggle(e.target.checked)} />
+        <span className="ellipsis">{t('git.commit.amend')}</span>
+      </label>
+      <span className="spacer" />
+      {aiButton}
+      <Tooltip content={t('git.commit.button')} shortcut={commitKey} disabledReason={busy ? 'running' : undefined}>
+        <button type="button" className="primary" {...disabledTriggerProps(busy ? 'running' : undefined)} onClick={() => void commit()}>
+          <Check aria-hidden /> {t(amend ? 'git.commit.amendButton' : 'git.commit.button')}
+        </button>
+      </Tooltip>
+    </div>
+  );
+
+  return (
+    <div className="git-commit">
+      <textarea
+        ref={box}
+        className="git-message"
+        style={boxHeight ? { height: boxHeight } : undefined}
+        rows={Math.min(8, Math.max(2, message.split('\n').length))}
+        spellCheck={false}
+        value={message}
+        placeholder={t('git.commit.placeholder', { branch: branch ?? 'HEAD', key: commitKey })}
+        {...mention.fieldProps}
+        onChange={(e) => {
+          setDraft(e.target.value);
+          mention.onCaret(e.target.selectionStart);
+        }}
+        onSelect={(e) => mention.onCaret(e.currentTarget.selectionStart)}
+        onKeyDown={(e) => {
+          if (mention.onKeyDown(e)) return;
+          if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+            e.preventDefault();
+            e.stopPropagation();
+            void commit();
+          }
+        }}
+      />
+      {mention.popup}
+      {CommitAiAction ? (
+        <CommitAiAction
+          machine={m}
+          repo={root}
+          stagedCount={staged.length}
+          stagedFingerprint={stagedFingerprint}
+          draft={message}
+          amend={amend}
+          busy={!!busy}
+          onApplyDraft={setDraft}
+          layout={(button, notes) => (
+            <>
+              {commitRow(button)}
+              {notes}
+            </>
+          )}
+        />
+      ) : (
+        commitRow()
+      )}
+    </div>
+  );
+});
+
 /** The Changes view: the commit box, then the groups of changes as a list
  * or a tree; its header has Select (its selection mode), Collapse All and
  * the list or the tree, also in its menu. */
@@ -851,47 +1054,27 @@ function ChangesView({
   panelMenu(): MenuEntry[];
 }) {
   const document = useWindow()?.document;
+  const panelShown = usePanelShown();
 
   const rowH = useSize('row');
   // The list's selection mode (the header's Select).
   const mode = useSelectionMode();
   // The toolbar changes the setting. If writing it fails, keep the local choice.
-  const viewSetting = useSettings((s) => s.values[CHANGES_VIEW]?.value);
+  const viewSetting = useWhenShown(settingsStore, (s) => s.values[CHANGES_VIEW]?.value, panelShown);
   // What the view shows of the repository is kept while the panel is away
   // (memory.ts): collapsed folders, the selection, the commit box.
   const [viewHere, setViewHere] = useKept(m, root, 'view');
   const tree = (viewHere ?? viewSetting) === 'tree';
   const [collapsed, setCollapsed] = useKept(m, root, 'collapsed');
   const [sel, setSel] = useKept(m, root, 'selection');
-  const box = useRef<HTMLTextAreaElement>(null);
-  const [boxHeight] = useState(() => panelMemory(m, root).draftHeight);
-  useLayoutEffect(() => {
-    // The box's height as dragged, kept when the view goes.
-    const el = box.current;
-    return () => {
-      if (el) panelMemory(m, root).draftHeight = el.style.height || undefined;
-    };
-  }, [m, root]);
   const status = st?.status;
   const info = st?.info;
-  const stagedFingerprint = useMemo(
-    () =>
-      `${st?.version ?? 0}\n${groups.staged
-        .map(({ file: f }) => `${f.x}:${f.orig ?? ''}:${f.path}:${f.mtime ?? ''}:${f.size ?? ''}`)
-        .join('\n')}`,
-    [st?.version, groups.staged],
-  );
-  const CommitAiAction = useGitAiHooks((s) => s.commitAction);
   const BatchReviewAction = useGitAiHooks((s) => s.batchReviewAction);
   const branch = status ? status.branch : info?.branch;
   const head = status ? status.head : info?.head;
-  const { message, amend, edit, toggle, pending, submit } = useCommitDraft(m, root, head);
+  const { amend, pending } = useCommitAmend(m, root);
   const last = useLastCommit(m, root, amend ? head : undefined, pending);
   const lists = useMemo<Record<Group, GroupedFile[]>>(() => ({ ...groups, lastCommit: last?.files ?? [] }), [groups, last]);
-  const busy = st?.busy || pending;
-  const setDraft = (value: string) => {
-    if (box.current) edit(value);
-  };
   const view = useScrollView(0, rowH);
   const [anchoredTop, setAnchoredTop] = useState<number>();
   const scrollView = useMemo(
@@ -924,22 +1107,52 @@ function ChangesView({
     untracked: useSectionOpen('git.untracked')[0],
   };
 
-  // Scroll anchoring & focus preservation across status updates (staging,
-  // unstaging, discarding, background polls): when a section above changes
-  // height while scrolled down, adjust scrollTop by the anchor section's shift
-  // before paint so the rows under the user's cursor stay put.
+  // Scroll anchoring, section offset batching & focus preservation across
+  // status/layout updates: one layout pass reads every section's top/height
+  // and `.git-rows` offsetTop, and one ResizeObserver (gated on `panelShown`)
+  // re-measures all offsets on container resize.
+  const [sectionOffsets, setSectionOffsets] = useState<Partial<Record<Group, number>>>({});
   const anchorGroupRef = useRef<Group | undefined>(undefined);
   const restoreFocusRef = useRef(false);
   const prevStatusRef = useRef(status);
   const prevLayoutRef = useRef<Partial<Record<Group, { top: number; height: number }>>>({});
+  const readSectionOffsets = useCallback((el: HTMLElement | null) => {
+    if (!el) return;
+    const cur: Partial<Record<Group, { top: number; height: number }>> = {};
+    const next: Partial<Record<Group, number>> = {};
+    for (const g of GROUPS) {
+      const sec = el.querySelector<HTMLElement>(`.git-section-${g}`);
+      if (!sec) continue;
+      cur[g] = { top: sec.offsetTop, height: sec.offsetHeight };
+      const body = sec.querySelector<HTMLElement>('.git-rows');
+      if (body) next[g] = body.offsetTop;
+    }
+    prevLayoutRef.current = cur;
+    setSectionOffsets((prev) => {
+      for (const g of GROUPS) {
+        if ((prev[g] ?? 0) !== (next[g] ?? 0)) return next;
+      }
+      return prev;
+    });
+  }, []);
   useLayoutEffect(() => {
     const el = list.current;
     if (!el) return;
     const cur: Partial<Record<Group, { top: number; height: number }>> = {};
+    const nextOffsets: Partial<Record<Group, number>> = {};
     for (const g of GROUPS) {
       const sec = el.querySelector<HTMLElement>(`.git-section-${g}`);
-      if (sec) cur[g] = { top: sec.offsetTop, height: sec.offsetHeight };
+      if (!sec) continue;
+      cur[g] = { top: sec.offsetTop, height: sec.offsetHeight };
+      const body = sec.querySelector<HTMLElement>('.git-rows');
+      if (body) nextOffsets[g] = body.offsetTop;
     }
+    setSectionOffsets((prev) => {
+      for (const g of GROUPS) {
+        if ((prev[g] ?? 0) !== (nextOffsets[g] ?? 0)) return nextOffsets;
+      }
+      return prev;
+    });
     if (prevStatusRef.current !== status) {
       prevStatusRef.current = status;
       const prev = prevLayoutRef.current;
@@ -987,24 +1200,20 @@ function ChangesView({
     open.lastCommit,
     open.changes,
     open.untracked,
+    lists.lastCommit.length,
     rowH,
-    view.top,
     view.height,
+    panelShown,
   ]);
+  useEffect(() => {
+    if (!panelShown) return;
+    const el = list.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => readSectionOffsets(el));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [panelShown, readSectionOffsets]);
 
-  // `@` in the message names a file of the repository, a machine or a
-  // terminal, as plain text (mentions/insert.ts): a commit is read long
-  // after the terminal is gone.
-  const mention = useMentionField({
-    text: message,
-    setText: setDraft,
-    inputRef: box,
-    ctx: { m, dir: root },
-    files: (q, signal) => findFiles(m, root, q, signal),
-    style: 'plain',
-    placement: 'bottom start',
-    onError: (msg) => useStore.getState().toast(msg, undefined, undefined, 'error'),
-  });
   const typeahead = useMemo(() => new TypeAhead(), []);
 
   const shown = (g: Group) => g === 'changes' || (g === 'untracked' ? separate && lists.untracked.length > 0 : lists[g].length > 0);
@@ -1023,58 +1232,6 @@ function ChangesView({
     if (wasMode.current && !mode.on) setSel((s) => clearKeepCursor(s));
     wasMode.current = mode.on;
   }, [mode.on, setSel]);
-
-  const commit = () => {
-    if (busy) return;
-    if (!message.trim() && !amend) {
-      useStore.getState().toast(t('git.commit.noMessage'));
-      return;
-    }
-    const target = box.current;
-    const permitted = captureWrite(m);
-    if (!target || !permitted()) return;
-    return submit(async (ownsDraft) => {
-      const current = () => target === box.current && permitted() && ownsDraft();
-      const dirtyStaged = dirtyGitIndexCopies(m, root);
-      let savedDirtyStaged = false;
-      if (dirtyStaged.length > 0) {
-        const guard = (copy: WorkingCopy) => ({
-          name: copy.name,
-          resource: copy.uri,
-          revision: () => copy.revision,
-          save: async () => {
-            if (!current() || !(await copy.save(false)) || copy.dirty) return false;
-            savedDirtyStaged = true;
-            return true;
-          },
-        });
-        // Keep the same guards for the prompt and each subsequent read.
-        const guards = new Map(dirtyStaged.map((copy) => [copy, guard(copy)]));
-        const read = () => dirtyGitIndexCopies(m, root).map((copy) => guards.get(copy) ?? guard(copy));
-        if (!(await askUnsaved([...guards.values()], read)) || !current()) return;
-      }
-      if (!groups.staged.length && !savedDirtyStaged && !amend) {
-        if (!groups.changes.length && !groups.untracked.length) {
-          useStore.getState().toast(t('git.commit.nothing'));
-          return;
-        }
-        // Asked unless the setting no longer asks (stage all can be undone).
-        const ok =
-          settingValue(CONFIRM_COMMIT_ALL) === false ||
-          (await confirmOrStopAsking({
-            setting: CONFIRM_COMMIT_ALL,
-            page: 'git',
-            title: t('git.commit.stageAllTitle'),
-            message: t('git.commit.stageAll'),
-            confirm: t('git.commit.stageAllConfirm'),
-          }));
-        if (!ok || !current() || dirtyGitIndexCopies(m, root).length || !(await runGit(m, root, 'stage', { all: true }))) return;
-        if (dirtyGitIndexCopies(m, root).length) return;
-      }
-      if (!current()) return;
-      return runGit(m, root, 'commit', { message, amend });
-    });
-  };
 
   const toggleChangesView = () => {
     const next = tree ? 'list' : 'tree';
@@ -1549,25 +1706,6 @@ function ChangesView({
     },
   ];
 
-  const commitKey = isMac ? '⌘↵' : 'Ctrl+Enter';
-  // One line that never wraps, the amend box giving way first: what an AI
-  // action adds goes below it (its notes), never into it.
-  const commitRow = (aiButton?: ReactNode) => (
-    <div className="git-commit-row">
-      <label className="git-amend small">
-        <input type="checkbox" checked={amend} onChange={(e) => toggle(e.target.checked)} />
-        <span className="ellipsis">{t('git.commit.amend')}</span>
-      </label>
-      <span className="spacer" />
-      {aiButton}
-      <Tooltip content={t('git.commit.button')} shortcut={commitKey} disabledReason={busy ? 'running' : undefined}>
-        <button type="button" className="primary" {...disabledTriggerProps(busy ? 'running' : undefined)} onClick={() => void commit()}>
-          <Check aria-hidden /> {t(amend ? 'git.commit.amendButton' : 'git.commit.button')}
-        </button>
-      </Tooltip>
-    </div>
-  );
-
   return (
     <div className="git-tab">
       {mode.on && (
@@ -1588,52 +1726,16 @@ function ChangesView({
           actions={batch}
         />
       )}
-      <div className="git-commit">
-        <textarea
-          ref={box}
-          className="git-message"
-          style={boxHeight ? { height: boxHeight } : undefined}
-          rows={Math.min(8, Math.max(2, message.split('\n').length))}
-          spellCheck={false}
-          value={message}
-          placeholder={t('git.commit.placeholder', { branch: branch ?? 'HEAD', key: commitKey })}
-          {...mention.fieldProps}
-          onChange={(e) => {
-            setDraft(e.target.value);
-            mention.onCaret(e.target.selectionStart);
-          }}
-          onSelect={(e) => mention.onCaret(e.currentTarget.selectionStart)}
-          onKeyDown={(e) => {
-            if (mention.onKeyDown(e)) return;
-            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-              e.preventDefault();
-              e.stopPropagation();
-              void commit();
-            }
-          }}
-        />
-        {mention.popup}
-        {CommitAiAction ? (
-          <CommitAiAction
-            machine={m}
-            repo={root}
-            stagedCount={groups.staged.length}
-            stagedFingerprint={stagedFingerprint}
-            draft={message}
-            amend={amend}
-            busy={!!busy}
-            onApplyDraft={setDraft}
-            layout={(button, notes) => (
-              <>
-                {commitRow(button)}
-                {notes}
-              </>
-            )}
-          />
-        ) : (
-          commitRow()
-        )}
-      </div>
+      <CommitBox
+        m={m}
+        root={root}
+        branch={branch}
+        head={head}
+        repoBusy={!!st?.busy}
+        repoVersion={st?.version ?? 0}
+        staged={groups.staged}
+        hasUnstaged={groups.changes.length > 0 || groups.untracked.length > 0}
+      />
       <div
         ref={setList}
         className="git-groups tree ui-marquee-host"
@@ -1668,6 +1770,7 @@ function ChangesView({
               actions={groupActions(g)}
               view={scrollView}
               rowH={rowH}
+              offset={sectionOffsets[g] ?? 0}
               drawRow={drawRow}
             />
           ))
@@ -1689,7 +1792,8 @@ function navRows(rows: readonly ChangeRow[]): NavRow[] {
 }
 
 /** A group of changes: a collapsible section whose rows are drawn only
- * while in view of the list (view: its scroll position and height). */
+ * while in view of the list (view: its scroll position and height, offset:
+ * where its `.git-rows` starts in `.git-groups`, batched by `ChangesView`). */
 function ChangeSection(p: {
   group: Group;
   count: number;
@@ -1697,22 +1801,15 @@ function ChangeSection(p: {
   actions?: ReactNode;
   view: { top: number; height: number };
   rowH: number;
+  offset: number;
   drawRow(row: ChangeRow, top: number): ReactNode;
 }) {
-  const body = useRef<HTMLDivElement>(null);
-  // Where the rows start in the list, measured once drawn (sections above
-  // open and close).
-  const [offset, setOffset] = useState(0);
-  useLayoutEffect(() => {
-    const o = body.current?.offsetTop ?? 0;
-    if (o !== offset) setOffset(o);
-  });
   const n = p.rows.length;
-  const [first, end] = visibleRange(n, p.rowH, p.view.top - offset, p.view.height || n * p.rowH);
+  const [first, end] = visibleRange(n, p.rowH, p.view.top - p.offset, p.view.height || n * p.rowH);
   const last = Math.max(first, end);
   return (
     <Section id={`git.${p.group}`} className={`git-section-${p.group}`} title={t(GROUP_TITLE[p.group])} count={p.count} actions={p.actions}>
-      <div ref={body} className="git-rows" style={{ height: n * p.rowH }}>
+      <div className="git-rows" style={{ height: n * p.rowH }}>
         {p.rows.slice(first, last).map((r, i) => p.drawRow(r, (first + i) * p.rowH))}
       </div>
     </Section>

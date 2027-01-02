@@ -13,6 +13,7 @@ import {
   type TrackedObject,
   validCollabId,
 } from '../../shared/types.ts';
+import { pruneExpiredMessages } from './messages.ts';
 import { toMessage, toObject, toSession, type MessageRow, type ObjectRow, type SessionRow, type StoreContext } from './schema.ts';
 
 export interface RegisterSessionInput {
@@ -328,6 +329,7 @@ export function supersedeSessionTx(ctx: StoreContext, input: SupersedeSessionInp
       );
     }
 
+    pruneExpiredMessages(ctx);
     const queuedRows = db.all<MessageRow>(
       "SELECT * FROM collab_messages WHERE hub_id = ? AND to_session_id = ? AND status = 'queued' ORDER BY created_at ASC, rowid ASC",
       hub,

@@ -4,8 +4,7 @@
 // offer them. Off, nothing offers VS Code, its panes say so via PluginPane
 // and the hub refuses its routes (plugins/vscode), so code-server
 // is neither fetched nor started. Persisted layouts keep CodeLeaf ({code: …}),
-// adapted via legacyLeafKind: 'code'. Controlled by plugins.vscode.enabled
-// (off by default).
+// adapted via legacyLeafKind: 'code'. Controlled by plugins.vscode.enabled.
 import { actions, placeOpen } from '@host/workspace';
 import { registerDebugHandle } from '@host/debugHandle';
 import { registerNativeFocusProvider } from '@host/nativeFocus';

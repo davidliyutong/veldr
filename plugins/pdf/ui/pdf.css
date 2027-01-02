@@ -64,3 +64,9 @@
   outline: 2px solid Highlight;
   background: color-mix(in srgb, Highlight 22%, transparent);
 }
+html.select-scoped
+  .pdf-view
+  :is(.textLayer span, .textLayer br, .annotationLayer .popupAnnotation .popup):not([data-select-active], [data-select-active] *) {
+  -webkit-user-select: none;
+  user-select: none;
+}

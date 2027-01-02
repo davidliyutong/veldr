@@ -319,6 +319,10 @@ export function createTranscriptSource(m: string, kind: string, session: string,
       };
     },
 
+    resync(fn) {
+      for (const ev of transcript?.history ?? []) fn(ev);
+    },
+
     subscribeWindow(fn) {
       winListeners.add(fn);
       fn(winState);

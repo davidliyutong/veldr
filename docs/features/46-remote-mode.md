@@ -8,7 +8,7 @@ SSH reuses host verification, jump hosts and keys. On Linux and macOS, a headles
 
 A restricted SSH key may allow only the dial command. Mark the connection as a relay before forwarding bytes so that key cannot authorize itself. The unrelayed socket owner can pair and manage devices. On a headless hub it can also manage Cloud login, publication and temporary directory pairing. This lets a server without a display bootstrap from its console while SSH and WSS are disabled.
 
-A required startup listener must succeed. A failed live change leaves the running hub available for recovery. Changing the direct listener or its TLS files can interrupt connected clients. Cloud sign-in belongs to the normalized server address, including the path. Confirm a disruptive change against the same destination and session state the user saw.
+A required startup listener must succeed. Configure admission policy before binding listeners so early peers never hit `not_published`, and serialize listener changes per listener generation. A failed live change leaves the running hub available for recovery; on workspace restart an unreadable operator certificate preserves a still-live native WSS listener instead of withdrawing it, and an unexpected accept-loop exit reports `listenerClosed` so the workspace clears status and reconciles Cloud endpoints. Changing the direct listener or its TLS files can interrupt connected clients. Cloud sign-in belongs to the normalized server address, including the path. Confirm a disruptive change against the same destination and session state the user saw.
 
 ## Pairing and identity
 
@@ -48,22 +48,28 @@ Heartbeat and publication requests can overlap. Change only the directory fields
 
 WebRTC can outlive signaling. Recheck eligibility through leases and close revoked peers independently. A Cloud worker can receive stale frames after waking or miss a close event. The directory assigns each new hub connection a generation so a late close cannot mark its replacement offline. Stopping or shutting down Cloud signaling cancels any in-flight ticket fetch, socket, keepalive, or reconnect timer so late callbacks cannot reschedule a reconnect.
 
-The desktop main process makes the offer using its bundled native helper. It can keep a background connection without a window. The hub runtime answers with its own WebRTC helper. Separate credit by session and lane so file transfers cannot starve input on the shared pipe.
+The [Rust core](42-typescript-backend.md) links the same WebRTC, Noise IK and L1 implementation that Electron loads through its native addon. The desktop keeps background sessions when its windows close. System OpenSSH handles the outer SSH encryption. WSS uses rustls and WebSocket framing at both native endpoints. Each transport still requires Noise device authentication. Only an authenticated, audited grant can attach a native port relay.
+
+Gather ICE candidates from every local address because only some have a route to the Internet, and never let a name lookup or a silent server hold up a session that can connect directly. The desktop app and the hub reach TURN servers over UDP and plain TCP. They report `turns:` and `stuns:` URLs as unsupported, because the RTC transport verifies pinned Ed25519 keys only and has no public certificate authorities. A plain TCP relay exposes the same metadata as a UDP one: DTLS and Noise still protect the content.
 
 ## Session liveness and replacement
 
-A sleeping phone can leave abandoned connections. Require an encrypted ping response before replacing that phone's sessions because the first Noise message can be replayed. Desktop keys can have multiple live sessions. Online counts cannot invalidate an operation on another connection.
+A sleeping phone can leave abandoned connections. Require an encrypted ping response before replacing that phone's sessions because the first Noise message can be replayed. When Rust disconnects a replaced or revoked session, it notifies the workspace immediately so the workspace never holds a duplicate live session that suppresses push notifications. Desktop keys can have multiple live sessions. Online counts cannot invalidate an operation on another connection.
 
 Probe quiet peers because transports can take minutes to detect loss. Deliver the reason before closing since a DataChannel can discard buffered data.
 
 ## Protocol boundaries
 
-[Upgrade together](../deployment.md#upgrading) for hublink protocol 1 and Hub API 6. L2 sessions require Noise IK. Built-in desktop stdio uses L0 and L1 directly. Check capabilities on the connection carrying the operation. Require `save.preconditions` for digest-guarded file writes and all direct index edits because index conditions travel inside the body. A capability describes the compiled protocol. A [plugin’s availability](27-plugins.md#hub-plugin-lifetimes) can change on that same connection.
+[Upgrade together](../deployment.md#upgrading) for hublink protocol 1 and Hub API 7. L2 sessions require Noise IK. Built-in desktop stdio uses L0 and L1 directly. Check capabilities on the connection carrying the operation. Require `save.preconditions` for digest-guarded file writes and all direct index edits because index conditions travel inside the body. A conditional file save that can recreate a missing path also requires `save.recreate`. A capability describes the compiled protocol. A [plugin’s availability](27-plugins.md#hub-plugin-lifetimes) can change on that same connection.
 
-The first read can contain a handshake and later frames. Preserve their order across receiver changes and replay a probed handshake only once. Bound both bytes and queued messages because even an empty frame takes memory.
+A private management prefix is valid only on a direct same-user socket. A relay always enters Noise. The native listener keeps the last published policy through workspace replacement, refreshes advertised capabilities when the plugin catalog changes, and retains sessions authenticated as a workspace exits so the replacement workspace receives them (including re-adopting restored RTC sessions into Cloud tracking). It can authenticate a known device and respond to keepalive probes during that gap. Pairing approval and new business streams require a live workspace.
+
+The first read can contain a handshake and later frames. Preserve their order across receiver changes and replay a probed handshake only once. Bound both bytes and queued messages because even an empty frame takes memory. Apply backpressure at a full byte-stream or WebSocket input queue. Return the transport credit when handing a frame to its next bounded owner. Keeping it with retained payload slices can stall unrelated channels and fragmented messages. Charge pending stream opens and session messages to the session until the application takes them. Cancelling a stream can free an active slot while its opening payload still awaits delivery.
 
 A peer can send data and finish before the application attaches a listener. Keep the data ahead of the end marker. Cancelling a pending upgrade must also retire the route so a late response cannot reopen the channel.
 
-HTTP directions share a stream. A paused body must still allow reverse credit and cancellation. Preserve chunk order through errors and end markers.
+On a shared pipe, poll incoming control between bulk bursts and bound what gets ahead of a terminal reply in the socket. WebRTC has a separate control channel but the channels share one SCTP association. Limit its send queue and return bulk credit promptly so packet loss does not leave the sender waiting for a large batch.
+
+HTTP directions share a stream. A paused body must still allow reverse credit and cancellation. Preserve chunk order through errors and end markers, and cancel an incomplete native download on workspace loss so the client does not hang.
 
 See [security guarantees](../../SECURITY.md#remote-mode-and-hublink) for transport and pairing restrictions.

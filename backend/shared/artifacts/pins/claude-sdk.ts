@@ -6,6 +6,8 @@
 // the pinned tarball from the npm registry (or an operator seed dir / hub
 // cache) and verify its SHA-512 SRI integrity and entry SHA-256 before loading.
 import { posix } from 'node:path';
+import semver from 'semver';
+import { testedSdk } from './claude-sdk-tested.ts' with { type: 'macro' };
 
 /** A package of the npm registry, pinned. */
 export interface NpmTarball {
@@ -25,17 +27,22 @@ export interface NpmTarball {
   files: readonly string[];
 }
 
-/** The version the adapter is built and tested with (backend/package.json's
- * devDependency, for its types and the tests, is the same). */
+const tested = testedSdk();
+
+/** The version the adapter is built and tested with: backend/package.json's
+ * devDependency, which has its types and runs in the tests. */
 export const CLAUDE_SDK: NpmTarball = Object.freeze({
   name: '@anthropic-ai/claude-agent-sdk',
-  version: '0.3.353',
-  file: 'claude-agent-sdk-0.3.353.tgz',
-  integrity: 'sha512-hdFaGUX33nWSO+jr3wkwv48JOYfmWsyetA6u6HB5P9ig925ImL1qh613YZDW0Ut/dF5Qi1MX9kyrYA5s/fJ6qw==',
+  file: `claude-agent-sdk-${tested.version}.tgz`,
   entry: 'sdk.mjs',
-  entrySha256: 'a6db9677d0a8a90e454565944644b2b6f1ae039a765d357157bcbf2be24abb58',
   files: Object.freeze(['package.json', 'sdk.mjs', 'LICENSE.md', 'README.md']),
+  ...tested,
 });
+
+/** Whether an update may go from current to version: a newer release of the
+ * series the adapter is written for (0.3.x while the tested one is 0.3.y). */
+export const isSdkUpdate = (version: string, current: string): boolean =>
+  semver.satisfies(version, `^${CLAUDE_SDK.version}`) && semver.gt(version, current);
 
 /** The npm registry the hub and the machines download from (--npm-registry
  * names a mirror). */

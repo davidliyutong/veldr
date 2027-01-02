@@ -11,7 +11,12 @@ import {
   HEX64_RE,
 } from './schema';
 
-const coreKindSchema = z.enum(['internal', 'herdr-core']);
+/** A macOS permission, and the programs still to be given it: the app, or the
+ * terminals' program of a kind of terminal core. */
+const privacyGrantSchema = z.strictObject({
+  permission: z.enum(['fullDiskAccess', 'accessibility']),
+  programs: z.array(z.enum(['app', 'internal', 'herdr-core'])).check(z.maxLength(3)),
+});
 const nonceSchema = z.string().check(z.regex(/^[A-Za-z0-9_-]{20,128}$/));
 const verifyKindSchema = z.nullable(z.enum(['touchid', 'hello']));
 const mac = z.string().check(z.regex(HEX64_RE));
@@ -23,31 +28,22 @@ const unlockResultSchema = z.nullable(z.union([unlock, z.literal('none')]));
 const enrollResultSchema = z.nullable(enroll);
 export type DesktopUnlock = z.output<typeof unlock>;
 export type DesktopEnroll = z.output<typeof enroll>;
-export type TerminalCoreKind = z.output<typeof coreKindSchema>;
+export type PrivacyGrant = z.output<typeof privacyGrantSchema>;
 export type VerifyKind = z.output<typeof verifyKindSchema>;
 
 export const AUTH_ENDPOINTS = {
-  // Full Disk Access / Privacy (macOS local integrated mode only)
-  'fullDiskAccess.open': {
-    name: 'fullDiskAccess.open',
-    channel: 'desktop:open-full-disk-access',
+  // macOS privacy permissions (local integrated mode only)
+  'privacy.grant': {
+    name: 'privacy.grant',
+    channel: 'desktop:grant-privacy',
     kind: 'send',
     windows: MAIN_ONLY,
     modes: LOCAL_ONLY,
     platforms: MAC_ONLY,
-    params: voidSchema,
+    params: privacyGrantSchema,
   },
-  'fullDiskAccess.revealTerminalCore': {
-    name: 'fullDiskAccess.revealTerminalCore',
-    channel: 'desktop:reveal-terminal-core',
-    kind: 'send',
-    windows: MAIN_ONLY,
-    modes: LOCAL_ONLY,
-    platforms: MAC_ONLY,
-    params: coreKindSchema,
-  },
-  'fullDiskAccess.relaunch': {
-    name: 'fullDiskAccess.relaunch',
+  'privacy.relaunch': {
+    name: 'privacy.relaunch',
     channel: 'desktop:relaunch',
     kind: 'send',
     windows: MAIN_ONLY,

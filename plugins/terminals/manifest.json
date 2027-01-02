@@ -3,14 +3,14 @@
   "order": 4,
   "messageNamespaces": [
     "fda",
-    "terms"
+    "accessibility",
+    "permissions",
+    "terms",
+    "history"
   ],
   "ui": "core",
   "hub": {
     "toggle": false,
-    "uses": [
-      "agents"
-    ],
     "provides": [
       "cores",
       "layouts"
@@ -23,11 +23,19 @@
       "section": "app",
       "before": "app.undo",
       "order": 2
+    },
+    {
+      "id": "app.accessibility",
+      "section": "app",
+      "before": "app.undo",
+      "order": 3
     }
   ],
   "exports": {
     "hub": [
       "hub/contract.ts"
     ]
-  }
+  },
+  "machine": true,
+  "machineOrder": 140
 }

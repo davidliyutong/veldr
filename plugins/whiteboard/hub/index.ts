@@ -218,12 +218,7 @@ export function whiteboardPlugin(o: WhiteboardOptions = {}): ExtensionPlugin {
       const boardId = requireBoardId(c.req.param('boardId'));
       const fileId = requireFileId(c.req.param('fileId'));
       const session = live.get(boardId);
-      const files = session ? undefined : (await store.get(boardId))?.data.files;
-      const file = session
-        ? (await session.read(), session.file(fileId))
-        : files && Object.hasOwn(files, fileId)
-          ? files[fileId]
-          : undefined;
+      const file = session ? (await session.read(), session.file(fileId)) : await store.getFile(boardId, fileId);
       if (!file) throw new Fail('not_found', 404, 'whiteboard file not found');
       c.header('Cache-Control', 'no-store');
       return c.json(file);

@@ -1104,6 +1104,57 @@ describe('Settings › Remote Access', () => {
     await click(approveBtn);
     expect(hub.calls.some((c) => c.url.endsWith('/confirm'))).toBe(false);
   });
+
+  it('toasts CloudCard errors and preserves onChanged refresh when switching sub-tabs or unmounting mid-flight', async () => {
+    const hub = fakeHub();
+    hub.status.cloud = { ...hub.status.cloud, url: 'https://cloud.example.com' };
+    useSettings.setState({
+      values: {
+        ...defaultSettingValues(),
+        'remote.cloud.url': { value: 'https://cloud.example.com', source: 'global' },
+      },
+    });
+    let finishLogin!: (res: Response) => void;
+    const baseFetch = globalThis.fetch;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL, init?: RequestInit) => {
+        if (String(input) === '/api/remote/cloud/login' && init?.method === 'POST') {
+          return new Promise<Response>((resolve) => {
+            finishLogin = resolve;
+          });
+        }
+        return baseFetch(input, init);
+      }),
+    );
+
+    useStore.setState({ toasts: [] });
+    await renderPage();
+    await click(q('[data-action="cloud-login"]'));
+    // Switch from Publishing tab to Devices tab while startCloudLogin() is in flight.
+    await click(q('[role="tab"][id$="-devices"]'));
+    await act(async () => finishLogin(Response.json({ error: 'cloud_unreachable' }, { status: 502 })));
+    await settle();
+    expect(useStore.getState().toasts.at(-1)).toMatchObject({ kind: 'error', msg: expect.stringContaining('Cloud') });
+
+    // Start again, switch tabs, and succeed -> onChanged() still triggers a fresh GET /api/remote.
+    await click(q('[role="tab"][id$="-publishing"]'));
+    await click(q('[data-action="cloud-login"]'));
+    const statusReadsBefore = hub.calls.filter((c) => c.url === '/api/remote').length;
+    await click(q('[role="tab"][id$="-devices"]'));
+    await act(async () =>
+      finishLogin(
+        Response.json({
+          userCode: 'WXYZ-9876',
+          verificationUrl: 'https://cloud.example.com/device',
+          verificationUrlComplete: 'https://cloud.example.com/device?code=WXYZ-9876',
+          expiresAt: Date.now() + 600_000,
+        }),
+      ),
+    );
+    await settle();
+    expect(hub.calls.filter((c) => c.url === '/api/remote').length).toBeGreaterThan(statusReadsBefore);
+  });
 });
 
 describe('the QR code', () => {

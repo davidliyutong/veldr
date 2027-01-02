@@ -13,6 +13,8 @@ export interface Action<P extends z.ZodType = z.ZodType, R extends z.ZodType = z
   result: R;
   /** The stream stays open after the reply for the action's own bytes. */
   stream?: boolean;
+  /** Which native transport the handler may authorize after validating params. */
+  transfer?: 'file' | 'loopback' | 'service';
   /** How long the reply may take, for actions that answer only after
    * their work (a scan, a push); the session's default otherwise. */
   timeoutMs?: number;

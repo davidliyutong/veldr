@@ -46,6 +46,7 @@
   overflow: auto;
   flex: 1;
   padding-bottom: 12px;
+  contain: layout style;
 }
 /* The sidebar's right edge, dragged to set its width. */
 .sidebar-resizer {
@@ -65,11 +66,14 @@
   left: 3px;
   width: 2px;
   background: transparent;
-  transition: background 0.12s 0.1s;
+  transition: background 0.12s;
 }
 .sidebar-resizer:hover::after,
-body.resizing .sidebar-resizer::after {
+.sidebar-resizer[data-dragging]::after {
   background: var(--accent);
+}
+.sidebar-resizer[data-dragging]::after {
+  transition: none;
 }
 /* A row's "⋯" (machine, workspace: a kit IconButton) shown while the row
    is pointed at or has the keyboard. */
@@ -202,7 +206,7 @@ body.resizing .sidebar-resizer::after {
   box-shadow: 0 8px 24px var(--shadow);
   font-size: var(--fs-sm);
   pointer-events: none;
-  animation: sidebar-switcher-in 90ms ease-out;
+  animation: sidebar-switcher-in 90ms var(--ds-motion-easing-enter);
 }
 @keyframes sidebar-switcher-in {
   from {

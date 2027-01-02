@@ -1,6 +1,8 @@
+import { prepareHolder } from '#machine/holder.ts';
 import { join } from 'node:path';
 import { DATA_DIR_NAME, dataDir } from '#shared/lib/brand.ts';
-import { runDir, userHomeDir } from '#shared/host/hostdirs.ts';
+import { hostDir, runDir, userHomeDir } from '#shared/host/hostdirs.ts';
+import { hasPreloadedNativeAddon, preloadNativeAddon } from '#shared/native/index.ts';
 import { installedSdk } from '../machine/sdk.ts';
 import { createChatOneshotRuntime, type ChatOneshotRuntimeOptions } from '../../../plugins/chat/machine/oneshot-runtime.ts';
 
@@ -21,9 +23,13 @@ export function oneShotHost(o: BunSubscriptionOptions) {
 
   return {
     scratchRoot,
-    create: () =>
-      createChatOneshotRuntime({
+    async create() {
+      // GroupLedger checks process identity before it can own a Pipe group.
+      if (!hasPreloadedNativeAddon() && !(await preloadNativeAddon({ hostDir: hostDir(baseDir) })))
+        throw new Error('process identity unavailable');
+      return createChatOneshotRuntime({
         installedSdk,
+        holder: async () => (await prepareHolder(hostDir(baseDir))).path,
         baseDir,
         home,
         logger: o.logger,
@@ -35,6 +41,7 @@ export function oneShotHost(o: BunSubscriptionOptions) {
         offline: o.offline,
         registry: o.registry,
         acpPoolIdleMs: o.acpPoolIdleMs,
-      }),
+      });
+    },
   };
 }

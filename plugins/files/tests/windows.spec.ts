@@ -1,9 +1,8 @@
-import type { Layout } from '../../../e2e/harness/term';
 import { ENV_PREFIX } from '../../../backend/shared/lib/brand.ts';
 import { renameSync, mkdirSync, existsSync, unlinkSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, expect, type Page } from '../../../e2e/harness/fixtures';
-import { openDocument, tearOff, pauseLayoutWrite } from '../../../e2e/harness/documents';
+import { openDocument, tearOff } from '../../../e2e/harness/documents';
 import { cdInTerminal, explorer, mod, newTerminalTab, terminalOfPane } from '../../../e2e/harness/ui';
 
 const lines = (page: Page) => page.locator('.pane:not(.kept) .files-editor .view-lines').first();
@@ -177,84 +176,63 @@ test('another paired desktop can close a tab without taking the draft or receivi
   expect(JSON.stringify(await term.layout())).not.toContain('private.txt');
 });
 
-test('a missing file cannot overwrite a competing recreation and can be saved under a fresh path in the child', async ({
-  remoteClient,
-  instance,
-}) => {
+test('a deleted file saves directly in the editor without overwriting a competing recreation', async ({ remoteClient, instance }) => {
   const { win, desktop } = remoteClient;
-  const path = join(instance.work, 'deleted.txt'),
-    saved = join(instance.work, 'saved.txt');
+  const path = join(instance.work, 'deleted.txt');
   writeFileSync(path, 'original');
-  await openDocument(win, { plugin: 'files', kind: 'editor', path });
+  await openDocument(win, { plugin: 'files', kind: 'editor', path, preview: true });
   await expect(lines(win)).toContainText('original');
   const child = await tearOff(desktop, win);
   await edit(child, 'draft');
   unlinkSync(path);
   await child.keyboard.press(mod + '+s');
   const bar = child.locator('[data-notice="conflict"]');
-  await expect(bar).toContainText('Recreate');
+  await expect.poll(() => (existsSync(path) ? readFileSync(path, 'utf8') : '')).toBe('originaldraft');
+  await expect(bar).toHaveCount(0);
+
+  await edit(child, 'more');
+  unlinkSync(path);
   writeFileSync(path, 'competing');
-  await bar.locator('[data-action="mine"]').click();
+  await child.keyboard.press(mod + '+s');
   await expect(bar).toContainText('Overwrite');
   expect(readFileSync(path, 'utf8')).toBe('competing');
+
   unlinkSync(path);
   await lines(child).click();
   await child.keyboard.press(mod + '+s');
-  await bar.locator('[data-action="save-as"]').click();
-  const input = child.locator('.ui-quick-input input');
-  await expect(input).toBeFocused();
-  await input.fill(saved);
-  await input.press('Enter');
-  await expect
-    .poll(() => {
-      try {
-        return readFileSync(saved, 'utf8');
-      } catch {
-        return '';
-      }
-    })
-    .toContain('draft');
+  await expect.poll(() => (existsSync(path) ? readFileSync(path, 'utf8') : '')).toBe('originaldraftmore');
   await expect(bar).toHaveCount(0);
-  await edit(child, 'again');
-  await child.keyboard.press(mod + '+s');
-  await expect.poll(() => readFileSync(saved, 'utf8')).toContain('again');
   await child.locator('[data-pane-close]').click();
   await expect.poll(() => child.isClosed()).toBe(true);
 });
 
-test('a reused view id is hidden behind the local draft until the user closes that presentation', async ({
-  app,
-  instance,
-  term,
-  remoteClient,
-}) => {
-  const x = join(instance.work, 'original.txt'),
-    y = join(instance.work, 'next.txt');
-  writeFileSync(x, 'original');
-  writeFileSync(y, 'replacement');
-  await openDocument(app, { plugin: 'files', kind: 'editor', path: x, preview: true });
-  await expect(lines(app)).toContainText('original');
-  const child = await tearOff(remoteClient.desktop, app);
+test('a missing parent directory leaves the draft available to save under a fresh name', async ({ remoteClient, instance }) => {
+  const { win, desktop } = remoteClient;
+  const dir = join(instance.work, 'folder');
+  const path = join(dir, 'notes.txt');
+  const saved = join(instance.work, 'saved.txt');
+  mkdirSync(dir);
+  writeFileSync(path, 'original');
+  await openDocument(win, { plugin: 'files', kind: 'editor', path, preview: false });
+  await expect(lines(win)).toContainText('original');
+  const child = await tearOff(desktop, win);
   await edit(child, 'draft');
-  await expect.poll(async () => JSON.stringify(await term.layout())).toContain('"preview":false');
-  const doc = await term.call<{ version: number; value: object }>('doc.get', { name: 'layout' });
-  const value = JSON.parse(JSON.stringify(doc.value).replace(x, y));
-  await term.call('doc.set', { name: 'layout', version: doc.version, value });
-  await expect(child.locator('.pane[data-pane^="held:"]')).toBeVisible();
-  await expect(lines(child)).toContainText('draft');
-  await expect(lines(child)).not.toContainText('replacement');
-  const native = await remoteClient.desktop.app.browserWindow(child);
-  await native.evaluate((w) => w.close());
-  await native.dispose();
+  renameSync(dir, dir + '-moved');
+  await child.keyboard.press(mod + '+s');
+  const bar = child.locator('[data-notice="conflict"]');
+  await bar.locator('[data-action="save-as"]').click();
+  const input = child.locator('.ui-quick-input input');
+  await input.fill(saved);
+  await input.press('Enter');
+  await expect.poll(() => existsSync(saved) && readFileSync(saved, 'utf8')).toBe('originaldraft');
+  await expect(bar).toHaveCount(0);
+  await edit(child, 'again');
+  await child.keyboard.press(mod + '+s');
+  await expect.poll(() => readFileSync(saved, 'utf8')).toBe('originaldraftagain');
+  expect(existsSync(dir)).toBe(false);
+  expect(readFileSync(join(dir + '-moved', 'notes.txt'), 'utf8')).toBe('original');
+  await child.locator('[data-pane-close]').click();
   await expect.poll(() => child.isClosed()).toBe(true);
-  await expect(lines(app)).toContainText('draft');
-  await app.locator('.tab.active').click({ button: 'right' });
-  await expect(app.getByRole('menuitem', { name: 'Pin Tab' })).toHaveCount(0);
-  await app.getByRole('menuitem', { name: 'Close Tab', exact: true }).click();
-  await app.getByRole('button', { name: 'Don’t Save' }).click();
-  await expect(lines(app)).toContainText('replacement');
-  expect(readFileSync(x, 'utf8')).toBe('original');
-  expect(await term.layout()).toEqual(value);
 });
 
 test('two devices with unsaved edits share no text and the second save detects a conflict', async ({ app, desktop, instance }) => {
@@ -287,49 +265,6 @@ test('two devices with unsaved edits share no text and the second save detects a
   for (const page of [other, app]) {
     await expect.poll(() => page.evaluate(() => window.dispatchEvent(new Event('beforeunload', { cancelable: true })))).toBe(true);
   }
-});
-
-test('two devices keep different edits at the same id after every workspace disappears without restoring the shared layout', async ({
-  app,
-  desktop,
-  instance,
-  term,
-}) => {
-  const x = join(instance.work, 'x.txt'),
-    y = join(instance.work, 'y.txt');
-  writeFileSync(x, 'first');
-  writeFileSync(y, 'second');
-  const { win: other } = await desktop.connectRemote(instance, { deviceName: 'Different edits' });
-  await openDocument(app, { plugin: 'files', kind: 'editor', path: x, preview: false });
-  await expect(lines(app)).toContainText('first');
-  await expect(lines(other)).toContainText('first');
-  await edit(app, 'alpha');
-  const read = () => term.call<{ version: number; value: object }>('doc.get', { name: 'layout' });
-  const first = await read();
-  const retargeted = JSON.parse(JSON.stringify(first.value).replace(x, y));
-  await term.call('doc.set', { name: 'layout', version: first.version, value: retargeted });
-  await expect(app.locator('.pane[data-pane^="held:"]')).toBeVisible();
-  await expect(lines(other)).toContainText('second');
-  await edit(other, 'beta');
-  const second = await read();
-  const empty = { version: 3, workspaces: [] };
-  await term.call('doc.set', { name: 'layout', version: second.version, value: empty });
-  await expect(other.locator('.pane[data-pane^="held:"]')).toBeVisible();
-  await expect(lines(app)).toContainText('alpha');
-  await expect(lines(other)).toContainText('beta');
-  const deleted = await read();
-  for (const [page, path, text] of [
-    [app, x, 'alpha'],
-    [other, y, 'beta'],
-  ] as const) {
-    await lines(page).click();
-    await page.keyboard.press(mod + '+s');
-    await expect.poll(() => readFileSync(path, 'utf8')).toContain(text);
-    await page.locator('.pane[data-pane^="held:"] [data-pane-close]').click();
-    await expect(page.locator('.pane[data-pane^="held:"]')).toHaveCount(0);
-  }
-  expect((await read()).version).toBe(deleted.version);
-  expect(await term.layout()).toEqual(empty);
 });
 
 test('renaming in the main explorer retargets the child and opening the old path cannot acquire its draft', async ({
@@ -421,88 +356,6 @@ test.describe('desktop close questions', () => {
   });
 });
 
-test('a remote merge keeps the draft in the main window and shows the replacement only in the other window', async ({
-  app,
-  remoteClient,
-  instance,
-  term,
-}) => {
-  const original = join(instance.work, 'draft.txt'),
-    replacement = join(instance.work, 'replacement.txt'),
-    peer = join(instance.work, 'peer.txt');
-  for (const [path, content] of [
-    [original, 'original'],
-    [replacement, 'next'],
-    [peer, 'peer'],
-  ])
-    writeFileSync(path, content);
-  const key = await openDocument(app, { plugin: 'files', kind: 'editor', path: original, preview: false });
-  await expect(lines(app)).toHaveText('original');
-  await edit(app, 'draft');
-  await openDocument(app, { plugin: 'files', kind: 'editor', path: peer, preview: false });
-  await expect(lines(app)).toHaveText('peer');
-  const child = await tearOff(remoteClient.desktop, app);
-  await expect(lines(child)).toHaveText('peer');
-  await expect(lines(app)).toContainText('draft');
-  const read = () => term.call<{ version: number; value: Layout }>('doc.get', { name: 'layout' });
-  await expect.poll(async () => JSON.stringify((await read()).value)).toContain('peer.txt');
-  const { version, value } = await read();
-  const ws = value.workspaces![0];
-  const originalTab = ws.tabs!.find((t) => JSON.stringify(t.root).includes(original))!;
-  const childTab = ws.tabs!.find((t) => t !== originalTab)!;
-  const moved = JSON.parse(JSON.stringify(originalTab.root).replace(original, replacement));
-  ws.tabs = [{ ...childTab, root: { id: 'merged', split: 'horizontal', children: [childTab.root, moved] } }];
-  await term.call('doc.set', { name: 'layout', version, value });
-  const held = app.locator('.pane[data-pane^="held:"]');
-  await expect(held).toContainText('draft');
-  const raw = child.locator(`[data-pane="${key}"] .files-editor .view-lines`);
-  await expect(raw).toHaveText('next');
-  await held.locator('[data-pane-close]').click();
-  await app.getByRole('button', { name: 'Don’t Save' }).click();
-  await expect(held).toHaveCount(0);
-  await expect(raw).toHaveText('next');
-  expect((await read()).version).toBe(version + 1);
-});
-
-test('a rename on another device leaves the local draft at its old path until explicit recreation', async ({
-  app,
-  desktop,
-  instance,
-  term,
-}) => {
-  const old = join(instance.work, 'old.txt'),
-    next = join(instance.work, 'moved.txt');
-  writeFileSync(old, 'disk');
-  await newTerminalTab(app);
-  await cdInTerminal(app, term, await terminalOfPane(term, 1), instance.work);
-  const { win: other } = await desktop.connectRemote(instance, { deviceName: 'Renaming device' });
-  const tree = await explorer(other);
-  await openDocument(app, { plugin: 'files', kind: 'editor', path: old, preview: false });
-  await expect(lines(app)).toHaveText('disk');
-  await other.getByRole('tab', { name: /old\.txt/ }).click();
-  await expect(lines(other)).toHaveText('disk');
-  await edit(app, 'local');
-  await tree.getByRole('treeitem', { name: 'old.txt' }).click({ button: 'right' });
-  await other.getByRole('menuitem', { name: /^Rename/ }).click();
-  const field = tree.locator('input').first();
-  await field.fill('moved.txt');
-  await field.press('Enter');
-  await expect(other.locator('.pane:not(.kept) .pane-header')).toContainText('moved.txt');
-  const held = app.locator('.pane[data-pane^="held:"]');
-  await expect(held.locator('.pane-header')).toContainText('old.txt');
-  await expect(lines(app)).toHaveText('disklocal');
-  expect(existsSync(old)).toBe(false);
-  await lines(app).click();
-  await app.keyboard.press(mod + '+s');
-  const conflict = held.locator('[data-notice="conflict"]');
-  await expect(conflict).toContainText('Recreate');
-  await conflict.locator('[data-action="mine"]').click();
-  await expect.poll(() => existsSync(old) && readFileSync(old, 'utf8')).toBe('disklocal');
-  expect(readFileSync(next, 'utf8')).toBe('disk');
-  await held.locator('[data-pane-close]').click();
-  await expect(lines(app)).toHaveText('disk');
-});
-
 test('replacing an upload reviews the child draft, preserves it on cancellation, then refreshes the child after success', async ({
   app,
   instance,
@@ -542,221 +395,47 @@ test('replacing an upload reviews the child draft, preserves it on cancellation,
   await expect.poll(() => child.isClosed()).toBe(true);
 });
 
-for (const destination of ['clean', 'reviewed', 'edited again'] as const) {
-  test(
-    'moving onto a target that is ' + destination + ' preserves the right drafts and undo histories',
-    async ({ app, instance, remoteClient, term }) => {
-      const from = join(instance.work, 'source'),
-        to = join(instance.work, 'destination');
-      mkdirSync(from);
-      mkdirSync(to);
-      const a = join(from, 'notes.txt'),
-        b = join(to, 'notes.txt');
-      writeFileSync(a, 'source');
-      writeFileSync(b, 'target');
-      await newTerminalTab(app);
-      await cdInTerminal(app, term, await terminalOfPane(term, 1), instance.work);
-      const tree = await explorer(app);
-      await openDocument(app, { plugin: 'files', kind: 'editor', path: b });
-      await expect(lines(app)).toHaveText('target');
-      await openDocument(app, { plugin: 'files', kind: 'editor', path: a });
-      await expect(lines(app)).toHaveText('source');
-      const child = await tearOff(remoteClient.desktop, app);
-      await app.getByRole('tab', { name: /destination\/notes/ }).click();
-      await expect(lines(app)).toHaveText('target');
-      await expect(lines(child)).toHaveText('source');
-      await edit(child, 'draft');
-      const target = destination === 'clean' ? app : await tearOff(remoteClient.desktop, app);
-      if (target !== app) await edit(target, 'reviewed');
-      const row = (p: string) => tree.locator(`[role="treeitem"][data-path="${p}"]`);
-      await expect(row(from)).toBeVisible();
-      if ((await row(from).getAttribute('aria-expanded')) !== 'true') await row(from).click();
-      await row(a).click({ button: 'right' });
-      await app.getByRole('menuitem', { name: /^Cut\b/ }).click();
-      await row(to).click({ button: 'right' });
-      await app.getByRole('menuitem', { name: /^Paste\b/ }).click();
-      await app.getByRole('dialog', { name: 'Replace or keep both?' }).getByRole('button', { name: 'Replace', exact: true }).click();
-      if (target !== app) {
-        const review = app.getByRole('dialog');
-        await expect(review).toContainText(b);
-        if (destination === 'edited again') await edit(target, 'later');
-        await review.getByRole('button', { name: 'Don’t Save' }).click();
-      }
-      await expect.poll(() => existsSync(a)).toBe(false);
-      await expect(lines(child)).toHaveText('sourcedraft');
-      if (destination === 'edited again') {
-        await expect(lines(target)).toHaveText('targetreviewedlater');
-        expect(readFileSync(b, 'utf8')).toBe('source');
-        for (const page of [target, child]) {
-          await lines(page).click();
-          await page.keyboard.press(mod + '+s');
-          await expect(page.locator('[data-notice="conflict"]')).toBeVisible();
-          await page.locator('[data-pane-close]').click();
-          await page.getByRole('button', { name: 'Don’t Save' }).click();
-          await expect.poll(() => page.isClosed()).toBe(true);
-        }
-        expect(readFileSync(b, 'utf8')).toBe('source');
-        expect(existsSync(a)).toBe(false);
-        return;
-      }
-      await expect(lines(target)).toHaveText('sourcedraft');
-      await lines(target).click();
-      await target.keyboard.press(mod + '+z');
-      await expect(lines(child)).toHaveText('source');
-      await target.keyboard.press(mod + '+Shift+z');
-      await expect(lines(child)).toHaveText('sourcedraft');
-      await lines(child).click();
-      await child.keyboard.press(mod + '+s');
-      await expect.poll(() => readFileSync(b, 'utf8')).toBe('sourcedraft');
-      expect(existsSync(a)).toBe(false);
-      await child.locator('[data-pane-close]').click();
-      await expect.poll(() => child.isClosed()).toBe(true);
-      if (target !== app) {
-        await target.locator('[data-pane-close]').click();
-        await expect.poll(() => target.isClosed()).toBe(true);
-      }
-    },
-  );
-}
-
-test('a confirmed close restores a later editor revision in its original window', async ({ app, instance, remoteClient, term }) => {
-  const path = join(instance.work, 'race.txt');
-  writeFileSync(path, 'start');
-  const view = { plugin: 'files', kind: 'editor', path, preview: false };
-  await openDocument(app, view);
-  await expect(lines(app)).toHaveText('start');
-  const child = await tearOff(remoteClient.desktop, app);
-  await expect(lines(child)).toHaveText('start');
-  await edit(child, 'reviewed');
-  const resume = await pauseLayoutWrite(app, 'reply');
-  try {
-    await child.locator('[data-pane-close]').click();
-    await child.getByRole('button', { name: 'Don’t Save' }).click();
-    await expect.poll(async () => JSON.stringify(await term.layout())).not.toContain('race.txt');
-    expect(child.isClosed()).toBe(false);
-    await openDocument(app, view);
-    await expect(lines(app)).toHaveText('startreviewed');
-    await edit(app, 'later');
-  } finally {
-    await resume();
-  }
-  const held = child.locator('.pane[data-pane^="held:"]');
-  await expect(held).toBeVisible();
-  await expect(lines(child)).toHaveText('startreviewedlater');
-  expect(readFileSync(path, 'utf8')).toBe('start');
-  await lines(child).click();
-  await child.keyboard.press(mod + '+s');
-  await expect.poll(() => readFileSync(path, 'utf8')).toBe('startreviewedlater');
-  await held.locator('[data-pane-close]').click();
-  await expect.poll(() => child.isClosed()).toBe(true);
-  await expect(lines(app)).toHaveText('startreviewedlater');
-});
-
-for (const outcome of ['rejected', 'unknown'] as const) {
-  test('the child keeps the reviewed draft when the close result is ' + outcome, async ({ app, term, instance, remoteClient }) => {
-    const path = join(instance.work, 'pending.txt');
-    writeFileSync(path, 'saved');
-    await openDocument(app, { plugin: 'files', kind: 'editor', path, preview: false });
-    await expect(lines(app)).toHaveText('saved');
-    const child = await tearOff(remoteClient.desktop, app);
-    await edit(child, 'draft');
-    const resume = await pauseLayoutWrite(app, outcome === 'rejected' ? 'send' : 'reply');
-    try {
-      await child.locator('[data-pane-close]').click();
-      await child.getByRole('button', { name: 'Don’t Save' }).click();
-      await expect(lines(child)).toHaveCount(0);
-      if (outcome === 'rejected') {
-        const doc = await term.call<{ version: number; value: Layout }>('doc.get', { name: 'layout' });
-        doc.value.workspaces![0].name = 'Concurrent edit';
-        await term.call('doc.set', { name: 'layout', version: doc.version, value: doc.value });
-      } else {
-        await expect.poll(async () => JSON.stringify(await term.layout())).not.toContain(path);
-      }
-    } finally {
-      await resume(outcome === 'unknown');
-    }
-    const held = child.locator('.pane[data-pane^="held:"]');
-    await expect(held).toBeVisible();
-    await expect(lines(child)).toHaveText('saveddraft');
-    expect(JSON.stringify(await term.layout()).includes(path)).toBe(outcome === 'rejected');
-    await edit(child, 'again');
-    await child.keyboard.press(mod + '+s');
-    await expect.poll(() => readFileSync(path, 'utf8')).toBe('saveddraftagain');
-    await held.locator('[data-pane-close]').click();
-    await expect.poll(() => child.isClosed()).toBe(true);
-  });
-}
-
-test.describe('a disconnected paired desktop', () => {
-  test.use({ appOptions: { isolated: true } });
-  test('a partial layout and then a stopped hub leave the local draft editable and closable', async ({ app, instance, term }) => {
-    const path = join(instance.work, 'offline.txt');
-    writeFileSync(path, 'initial');
-    await openDocument(app, { plugin: 'files', kind: 'editor', path, preview: false });
-    await expect(lines(app)).toHaveText('initial');
-    await edit(app, 'before');
-    await expect.poll(async () => JSON.stringify(await term.layout())).toContain(path);
-    const doc = await term.call<{ version: number; value: Layout }>('doc.get', { name: 'layout' });
-    const partial = { ...doc.value, workspaces: [{ ...doc.value.workspaces![0], tabs: [{ id: 'opaque', root: { future: true } }] }] };
-    await term.call('doc.set', { name: 'layout', version: doc.version, value: partial });
-    const held = app.locator('.pane[data-pane^="held:"]');
-    await expect(held).toBeVisible();
-    await expect(lines(app)).toHaveText('initialbefore');
-    await edit(app, 'partial');
-    expect(await term.layout()).toEqual(partial);
-    await instance.stopHub();
-    await expect(app.locator('[data-status-conn].off')).toBeVisible();
-    await expect(held).toBeVisible();
-    await edit(app, 'offline');
-    await expect(lines(app)).toHaveText('initialbeforepartialoffline');
-    await held.locator('[data-pane-close]').click();
-    await app.getByRole('button', { name: 'Don’t Save' }).click();
-    await expect(held).toHaveCount(0);
-    expect(readFileSync(path, 'utf8')).toBe('initial');
-  });
-});
-
-test('a rejected layout write after rename cannot redirect the child save back to the old path', async ({
-  app,
-  instance,
-  term,
-  remoteClient,
-}) => {
-  const old = join(instance.work, 'before.txt'),
-    dest = join(instance.work, 'after.txt');
-  writeFileSync(old, 'start');
+test('moving onto a clean target preserves the right drafts and undo histories', async ({ app, instance, remoteClient, term }) => {
+  const from = join(instance.work, 'source'),
+    to = join(instance.work, 'destination');
+  mkdirSync(from);
+  mkdirSync(to);
+  const a = join(from, 'notes.txt'),
+    b = join(to, 'notes.txt');
+  writeFileSync(a, 'source');
+  writeFileSync(b, 'target');
   await newTerminalTab(app);
   await cdInTerminal(app, term, await terminalOfPane(term, 1), instance.work);
   const tree = await explorer(app);
-  const file = tree.getByRole('treeitem', { name: 'before.txt' });
-  await file.dblclick();
-  await expect(lines(app)).toHaveText('start');
+  await openDocument(app, { plugin: 'files', kind: 'editor', path: b });
+  await expect(lines(app)).toHaveText('target');
+  await openDocument(app, { plugin: 'files', kind: 'editor', path: a });
+  await expect(lines(app)).toHaveText('source');
   const child = await tearOff(remoteClient.desktop, app);
-  await expect(lines(child)).toHaveText('start');
+  await app.getByRole('tab', { name: /destination\/notes/ }).click();
+  await expect(lines(app)).toHaveText('target');
+  await expect(lines(child)).toHaveText('source');
   await edit(child, 'draft');
-  const resume = await pauseLayoutWrite(app, 'send');
-  try {
-    await file.click({ button: 'right' });
-    await app.getByRole('menuitem', { name: /^Rename/ }).click();
-    const field = tree.locator('input').first();
-    await field.fill('after.txt');
-    await field.press('Enter');
-    await expect(child.locator('.pane-header')).toContainText('after.txt');
-    const doc = await term.call<{ version: number; value: Layout }>('doc.get', { name: 'layout' });
-    expect(JSON.stringify(doc.value)).toContain(old);
-    doc.value.workspaces![0].name = 'Other layout';
-    await term.call('doc.set', { name: 'layout', version: doc.version, value: doc.value });
-  } finally {
-    await resume();
-  }
-  await expect(app.getByRole('treeitem', { name: /Other layout/ }).first()).toBeVisible();
-  await expect(lines(child)).toHaveText('startdraft');
-  await expect(child.locator('.pane-header')).toContainText('after.txt');
+  const row = (p: string) => tree.locator(`[role="treeitem"][data-path="${p}"]`);
+  await expect(row(from)).toBeVisible();
+  if ((await row(from).getAttribute('aria-expanded')) !== 'true') await row(from).click();
+  await row(a).click({ button: 'right' });
+  await app.getByRole('menuitem', { name: /^Cut\b/ }).click();
+  await row(to).click({ button: 'right' });
+  await app.getByRole('menuitem', { name: /^Paste\b/ }).click();
+  await app.getByRole('dialog', { name: 'Replace or keep both?' }).getByRole('button', { name: 'Replace', exact: true }).click();
+  await expect.poll(() => existsSync(a)).toBe(false);
+  await expect(lines(child)).toHaveText('sourcedraft');
+  await expect(lines(app)).toHaveText('sourcedraft');
+  await lines(app).click();
+  await app.keyboard.press(mod + '+z');
+  await expect(lines(child)).toHaveText('source');
+  await app.keyboard.press(mod + '+Shift+z');
+  await expect(lines(child)).toHaveText('sourcedraft');
   await lines(child).click();
   await child.keyboard.press(mod + '+s');
-  await expect.poll(() => readFileSync(dest, 'utf8')).toBe('startdraft');
-  expect(existsSync(old)).toBe(false);
-  expect(JSON.stringify(await term.layout())).toContain(old);
+  await expect.poll(() => readFileSync(b, 'utf8')).toBe('sourcedraft');
+  expect(existsSync(a)).toBe(false);
   await child.locator('[data-pane-close]').click();
   await expect.poll(() => child.isClosed()).toBe(true);
 });

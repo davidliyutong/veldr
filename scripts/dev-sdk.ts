@@ -4,7 +4,7 @@
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
-import { distributedIds } from '../backend/hosts/common/distributions.ts';
+import { packageIds } from '../backend/hosts/common/distributions.ts';
 import { workbenchExports } from '../backend/hosts/bun/workbench-exports.ts';
 import { REPO_BACKEND_ALIASES, extractImports, parseSource, isBackendTest } from '../backend/scripts/import-graph.ts';
 import { HUB_BIN } from '../backend/shared/lib/brand.ts';
@@ -127,8 +127,14 @@ function copyProject(root: string, stage: string, id: string) {
 export function exportWorkbench(root: string, directory: string, id?: string) {
   const target = resolve(directory);
   if (existsSync(target)) throw Error('SDK destination already exists: ' + target);
-  if (id !== undefined && !distributedIds.includes(id)) throw Error('Unknown packaged plugin: ' + id);
-  const projects = id ? [id] : distributedIds;
+  if (id !== undefined && !packageIds.includes(id)) throw Error('Unknown packaged plugin: ' + id);
+  const projects = (id ? [id] : packageIds).filter((name) => {
+    const file = join(root, 'plugins', name, 'manifest.json');
+    if (!existsSync(file)) return false;
+    const manifest = JSON.parse(readFileSync(file, 'utf8'));
+    return !manifest.service && !manifest.desktop;
+  });
+  if (id && !projects.length) throw Error('Build this service or desktop package in its workspace: ' + id);
   const frontend = [...workspaceExports(root)].filter(([key]) => workbenchExports.has(key));
   const backend = [...new Set(Object.values(backendModules).flat())];
   mkdirSync(dirname(target), { recursive: true });
@@ -142,6 +148,8 @@ export function exportWorkbench(root: string, directory: string, id?: string) {
       'backend',
       backend.map((file) => 'backend/' + file + '.ts'),
     );
+    // tsc does not emit ambient declarations it receives as input.
+    copy(join(root, 'renderer/src/lib/testEnvironment.d.ts'), join(stage, 'sdk/testEnvironment.d.ts'));
     for (const name of ['tokens.json', 'task-resources.json']) copy(join(root, 'spec', name), join(stage, 'sdk/spec', name));
     mkdirSync(join(stage, 'plugins'));
     for (const name of projects) copyProject(root, stage, name);
@@ -169,7 +177,7 @@ export function exportWorkbench(root: string, directory: string, id?: string) {
         resolveJsonModule: true,
         allowImportingTsExtensions: true,
       },
-      include: ['plugins/*/**/*.ts', 'plugins/*/**/*.tsx'],
+      include: ['sdk/testEnvironment.d.ts', 'plugins/*/**/*.ts', 'plugins/*/**/*.tsx'],
       exclude: ['plugins/*/**/__tests__', 'plugins/*/tests', 'plugins/*/build.ts'],
     });
     json(join(stage, 'package.json'), {

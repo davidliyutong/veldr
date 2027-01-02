@@ -50,7 +50,7 @@ const bareExtRe = new RegExp(`\\.(?:${BARE_EXTS})$`);
 export const pathRe = new RegExp(
   `(?:~|\\.{1,2})?(?:\\/[\\w.@+\\-~%]+)+\\/?(?:${LOC_SRC})?` +
     `|(?:[\\w.@+\\-~%]+\\/)+[\\w.@+\\-~%]+\\/?(?:${LOC_SRC})?` +
-    `|[\\w@+\\-~%][\\w.@+\\-~%]*\\.(?:${BARE_EXTS})(?:${LOC_SRC})?`,
+    `|[\\w@+\\-~%][\\w.@+\\-~%]*\\.(?:${BARE_EXTS})(?![\\w@+\\-~%]|\\.[\\w@+\\-~%])(?:${LOC_SRC})?`,
   'g',
 );
 
@@ -457,14 +457,20 @@ const WRAP_ROWS = 20;
 
 /** Box-drawing vertical borders / quote gutters TUIs place around wrapped rows. */
 const LEFT_BORDER_RE = /^[ \t]*([│┃║▏▎▍▌┆┇┊┋])[ \t]*/;
-const RIGHT_BORDER_RE = /[ \t]*([│┃║▕┆┇┊┋])[ \t]*$/;
+const RIGHT_BORDER_RE = /([│┃║▕┆┇┊┋])[ \t]*$/;
 const PATH_TAIL_RE = /[^\s"'`<>()[\]{}]+$/;
 const PATH_HEAD_RE = /^[^\s"'`<>()[\]{}]+/;
 const PATH_CHAR_END_RE = /[\w.@+\-~%/:?#&=]$/;
 const PATH_CHAR_START_RE = /^[\w.@+\-~%/:?#&=]/;
 const BREAK_END_RE = /[\/\-_.:?#&=]$/;
-const EXT_OR_LOC_HEAD_RE = /^(?:[\w@+\-~%]*\.[a-zA-Z0-9]{1,8}(?:$|[:#(])|:\d+(?::\d+)?(?:-L?\d+)?|#L\d+)/;
+const EXT_HEAD_RE = /^[\w@+\-~%]*\.[a-zA-Z0-9]{1,8}(?:$|[:#(])/;
+const locations = new RegExp(LOC_SRC, 'g');
 const SLASH_PATH_RE = /^(?:https?:\/\/|\/|~\/|\.\.?\/|[^/\s]+\/)/;
+const URL_START_RE = /^https?:\/\//;
+/** The start of a path that is not relative to what precedes it. */
+const ROOTED_RE = /^(?:~|\.{1,2})?\//;
+/** What may follow the end of a word wrapped as the last of its row. */
+const ROW_REST_RE = /^["'`)\]}>.,;:!?\s]*$/;
 
 /** Whether a row's text reaches its last column (or was soft-wrapped). */
 export function reachesEnd(r: RowText): boolean {
@@ -516,39 +522,113 @@ function rowContent(r: RowText): RowContent {
   return { innerStart, innerEnd, wrapEnd, endCol, contentRight, hasLeftBorder, hasRightBorder };
 }
 
-/** Whether a URL or path on row `prev` may continue onto `next` on narrow screens. */
-function continuesLink(prev: RowText, next: RowText): boolean {
+/** A location can start at the break or straddle it, including inside a
+ * column or range. Match the same grammar as the eventual click target. */
+function joinsLocation(left: string, right: string): boolean {
+  if (!/[:#(]/.test(left) && !/^[:#(]/.test(right)) return false;
+  for (const m of (left + right).matchAll(locations)) {
+    if (m.index > left.length) break;
+    if (m.index + m[0].length <= left.length) continue;
+    const file = PATH_TAIL_RE.exec(left.slice(0, m.index))?.[0];
+    if (file && (file.includes('/') || bareExtRe.test(file))) return true;
+  }
+  return false;
+}
+
+/** Whether the path `tail` ends a row whole, so that `head` on the next row
+ * is other text: the next entry of a file list, or prose. `atEdge`: the row
+ * has no free column, so it may also have been cut inside the extension. */
+function endsBefore(tail: string, head: string, atEdge: boolean): boolean {
+  if (URL_START_RE.test(head)) return !/[=&?]$/.test(tail);
+  if (tail.includes('://')) return false;
+  // Entries of a list share their first directory.
+  const first = /^(?:~|\.{1,2})?\/?[^/]+\//.exec(tail)?.[0];
+  if (first && head.startsWith(first)) return true;
+  if (!atEdge && ROOTED_RE.test(head)) return true;
+
+  const path = tail.replace(/[.,:;!?]+$/, '');
+  const located = locSuffixRe.test(path);
+  if (located) return true;
+  if (!bareExtRe.test(path)) return false;
+  if (atEdge && /^[-_.]/.test(head)) return false;
+  // One letter (.c, .h) is as likely the start of a longer extension.
+  if (atEdge && !head.includes('/') && /\.\w$/.test(path)) return false;
+  // .js|on, .ts|x:42
+  const word = parseLocation(trimPathEnd(head)).path;
+  return !(/^\w+$/.test(word) && bareExtRe.test(path + word));
+}
+
+// An opening quote or bracket on one row and its mate immediately after
+// the link on the next can disambiguate even a break before a slash.
+const closing = new Map([
+  ['(', ')'],
+  ['[', ']'],
+  ['<', '>'],
+  ['"', '"'],
+  ["'", "'"],
+  ['`', '`'],
+]);
+
+function joinsDelimitedLink(inner: string, tail: string, right: string): boolean {
+  const close = closing.get(inner[inner.length - tail.length - 1]);
+  if (!close || !right.includes(close)) return false;
+  const joined = tail + right;
+  return findLinks(joined).some((link) => link.start === 0 && link.end > tail.length && joined[link.end] === close);
+}
+
+/** Whether the URL or path ending row `prev` may continue onto `next`.
+ * `before` is its part on the rows above `prev`. */
+function continuesLink(prev: RowText, next: RowText, before: string): boolean {
   const p = rowContent(prev);
   const n = rowContent(next);
   if (p.innerEnd <= p.innerStart || n.innerEnd <= n.innerStart) return false;
   // Terminal soft-wrap: always continue, preserving any explicit trailing space.
   if (prev.wrap) return true;
+
+  const nextSlice = next.text.slice(n.innerStart, n.innerEnd);
+  const inner = prev.text.slice(p.innerStart, p.innerEnd);
+  const rowTail = PATH_TAIL_RE.exec(inner)?.[0];
+  const head = PATH_HEAD_RE.exec(nextSlice)?.[0];
   // Exact reach to the terminal edge (or 1-space inner padding before a right box border).
   const gap = p.contentRight - p.endCol;
-  if (gap <= 0 || (p.hasRightBorder && gap <= 1)) return true;
+  const atEdge = gap <= 0 || (p.hasRightBorder && gap <= 1);
+  const nearEdge = gap <= Math.min(4, Math.max(p.innerStart, n.innerStart) + 1);
+  if (nearEdge && joinsLocation(before + inner, nextSlice)) return true;
+  if (nearEdge && rowTail && joinsDelimitedLink(inner, rowTail, nextSlice)) return true;
+  if (!rowTail || !head) return atEdge;
+  const tail = rowTail === inner ? before + rowTail : rowTail;
+  const inLink = tail.includes('/');
+  if ((inLink || atEdge) && endsBefore(tail, head, atEdge)) return false;
 
-  const prevSlice = prev.text.slice(p.innerStart, p.innerEnd);
-  const nextSlice = next.text.slice(n.innerStart, n.innerEnd);
-  const tail = PATH_TAIL_RE.exec(prevSlice)?.[0];
-  const head = PATH_HEAD_RE.exec(nextSlice)?.[0];
-  if (!tail || !head) return false;
-  if (!PATH_CHAR_END_RE.test(tail) || !PATH_CHAR_START_RE.test(head)) return false;
+  // A directory can fill its row too. Prefer separate entries when a
+  // standalone path precedes an indented filename or another rooted path.
+  const standalone = !before && rowTail === inner && !p.hasRightBorder && !URL_START_RE.test(tail);
+  if (nearEdge && inLink && standalone && !BREAK_END_RE.test(tail)) {
+    const listing = n.innerStart > p.innerStart || (ROOTED_RE.test(tail) && ROOTED_RE.test(head));
+    if (listing && isLikelyFilePath(head, 'output')) return false;
+    if (/^\w+$/.test(head) && !ROW_REST_RE.test(nextSlice.slice(head.length))) return false;
+  }
+  if (atEdge) return true;
+  if (!inLink || !PATH_CHAR_END_RE.test(tail) || !PATH_CHAR_START_RE.test(head)) return false;
 
   // Path/URL broken at a slash on a narrow line because the next segment did not fit.
   const firstSegLen = (head.match(/^[^/]+/)?.[0] ?? head).length;
   if (tail.endsWith('/') && SLASH_PATH_RE.test(tail) && p.endCol + firstSegLen > p.contentRight) return true;
 
-  // TUI/padded narrow wrap (indented block or bordered box with symmetric right
-  // padding up to 3 cols) mid-path or mid-URL: only join when indented/bordered
-  // and the continuation clearly belongs to a path/URL so unpadded short lines
-  // or prose wrapped after a complete filename are not glued.
-  const paddedBlock = p.hasRightBorder || (p.innerStart >= 2 && n.innerStart >= 2);
-  if (paddedBlock && gap <= Math.min(4, Math.max(2, p.innerStart + 1))) {
-    if (BREAK_END_RE.test(tail) && (tail.includes('/') || tail.includes('://'))) return true;
-    if (head.includes('/')) return true;
-    if ((tail.includes('/') || tail.includes('://')) && EXT_OR_LOC_HEAD_RE.test(head)) return true;
-  }
-  return false;
+  // Programs that wrap by themselves keep a few columns free on the right and
+  // indent the rows after the first, which may start with a bullet instead.
+  if (!p.hasRightBorder && n.innerStart < 2) return false;
+  // Some also break after a hyphen when what follows it does not fit.
+  if (tail.endsWith('-') && p.endCol + (/^[^/-]+/.exec(head)?.[0] ?? head).length > p.contentRight) return true;
+  if (!nearEdge) return false;
+  if (BREAK_END_RE.test(tail)) return true;
+  if (EXT_HEAD_RE.test(head)) return true;
+  // They cut inside a word only when it is longer than a row.
+  if (rowTail.length + head.length <= p.endCol - n.innerStart) return false;
+  if (head.includes('/')) return true;
+  // A plain word is the rest of the link only when it fills its row as the
+  // row above, or stands alone: prose goes on after it.
+  return ROW_REST_RE.test(nextSlice.slice(head.length)) && (n.endCol === p.endCol || gap <= 2);
 }
 
 /** URLs and paths on row y of a pane whose rows are top to bottom
@@ -563,10 +643,22 @@ export function linksAround(y: number, top: number, bottom: number, row: (y: num
     if (!v) rows.set(r, (v = row(r)));
     return v;
   };
-  let a = y;
-  while (a > top && y - a < WRAP_ROWS && continuesLink(at(a - 1), at(a))) a--;
-  let b = y;
-  while (b + 1 < bottom && b - y < WRAP_ROWS && continuesLink(at(b), at(b + 1))) b++;
+  // Top down, as whether a row continues depends on the link's part above it.
+  let a = Math.max(top, y - WRAP_ROWS);
+  let b = a;
+  let before = '';
+  for (; b + 1 < bottom && b - y < WRAP_ROWS; b++) {
+    if (continuesLink(at(b), at(b + 1), before)) {
+      const c = rowContent(at(b));
+      const inner = at(b).text.slice(c.innerStart, c.innerEnd);
+      const tail = PATH_TAIL_RE.exec(inner)?.[0] ?? '';
+      before = tail.length === inner.length ? before + tail : tail;
+    } else if (b >= y) break;
+    else {
+      a = b + 1;
+      before = '';
+    }
+  }
   let text = '';
   const cellOf: Cells[] = [];
   for (let r = a; r <= b; r++) {
@@ -597,10 +689,18 @@ const TRAIL_WRAP =
   /^[\s"'`)\]}>.,;:!?\u3002\uff0c\uff1b\uff1a\uff01\uff1f\u3001\u201d\u2019\uff09\u3011\u300b\u300d\u300f\u3009\u3015\uff5d\u2026\u2014\u2013]*$/;
 
 /** The URL or path a selection holds, when it holds nothing else but quotes
- * or punctuation (ASCII or CJK) around it. Line breaks and the indentation
- * after them are dropped, as for a path wrapped over several rows. */
+ * or punctuation (ASCII or CJK) around it. Line breaks are dropped with the
+ * indentation and box borders around them, as for a path wrapped over several rows. */
 export function selectedLink(text: string): Pick<FoundLink, 'kind' | 'text'> | undefined {
-  const s = text.replace(/[ \t]*\r?\n[ \t]*/g, '').trim();
+  const lines = text.trim().split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const part = lines[i].trim().replace(LEFT_BORDER_RE, '').replace(RIGHT_BORDER_RE, '').trimEnd();
+    if (!part) return;
+    const previous = lines[i - 1];
+    if (previous && endsBefore(previous, part, true) && !joinsLocation(previous, part)) return;
+    lines[i] = part;
+  }
+  const s = lines.join('');
   const l = findLinks(s).find((l) => LEAD_WRAP.test(s.slice(0, l.start)) && TRAIL_WRAP.test(s.slice(l.end)));
   return l && { kind: l.kind, text: l.text };
 }

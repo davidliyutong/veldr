@@ -25,7 +25,7 @@ import { TRUST_HOST_KEY, type Askpass, type LoginResult, type Prompt } from '../
 import type { Logger } from '../../../backend/plugin-api/log.ts';
 import { Pending } from '../../../backend/plugin-api/async.ts';
 import type { ServiceRef } from '../../../backend/plugin-api/plugin.ts';
-import type { SSHSecret, SSHSecrets, SSHUse } from '../../vault/hub/contract.ts';
+import type { SSHSecret, SSHSecrets, SSHUse } from './contract.ts';
 import { isSecretKind, type SecretKind, type SecretStatus } from '../shared/contract.ts';
 
 /** What a page is asked or told next: ssh's prompt to answer (remember:
@@ -47,7 +47,7 @@ export type LoginStep =
 
 export interface SSHLoginsOptions {
   askpass: Askpass;
-  secrets: ServiceRef<SSHSecrets>;
+  secrets(): ServiceRef<SSHSecrets> | undefined;
   audit: Audit;
   logger: Logger;
   /** How long a prompt waits for the page's answer. */
@@ -93,7 +93,7 @@ export class SSHLogins {
   }
 
   status(machine: string): SecretStatus {
-    const secrets = this.o.secrets.current();
+    const secrets = this.o.secrets()?.current();
     if (!secrets) return { secrets: [], vault: 'off' };
     const list = secrets
       .infos(machine)
@@ -105,7 +105,7 @@ export class SSHLogins {
   /** Removes a machine's saved secrets, or the one of kind; whether it had any. */
   async forget(machine: string, kind?: SecretKind): Promise<boolean> {
     this.quiet.delete(machine);
-    return (await this.o.secrets.call((api) => api.forget(machine, kind))) ?? false;
+    return (await this.o.secrets()?.call((api) => api.forget(machine, kind))) ?? false;
   }
 
   /** Clears in-memory login and quiet state for a forgotten machine without
@@ -132,7 +132,7 @@ export class SSHLogins {
       target: m.target,
       stop: new AbortController(),
       remember: [],
-      vault: this.o.secrets.capture(),
+      vault: this.o.secrets()?.capture(),
     };
     this.logins.set(m.id, login);
     void this.work.track(
@@ -275,7 +275,7 @@ export class SSHLogins {
    * is run for it again. */
   async auto(spec: Spec, signal: AbortSignal): Promise<boolean> {
     if (spec.kind !== 'ssh' || !spec.target || !this.supported) return false;
-    return (await this.o.secrets.call((api, stop) => this.withVault(api, spec, spec.target!, AbortSignal.any([signal, stop])))) ?? false;
+    return (await this.o.secrets()?.call((api, stop) => this.withVault(api, spec, spec.target!, AbortSignal.any([signal, stop])))) ?? false;
   }
 
   private async withVault(secrets: SSHSecrets, spec: Spec, target: string, signal: AbortSignal): Promise<boolean> {

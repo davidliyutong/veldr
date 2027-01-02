@@ -1,12 +1,12 @@
 # 43 · AI Assistant
 
-The optional assistant uses the [provider registry](44-ai-providers.md) shared with chats. A choice applies to one task because permission to send selected prose to a provider need not include permission to send source code or dictation history.
+The built-in assistant uses the [provider registry](44-ai-providers.md) shared with chats. A choice applies to one task because permission to send selected prose to a provider need not include permission to send source code or dictation history.
 
 ## Trust and execution
 
 The hub owns credentials, provider calls, model workers, review storage and usage accounting. A machine supplies file and Git data through its existing protocols. This keeps credentials and model installations off remote nodes. See [provider security](44-ai-providers.md#security) and [the assistant's security boundaries](../../SECURITY.md#ai-assistant).
 
-The assistant starts disabled. A request that needs Git data depends on the Git service for that machine.
+The assistant is linked into the application so local dictation stays available independently of the selected hub. Its switch controls activation. Users cannot uninstall it. A request that needs Git data depends on the Git service for that machine.
 
 The local engine uses verified workers on the hub host. A readiness check or download plan must use one catalog revision, since an update can change a model's requirements. Unloading can overlap another install. Before deleting dependencies, check their identity and whether another model still uses them.
 
@@ -25,6 +25,8 @@ Input can contain instructions, including text that imitates a closing delimiter
 Batch and interactive review must agree on hunk boundaries. Computing both from the same line matching rules lets batch results appear in the editor. A change can move or be staged without changing its explanation. Its normalized changed lines and file identity matter more than line numbers. Scope the cache to the machine, repository, path, language, model, provider and prompt version. Store only successful explanations under the provider that produced them. Cache-only reads never invoke a provider or increment billed usage.
 
 A file review can outlive its pane because switching tabs unmounts the view. Its lifetime belongs to the Git service registration. The assistant observes that service without activating Git. Losing either plugin retires pending reviews. Replacing a machine invalidates its own diffs.
+
+A commit message or a batch the user asked for belongs to its repository and comparison, not to the button that started it. Hiding the Git panel must not waste a model call already paid for. A message finished while no commit box is shown waits for one, which takes it only if the staged changes, the draft and Amend are still those it was asked for.
 
 A batch and its confirmation belong to one comparison, including the repository and selected merge parent. Recheck the original Git registration before jumping to a hunk. A stale jump could otherwise land in an unrelated diff. Cancelling a batch releases its own waiters. A submitted cache deletion can still commit. Panes sharing a diff must also share invalidation so late reads and model replies cannot restore cleared explanations.
 

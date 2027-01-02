@@ -27,6 +27,9 @@ export interface Hello {
   core: CoreInfo;
   methods: string[] | null;
   features: string[] | null;
+  /** The standalone `termcore` daemon; absent from herdr-core and from a core
+   * inside a node of an earlier release. */
+  termcore?: { pid: number };
 }
 
 export const hasFeature = (h: Hello, feature: string): boolean => (h.features ?? []).includes(feature);

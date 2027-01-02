@@ -3,7 +3,7 @@
 //
 // Zero Node APIs: imported directly by backend, desktop shell, Mobile PWA,
 // web tests, and E2E harnesses.
-import type { BridgeFrame, ChannelControl, ChannelHead, Port, RequestHead } from '../bridgewire';
+import { AUX_BYTES, type BridgeFrame, type ChannelControl, type ChannelHead, type Port, type RequestHead } from '../bridgewire';
 import { MAX_FRAME_PAYLOAD } from '../frame';
 import type { MuxStream, OpenStreamOptions } from '../mux';
 import type { Channel, ChannelHandlers, ChannelOpen } from '../../channel';
@@ -27,6 +27,7 @@ export {
   type ChannelHead,
   type Port,
   type Port as StreamPort,
+  type RawPort,
   type RequestHead,
   type ResponseHead,
 } from '../bridgewire';
@@ -91,9 +92,36 @@ function once(fn: () => void): () => void {
   };
 }
 
+const RAW_BATCH_MAX_BYTES = 65_536;
+const RAW_BATCH_MAX_FRAMES = 128;
+const RAW_RECORD_HEADER = 5;
+
+export function isPort(v: unknown): v is Port {
+  return (
+    typeof v === 'object' &&
+    v !== null &&
+    typeof (v as Partial<Port>).post === 'function' &&
+    typeof (v as Partial<Port>).listen === 'function' &&
+    typeof (v as Partial<Port>).close === 'function'
+  );
+}
+
+/** Ensures `MessagePort.postMessage` never structured-clones a large backing
+ * slab behind a small `Uint8Array` subarray (`{ t: 'chunk', data }` or raw). */
+function compactForMessagePort(m: unknown): unknown {
+  if (m instanceof Uint8Array) return compact(m);
+  if (typeof m === 'object' && m !== null && (m as { t?: unknown }).t === 'chunk') {
+    const data = (m as { data?: unknown }).data;
+    if (data instanceof Uint8Array && (data.byteOffset !== 0 || data.byteLength !== data.buffer.byteLength)) {
+      return { t: 'chunk', data: compact(data) };
+    }
+  }
+  return m;
+}
+
 export function electronPort(p: ElectronPort): Port {
   return {
-    post: (m) => p.postMessage(m),
+    post: (m) => p.postMessage(compactForMessagePort(m)),
     listen(message, closed) {
       p.on('message', (e) => message(e.data));
       p.on('close', once(closed));
@@ -103,9 +131,100 @@ export function electronPort(p: ElectronPort): Port {
   };
 }
 
+/** Electron renderer channel port that coalesces raw hublink `(aux, bytes)`
+ * frames across a microtask into one `{ t: 'raw', b }` IPC message (or posts a
+ * single `AUX_BYTES` frame directly without packing), skipping UTF-8 decoding
+ * and JSON parsing in Electron Main. */
+export function batchedElectronPort(p: ElectronPort): Port {
+  let queue: Array<{ aux: number; data: Uint8Array }> = [];
+  let queuedBytes = 0;
+  let scheduled = false;
+  let closed = false;
+  let peerClosed = false;
+
+  const flush = () => {
+    const len = queue.length;
+    if (len === 0) return;
+    if (len === 1 && queue[0]!.aux === AUX_BYTES) {
+      const only = queue[0]!.data;
+      queue = [];
+      queuedBytes = 0;
+      p.postMessage(compact(only));
+      return;
+    }
+    const items = queue;
+    const total = queuedBytes + len * RAW_RECORD_HEADER;
+    queue = [];
+    queuedBytes = 0;
+    const b = new Uint8Array(total);
+    const view = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    let off = 0;
+    for (let i = 0; i < len; i++) {
+      const item = items[i]!;
+      const payload = item.data;
+      b[off] = item.aux;
+      view.setUint32(off + 1, payload.byteLength, true);
+      off += RAW_RECORD_HEADER;
+      b.set(payload, off);
+      off += payload.byteLength;
+    }
+    p.postMessage({ t: 'raw', b });
+  };
+
+  const flushMicrotask = () => {
+    scheduled = false;
+    if (!closed && !peerClosed) flush();
+  };
+
+  return {
+    rendererEndpoint: p,
+    post(m) {
+      if (closed || peerClosed) return;
+      flush();
+      p.postMessage(compactForMessagePort(m));
+    },
+    postRaw(aux, data) {
+      if (closed || peerClosed) return;
+      queue.push({ aux, data });
+      queuedBytes += data.byteLength;
+      if (queuedBytes >= RAW_BATCH_MAX_BYTES || queue.length >= RAW_BATCH_MAX_FRAMES) {
+        flush();
+      } else if (!scheduled) {
+        scheduled = true;
+        queueMicrotask(flushMicrotask);
+      }
+    },
+    listen(message, onClosed) {
+      p.on('message', (e) => message(e.data));
+      p.on(
+        'close',
+        once(() => {
+          peerClosed = true;
+          queue = [];
+          queuedBytes = 0;
+          onClosed();
+        }),
+      );
+      p.start();
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      if (!peerClosed) {
+        try {
+          flush();
+        } catch {
+          // Peer end may already be gone.
+        }
+      }
+      p.close();
+    },
+  };
+}
+
 export function nodePort(p: NodePort): Port {
   return {
-    post: (m) => p.postMessage(m),
+    post: (m) => p.postMessage(compactForMessagePort(m)),
     listen(message, closed) {
       p.on('message', message);
       p.on('close', once(closed));
@@ -114,18 +233,62 @@ export function nodePort(p: NodePort): Port {
   };
 }
 
+/** An L1 cancellation has a reason but a closed MessagePort does not. */
+export function restartClose(reason?: string | null) {
+  return reason === 'workspace_restarting' ? ({ t: 'close', code: 1012, reason } as const) : undefined;
+}
+
 /** Bridges two ports end to end (e.g. a frame's MessagePort and a hublink
- * stream port): messages pass both ways and closing either closes the other. */
+ * stream port): messages pass both ways and closing either closes the other.
+ * When one side supports `listenRaw` and the other supports `postRaw`, frames
+ * in that direction bypass UTF-8/JSON decoding. */
 export function pipePort(a: Port, b: Port): void {
+  if (a.rendererEndpoint && b.takeClientEndpoint && b.streamKind === 'channel') {
+    const target = a.rendererEndpoint;
+    let ended = false;
+    const claim = b.takeClientEndpoint();
+    target.on('close', () => {
+      ended = true;
+      void claim.then(
+        (endpoint) => endpoint.cancel(undefined, 'renderer_closed'),
+        () => {},
+      );
+    });
+    void claim
+      .then(async (endpoint) => {
+        if (ended) return;
+        target.on('message', endpoint.rendererEvent.bind(endpoint));
+        const delivery = endpoint.rendererChannel(target.postMessage.bind(target));
+        target.start();
+        const close = restartClose(await delivery);
+        if (!ended && close) a.post(close);
+      })
+      .catch(() => b.cancel?.('renderer_unavailable'))
+      .finally(() => target.close());
+    return;
+  }
   let done = false;
   const endBoth = () => {
     if (done) return;
     done = true;
-    a.close();
-    b.close();
+    const close = b.streamKind === 'channel' && restartClose(b.closeReason);
+    try {
+      if (close) a.post(close);
+    } finally {
+      a.close();
+      b.close();
+    }
   };
-  a.listen((m) => !done && b.post(m), endBoth);
-  b.listen((m) => !done && a.post(m), endBoth);
+  if (a.listenRaw && b.postRaw) {
+    a.listenRaw((aux, data) => !done && b.postRaw!(aux, data), endBoth);
+  } else {
+    a.listen((m) => !done && b.post(m), endBoth);
+  }
+  if (b.listenRaw && a.postRaw) {
+    b.listenRaw((aux, data) => !done && a.postRaw!(aux, data), endBoth);
+  } else {
+    b.listen((m) => !done && a.post(m), endBoth);
+  }
 }
 
 export const NULL_BODY = new Set([101, 103, 204, 205, 304]);
@@ -146,7 +309,7 @@ export function later(fn: () => void, ms: number): Timer {
 }
 
 export function compact(b: Uint8Array): Uint8Array {
-  return b.byteOffset === 0 && b.byteLength === b.buffer.byteLength ? b : b.slice();
+  return b.byteOffset === 0 && b.byteLength === b.buffer.byteLength ? b : new Uint8Array(b);
 }
 
 export function exceedsLimit(d: string | Uint8Array, limit: number): boolean {

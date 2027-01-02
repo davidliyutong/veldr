@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { nativeDevDir } from '#shared/lib/nativedev.ts';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
-import { env as brandEnv, SLUG } from '#shared/lib/brand.ts';
+import { SLUG } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
 import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
 import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION } from '#shared/proto/hublink/hello.ts';
@@ -15,8 +15,13 @@ import { createMemoryTransportPair } from '#shared/proto/hublink/memory.ts';
 import { keyFingerprint } from '#shared/proto/pairing/request.ts';
 import { openClientSession } from '#shared/proto/hublink/session.ts';
 import type { Transport } from '#shared/proto/hublink/transport.ts';
-import type { RtcOpenInfo, RtcSessionOptions, RtcTransport } from '#shared/proto/hublink-transports/rtc.ts';
-import type { RtcIceCandidate, RtcSessionDescription } from '#shared/proto/hublink-transports/rtcProto.ts';
+import type {
+  RtcIceCandidate,
+  RtcOpenInfo,
+  RtcSessionDescription,
+  RtcSessionOptions,
+  RtcTransport,
+} from '#shared/proto/hublink-transports/rtc.ts';
 import { PairedDevices } from '../devices/index.ts';
 import { waitFor } from '../testing.ts';
 import { sendHublinkRequest } from '#shared/proto/hublink/bridge.ts';
@@ -25,7 +30,6 @@ import {
   hubPubkeyBase64Url,
   loadCloudCredentials,
   removeCloudCredentials,
-  resolveRtcBinary,
   saveCloudCredentials,
   type HubRegistration,
   type CloudFetch,
@@ -33,7 +37,9 @@ import {
   type CloudWebSocketLike,
   type CloudWebSocketOptions,
 } from './cloud.ts';
-import { hubSignalingWsUrl } from '#shared/cloud/http.ts';
+import { cloudNetwork, hubSignalingWsUrl } from '#shared/cloud/http.ts';
+import { CloudDeviceLogin } from '#shared/cloud/login.ts';
+import { registerPublisher } from '#shared/cloud/registration.ts';
 import { cloudUrlRefusal, isLoopbackCloudUrl, normalizeCloudUrl } from './listen.ts';
 import { RemoteErrorCode, type OfferEndpoints } from './remote-types.ts';
 import { testHublink } from './testing.ts';
@@ -215,7 +221,7 @@ function makeHarness(
     endpoints?: () => OfferEndpoints;
     credentialsFile?: string;
     rtcHelper?: CloudRtcHelper;
-    rtcBin?: string;
+    nativeAddonPath?: string;
     now?: () => number;
     reconnectBaseMs?: number;
     pingIntervalMs?: number;
@@ -238,7 +244,7 @@ function makeHarness(
     audit,
     logger: discard,
     credentialsFile: credFile,
-    rtcBin: opts.rtcBin,
+    nativeAddonPath: opts.nativeAddonPath,
     hubName: () => 'studio-mac',
     offerEndpoints: opts.endpoints ?? (() => ({})),
     onStateChange: () => {
@@ -329,6 +335,37 @@ describe('cloud URL validation and derivation', () => {
   });
 });
 
+test('a sign-in names a Cloud server without hub registration', async () => {
+  let error: string | undefined;
+  const failed = Promise.withResolvers<void>();
+  const { http } = cloudNetwork({
+    fetch: async (url) => {
+      if (url.endsWith('/poll')) return jsonRes({ token: 'account', user: { id: 'alice', username: 'Alice' } });
+      if (url.endsWith('/registration')) return jsonRes({ error: 'not_found' }, 404);
+      return jsonRes({ device_code: 'd', user_code: 'ABCD-1234', verification_url: 'https://cloud.example.com/device', interval: 0.05 });
+    },
+  });
+  const login = new CloudDeviceLogin({
+    clientName: () => 'Hub',
+    http,
+    now: Date.now,
+    isClosed: () => false,
+    getCloudUrl: () => 'https://cloud.example.com',
+    requireConfiguredUrl: () => 'https://cloud.example.com',
+    saveCredentials: async (session, signal) => {
+      await registerPublisher(http, session, { hubId: 'hub', hubPubkey: 'key', name: 'Hub' }, signal);
+    },
+    setLastError: (code) => {
+      error = code;
+      if (code) failed.resolve();
+    },
+    onStateChange: () => {},
+  });
+  await login.start();
+  await failed.promise;
+  expect(error).toBe('cloud_outdated');
+});
+
 describe('cloud credentials store (hub-cloud.json)', () => {
   test('saves atomically with mode 0600, loads cleanly, and refuses symlinks', () => {
     const dir = tempDir('hl-cloud-');
@@ -395,25 +432,8 @@ describe('cloud credentials store (hub-cloud.json)', () => {
   });
 });
 
-describe('resolveRtcBinary', () => {
-  test('follows priority: explicit rtcBin -> ENV_PREFIX+RTC_BIN -> dist/native', () => {
-    expect(resolveRtcBinary({ rtcBin: '/custom/rtc', env: { [brandEnv('RTC_BIN')]: '/env/rtc' }, platform: 'linux' })).toBe('/custom/rtc');
-    expect(resolveRtcBinary({ env: { [brandEnv('RTC_BIN')]: '/env/rtc' }, platform: 'linux' })).toBe('/env/rtc');
-    const devPath = join('/repo/dist/native', 'rtc-linux-arm64');
-    expect(
-      resolveRtcBinary({
-        env: {},
-        devDir: '/repo/dist/native',
-        platform: 'linux',
-        arch: 'arm64',
-        exists: (p) => p === devPath,
-      }),
-    ).toBe(devPath);
-    expect(resolveRtcBinary({ env: {}, devDir: '/repo/dist/native', platform: 'linux', exists: () => false })).toBeUndefined();
-    // A compiled hub (no dist/native of its own) runs nothing it finds
-    // under its working directory: only the repository's, from the sources.
-    const planted = (p: string) => p.endsWith('/dist/native/rtc-linux-amd64');
-    expect(resolveRtcBinary({ env: {}, devDir: null, platform: 'linux', arch: 'x64', exists: planted })).toBeUndefined();
+describe('nativeDevDir', () => {
+  test('resolves dist/native only from source runs, never in compiled executables', () => {
     expect(nativeDevDir(true)).toBeUndefined();
     expect(nativeDevDir(false)).toBe(join(REPO_ROOT, 'dist', 'native'));
   });
@@ -1539,5 +1559,80 @@ describe('Cloud QR pairing lifecycle', () => {
     expect(h.cloud.status().signedIn).toBe(false);
     expect(fetches).toBe(0);
     expect(h.sockets).toHaveLength(0);
+  });
+
+  test('CloudRtcBridge reports rtcAvailable=true with host env/platform when native addon is preloaded', async () => {
+    const { CloudRtcBridge } = await import('./cloud/rtc.ts');
+    const { CloudHttpClient } = await import('#shared/cloud/http.ts');
+    const { hasPreloadedNativeAddon, NATIVE_ABI_VERSION, preloadNativeAddon, resetNativeAddonCache } =
+      await import('#shared/native/index.ts');
+    resetNativeAddonCache();
+    expect(hasPreloadedNativeAddon()).toBe(false);
+    await preloadNativeAddon({
+      addonPath: '/tmp/mock-cloud-rtc-embedded.node',
+      dlopen(mod) {
+        mod.exports = {
+          ping: () => 'pong',
+          abiVersion: () => NATIVE_ABI_VERSION,
+          NativeDial: class {},
+          NativeTransportProcess: class {},
+          desktopStdio: () => ({}),
+          sysSendDescriptor: () => {},
+          wssListen: async () => ({}),
+          NativeQuicPeer: class {},
+          NativeYamuxSession: class {},
+          NativeStdioL1Mux: class {},
+          rtcCreatePeer: async () => ({}),
+          rtcStartFusedClient: async () => ({}),
+          rtcStartFusedServer: async () => ({}),
+          listenLoopback: async () => ({}),
+          spliceStreams: () => ({}),
+          sysOpenNoLinks: () => ({ fd: 0, refusedEverywhere: true }),
+          NativeDirReader: class {},
+          NativeDirPool: class {},
+          ioWalkDir: async () => ({}),
+          ioMeasureDiskUsage: async () => ({}),
+          NativeDirWatch: class {},
+          NativeSqliteReader: class {},
+          deviceRegistry: () => '[]',
+        };
+      },
+    });
+    expect(hasPreloadedNativeAddon()).toBe(true);
+    try {
+      const h = makeHarness();
+      const baseDeps = {
+        hubId: h.identity.hubId,
+        hublink: h.hublink,
+        logger: discard,
+        http: new CloudHttpClient(() => Promise.reject(new Error('unused')), 15_000),
+        now: () => Date.now(),
+        rtcOpenTimeoutMs: 5_000,
+        env: process.env,
+        platform: process.platform,
+        instance: 'dev',
+        isClosed: () => false,
+        getCloudUrl: () => '',
+        getCreds: () => null,
+        getSignalPeer: () => undefined,
+        sendSignal: () => {},
+        setLastError: () => {},
+        onStateChange: () => {},
+      };
+      // Host defaults (`env === process.env` and `platform === process.platform`)
+      // recognize the preloaded embedded addon without re-resolving on disk.
+      const hostBridge = new CloudRtcBridge(baseDeps);
+      expect(hostBridge.isAvailable).toBe(true);
+
+      // Explicit custom `env` or `devDir: null` bypasses the preloaded cache.
+      const disabledBridge = new CloudRtcBridge({
+        ...baseDeps,
+        env: {},
+        devDir: null,
+      });
+      expect(disabledBridge.isAvailable).toBe(false);
+    } finally {
+      resetNativeAddonCache();
+    }
   });
 });

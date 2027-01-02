@@ -67,6 +67,8 @@ import { install as installTerminals } from '..';
 import { TerminalTabIcon } from '../../../../renderer/src/terminal/programs';
 import { TerminalView } from '@host/terminalView';
 import { terminalRegistration } from '@host/terminalHooks';
+import { terms } from '@host/terminals';
+import { useStore } from '../../../../renderer/src/state/store';
 import { FakeHub, settle } from '@test/hub';
 import { mountResidents } from '../../../../renderer/src/plugin-host/platform/resident';
 
@@ -230,6 +232,61 @@ describe('a terminal’s view', () => {
     await flush();
     expect(fetch).toHaveBeenCalledTimes(action === 'choose-session' ? 2 : 0);
     expect(pane.type).toHaveBeenCalledWith(action === 'choose-session' ? `codex resume ${id}\r` : 'codex\r');
+  });
+
+  it('delivers the fresh-session command via terminal connection when TerminalView unmounts during mutateReported, and toasts if attach fails', async () => {
+    const pane = made[0] as unknown as { attached: boolean; type: ReturnType<typeof vi.fn> };
+    pane.attached = true;
+    pane.type = vi.fn();
+    useStore.setState({ toasts: [] });
+    await act(async () => {
+      hub.event('a', 'agent', 't1', { agent: 'codex' });
+      await settle();
+      await settle();
+      hub.event('a', 'restarted', 't1', FakeHub.term('t1', { pid: 211, restored_shell: true }));
+      await settle();
+      await settle();
+    });
+
+    const attachSpy = vi.spyOn(terms.connection, 'attach');
+    const writeSpy = vi.spyOn(terms.connection, 'write');
+    const detachSpy = vi.spyOn(terms.connection, 'detach');
+
+    // Pause layout write, trigger New session, then unmount TerminalView before doc.set commits.
+    const writing = hub.holdLayoutWrite();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-action="fresh-session"]')!.click());
+    const commit = await writing;
+    await act(async () => root.unmount());
+    root = createRoot(host);
+
+    await act(async () => commit());
+    await vi.waitFor(() => expect(writeSpy).toHaveBeenCalledTimes(1));
+    expect(pane.type).not.toHaveBeenCalled();
+    expect(attachSpy).toHaveBeenCalledWith(expect.objectContaining({ machine: 'a', terminal: 't1', observe: false }), expect.any(Object));
+    expect(new TextDecoder().decode(writeSpy.mock.calls[0]![1])).toBe('codex\r');
+    expect(detachSpy).toHaveBeenCalledWith(writeSpy.mock.calls[0]![0]);
+
+    // If attach fails after unmount, surface a clear error toast instead of silently dropping.
+    attachSpy.mockRejectedValueOnce(new Error('unavailable'));
+    await act(async () => {
+      hub.event('a', 'agent', 't1', { agent: 'codex' });
+      await settle();
+      await settle();
+      hub.event('a', 'restarted', 't1', FakeHub.term('t1', { pid: 212, restored_shell: true }));
+      await settle();
+      await settle();
+      root.render(createElement(TerminalView, { m: 'a', terminal: 't1', focused: true, onActivate: () => {} }));
+    });
+    const pane2 = made.at(-1) as unknown as { attached: boolean; type: ReturnType<typeof vi.fn> };
+    pane2.attached = true;
+    pane2.type = vi.fn();
+    const writing2 = hub.holdLayoutWrite();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-action="fresh-session"]')!.click());
+    const commit2 = await writing2;
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await act(async () => commit2());
+    await vi.waitFor(() => expect(useStore.getState().toasts.at(-1)).toMatchObject({ kind: 'error' }));
   });
 
   it('retries resumeAgent automatically when shell startup foreground returns to the shell prompt', async () => {

@@ -3,13 +3,13 @@
 // than its text. A block's members are read as text only when they are
 // strings (asText): the blocks come from a machine.
 
-import { createContext, useState } from 'react';
+import { createContext, useLayoutEffect, useMemo, useState } from 'react';
 import { FileText, ImageIcon, Square } from 'lucide-react';
 import { HoldButton } from '@workspace/ui/HoldButton';
 import { Spinner } from '@workspace/ui/Spinner';
 import { hasMessage, t, type MessageKey } from '@workspace/session-i18n';
 import type { MarkdownBase } from '../markdown/links';
-import { asText, ownMeta, type ContentBlock } from '@workspace/conversation/model';
+import { asText, ownMeta, type ContentBlock, type ImageContent } from '@workspace/conversation/model';
 import { chatMemory } from './chatMemory';
 import type { BackgroundTask, PermissionReply, QuestionReply, RewindOptions } from '@workspace/conversation/source';
 
@@ -142,11 +142,131 @@ export function errorText(e: unknown, agent: string, fallback: MessageKey): stri
   return hasMessage(key) ? t(key, { agent }) : t(fallback, { agent });
 }
 
-// An image block is drawn when it is a raster image in base64 (as a data
-// URL, which loads nothing from elsewhere) and not too large.
+// An image block is drawn when it is a raster image in base64 (decoded into
+// a ref-counted LRU Blob ObjectURL, falling back to a data URL when
+// URL.createObjectURL is unavailable) and not too large.
 const RASTER = /^image\/(?:png|jpeg|gif|webp)$/;
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const MAX_IMAGE = 8 << 20;
+
+/** Maximum cached Blob ObjectURLs kept in the LRU pool across unmounted images. */
+export const MAX_BLOB_URLS = 32;
+
+const validBase64Cache = new WeakMap<ImageContent, boolean>();
+
+function isValidRasterImage(b: ImageContent): boolean {
+  const cached = validBase64Cache.get(b);
+  if (cached !== undefined) return cached;
+  const type = asText(b.mimeType);
+  const data = asText(b.data);
+  const ok = Boolean(type && RASTER.test(type) && data !== undefined && data.length < MAX_IMAGE && BASE64.test(data));
+  validBase64Cache.set(b, ok);
+  return ok;
+}
+
+interface BlobPoolEntry {
+  readonly url: string;
+  refCount: number;
+}
+
+const blobUrlPool = new Map<string, BlobPoolEntry>();
+let blobEvictTimer: ReturnType<typeof setTimeout> | undefined;
+
+function evictUnreferencedBlobUrls(): void {
+  let unreferenced = 0;
+  for (const entry of blobUrlPool.values()) {
+    if (entry.refCount === 0) unreferenced++;
+  }
+  if (unreferenced <= MAX_BLOB_URLS) return;
+  for (const [k, entry] of blobUrlPool) {
+    if (unreferenced <= MAX_BLOB_URLS) break;
+    if (entry.refCount > 0) continue;
+    blobUrlPool.delete(k);
+    unreferenced--;
+    if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(entry.url);
+    }
+  }
+}
+
+function scheduleBlobEviction(): void {
+  if (blobEvictTimer !== undefined) return;
+  blobEvictTimer = setTimeout(() => {
+    blobEvictTimer = undefined;
+    evictUnreferencedBlobUrls();
+  }, 0);
+}
+
+function getOrCreateBlobUrl(key: string, mimeType: string, data: string): string {
+  if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function' || typeof Blob === 'undefined') {
+    return `data:${mimeType};base64,${data}`;
+  }
+  const existing = blobUrlPool.get(key);
+  if (existing) {
+    blobUrlPool.delete(key);
+    blobUrlPool.set(key, existing);
+    return existing.url;
+  }
+  try {
+    const bin = atob(data);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const url = URL.createObjectURL(new Blob([bytes], { type: mimeType }));
+    blobUrlPool.set(key, { url, refCount: 0 });
+    scheduleBlobEviction();
+    return url;
+  } catch {
+    return `data:${mimeType};base64,${data}`;
+  }
+}
+
+function retainBlobUrl(key: string, mimeType: string, data: string): string {
+  const url = getOrCreateBlobUrl(key, mimeType, data);
+  const entry = blobUrlPool.get(key);
+  if (entry) entry.refCount++;
+  return url;
+}
+
+function releaseBlobUrl(key: string): void {
+  const entry = blobUrlPool.get(key);
+  if (!entry) return;
+  entry.refCount = Math.max(0, entry.refCount - 1);
+  if (entry.refCount === 0) {
+    blobUrlPool.delete(key);
+    blobUrlPool.set(key, entry);
+    scheduleBlobEviction();
+  }
+}
+
+/** Revokes and clears all unreferenced Blob URLs (used for test isolation). */
+export function clearBlobUrlPool(): void {
+  if (blobEvictTimer !== undefined) {
+    clearTimeout(blobEvictTimer);
+    blobEvictTimer = undefined;
+  }
+  for (const [k, entry] of blobUrlPool) {
+    if (entry.refCount > 0) continue;
+    blobUrlPool.delete(k);
+    if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(entry.url);
+    }
+  }
+}
+
+function Base64Image({ mimeType, data, alt }: { mimeType: string; data: string; alt: string }) {
+  const key = `${mimeType}\0${data}`;
+  const syncUrl = useMemo(() => getOrCreateBlobUrl(key, mimeType, data), [key, mimeType, data]);
+  const [effectUrl, setEffectUrl] = useState<{ key: string; url: string } | undefined>(undefined);
+
+  useLayoutEffect(() => {
+    const url = retainBlobUrl(key, mimeType, data);
+    if (url !== syncUrl) setEffectUrl({ key, url });
+    return () => releaseBlobUrl(key);
+  }, [key, mimeType, data, syncUrl]);
+
+  const src = effectUrl && effectUrl.key === key ? effectUrl.url : syncUrl;
+  return <img className="conv-image" src={src} alt={alt} decoding="async" loading="lazy" />;
+}
 
 /** The path of a file:// URI, or undefined. */
 function filePath(uri: string | undefined): string | undefined {
@@ -195,10 +315,9 @@ export function Blocks({ blocks, ctx }: { blocks: readonly ContentBlock[]; ctx: 
     switch (b.type) {
       case 'image': {
         if (ctx.imagePlaceholderOnly) return [<ImagePlaceholder key={i} label={t('conversation.imagePlaceholder')} />];
-        const type = asText(b.mimeType);
-        const data = asText(b.data);
-        if (type && RASTER.test(type) && data !== undefined && data.length < MAX_IMAGE && BASE64.test(data))
-          return [<img key={i} className="conv-image" src={`data:${type};base64,${data}`} alt={t('conversation.image')} />];
+        if (isValidRasterImage(b)) {
+          return [<Base64Image key={i} mimeType={asText(b.mimeType)!} data={asText(b.data)!} alt={t('conversation.image')} />];
+        }
         return [<Chip key={i} icon="image" label={t('conversation.image')} />];
       }
       case 'text':

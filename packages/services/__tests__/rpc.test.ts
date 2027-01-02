@@ -76,6 +76,18 @@ test('a full sending window waits for the receiver and a lost pipe releases call
   ext.close();
 });
 
+test('a full set of pending transfers leaves room for its own cleanup', async () => {
+  const a = transport();
+  const main = new RpcPeer<{ hold: Method<null>; release: Method<null> }, {}>(a.port, {}, { reserveFor: (name) => name === 'release' });
+  const held = Array.from({ length: 256 }, () => main.call('hold', null).catch((e) => e.message));
+  const release = main.call('release', null);
+  main.close();
+  await expect(release).rejects.toThrow('rpc_closed');
+  const result = await Promise.all(held);
+  expect(result).toContain('rpc_busy');
+  expect(result).toContain('rpc_closed');
+});
+
 test('cancellation reaches a peer before the lease returns and malformed lengths fail closed', async () => {
   const a = transport(),
     b = transport();

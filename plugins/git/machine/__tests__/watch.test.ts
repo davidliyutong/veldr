@@ -1,10 +1,12 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { chmodSync, mkdirSync, renameSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fakeWatch, tempHome } from '../../../../backend/machine/testing.ts';
 import { DirWatchError, DirWatches } from '../../../../backend/machine/dirwatch.ts';
+import { folders } from '../../../../backend/machine/sys/dirnames.ts';
 import type { TimerHandle, WatchClock } from '../../../../backend/shared/lib/watch-scheduler.ts';
 import { GitWatchError, type GitWatchEvent } from '../../protocol.ts';
+import { hashConfig, hashIndexState, hashRefs, hex12, watch as readWatchTokens } from '../read.ts';
 import { GitWatchSession } from '../watchStream.ts';
 
 function fakeClock() {
@@ -370,5 +372,186 @@ describe.skipIf(process.platform === 'win32')('GitWatchSession (machine)', () =>
     expect(sent[3]!.token).not.toBe(sent[2]!.token);
 
     s.close();
+  });
+
+  test('index-only and op-state changes skip refs/ walk while HEAD, refs, config and null-overflow update tokens identically to watch()', async () => {
+    const root = makeRepoDir();
+    const gitDir = join(root, '.git');
+    mkdirSync(join(gitDir, 'refs', 'heads', 'feat'), { recursive: true });
+    writeFileSync(join(gitDir, 'refs', 'heads', 'feat', 'x'), '3333333333333333333333333333333333333333\n');
+    writeFileSync(join(gitDir, 'index'), 'idx-v1');
+    writeFileSync(join(gitDir, 'config'), '[core]\n\tbare = false\n');
+
+    const { s, sent, fake, clock, nextEvent } = session();
+    const listSpy = spyOn(folders, 'list');
+    try {
+      await s.add(root);
+      expect(sent).toHaveLength(1);
+
+      // Composable helpers match watch() bit-for-bit.
+      const full0 = await readWatchTokens(root);
+      const [refs0, cfg0] = await Promise.all([hashRefs(gitDir, gitDir), hashConfig(root, gitDir, gitDir)]);
+      const tok0 = await hashIndexState(gitDir, gitDir, refs0, cfg0);
+      expect({ token: tok0, refs: hex12(refs0), config: hex12(cfg0) }).toEqual(full0);
+      expect({ token: sent[0]!.token, refs: sent[0]!.refs, config: sent[0]!.config }).toEqual(full0);
+
+      // 1. Index-only change updates token without walking refs/ or worktrees/.
+      listSpy.mockClear();
+      writeFileSync(join(gitDir, 'index'), 'idx-v2-staged');
+      const idxEv = nextEvent();
+      fake.fire(gitDir, 'index');
+      clock.advance(0);
+      await idxEv;
+      expect(listSpy).toHaveBeenCalledTimes(0);
+      expect(sent[1]!.token).not.toBe(sent[0]!.token);
+      expect(sent[1]!.refs).toBe(sent[0]!.refs);
+      expect(sent[1]!.config).toBe(sent[0]!.config);
+      expect({ token: sent[1]!.token, refs: sent[1]!.refs, config: sent[1]!.config }).toEqual(await readWatchTokens(root));
+
+      // 2. Operation-state file (MERGE_HEAD) also skips refs/ walk.
+      listSpy.mockClear();
+      writeFileSync(join(gitDir, 'MERGE_HEAD'), '4444444444444444444444444444444444444444\n');
+      const mergeEv = nextEvent();
+      fake.fire(gitDir, 'MERGE_HEAD');
+      clock.advance(0);
+      await mergeEv;
+      expect(listSpy).toHaveBeenCalledTimes(0);
+      expect(sent[2]!.token).not.toBe(sent[1]!.token);
+      expect(sent[2]!.refs).toBe(sent[1]!.refs);
+      expect(sent[2]!.config).toBe(sent[1]!.config);
+
+      // 3. Unrelated file in .git does not schedule a meta refresh.
+      fake.fire(gitDir, 'COMMIT_EDITMSG');
+      expect(clock.pending()).toBe(0);
+
+      // 4. HEAD change walks refs/ and updates refs & token (not config).
+      listSpy.mockClear();
+      writeFileSync(join(gitDir, 'HEAD'), 'ref: refs/heads/feat/x\n');
+      const headEv = nextEvent();
+      fake.fire(gitDir, 'HEAD');
+      clock.advance(0);
+      await headEv;
+      expect(listSpy.mock.calls.some((c) => String(c[0]).includes('refs'))).toBe(true);
+      expect(sent[3]!.refs).not.toBe(sent[2]!.refs);
+      expect(sent[3]!.token).not.toBe(sent[2]!.token);
+      expect(sent[3]!.config).toBe(sent[2]!.config);
+      expect({ token: sent[3]!.token, refs: sent[3]!.refs, config: sent[3]!.config }).toEqual(await readWatchTokens(root));
+
+      // 5. OS overflow / coalesced event (name === null) recomputes all 3 components fail-safe.
+      listSpy.mockClear();
+      writeFileSync(join(gitDir, 'refs', 'heads', 'feat', 'x'), '5555555555555555555555555555555555555555\n');
+      writeFileSync(join(gitDir, 'config'), '[core]\n\tbare = false\n[remote "o"]\n\turl = /x\n');
+      writeFileSync(join(gitDir, 'index'), 'idx-v3-overflow');
+      const overflowEv = nextEvent();
+      fake.fire(gitDir, null);
+      clock.advance(0);
+      await overflowEv;
+      expect(sent[4]!.refs).not.toBe(sent[3]!.refs);
+      expect(sent[4]!.config).not.toBe(sent[3]!.config);
+      expect(sent[4]!.token).not.toBe(sent[3]!.token);
+      expect({ token: sent[4]!.token, refs: sent[4]!.refs, config: sent[4]!.config }).toEqual(await readWatchTokens(root));
+    } finally {
+      listSpy.mockRestore();
+      s.close();
+    }
+  });
+
+  test('FETCH_HEAD updates in gitDir and linked worktree common dir refresh refs for unwatched remote branches', async () => {
+    // 1. Standard repo: slashed remote branch lives 2 levels under refs/remotes (unwatched).
+    const root = makeRepoDir();
+    const gitDir = join(root, '.git');
+    mkdirSync(join(gitDir, 'refs', 'remotes', 'origin', 'feat'), { recursive: true });
+    writeFileSync(join(gitDir, 'refs', 'remotes', 'origin', 'feat', 'foo'), '1111111111111111111111111111111111111111\n');
+    writeFileSync(join(gitDir, 'FETCH_HEAD'), '1111111111111111111111111111111111111111\t\tbranch feat/foo\n');
+
+    const { s, sent, fake, clock, nextEvent } = session();
+    await s.add(root);
+    expect(sent).toHaveLength(1);
+    expect({ token: sent[0]!.token, refs: sent[0]!.refs, config: sent[0]!.config }).toEqual(await readWatchTokens(root));
+
+    writeFileSync(join(gitDir, 'refs', 'remotes', 'origin', 'feat', 'foo'), '2222222222222222222222222222222222222222\n');
+    writeFileSync(join(gitDir, 'FETCH_HEAD'), '2222222222222222222222222222222222222222\t\tbranch feat/foo\n');
+    const fetched = nextEvent();
+    fake.fire(gitDir, 'FETCH_HEAD');
+    clock.advance(0);
+    await fetched;
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.refs).not.toBe(sent[0]!.refs);
+    expect(sent[1]!.token).not.toBe(sent[0]!.token);
+    expect({ token: sent[1]!.token, refs: sent[1]!.refs, config: sent[1]!.config }).toEqual(await readWatchTokens(root));
+    s.close();
+
+    // 2. Linked worktree with separate gitDir and common dir: FETCH_HEAD on common dir refreshes new remote refs.
+    const wtRoot = join(tempHome().home, 'wt1');
+    const wtGitDir = join(gitDir, 'worktrees', 'wt1');
+    mkdirSync(wtRoot, { recursive: true });
+    mkdirSync(wtGitDir, { recursive: true });
+    writeFileSync(join(wtRoot, '.git'), `gitdir: ${wtGitDir}\n`);
+    writeFileSync(join(wtGitDir, 'commondir'), '../..\n');
+    writeFileSync(join(wtGitDir, 'HEAD'), 'ref: refs/heads/main\n');
+
+    const wt = session();
+    await wt.s.add(wtRoot);
+    expect(wt.sent).toHaveLength(1);
+    expect({ token: wt.sent[0]!.token, refs: wt.sent[0]!.refs, config: wt.sent[0]!.config }).toEqual(await readWatchTokens(wtRoot));
+
+    mkdirSync(join(gitDir, 'refs', 'remotes', 'upstream'), { recursive: true });
+    writeFileSync(join(gitDir, 'refs', 'remotes', 'upstream', 'main'), '3333333333333333333333333333333333333333\n');
+    writeFileSync(join(gitDir, 'FETCH_HEAD'), '3333333333333333333333333333333333333333\t\tbranch main of upstream\n');
+    const wtFetched = wt.nextEvent();
+    wt.fake.fire(gitDir, 'FETCH_HEAD');
+    wt.clock.advance(0);
+    await wtFetched;
+    expect(wt.sent).toHaveLength(2);
+    expect(wt.sent[1]!.refs).not.toBe(wt.sent[0]!.refs);
+    expect(wt.sent[1]!.token).not.toBe(wt.sent[0]!.token);
+    expect({ token: wt.sent[1]!.token, refs: wt.sent[1]!.refs, config: wt.sent[1]!.config }).toEqual(await readWatchTokens(wtRoot));
+    wt.s.close();
+  });
+
+  test('.gitmodules edits and root watch overflow refresh config token on both macOS and Linux', async () => {
+    for (const platform of ['darwin', 'linux'] as const) {
+      const root = makeRepoDir();
+      mkdirSync(join(root, 'sub'), { recursive: true });
+      const { s, sent, fake, clock, nextEvent } = session(platform);
+      await s.add(root);
+      expect(sent).toHaveLength(1);
+      const initialConfig = sent[0]!.config;
+
+      // Direct .gitmodules edit triggers both worktree and meta config refresh.
+      writeFileSync(join(root, '.gitmodules'), '[submodule "a"]\n\tpath = a\n\turl = https://example.com/a.git\n');
+      const ev1 = nextEvent();
+      const ev2 = nextEvent();
+      fake.fire(root, '.gitmodules');
+      clock.advance(0);
+      await Promise.all([ev1, ev2]);
+      const afterEdit = sent.at(-1)!;
+      expect(afterEdit.config).not.toBe(initialConfig);
+      expect({ token: afterEdit.token, refs: afterEdit.refs, config: afterEdit.config }).toEqual(await readWatchTokens(root));
+
+      // Root watch overflow (null) also refreshes config fail-safe.
+      writeFileSync(join(root, '.gitmodules'), '[submodule "a"]\n\tpath = a\n\turl = https://example.com/b.git\n');
+      const ev3 = nextEvent();
+      const ev4 = nextEvent();
+      fake.fire(root, null);
+      clock.advance(0);
+      await Promise.all([ev3, ev4]);
+      const afterOverflow = sent.at(-1)!;
+      expect(afterOverflow.config).not.toBe(afterEdit.config);
+      expect({ token: afterOverflow.token, refs: afterOverflow.refs, config: afterOverflow.config }).toEqual(await readWatchTokens(root));
+
+      // Subdirectory .gitmodules edit (Linux) or non-root file only triggers worktreeTask, not meta config refresh.
+      const beforeSub = sent.length;
+      if (platform === 'linux') {
+        fake.fire(join(root, 'sub'), '.gitmodules');
+      } else {
+        fake.fire(root, 'sub/.gitmodules');
+      }
+      clock.advance(0);
+      expect(sent).toHaveLength(beforeSub + 1);
+      expect(sent.at(-1)!.config).toBe(afterOverflow.config);
+
+      s.close();
+    }
   });
 });

@@ -71,4 +71,10 @@ export function pointerDown(appState: Record<string, unknown>): boolean {
 }
 
 /** A deep copy of a scene's JSON: a canvas may change its elements in place. */
-export const cloneJson = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+export const cloneJson = <T>(value: T): T => {
+  try {
+    return structuredClone(value);
+  } catch {
+    return JSON.parse(JSON.stringify(value)) as T;
+  }
+};

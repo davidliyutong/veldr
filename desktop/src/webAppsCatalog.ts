@@ -34,7 +34,7 @@ import {
   webAppName,
   type WebAppIconName,
   type WebAppUserAgent,
-} from '../../plugins/webapps/shared/contract';
+} from '@workspace/desktop-contract/contract/webApps';
 import { APP_ORIGIN } from './origin';
 import { safeWebUrl } from './policy';
 

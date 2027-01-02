@@ -26,7 +26,7 @@ export function keyPlatform(p: Platform): 'mac' | 'windows' | 'linux' {
   return p === 'darwin' ? 'mac' : p === 'win32' ? 'windows' : 'linux';
 }
 
-/** Where the Stage 1 compiled Bun hub executable, the bundled Stage 1
+/** Where the Stage 1 core executable, the bundled Stage 1
  * machine archives (all platforms + SHA256SUMS), and the optional Hub-only
  * native AI runtime live: inside the packaged app's bundle
  * (Contents/Helpers/<slug> and Contents/Helpers/ai-runtime on macOS so

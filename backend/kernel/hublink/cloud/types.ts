@@ -8,8 +8,8 @@ import type {
   ConfirmCloudPairResult,
 } from '../../../../packages/hub-contract/src/remote.ts';
 import type { Logger } from '#shared/lib/log.ts';
-import type { RtcSessionOptions, RtcTransport } from '#shared/proto/hublink-transports/rtc.ts';
-import type { RtcIceCandidate } from '#shared/proto/hublink-transports/rtcProto.ts';
+import type { FusedRtcServer } from '#shared/proto/hublink/rtcSession.ts';
+import type { RtcIceCandidate, RtcSessionOptions, RtcTransport } from '#shared/proto/hublink-transports/rtc.ts';
 import type { Access, DeviceClass } from '../../access/index.ts';
 import type { Audit } from '../../audit.ts';
 import type { HubIdentity } from '../../devices/index.ts';
@@ -90,8 +90,10 @@ export interface HubCloudConnectorOptions {
   readonly logger: Logger;
   /** Path to `<data>/hub-cloud.json` ('' for in-memory only). */
   readonly credentialsFile: string;
-  /** Optional explicit path to the Go/Pion WebRTC helper binary. */
-  readonly rtcBin?: string;
+  /** Optional explicit path to the core native addon (`native.node`) for tests. */
+  readonly nativeAddonPath?: string;
+  /** Hub/node instance name used to derive hostDir for embedded native addon extraction. */
+  readonly instance?: string;
   /** Returns the hub's display name (e.g. hostname). */
   readonly hubName: () => string;
   /** Returns current direct offer endpoints (trusted WSS endpoints included in cloud registration & QR). */
@@ -127,6 +129,8 @@ export interface ActiveRtcPeer {
   readonly sessionId: string;
   cloudDeviceId: string | null;
   transport?: RtcTransport;
+  fused?: FusedRtcServer;
+  openTimer?: ReturnType<typeof setTimeout>;
   remoteDescSet: boolean;
   opened: boolean;
   closed: boolean;

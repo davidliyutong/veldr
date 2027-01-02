@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { unlinkSync, linkSync, existsSync, readdirSync, symlinkSync } from 'node:fs';
 import { createBuiltin } from './create-builtin.ts';
-import { ordered, discover, generate, validateLanguages, commandContributions } from './contributions.ts';
+import { ordered, manifests, discover, generate, validateLanguages, commandContributions } from './contributions.ts';
 import { createTestRepo, type RepoFiles } from './test-repo.ts';
 
 function dictionary(locale: string, body: string) {
@@ -9,7 +9,13 @@ function dictionary(locale: string, body: string) {
 }
 
 function makeHostRepo(prefix: string, files: RepoFiles = {}, options?: { dirs?: readonly string[]; withBuiltinScaffold?: boolean }) {
+  const linked = Object.entries(files).flatMap(([name, raw]) => {
+    if (!/^plugins\/[^/]+\/manifest\.json$/.test(name)) return [];
+    const item = JSON.parse(String(raw));
+    return item.api ? [] : [item.id];
+  });
   const scaffold: RepoFiles = {
+    'spec/plugin-distribution.json': JSON.stringify({ linked, bundled: [] }),
     'backend/hosts/bun/main.ts': '',
     'backend/hosts/common/compose.ts': '',
     'backend/hosts/machine/features.ts': '',
@@ -44,6 +50,9 @@ test('a panel may ship alone, assembly is order independent and fails closed on 
     [{ ...panel, uiRequires: ['second'] }, b],
     [{ ...panel, id: '../foo' }],
     [{ ...panel, machine: true }],
+    [{ id: 'sample', order: 1, machine: true, machineLinks: ['../other'] }],
+    [{ id: 'sample', order: 1, machine: true, machineLinks: ['tool', 'tool'] }],
+    [{ id: 'sample', order: 1, machine: true, machineSockets: ['node.sock'] }],
     [{ ...panel, stateWorker: true }],
     [{ id: 'maintenance', order: 1, operation: 'files', stateWorker: true }],
     [{ ...panel, entry: '../index.ts' }],
@@ -55,6 +64,7 @@ test('a panel may ship alone, assembly is order independent and fails closed on 
     [{ id: 'sample', order: 1, ui: 'startup', publicContract: true }],
     [{ id: 'sample', order: 1, ui: '../entry' }],
     [{ ...panel, operation: 'made-up' }],
+    [{ id: 'sample', order: 1, operation: 'files', hub: {}, machine: true, native: { rust: 'native', targets: ['machine'] } }],
   ])
     expect(() => ordered(inputs)).toThrow();
   expect(() =>
@@ -83,6 +93,30 @@ test('bundling a ZIP does not opt it into startup and every default must work wi
   expect(() => ordered([client, { ...project, dependencies: { sample: '*' } }])).toThrow('cyclic');
   expect(() => ordered([client, { ...project, uiRequires: ['sample'] }])).toThrow('cyclic UI');
   expect(ordered([installed, { ...project, defaultInstall: true }]).filter((m) => m.defaultInstall)).toHaveLength(2);
+});
+
+test('distribution accounts for each linked plugin and names only real ZIPs for installation', () => {
+  const repo = makeHostRepo('plugin-selection-', {
+    'plugins/sample/manifest.json': JSON.stringify(panel),
+    'plugins/extra/manifest.json': JSON.stringify({
+      id: 'extra',
+      order: 9,
+      api: 'workbench',
+      version: '1.0.0',
+      engines: { host: '^1' },
+      ui: 'startup',
+      entrypoints: { ui: 'ui/index.ts' },
+    }),
+  });
+  const check = (linked: string[], bundled: string[]) => {
+    repo.write('spec/plugin-distribution.json', JSON.stringify({ linked, bundled }));
+    return manifests(repo.root);
+  };
+  expect(() => check([], [])).toThrow('missing linked');
+  expect(() => check(['sample', 'extra'], [])).toThrow('cannot be a ZIP');
+  expect(() => check([], ['sample'])).toThrow('must be a ZIP');
+  expect(() => check(['sample'], ['missing'])).toThrow('unknown plugin');
+  expect(check(['sample'], ['extra']).find((e) => e.id === 'extra')?.defaultInstall).toBe(true);
 });
 
 test('UI dependencies cannot reorder backend hosts', () => {
@@ -240,6 +274,7 @@ test('command-only plugins stay lazy alongside always-on package handlers', asyn
   expect(repo.read('backend/hosts/machine/builtins.ts')).not.toContain('sample');
   expect(repo.read('renderer/src/plugin-host/coreCommands.ts')).not.toContain('sample');
   repo.writeFiles({
+    'spec/plugin-distribution.json': JSON.stringify({ linked: ['sample', 'resident'], bundled: [] }),
     'plugins/resident/manifest.json': JSON.stringify({
       id: 'resident',
       build: true,
@@ -281,6 +316,7 @@ test('command-only plugins stay lazy alongside always-on package handlers', asyn
   expect(handlers).not.toContain('sample');
   expect(repo.read('renderer/src/plugin-host/builtins.ts')).toContain("'app.example': 'resident'");
   repo.writeFiles({
+    'spec/plugin-distribution.json': JSON.stringify({ linked: ['sample', 'resident', 'mixed'], bundled: [] }),
     'plugins/mixed/manifest.json': JSON.stringify({ id: 'mixed', order: 3, ui: 'startup', windowEntry: true }),
     'plugins/mixed/ui/index.ts': 'export const mixedPlugin = {};',
     'plugins/mixed/ui/i18n/en.ts': dictionary('en', "'mixed.title':'Mixed'"),
@@ -500,4 +536,53 @@ export const desktopEndpoints = {
   await generate(emptyRepo.root, true);
   expect(emptyRepo.read('desktop/src/plugins.ts')).toContain('builtinDesktopPlugins: readonly DesktopPlugin[] = []');
   expect(emptyRepo.read('desktop/src/pluginEndpoints.ts')).toContain('builtinDesktopPluginEndpoints: PluginEndpointRegistry = {}');
+});
+
+test('native Rust plugins are auto-discovered, validated for Cargo.toml/Cargo.lock, and emitted without hardcoded lists', async () => {
+  const packagedFast = {
+    id: 'fast',
+    version: '1.0.0',
+    engines: { host: '^1.0.0' },
+    api: 'workbench',
+    entrypoints: { hub: 'hub/index.ts', machine: 'machine/index.ts' },
+    order: 10,
+    operation: 'search',
+    hub: { host: 'extension', reload: false },
+    machine: true,
+    native: { rust: 'native', targets: ['machine'] },
+    contributes: { routes: [], actions: ['search'] },
+  };
+  const repo = makeHostRepo(
+    'native-plugin-',
+    {
+      'spec/languages.json': '[]',
+      'plugins/fast/manifest.json': JSON.stringify(packagedFast),
+      'plugins/fast/hub/index.ts': 'export const fastPlugin = () => ({ load: async () => ({}) });',
+      'plugins/fast/hub/declarations.ts': 'export const declarations = { id: "fast", routes: [] };',
+      'plugins/fast/machine/index.ts': 'export const fastMachine = () => ({ protocol: { id: "fast" }, start: () => ({ actions: {} }) });',
+    },
+    { dirs: ['backend/kernel/config/keybindings', 'renderer/src/i18n', 'renderer/src/core'] },
+  );
+  // Missing Cargo.toml / Cargo.lock fails discovery.
+  expect(() => discover(repo.root)).toThrow();
+  repo.writeFiles({
+    'plugins/fast/native/Cargo.toml': '[package]\nname = "fast-native"\nversion = "0.1.0"\n',
+    'plugins/fast/native/Cargo.lock': 'version = 4\n',
+  });
+  await generate(repo.root, false);
+  await generate(repo.root, true);
+  expect(repo.read('backend/hosts/common/native-plugins.ts')).toContain("id: 'fast', rust: 'plugins/fast/native', targets: ['machine']");
+
+  // Undeclared plugins/<id>/native/Cargo.toml is rejected.
+  const { native: _unused, ...withoutNative } = packagedFast;
+  repo.write('plugins/fast/manifest.json', JSON.stringify(withoutNative));
+  expect(() => discover(repo.root)).toThrow('undeclared native contribution');
+
+  // Non-api builtin plugins cannot declare native addons (Principle 2).
+  expect(() =>
+    ordered([{ id: 'fast', order: 10, operation: 'search', hub: {}, machine: true, native: { rust: 'native', targets: ['machine'] } }]),
+  ).toThrow('native addon requires a packaged api plugin');
+
+  // Target mismatch (machine target without machine entry) is rejected.
+  expect(() => ordered([{ ...packagedFast, machine: undefined }])).toThrow('native machine target requires machine contribution');
 });

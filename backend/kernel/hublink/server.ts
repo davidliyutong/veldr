@@ -2,22 +2,29 @@
 // connection must always complete Noise IK. A new phone session must also
 // answer a probe before replacing an existing session, so replaying a
 // handshake cannot disconnect a phone.
-import { rmSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { network, ServiceMux, type ServiceConnection } from '#shared/host/network.ts';
 import { makeRun } from '#shared/host/hostdirs.ts';
+import {
+  getLoadedNativeAddonSync,
+  type NativeSocketRequest,
+  type NativeSocketListener,
+  type LoadNativeAddonOptions,
+} from '#shared/native/index.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION, type Hello } from '#shared/proto/hublink/hello.ts';
 import type { MuxStream } from '#shared/proto/hublink/mux.ts';
 import { keepAlive, probePeer } from '#shared/proto/hublink/liveness.ts';
 import { acceptServerSession, type DeviceLookupResult, type HublinkSession } from '#shared/proto/hublink/session.ts';
-import { listenSocket, type SocketServer } from '#shared/proto/hublink/socket.ts';
-import type { Transport, TransportKind } from '#shared/proto/hublink/transport.ts';
+import { nativeTransport } from '#shared/proto/hublink-transports/native.ts';
+import { MIN_MAX_MESSAGE, type Transport, type TransportKind } from '#shared/proto/hublink/transport.ts';
+import { startFusedRtcServer, type FusedRtcServer } from '#shared/proto/hublink/rtcSession.ts';
+import type { RtcSessionOptions } from '#shared/proto/hublink-transports/rtc.ts';
 import { DEFAULT_MAX_PAIRING_SESSIONS } from '../access/index.ts';
 import { normalizeX25519Pubkey, type PairedDevice } from '../devices/index.ts';
 import type { HublinkPolicy } from './remote-types.ts';
 import { dispatchSessionStream } from './server/dispatch.ts';
 import { closePairingAfter, handlePairingStream } from './server/pairing.ts';
-import { SOCKET_PEEK_TIMEOUT_MS, isJsonObjectMessage, peekFirstMessage } from './server/peek.ts';
 import {
   DEFAULT_MAX_CONCURRENT_CHANNELS,
   DEFAULT_MAX_CONCURRENT_FORWARDS,
@@ -83,7 +90,8 @@ export class HublinkServer {
   private readonly replaceConfirmMs: number;
   private readonly sessions = new Set<ActiveSession>();
   private readonly stopWatchingRevocations: () => void;
-  private socketServer?: SocketServer;
+  private socketServer?: { path: string; listener: { close(): void | Promise<void> } };
+  private startingSocket = false;
   /** Handshakes under way, per budget (HandshakeBudget). */
   private readonly handshaking: Record<HandshakeBudget, number> = { socket: 0, network: 0 };
   /** Network handshakes under way, per remote address. */
@@ -247,14 +255,11 @@ export class HublinkServer {
 
   /** Stops listening on client.sock and removes it; open sessions stay, and
    * listen may be called again. */
-  stopListening(): void {
+  async stopListening(): Promise<void> {
     const srv = this.socketServer;
     if (!srv) return;
     this.socketServer = undefined;
-    // SocketServer.close() waits for every connection to end, and would remove
-    // the path only then (possibly another listener's by that time).
-    srv.server.close();
-    rmSync(srv.path, { force: true });
+    await srv.listener.close();
   }
 
   /** Whether an unknown device that came this way may enter the pairing-only mode. */
@@ -289,22 +294,137 @@ export class HublinkServer {
   }
 
   /** Listens on `client.sock` (mode 0600 inside a 0700 runtime dir; Linux & macOS only). */
-  async listen(socketPath: string): Promise<SocketServer> {
-    if (process.platform === 'win32') {
-      throw new Error('client.sock is supported on Linux and macOS only');
-    }
+  async listen(socketPath: string): Promise<void> {
+    if (process.platform === 'win32') throw new Error('client.sock is supported on Linux and macOS only');
     if (this.closed) throw new Error('HublinkServer is closed');
-    if (this.socketServer) throw new Error('HublinkServer is already listening');
+    if (this.socketServer || this.startingSocket) throw new Error('HublinkServer is already listening');
     makeRun(dirname(socketPath));
-    const server = await listenSocket(
-      socketPath,
-      (transport, info) => {
-        void this.acceptTransport(transport, { relayed: info.relayed });
+    this.startingSocket = true;
+    try {
+      if (network) {
+        const listener = await network.listen(
+          { op: 'socket', path: socketPath, limit: this.maxSessions },
+          {
+            owner: (message) => this.ownerResponse(message),
+            accept: (connection, relayed) => this.acceptCore(connection, relayed ? 'relay' : 'local'),
+          },
+        );
+        if (this.closed) {
+          await listener.close();
+          throw Error('HublinkServer is closed');
+        }
+        this.socketServer = {
+          path: socketPath,
+          listener: {
+            close: () => listener.close(),
+          },
+        };
+        return;
+      }
+      const addon = getLoadedNativeAddonSync();
+      if (!addon?.listenHubSocket) throw new Error('native socket listener unavailable');
+      const listener = await addon.listenHubSocket(socketPath, this.maxSessions);
+      if (this.closed) {
+        listener.close();
+        throw Error('HublinkServer is closed');
+      }
+      this.socketServer = { path: socketPath, listener };
+      void this.receiveSockets(listener).catch((e) => {
+        if (this.socketServer?.listener === listener) void this.stopListening();
+        this.opts.logger('socket listener: ' + String(e));
+      });
+    } finally {
+      this.startingSocket = false;
+    }
+  }
+
+  private async receiveSockets(listener: NativeSocketListener) {
+    const pending = new Set<Promise<void>>();
+    while (!this.closed && this.socketServer?.listener === listener) {
+      const request = await listener.accept();
+      if (!request) return;
+      if (this.closed || this.socketServer?.listener !== listener) {
+        request.close();
+        return;
+      }
+      const work = this.acceptSocket(request)
+        .catch(() => request.close())
+        .finally(() => pending.delete(work));
+      pending.add(work);
+      if (pending.size >= this.maxSessions) await Promise.race(pending);
+    }
+  }
+
+  private async acceptSocket(request: NativeSocketRequest) {
+    // Only the transport which classified a direct same-user connection
+    // has a management reply handle. A Noise stream cannot acquire one.
+    const command = request.ownerMessage;
+    if (command) {
+      await request.respond(await this.ownerResponse(command));
+      return;
+    }
+    const relayed = request.relayed;
+    await this.acceptTransport(nativeTransport(request.attach(), 'socket', MIN_MAX_MESSAGE), { relayed });
+  }
+
+  private async ownerResponse(message: Buffer) {
+    const response = await handleSocketOwnerCommand(message, {
+      cloud: this.cloudOwner,
+      identity: this.opts.identity,
+      access: this.opts.access,
+      audit: this.opts.audit,
+      relayed: false,
+    });
+    return Buffer.from(JSON.stringify(response));
+  }
+
+  private capabilitiesKey(): string {
+    return [...this.opts.hub.plugins.capabilities].sort().join('\0');
+  }
+
+  onCapabilitiesChange(fn: () => void): () => void {
+    const plugins = this.opts.hub.plugins;
+    if (!plugins?.onCatalogChange) return () => {};
+    let last = this.capabilitiesKey();
+    return plugins.onCatalogChange(() => {
+      const next = this.capabilitiesKey();
+      if (next === last) return;
+      last = next;
+      fn();
+    });
+  }
+
+  async publishAdmission(opts: { syncListeners?: boolean } = {}) {
+    if (!network) return;
+    await this.opts.hub.ready;
+    await network.configure(
+      {
+        relay: this.currentPolicy.relay,
+        localPairing: this.pairingAllowed('local'),
+        networkPairing: this.pairingAllowed('network'),
+        maxSessions: this.maxSessions,
+        maxPairingSessions: this.maxPairingSessions,
+        maxHandshakesPerRemote: this.maxHandshakesPerRemote,
+        replaceConfirmMs: this.replaceConfirmMs,
+        graceMs: GOAWAY_GRACE_MS,
+        probeIntervalMs: this.probeIntervalMs,
+        probeTimeoutMs: this.probeTimeoutMs,
+        probeMisses: this.probeMisses,
+        hello: this.serverHello(),
+        handshakeTimeoutMs: this.opts.handshakeTimeoutMs,
+        maxStreamRecvBytes: this.maxStreamRecvBytes,
+        maxSessionRecvBytes: this.maxSessionRecvBytes,
+        maxSessionReassemblyBytes: this.maxSessionReassemblyBytes,
+        maxConcurrentStreams: this.maxConcurrentRequests + this.maxConcurrentChannels + this.maxConcurrentForwards,
       },
-      { detectRelay: true },
+      this.opts.identity.staticKeyPair.privateKey,
+      opts.syncListeners ?? true,
     );
-    this.socketServer = server;
-    return server;
+  }
+
+  async acceptCore(connection: ServiceConnection, entry: Entry, remote?: string, onAdmitted?: (active: ActiveSession) => void) {
+    if (this.closed) return;
+    await this.completeHandshakeAdmission(null, entry, remote, async (hooks) => connection(hooks), onAdmitted);
   }
 
   /** Accepts an incoming L0 Transport (from `client.sock`, `memory`, or future L0 transports). */
@@ -319,59 +439,11 @@ export class HublinkServer {
       return;
     }
 
-    // Direct non-relayed connections on client.sock may invoke `socket-owner`
-    // management commands. Relayed connections (`<slug> dial`
-    // sending DIAL_RELAY_MAGIC) NEVER reach this branch.
-    if (!relayed && transport.kind === 'socket') {
-      const peeked = await peekFirstMessage(transport, SOCKET_PEEK_TIMEOUT_MS);
-      if (!peeked) return;
-      if (isJsonObjectMessage(peeked.message)) {
-        const reply = await handleSocketOwnerCommand(peeked.message, {
-          cloud: this.cloudOwner,
-          identity: this.opts.identity,
-          access: this.opts.access,
-          audit: this.opts.audit,
-          relayed: false,
-        });
-        const wire = Buffer.from(JSON.stringify(reply), 'utf8');
-        transport.lanes.control.send(new Uint8Array(wire.buffer, wire.byteOffset, wire.byteLength));
-        // Allow reply frame to flush before tearing down socket.
-        const t = setTimeout(() => transport.close('socket-owner done'), 100);
-        (t as { unref?: () => void }).unref?.();
-        return;
-      }
-      await this.acceptNoiseSession(peeked.transport, 'local', info.remote);
-      return;
-    }
-
     await this.acceptNoiseSession(transport, entryOf(transport, relayed), info.remote);
   }
 
-  private async acceptNoiseSession(transport: Transport, entry: Entry, remote?: string): Promise<void> {
-    if (this.closed) {
-      transport.close('server closed');
-      return;
-    }
-    // With every session slot taken the handshake still runs (within its
-    // budget): a phone's new session may take the place of its own, else
-    // lookupDevice drops the connection with max_sessions.
-    const budget = budgetOf(entry);
-    if (this.handshaking[budget] >= this.maxSessions) {
-      transport.close(HublinkCloseReason.MaxSessions);
-      return;
-    }
-    const from = budget === HandshakeBudget.Network ? remoteHost(remote) : '';
-    if (from && (this.handshakingFrom.get(from) ?? 0) >= this.maxHandshakesPerRemote) {
-      transport.close(HublinkCloseReason.MaxHandshakes);
-      return;
-    }
-
-    this.handshaking[budget]++;
-    if (from) this.handshakingFrom.set(from, (this.handshakingFrom.get(from) ?? 0) + 1);
-    let activeRef: ActiveSession | undefined;
-    const earlyStreams: MuxStream[] = [];
-
-    const lookupDevice = (clientStaticPubKey: Uint8Array): DeviceLookupResult => {
+  private makeLookupDevice(entry: Entry): (clientStaticPubKey: Uint8Array) => DeviceLookupResult {
+    return (clientStaticPubKey: Uint8Array): DeviceLookupResult => {
       const pubkeyHex = normalizeX25519Pubkey(clientStaticPubKey);
       if (!pubkeyHex) return { status: 'unknown', allowPairing: false };
       const full = this.sessions.size >= this.maxSessions;
@@ -387,45 +459,54 @@ export class HublinkServer {
       if (allowPairing && full) return { status: 'drop', reason: HublinkCloseReason.MaxSessions };
       return { status: 'unknown', allowPairing };
     };
+  }
 
+  private tryReserveHandshake(
+    entry: Entry,
+    remote?: string,
+  ): { budget: HandshakeBudget; from: string } | (typeof HublinkCloseReason)[keyof typeof HublinkCloseReason] {
+    const budget = budgetOf(entry);
+    if (this.handshaking[budget] >= this.maxSessions) return HublinkCloseReason.MaxSessions;
+    const from = budget === HandshakeBudget.Network ? remoteHost(remote) : '';
+    if (from && (this.handshakingFrom.get(from) ?? 0) >= this.maxHandshakesPerRemote) return HublinkCloseReason.MaxHandshakes;
+    this.handshaking[budget]++;
+    if (from) this.handshakingFrom.set(from, (this.handshakingFrom.get(from) ?? 0) + 1);
+    return { budget, from };
+  }
+
+  private releaseHandshake(slot: { budget: HandshakeBudget; from: string }): void {
+    this.handshaking[slot.budget]--;
+    if (slot.from) {
+      const left = (this.handshakingFrom.get(slot.from) ?? 1) - 1;
+      if (left > 0) this.handshakingFrom.set(slot.from, left);
+      else this.handshakingFrom.delete(slot.from);
+    }
+  }
+
+  private async completeHandshakeAdmission(
+    slot: { budget: HandshakeBudget; from: string } | null,
+    entry: Entry,
+    remote: string | undefined,
+    awaitSession: (hooks: { onStream: (s: MuxStream) => void; onClose: (reason: string) => void }) => Promise<HublinkSession>,
+    onAdmitted?: (active: ActiveSession) => void,
+  ): Promise<void> {
+    let activeRef: ActiveSession | undefined;
+    const earlyStreams: MuxStream[] = [];
     let session: HublinkSession;
     try {
-      // A transport can arrive in the same turn that queued the initial
-      // catalog. Negotiate from its committed reservations, never the empty
-      // bootstrap view. Admission limits already cover this wait.
-      try {
-        await this.opts.hub.ready;
-      } catch {
-        transport.close('hub unavailable');
-        return;
-      }
-      if (this.closed) {
-        transport.close('server closed');
-        return;
-      }
-      session = await acceptServerSession(transport, {
-        hello: this.serverHello(),
-        staticKeyPair: this.opts.identity.staticKeyPair,
-        lookupDevice,
-        handshakeTimeoutMs: this.opts.handshakeTimeoutMs,
-        mux: {
-          maxStreamRecvBytes: this.maxStreamRecvBytes,
-          maxSessionRecvBytes: this.maxSessionRecvBytes,
-          maxSessionReassemblyBytes: this.maxSessionReassemblyBytes,
-          maxConcurrentStreams: this.maxConcurrentRequests + this.maxConcurrentChannels + this.maxConcurrentForwards,
-          onStream: (stream) => {
-            if (activeRef) this.handleStream(activeRef, stream);
-            else earlyStreams.push(stream);
-          },
-          onClose: (reason) => {
-            if (activeRef) this.finishSession(activeRef, reason);
-          },
+      session = await awaitSession({
+        onStream: (stream) => {
+          if (activeRef) this.handleStream(activeRef, stream);
+          else earlyStreams.push(stream);
+        },
+        onClose: (reason) => {
+          if (activeRef) this.finishSession(activeRef, reason);
         },
       });
       // Replacing a live phone requires proof that the new peer holds the
       // session keys. A replayed handshake alone cannot answer this probe.
       const pending = session.deviceId ? this.opts.access.devices.get(session.deviceId) : undefined;
-      if (pending && this.replaces(pending)) {
+      if (slot && pending && this.replaces(pending)) {
         const confirmed = await probePeer(session.mux, this.replaceConfirmMs);
         if (!confirmed || this.closed || session.mux.closed) {
           session.close(this.closed ? HublinkCloseReason.ServerShutdown : HublinkCloseReason.PeerUnresponsive);
@@ -436,15 +517,10 @@ export class HublinkServer {
     } catch {
       return;
     } finally {
-      this.handshaking[budget]--;
-      if (from) {
-        const left = (this.handshakingFrom.get(from) ?? 1) - 1;
-        if (left > 0) this.handshakingFrom.set(from, left);
-        else this.handshakingFrom.delete(from);
-      }
+      if (slot) this.releaseHandshake(slot);
     }
 
-    const active = this.admit(session, entry, remote);
+    const active = this.admit(session, entry, remote, slot === null);
     if (!active) return;
     activeRef = active;
     this.sessions.add(active);
@@ -456,7 +532,7 @@ export class HublinkServer {
       closePairingAfter(active, this.pairingIdleMs);
     }
 
-    if (this.probeIntervalMs > 0) {
+    if (slot && this.probeIntervalMs > 0) {
       active.stopProbe = keepAlive(session.mux, {
         intervalMs: this.probeIntervalMs,
         timeoutMs: this.probeTimeoutMs,
@@ -466,18 +542,113 @@ export class HublinkServer {
     }
 
     this.auditSession(active);
+    onAdmitted?.(active);
     for (const stream of earlyStreams.splice(0)) this.handleStream(active, stream);
   }
 
-  private admit(session: HublinkSession, entry: Entry, remote?: string): ActiveSession | undefined {
+  /** Opens an in-process fused Rust WebRTC + Noise IK + 3-lane L1 answerer
+   * session (`str0m` directly into `net-hublink` in Rust memory) under the
+   * same handshake budgets, device lookup, replacement probe, and admission
+   * controls as `acceptTransport`. Returns `null` when closed or over budget. */
+  async openFusedRtc(
+    rtcOpts: Omit<RtcSessionOptions, 'role'>,
+    info: { readonly remote?: string; readonly addonOpts?: LoadNativeAddonOptions } = {},
+  ): Promise<FusedRtcServer | null> {
+    if (this.closed) return null;
+    const entry: Entry = 'network';
+    const service = network;
+    const slot = service ? null : this.tryReserveHandshake(entry, info.remote);
+    if (typeof slot === 'string') return null;
+
+    let fused: FusedRtcServer;
+    try {
+      await this.opts.hub.ready;
+      if (this.closed) {
+        if (slot) this.releaseHandshake(slot);
+        return null;
+      }
+      fused = await startFusedRtcServer(
+        rtcOpts,
+        service
+          ? (config) => service.rtc(config, info.remote)
+          : {
+              hello: this.serverHello(),
+              staticKeyPair: this.opts.identity.staticKeyPair,
+              lookupDevice: this.makeLookupDevice(entry),
+              handshakeTimeoutMs: this.opts.handshakeTimeoutMs,
+              mux: {
+                maxStreamRecvBytes: this.maxStreamRecvBytes,
+                maxSessionRecvBytes: this.maxSessionRecvBytes,
+                maxSessionReassemblyBytes: this.maxSessionReassemblyBytes,
+                maxConcurrentStreams: this.maxConcurrentRequests + this.maxConcurrentChannels + this.maxConcurrentForwards,
+              },
+            },
+        info.addonOpts,
+      );
+    } catch (err) {
+      if (slot) this.releaseHandshake(slot);
+      throw err;
+    }
+
+    void this.completeHandshakeAdmission(slot, entry, info.remote, (hooks) => fused.waitSession(hooks));
+    return fused;
+  }
+
+  private async acceptNoiseSession(transport: Transport, entry: Entry, remote?: string): Promise<void> {
+    if (this.closed) {
+      transport.close('server closed');
+      return;
+    }
+    // With every session slot taken the handshake still runs (within its
+    // budget): a phone's new session may take the place of its own, else
+    // lookupDevice drops the connection with max_sessions.
+    const slot = this.tryReserveHandshake(entry, remote);
+    if (typeof slot === 'string') {
+      transport.close(slot);
+      return;
+    }
+
+    await this.completeHandshakeAdmission(slot, entry, remote, async (hooks) => {
+      // A transport can arrive in the same turn that queued the initial
+      // catalog. Negotiate from its committed reservations, never the empty
+      // bootstrap view. Admission limits already cover this wait.
+      try {
+        await this.opts.hub.ready;
+      } catch (err) {
+        transport.close('hub unavailable');
+        throw err;
+      }
+      if (this.closed) {
+        transport.close('server closed');
+        throw new Error('server closed');
+      }
+      const options = {
+        hello: this.serverHello(),
+        staticKeyPair: this.opts.identity.staticKeyPair,
+        lookupDevice: this.makeLookupDevice(entry),
+        handshakeTimeoutMs: this.opts.handshakeTimeoutMs,
+        mux: {
+          maxStreamRecvBytes: this.maxStreamRecvBytes,
+          maxSessionRecvBytes: this.maxSessionRecvBytes,
+          maxSessionReassemblyBytes: this.maxSessionReassemblyBytes,
+          maxConcurrentStreams: this.maxConcurrentRequests + this.maxConcurrentChannels + this.maxConcurrentForwards,
+          onStream: hooks.onStream,
+          onClose: hooks.onClose,
+        },
+      };
+      return acceptServerSession(transport, options);
+    });
+  }
+
+  private admit(session: HublinkSession, entry: Entry, remote: string | undefined, native: boolean): ActiveSession | undefined {
     if (session.mux.closed) return;
-    if (this.closed || this.sessions.size >= this.maxSessions) {
+    if (this.closed || (!native && this.sessions.size >= this.maxSessions)) {
       session.close(this.closed ? HublinkCloseReason.ServerShutdown : HublinkCloseReason.MaxSessions);
       return;
     }
     const base = { session, entry, remote, abort: new AbortController() };
     if (session.mode === 'pairing') {
-      if (this.pairingSessionCount >= this.maxPairingSessions) {
+      if (!native && this.pairingSessionCount >= this.maxPairingSessions) {
         session.close(HublinkCloseReason.MaxPairingSessions);
         return;
       }
@@ -490,7 +661,17 @@ export class HublinkServer {
     }
 
     // Revocation can happen while the handshake or the replacement probe waits.
-    const device = session.deviceId ? this.opts.access.devices.get(session.deviceId) : undefined;
+    // In supervised mode Rust already authenticated against SQLite; reload TS's
+    // cache on miss before rejecting a Rust-admitted session as device_revoked.
+    let device = session.deviceId ? this.opts.access.devices.get(session.deviceId) : undefined;
+    if (!device && native && session.deviceId) {
+      try {
+        this.opts.access.devices.reload();
+      } catch (e) {
+        this.opts.logger(`hublink devices reload: ${(e as Error).message}`);
+      }
+      device = this.opts.access.devices.get(session.deviceId);
+    }
     if (!device) {
       session.close(HublinkCloseReason.DeviceRevoked);
       return;
@@ -559,7 +740,15 @@ export class HublinkServer {
   /** Disconnects every active hublink session belonging to deviceId immediately. */
   disconnectDevice(deviceId: string, reason: string = HublinkCloseReason.DeviceRevoked): number {
     const sessions = this.sessionsOf(deviceId);
-    for (const active of sessions) this.dismissSession(active, reason);
+    if (network && reason === HublinkCloseReason.DeviceRevoked) {
+      // The native registry retired the transport before publishing the deletion.
+      for (const active of sessions) {
+        if (active.session.mux instanceof ServiceMux) active.session.mux.finish(reason);
+        this.finishSession(active, reason);
+      }
+    } else {
+      for (const active of sessions) this.dismissSession(active, reason);
+    }
     return sessions.length;
   }
 
@@ -573,8 +762,6 @@ export class HublinkServer {
     }
     this.stopWatchingRevocations();
     this.closeWhere(() => true, HublinkCloseReason.ServerShutdown);
-    const srv = this.socketServer;
-    this.socketServer = undefined;
-    if (srv) await srv.close();
+    await this.stopListening().catch((e) => this.opts.logger(String(e)));
   }
 }

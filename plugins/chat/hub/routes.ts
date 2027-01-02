@@ -1,3 +1,4 @@
+import { cores } from '../../terminals/hub/contract.ts';
 import type { manifest } from '../manifest.gen.ts';
 type Context = PluginContext<typeof manifest>;
 // Machine chat routes talk to the host on demand. GETs never start a host.
@@ -147,6 +148,7 @@ export function routes(
     if (owner && !value) throw new Fail('collab_mcp_disabled', 409);
     return value;
   };
+  const terminalCores = ctx.optional(cores);
   const environment = ctx.contributions(launchEnv);
   const workspaceFor = (c: Ctx, machine: string, chat: string, workspace: string) =>
     workspace || board.workspaceOf(machine, chat) || collabChats(c)?.workspaceOf?.(machine, chat) || '';
@@ -243,6 +245,8 @@ export function routes(
         };
       }
     }
+    const extra = terminalCores.current()?.paneEnv(c.var.machine);
+    if (extra && Object.keys(extra).length) env = { ...extra, ...env };
     for (const binding of bindings) {
       if (!binding.current()?.pane) continue;
       const extra = await binding.call((api) => api.pane!(c.var.machine.id, workspace));
@@ -536,7 +540,7 @@ export function routes(
     const side = b.side === true;
     if (upToSeq && !side) c.var.audit.upToSeq = upToSeq;
     if (side) c.var.audit.side = true;
-    let kind = board.watch.snapshot().machines[c.var.machine.id]?.states.find((s) => s.id === id)?.kind;
+    let kind = board.watch.stateOf(c.var.machine.id, id)?.kind;
     if (!kind) {
       try {
         const listed = await ask(c, { op: chat.Op.Chats }, { start: false });

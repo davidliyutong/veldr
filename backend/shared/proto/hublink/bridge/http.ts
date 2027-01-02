@@ -3,6 +3,7 @@
 import type { StreamKind } from '../frame';
 import { classifyHttpStreamKind } from '../lanes';
 import { HublinkStreamPort } from '../streamport';
+import { deferredBody, requestTransfer, downloads } from './transfer';
 import { Credit, Inbound, bytesStream, pump } from './flow';
 import {
   BULK_WINDOW,
@@ -14,11 +15,13 @@ import {
   utf8Encoder,
   type BridgeFrame,
   type RequestHead,
+  type ResponseHead,
   type StreamOpener,
   type StreamPort,
 } from './wire';
 
 export interface BridgeRequestOptions {
+  browser?: boolean;
   /** Override error message when the underlying port closes mid-request. */
   readonly closeMessage?: string;
 }
@@ -33,6 +36,8 @@ export async function serveHublinkRequest(
   const aborted = new AbortController();
   const credit = new Credit(WINDOW);
   let closed = false;
+  const transfer =
+    port instanceof HublinkStreamPort && (port.streamKind === 'upload' || port.streamKind === 'download') ? port.reserveBody() : undefined;
   const reqWin = port.streamKind === 'upload' ? BULK_WINDOW : WINDOW;
   const body = head.body
     ? new Inbound(
@@ -94,19 +99,24 @@ export async function serveHublinkRequest(
     req = new Request(head.url, {
       method: head.method,
       headers: head.headers,
-      body: body?.stream,
+      body: body && transfer ? deferredBody(body.stream, transfer) : body?.stream,
       signal: aborted.signal,
       ...({ duplex: 'half' } as object),
     });
+    if (port instanceof HublinkStreamPort) port.bindRequest(req);
+    if (transfer) requestTransfer.set(req, transfer);
     res = await handle(req);
   } catch (e) {
     res = Response.json({ error: 'internal', message: errMsg(e) }, { status: 500 });
+  } finally {
+    if (req) requestTransfer.delete(req);
   }
   try {
     // If the handler rejected or answered without reading req.body, release
     // any L1 pause immediately so response credit/abort frames still arrive.
     if (body && !req?.bodyUsed) {
       body.discard();
+      transfer?.workspace(true);
     }
     if (closed || aborted.signal.aborted) {
       void res.body?.cancel().catch(() => {});
@@ -127,6 +137,14 @@ export async function serveHublinkRequest(
       return;
     }
     try {
+      const send = transfer && downloads.get(res.body);
+      if (transfer && send) {
+        downloads.delete(res.body);
+        // The data owner sends the final frame even if the workspace exits.
+        await send(transfer);
+        return;
+      }
+      transfer?.workspace();
       if (await pump(res.body, credit, (data) => port.post({ t: 'chunk', data } satisfies BridgeFrame))) {
         port.post({ t: 'end' } satisfies BridgeFrame);
       }
@@ -135,8 +153,49 @@ export async function serveHublinkRequest(
     }
   } finally {
     body?.discard();
+    transfer?.workspace();
     sessionSignal?.removeEventListener('abort', onSessionAbort);
     port.close();
+  }
+}
+
+/** Bind the browser APIs once. Their bound native methods carry all chunks,
+ * including the last one before an upload receipt or a download FIN. */
+async function browserRequest(
+  take: NonNullable<StreamPort['takeClientEndpoint']>,
+  body: ReadableStream<Uint8Array> | null,
+  signal?: AbortSignal,
+) {
+  const endpoint = await take();
+  const output = new TransformStream<Uint8Array, Uint8Array>();
+  const writer = output.writable.getWriter();
+  const request = await endpoint.browserRequest(writer.write.bind(writer));
+  const stop = new AbortController();
+  const cancel = request.cancel.bind(request);
+  signal?.addEventListener('abort', cancel, { once: true });
+  if (signal?.aborted) cancel();
+  void writer.closed.catch(cancel);
+  void request
+    .finished()
+    .then(
+      () => writer.close(),
+      (error) => writer.abort(error),
+    )
+    .catch(() => {})
+    .finally(() => {
+      signal?.removeEventListener('abort', cancel);
+      stop.abort();
+    });
+  if (body) {
+    const sink = new WritableStream<Uint8Array>({ write: request.write.bind(request), close: request.finish.bind(request) });
+    void body.pipeTo(sink, { signal: stop.signal }).catch(cancel);
+  }
+  try {
+    const head = JSON.parse(await request.headers()) as ResponseHead;
+    return new Response(NULL_BODY.has(head.status) ? null : output.readable, head);
+  } catch (error) {
+    cancel();
+    throw error;
   }
 }
 
@@ -148,6 +207,9 @@ export function bridgeRequest(
   signal?: AbortSignal,
   opts: BridgeRequestOptions = {},
 ): Promise<Response> {
+  if (opts.browser && port.takeClientEndpoint && (port.streamKind === 'upload' || port.streamKind === 'download')) {
+    return browserRequest(port.takeClientEndpoint, body, signal);
+  }
   return new Promise<Response>((resolve, reject) => {
     const credit = new Credit(WINDOW);
     let inbound: Inbound | undefined;
@@ -262,6 +324,7 @@ export function sendHublinkRequest(
     kind?: Extract<StreamKind, 'request' | 'upload' | 'download'>;
     signal?: AbortSignal;
   },
+  options?: BridgeRequestOptions,
 ): Promise<Response> {
   const headers: [string, string][] = Array.isArray(req.headers) ? req.headers : Object.entries(req.headers ?? {});
   let bodyStream: ReadableStream<Uint8Array> | null = null;
@@ -286,5 +349,5 @@ export function sendHublinkRequest(
   }
   const stream = session.openStream({ kind, payload: openPayload });
   const port = new HublinkStreamPort('client', stream);
-  return bridgeRequest(port, head, bodyStream, req.signal);
+  return bridgeRequest(port, head, bodyStream, req.signal, options);
 }

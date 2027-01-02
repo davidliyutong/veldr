@@ -1,13 +1,38 @@
 import { ConfirmDialog, Dialog } from '@workspace/ui';
 import { t } from '../../i18n';
-import { entryName, PackageHashes, requirementText } from './PackageDetails';
-import { needsWarning, type PackageManager, type Review } from './packageManager';
+import { entryName, PackageHashes, requirementText, packageName } from './PackageDetails';
+import { batchSize, needsWarning, type PackageManager, type Review } from './packageManager';
 
 function ReviewBody({ review, remote, warning }: { review: Review; remote: boolean; warning: boolean }) {
   const { pack } = review;
+  if (review.action === 'uninstall' && review.others.length) {
+    return (
+      <div className="package-review">
+        <p>{t(remote ? 'plugins.pack.workspace' : 'plugins.pack.device')}</p>
+        <ul className="package-removals">
+          {[review.pack, ...review.others].map((item) => (
+            <li key={item.id} data-remove-package={item.id}>
+              <strong>
+                <bdi>{packageName(item)}</bdi>
+              </strong>
+              <span className="muted small">
+                {item.title && item.id + ' · '}
+                {item.version}
+                {item.nextVersion && ' → ' + item.nextVersion}
+              </span>
+            </li>
+          ))}
+        </ul>
+        <p>{t('plugins.pack.removal')}</p>
+      </div>
+    );
+  }
   const previous = review.action === 'update' && (review.previous?.nextVersion ?? review.previous?.version);
   const unsigned = needsWarning(review);
-  const localParts = pack.entries.some((s) => s === 'ui' || s === 'extension');
+  const official = review.action !== 'uninstall' && review.from === 'source' && review.source === 'registry';
+  const entries = review.action === 'uninstall' ? pack.entries : [...pack.entries, ...review.plan.add.flatMap((item) => item.entries)];
+  const localParts = entries.some((s) => s === 'ui' || s === 'extension');
+  const batch = batchSize(review);
   return (
     <div className="package-review">
       {unsigned && (
@@ -48,7 +73,7 @@ function ReviewBody({ review, remote, warning }: { review: Review; remote: boole
             <dd>{requirementText(pack)}</dd>
           </>
         )}
-        <PackageHashes signer={pack.signer} digest={pack.digest} />
+        {!official && <PackageHashes signer={pack.signer} digest={pack.digest} />}
       </dl>
       {review.action === 'uninstall' ? (
         <p>{t('plugins.pack.removal')}</p>
@@ -56,20 +81,26 @@ function ReviewBody({ review, remote, warning }: { review: Review; remote: boole
         <>
           {!!review.plan.add.length && (
             <section className="package-additions">
-              <h4>{t('plugins.pack.alsoInstall', { n: review.plan.add.length })}</h4>
+              <h4>{t(batch ? 'plugins.market.also' : 'plugins.pack.alsoInstall', { n: review.plan.add.length })}</h4>
               {review.plan.add.map((item) => (
                 <div key={item.id} data-package-dependency={item.id}>
                   <strong>
                     {item.id} · {item.version}
                   </strong>{' '}
                   · {t(item.signer ? 'plugins.pack.signed' : 'plugins.pack.unsigned')}
-                  <dl className="settings-facts">
-                    <dt>{t('plugins.sources.origin')}</dt>
-                    <dd>
-                      <bdi>{item.source === 'builtin' ? t('plugins.sources.builtin') : item.location}</bdi>
-                    </dd>
-                    <PackageHashes signer={item.signer} digest={item.digest} />
-                  </dl>
+                  {item.source !== 'registry' && (
+                    <dl className="settings-facts">
+                      {(review.from !== 'source' || item.source !== review.source) && (
+                        <>
+                          <dt>{t('plugins.sources.origin')}</dt>
+                          <dd>
+                            <bdi>{item.source === 'builtin' ? t('plugins.sources.builtin') : item.location}</bdi>
+                          </dd>
+                        </>
+                      )}
+                      <PackageHashes signer={item.signer} digest={item.digest} />
+                    </dl>
+                  )}
                 </div>
               ))}
             </section>
@@ -77,13 +108,23 @@ function ReviewBody({ review, remote, warning }: { review: Review; remote: boole
           {!!review.plan.disabled.length && (
             <p className="callout warning small">{t('plugins.pack.disabledDependencies', { plugins: review.plan.disabled.join(', ') })}</p>
           )}
-          {pack.signer && (
+          {official && pack.signer ? (
+            <p>{t('plugins.pack.official')}</p>
+          ) : (
+            pack.signer && (
+              <p>
+                {t(
+                  (review.previous?.nextSigner ?? review.previous?.signer) === pack.signer ? 'plugins.pack.sameKey' : 'plugins.pack.trust',
+                )}
+              </p>
+            )
+          )}
+          {remote && (
             <p>
-              {t((review.previous?.nextSigner ?? review.previous?.signer) === pack.signer ? 'plugins.pack.sameKey' : 'plugins.pack.trust')}
+              {t(review.from === 'source' ? 'plugins.pack.remoteHint' : localParts ? 'plugins.pack.remoteUI' : 'plugins.pack.remoteSend')}
             </p>
           )}
-          {remote && <p>{t(localParts ? 'plugins.pack.remoteUI' : 'plugins.pack.remoteSend')}</p>}
-          {pack.entries.includes('machine') && <p>{t('plugins.pack.sync')}</p>}
+          {entries.includes('machine') && <p>{t('plugins.pack.sync')}</p>}
         </>
       )}
     </div>
@@ -116,6 +157,7 @@ export function PackageReview({ manager, remote }: { manager: PackageManager; re
   const { review } = operation;
   const { action } = review;
   const unsigned = needsWarning(review);
+  const batch = batchSize(review);
   const text = warning
     ? t(action === 'install' ? 'plugins.pack.allowInstall' : 'plugins.pack.allowUpdate')
     : unsigned
@@ -125,7 +167,11 @@ export function PackageReview({ manager, remote }: { manager: PackageManager; re
     <ConfirmDialog
       key={warning ? 'warning' : 'review'}
       data-package-review={warning ? 'unsigned' : action}
-      title={t(warning ? 'plugins.pack.confirmUnsigned' : `plugins.pack.review.${action}`)}
+      title={
+        batch && !warning
+          ? t(action === 'uninstall' ? 'plugins.market.removeReview' : 'plugins.market.review', { n: batch })
+          : t(warning ? 'plugins.pack.confirmUnsigned' : `plugins.pack.review.${action}`)
+      }
       body={<ReviewBody review={review} remote={remote} warning={warning} />}
       confirm={text}
       onConfirm={confirm}

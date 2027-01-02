@@ -49,6 +49,7 @@ import {
   type HubLink,
   type HubOffline,
   type HubRuntime,
+  type RemoteHubActivityKind,
   type RemoteHubManagerOptions,
   type StoredHubRecord,
 } from './types';
@@ -93,7 +94,7 @@ function handshakeFailure(err: unknown, stderr?: string): HubOffline {
       return { state: 'upgrade_required', errorCode, error };
     case 'handshake_failed':
       // SSH's own failure can also break Noise before the peer responds.
-      return !stderr && /noise handshake failed|AEAD|decrypt|static/i.test(error)
+      return !stderr && /noise handshake failed|AEAD|decrypt|static|ChaCha20-Poly1305|authentication failed/i.test(error)
         ? { state: 'key_mismatch', errorCode: 'key_mismatch', error }
         : { state: 'disconnected', errorCode, error };
     default:
@@ -118,6 +119,7 @@ export class RemoteHubManager implements RemoteSessionProvider {
   private readonly reconnectMinMs: number;
   private readonly reconnectMaxMs: number;
   private disposed = false;
+  private loadPromise?: Promise<readonly StoredHubRecord[]>;
   /** The pairing by code under way (one at a time). */
   private pairing?: AbortController;
   // SSH can reveal the hub id only in its reply. Keep exclusions in request
@@ -162,12 +164,24 @@ export class RemoteHubManager implements RemoteSessionProvider {
     this.reconnectMaxMs = opts.reconnectMaxMs ?? RECONNECT_MAX_MS;
   }
 
+  /** Ensures `hubs.json` has been loaded at least once (single-flight) before
+   * store-dependent IPC handlers read or mutate paired hubs. */
+  async ensureLoaded(): Promise<readonly StoredHubRecord[]> {
+    if (this.store.status !== 'initial') return this.store.list();
+    if (!this.loadPromise) {
+      this.loadPromise = this.store.load().finally(() => {
+        this.loadPromise = undefined;
+      });
+    }
+    return this.loadPromise;
+  }
+
   /** Loads `hubs.json`, reads the
    * plaintext device pubkey when remote hubs are configured, and starts
    * background sessions for hubs with notifications enabled. Never touches
    * the system keychain or `safeStorage` when no remote hub connects. */
   async start(): Promise<{ removedPartitions: string[] }> {
-    const records = await this.store.load();
+    const records = await this.ensureLoaded();
     if (!this.store.writable) return { removedPartitions: [] };
     if (records.length > 0) {
       await this.deviceKeys.readPublicKeyHex().catch(() => '');
@@ -180,7 +194,13 @@ export class RemoteHubManager implements RemoteSessionProvider {
 
   private register(id: string, connection: HubOffline = { state: 'disconnected' }): HubRuntime {
     const prior = this.runtimes.get(id);
-    const rt = { id, connection, backoffMs: this.reconnectMinMs, attachedWindows: prior?.attachedWindows ?? new Set<string>() };
+    const rt: HubRuntime = {
+      id,
+      connection,
+      backoffMs: this.reconnectMinMs,
+      attachedWindows: prior?.attachedWindows ?? new Set<string>(),
+      activities: prior?.activities ?? new Set<symbol>(),
+    };
     this.runtimes.set(id, rt);
     if (prior) this.transition(prior, { state: 'disconnected' }, 'replaced');
     return rt;
@@ -264,6 +284,7 @@ export class RemoteHubManager implements RemoteSessionProvider {
   /** Returns the current paired hubs snapshot for the UI without touching the
    * system keychain or `safeStorage`. */
   async listSnapshot(activeHubId: string): Promise<HubListSnapshot> {
+    await this.ensureLoaded();
     const devicePubkey = await this.deviceKeys.readPublicKeyHex().catch(() => '');
     return {
       activeHubId,
@@ -294,6 +315,12 @@ export class RemoteHubManager implements RemoteSessionProvider {
 
   attachWindow(windowId: string, hubId: string): void {
     if (this.disposed || this.runtimes.get(hubId)?.attachedWindows.has(windowId)) return;
+    if (this.store.status === 'initial') {
+      void this.ensureLoaded().then(() => {
+        if (!this.disposed) this.attachWindow(windowId, hubId);
+      });
+      return;
+    }
     this.detachWindow(windowId);
     if (!this.store.connectionRecord(hubId)) return;
     this.ensureRuntime(hubId).attachedWindows.add(windowId);
@@ -303,7 +330,7 @@ export class RemoteHubManager implements RemoteSessionProvider {
   detachWindow(windowId: string): void {
     for (const rt of this.runtimes.values()) {
       if (!rt.attachedWindows.delete(windowId) || rt.attachedWindows.size) continue;
-      if (!this.store.get(rt.id)?.notifications) {
+      if (!this.shouldMaintainSession(rt)) {
         if (this.disconnectIdle(rt)) this.emitStatus(rt.id);
       } else if (rt.connection.state === 'connected' && this.lastPresence) {
         rt.connection.channel?.send(this.presenceMessage(this.lastPresence));
@@ -311,16 +338,54 @@ export class RemoteHubManager implements RemoteSessionProvider {
     }
   }
 
+  /** Acquires a background activity lease keeping `hubId`'s session maintained
+   * across window detach and notification toggles until the returned releaser runs. */
+  acquireActivity(hubId: string, kind: RemoteHubActivityKind): () => void {
+    if (this.disposed) return () => {};
+    if (this.store.status !== 'initial' && !this.store.connectionRecord(hubId)) return () => {};
+    const token = Symbol(kind);
+    let released = false;
+    const attach = () => {
+      if (released || this.disposed || !this.store.connectionRecord(hubId)) return;
+      this.ensureRuntime(hubId).activities.add(token);
+    };
+    if (this.store.status === 'initial') {
+      void this.ensureLoaded().then(attach);
+    } else {
+      attach();
+    }
+    return () => {
+      if (released) return;
+      released = true;
+      const rt = this.runtimes.get(hubId);
+      if (!rt || !rt.activities.delete(token)) return;
+      if (!this.shouldMaintainSession(rt) && this.disconnectIdle(rt)) {
+        this.emitStatus(rt.id);
+      }
+    };
+  }
+
   private shouldMaintainSession(rt: HubRuntime): boolean {
     const rec = this.store.connectionRecord(rt.id);
-    return !this.disposed && this.runtimes.get(rt.id) === rt && !!rec && !!(rec.notifications || rt.attachedWindows.size);
+    return (
+      !this.disposed &&
+      this.runtimes.get(rt.id) === rt &&
+      !!rec &&
+      !!(rec.notifications || rt.attachedWindows.size > 0 || rt.activities.size > 0)
+    );
   }
 
   private disconnectIdle(rt: HubRuntime): boolean {
+    if (this.shouldMaintainSession(rt)) return false;
     const connection = rt.connection;
     if (connection.state === 'connected' || connection.state === 'connecting') {
-      this.transition(rt, { state: 'disconnected' }, 'idle');
-      return true;
+      const wasConnected = connection.state === 'connected';
+      const next: HubOffline = { state: 'disconnected' };
+      this.transition(rt, next, 'idle');
+      if (wasConnected && rt.connection === next) {
+        this.opts.onDisconnected?.(rt.id, 'idle');
+      }
+      return rt.connection === next;
     }
     if ('retry' in connection) {
       const { retry, ...stopped } = connection;
@@ -354,6 +419,7 @@ export class RemoteHubManager implements RemoteSessionProvider {
   /** Explicit calls may connect even without a window or a background subscription. */
   connect(hubId: string): Promise<RemoteSessionSnapshot> {
     if (this.disposed) return Promise.resolve({ state: 'disconnected', error: 'disposed' });
+    if (this.store.status === 'initial') return this.ensureLoaded().then(() => this.connect(hubId));
     const rec = this.store.connectionRecord(hubId);
     if (!rec) return Promise.resolve(this.snapshot(hubId));
     const rt = this.ensureRuntime(hubId);
@@ -386,6 +452,7 @@ export class RemoteHubManager implements RemoteSessionProvider {
   }
 
   async reconnect(hubId: string): Promise<boolean> {
+    await this.ensureLoaded();
     if (this.disposed || !this.store.connectionRecord(hubId)) return false;
     const rt = this.ensureRuntime(hubId);
     if (rt.connection.state === 'removing') return false;
@@ -469,7 +536,26 @@ export class RemoteHubManager implements RemoteSessionProvider {
         endpoints: route.endpoints,
         signal,
         wss: (url) => dial({ kind: 'wss', url }),
-        rtc: route.rtc,
+        rtcSession: () => {
+          let activeHandle: { close(reason?: string): void } | undefined;
+          return route.rtcSession(
+            {
+              hello: this.clientHello(),
+              staticKeyPair: device.keyPair,
+              serverStaticPubKey: pinned,
+              handshakeTimeoutMs: this.opts.handshakeTimeoutMs,
+              mux: {
+                onClose: (reason) => {
+                  if (current() && attempt.transport === activeHandle) this.sessionClosed(rt, reason);
+                },
+              },
+            },
+            (handle) => {
+              activeHandle = handle;
+              attempt.transport = handle;
+            },
+          );
+        },
         handshake,
         transportLost: (err) => err instanceof HublinkHandshakeError && err.transportLost,
         unreachable: () => new CloudApiError(503, 'hub_offline'),
@@ -637,13 +723,14 @@ export class RemoteHubManager implements RemoteSessionProvider {
   }
 
   async setNotifications(hubId: string, enabled: boolean): Promise<boolean> {
+    await this.ensureLoaded();
     if (this.disposed || !this.store.connectionRecord(hubId)) return false;
     const rt = this.ensureRuntime(hubId);
     const prior = rt.connection;
     if (prior.state === 'removing') return false;
     const rec = await this.store.patchMetadata(hubId, { notifications: enabled });
     if (!rec || this.runtimes.get(hubId) !== rt || rt.connection.state === 'removing') return false;
-    if (!rec.notifications && !rt.attachedWindows.size) this.disconnectIdle(rt);
+    if (!this.shouldMaintainSession(rt)) this.disconnectIdle(rt);
     else if (rt.connection.state === 'connected') this.updateNotifications(rt, rt.connection);
     else if (rec.notifications) {
       void this.connect(hubId);
@@ -700,6 +787,7 @@ export class RemoteHubManager implements RemoteSessionProvider {
    * P6 non-owner pairing request over restricted dial-only SSH when `serverPubkey`
    * is supplied. Locks the returned `{hubId, pubkey}` permanently in `hubs.json`. */
   async pairSsh(args: PairSshArgs): Promise<PairSshResult> {
+    await this.ensureLoaded();
     if (this.disposed || !this.store.writable) return { ok: false, error: 'unavailable' };
     return this.runPairing((ctx) => runSshPairing(ctx, args));
   }
@@ -708,6 +796,7 @@ export class RemoteHubManager implements RemoteSessionProvider {
    * one pairing at a time (`busy` while one runs), its progress through
    * `onPairProgress`, cancelled by cancelPair. */
   async pairOffer(args: PairOfferArgs): Promise<PairOfferResult> {
+    await this.ensureLoaded();
     if (this.disposed || !this.store.writable) return { ok: false, error: 'unavailable' };
     if (this.pairing) return { ok: false, error: 'busy' };
     const ctrl = new AbortController();
@@ -729,6 +818,8 @@ export class RemoteHubManager implements RemoteSessionProvider {
 
   async cloudCommand(cmd: DesktopCloudCommand): Promise<DesktopCloudResult> {
     try {
+      await this.ensureLoaded();
+      if (this.disposed) return { phase: 'error', error: 'unavailable' };
       if (cmd.action === 'remove' || cmd.action === 'forget') {
         if (this.store.get(cmd.id)?.address.kind !== 'rtc') return { phase: 'error', error: 'not_found' };
         return (await this.removeHub(cmd.id, cmd.action === 'forget'))
@@ -767,6 +858,8 @@ export class RemoteHubManager implements RemoteSessionProvider {
   /** The partition can be cleared only after the original registration is gone
    * from the catalog and its windows have closed. */
   async removeHub(hubId: string, forget = false): Promise<boolean> {
+    if (this.disposed) return false;
+    await this.ensureLoaded();
     if (this.disposed) return false;
     const rec = this.store.get(hubId);
     if (!rec || !this.store.writable) return false;

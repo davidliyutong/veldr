@@ -1,6 +1,5 @@
 // The host's log file in the instance's data directory, one for each host
-// of a shared home (hostFile: chat-host-<host>.log): what the host logs,
-// beside its standard error, which only its hidden terminal shows. It is
+// of a shared home (hostFile: chat-host-<host>.log): the log is
 // started again once it reaches LOG_MAX bytes, the one before kept
 // (chat-host.old-<host>.log); the files of other hosts nobody wrote for 30
 // days go when a host opens its own. Lines are written in order by the
@@ -109,7 +108,7 @@ export class LogFile {
         await this.f!.write(b);
         this.size += b.length;
       } catch {
-        // A file that fails is left; standard error still has the log.
+        // Stop recording when the private log is unavailable.
         await this.f?.close().catch(() => {});
         this.f = null;
       }
@@ -124,18 +123,7 @@ export class LogFile {
   }
 }
 
-/** A logger that writes each line, prefixed and then stamped, to every one
- * of outs, whatever one of them answers: a log that goes to a
- * file and to a terminal nobody reads stops at neither. */
-export function teeLogger(prefix: string, ...outs: Array<(text: string) => void>): Logger {
-  return (line) => {
-    const text = `${prefix}${stamp()} ${line}\n`;
-    for (const out of outs) {
-      try {
-        out(text);
-      } catch {
-        // the others still get it
-      }
-    }
-  };
+// Do not fall back to stderr.
+export function hostLogger(prefix: string, file: LogFile | null): Logger {
+  return (line) => file?.write(`${prefix}${stamp()} ${line}\n`);
 }

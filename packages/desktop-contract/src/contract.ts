@@ -2,6 +2,8 @@
 
 export {
   CONTRACT_LIMITS,
+  decodeViewPlace,
+  type DecodeResult,
   type EndpointKind,
   type EndpointSpec,
   type HostMode,
@@ -38,12 +40,18 @@ export {
   inspectionOutput,
   inspectionJobSchema,
   inspectionReplySchema,
+  inspectionGrantSchema,
+  inspectionAllowResultSchema,
+  inspectionNextParamsSchema,
+  inspectionRevokeParamsSchema,
   layoutScopeSchema,
   captureLineLimit,
   inspectionPhaseMs,
   type InspectionActivity,
+  type InspectionAllowResult,
   type InspectionCapabilities,
   type InspectionFocus,
+  type InspectionNextParams,
   type InspectionOutput,
   type CapturePlan,
   inspectionRequest,
@@ -56,7 +64,7 @@ export {
   type InspectionRequest,
   type InspectionResult,
 } from './contract/inspection';
-export type { DesktopEnroll, DesktopUnlock, VerifyKind } from './contract/auth';
+export type { DesktopEnroll, DesktopUnlock, PrivacyGrant, VerifyKind } from './contract/auth';
 
 export {
   isWebAppIcon,
@@ -90,6 +98,16 @@ export type {
   BrowserStopFindInPageArgs,
   BrowserViewFocus,
 } from './contract/browserEvents';
+
+export {
+  isReservedProxyHost,
+  matchProxyRule,
+  proxyPattern,
+  type ProxyRule,
+  type ProxyRuleResult,
+  type ProxyRuleSet,
+  type ProxyRulesSnapshot,
+} from './contract/proxyRules';
 
 export type { VscodeOpenArgs, VscodePlaceArgs, VscodeViewCrash, VscodeViewFocus } from './contract/vscode';
 export { partitionEvidence, type PartitionEvidence, type ShellDiagnosticEntry, type ShellDiagnosticLevel } from './contract/diagnostics';

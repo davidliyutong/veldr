@@ -13,6 +13,9 @@ export const shellEn = {
   'desktop.hubExited': 'The server exited while starting.',
   'desktop.hubFailed': 'The server could not start.',
   'desktop.hubLost': 'The server stopped unexpectedly, again after each restart.',
+  'desktop.workspacePaused': 'The built-in workspace stopped repeatedly.',
+  'desktop.workspaceRecovery': 'Connections are still open. Restart now or choose Restart Built-in Workspace from the Window menu later.',
+  'desktop.menu.restartWorkspace': 'Restart Built-in Workspace',
   'desktop.uiMissing': 'The interface files of the app are missing; reinstall the app (in development, build the web UI).',
   'desktop.rendererGone': 'The window’s page stopped.',
   // The desktop app's menu (desktop/src/menu.ts).
@@ -54,6 +57,11 @@ export const shellEn = {
   'desktop.verify.register': 'turn on Touch ID for the variable vault',
   'desktop.verify.win.session': 'Confirm to open the variable vault.',
   'desktop.verify.win.register': 'Confirm to turn on Windows Hello for the variable vault.',
+  // The panel with the programs to drag into a list of System Settings
+  // (desktop/src/grantPage.ts).
+  'desktop.grant.fullDiskAccess': 'Drag into the Full Disk Access list, then turn it on',
+  'desktop.grant.accessibility': 'Drag into the Accessibility list, then turn it on',
+  'desktop.grant.close': 'Close',
   // The app's updates (desktop/src/updates.ts).
   'desktop.update.available': '{app} {version} is available',
   'desktop.update.current': 'You have {current}.',

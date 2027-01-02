@@ -1,6 +1,7 @@
 // @state plugin-catalog | Renderer window and registration slot | install or replace a registration | publish the latest requested catalog | retire the replaced routes and loaders | Window plugin definitions
 // One window owns the catalog. An installation can be superseded from a
 // synchronous teardown hook, but only the latest requested catalog may start.
+import { useMemo, useSyncExternalStore } from 'react';
 import { create } from 'zustand';
 import { inUiOrder } from '@workspace/hub-contract/plugins';
 import { packageOrder } from './packageOrder.gen';
@@ -10,7 +11,7 @@ import { builtinDefaults, useSettings } from '../core/settings';
 import { setPanelPlacements, useStore, type PanelPlacement } from '../state/store';
 import { captureMachine } from '../state/writeContext';
 import { isStandalonePage, registerStandaloneRoute } from '../platform/windowMode';
-import { DisposableStore, isPluginSuspended, pluginHost, useSuspendedPlugins } from './platform';
+import { DisposableStore, isPluginSuspended, pluginHost, subscribeSuspendedPlugins } from './platform';
 import type { CommandDef, PanelDef, PluginDef } from './api';
 
 interface LazyLoader {
@@ -351,14 +352,25 @@ export function isPluginOn(id: string) {
   return !!p && pluginOn(p);
 }
 
-/** The plugins that are on, re-rendered when settings, plugin list, or
- * suspension state change. */
-export function useActivePlugins(machine?: string): PluginDef[] {
-  const values = useSettings((s) => s.values);
+function pluginStateKey(list: readonly PluginDef[], fn: (p: PluginDef) => boolean): string {
+  let key = '';
+  for (const p of list) key += fn(p) ? '1' : '0';
+  return key;
+}
+
+// Settings retains suspended entries for recovery. Both the setting and
+// the hub's later activation receipt can independently change this list.
+export function useEnabledPlugins(machine?: string): PluginDef[] {
   const list = usePluginList((s) => s.list);
-  useHubPlugins();
-  useSuspendedPlugins();
-  return list.filter((p) => pluginOn(p, values, machine));
+  const hubKey = useHubPlugins(() => pluginStateKey(list, (p) => pluginEnabled(p, undefined, machine)));
+  const settingsKey = useSettings((s) => pluginStateKey(list, (p) => pluginEnabled(p, s.values, machine)));
+  return useMemo(() => list.filter((_, i) => hubKey[i] === '1' && settingsKey[i] === '1'), [list, hubKey, settingsKey]);
+}
+
+export function useActivePlugins(machine?: string): PluginDef[] {
+  const enabled = useEnabledPlugins(machine);
+  const suspendedKey = useSyncExternalStore(subscribeSuspendedPlugins, () => pluginStateKey(enabled, (p) => isPluginSuspended(p.id)));
+  return useMemo(() => enabled.filter((_, i) => suspendedKey[i] === '0'), [enabled, suspendedKey]);
 }
 
 /** A replacement can arrive between renders without an intermediate
@@ -366,9 +378,9 @@ export function useActivePlugins(machine?: string): PluginDef[] {
 export function usePluginActivation(id: string, machine?: string) {
   const p = usePluginList((s) => s.list.find((owner) => owner.id === id));
   const instance = useHubPlugins((s) => activation(id, s));
-  const values = useSettings((s) => s.values);
-  const suspended = useSuspendedPlugins();
-  if (!p || !pluginEnabled(p, values, machine) || suspended.includes(id)) return;
+  const enabled = useSettings((s) => !!p && pluginEnabled(p, s.values, machine));
+  const suspended = useSyncExternalStore(subscribeSuspendedPlugins, () => isPluginSuspended(id));
+  if (!p || !enabled || suspended) return;
   return hasHubPlugin(p) ? instance : id;
 }
 

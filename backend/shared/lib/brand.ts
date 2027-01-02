@@ -17,6 +17,7 @@ export const ENV_PREFIX = 'VELDR_';
 
 /** The binary: the hub and, on machines, the agent it starts. */
 export const HUB_BIN = SLUG;
+export const HOLDER_BIN = `${SLUG}-holder`;
 /** The VS Code bridge extension's name; its publisher is SLUG. */
 export const BRIDGE_EXT = `${SLUG}-bridge`;
 /** The per-machine state directory below $HOME. */

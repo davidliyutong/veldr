@@ -5,15 +5,39 @@
 import { latestLoad } from '../lib/listReader';
 import { applySession } from '../platform/access';
 import { currentAppearance } from '../core/appearance';
-import { storage } from '@workspace/client-core/brand';
-import { loadLocale } from '../i18n';
+import { APP_SLUG, storage } from '@workspace/client-core/brand';
+import { isLocale } from '@workspace/ui/locale';
+import { detectLocale, loadLocale } from '../i18n';
 import { loadKeybindings } from '../commands/keybindings';
-import { getPrefs } from '../core/prefs';
+import { getPrefs, usePrefs } from '../core/prefs';
 import { loadOwner } from '../core/settings';
+import { conn } from '../lib/conn';
 import { useStore } from '../state/store';
+import { terms } from '../state/terms';
 import { loadTermFont, type TermFontWeight } from '@workspace/terminal/fonts';
 
 const FONT_WEIGHT_KEY = 'termFontWeight';
+const LOCALE_CACHE_KEY = 'locale';
+const LOCALE_RELOAD_GUARD_KEY = `${APP_SLUG}.localeReloaded`;
+
+function clearLocaleReloadGuard(): void {
+  try {
+    sessionStorage.removeItem(LOCALE_RELOAD_GUARD_KEY);
+  } catch {
+    // Storage refused.
+  }
+}
+
+function claimLocaleReloadGuard(target: string): boolean {
+  try {
+    if (sessionStorage.getItem(LOCALE_RELOAD_GUARD_KEY) === target) return false;
+    sessionStorage.setItem(LOCALE_RELOAD_GUARD_KEY, target);
+    return true;
+  } catch {
+    // Without sessionStorage, refuse to reload so restricted storage never loops.
+    return false;
+  }
+}
 
 export function cachedFontWeight(): TermFontWeight {
   try {
@@ -26,6 +50,23 @@ export function cachedFontWeight(): TermFontWeight {
 export function rememberFontWeight(weight: TermFontWeight): void {
   try {
     storage.set(FONT_WEIGHT_KEY, String(weight));
+  } catch {
+    // Storage refused (private mode).
+  }
+}
+
+export function cachedLocale(): string | undefined {
+  try {
+    const value = storage.get(LOCALE_CACHE_KEY);
+    return value && (value === 'auto' || isLocale(value)) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function rememberLocale(value: string): void {
+  try {
+    if (value === 'auto' || isLocale(value)) storage.set(LOCALE_CACHE_KEY, value);
   } catch {
     // Storage refused (private mode).
   }
@@ -50,6 +91,7 @@ export const loadConfig = latestLoad(async (signal) => {
 
 export interface BootstrapLoads {
   readonly settings: Promise<boolean>;
+  readonly mountReady: Promise<void>;
   readonly ui: Promise<boolean>;
   readonly backend: Promise<boolean>;
   readonly keybindings: Promise<boolean>;
@@ -57,33 +99,58 @@ export interface BootstrapLoads {
 }
 
 let loads: BootstrapLoads | undefined;
+let stopPrefsWatch: (() => void) | undefined;
 
 /** Starts initial hub fetches and terminal font preload in parallel (once per
  * page). Subsequent calls return the same promises so mounting App does not
  * duplicate requests already initiated by main.tsx. */
-export function startBootstrap(opts: { preloadFont?: boolean } = {}): BootstrapLoads {
+export function startBootstrap(
+  opts: { preloadFont?: boolean; connect?: boolean; reloadOnLocaleMismatch?: boolean | (() => void) } = {},
+): BootstrapLoads {
   if (loads) return loads;
+  stopPrefsWatch ??= usePrefs.subscribe((s, prev) => {
+    if (s.prefs.locale !== prev.prefs.locale) rememberLocale(s.prefs.locale);
+  });
+  if (opts.connect) {
+    conn.preconnect();
+    terms.start();
+  }
   const guessedWeight = cachedFontWeight();
   if (opts.preloadFont) void loadTermFont(guessedWeight);
-  // Preload the browser-detected locale in parallel with the settings requests so only
-  // the active language bundle is fetched on startup.
-  const initialLocale = loadLocale('auto');
+  // Preload the cached (or browser-detected) locale in parallel with the settings
+  // requests so only the active language bundle is fetched on startup.
+  const savedLocale = cachedLocale();
+  const initialLocale = loadLocale(savedLocale ?? 'auto');
   const backend = loadOwner.backend();
   const ui = loadOwner.ui().then(async (ok) => {
+    const mountedLocale = await initialLocale;
     if (ok) {
-      await loadLocale(getPrefs().locale);
+      const actualLocale = getPrefs().locale;
+      rememberLocale(actualLocale);
       const actualWeight = currentAppearance().fontWeight;
       rememberFontWeight(actualWeight);
       if (opts.preloadFont && actualWeight !== guessedWeight) void loadTermFont(actualWeight);
-    } else {
-      await initialLocale;
+      const targetLocale = detectLocale(actualLocale);
+      if (savedLocale !== undefined && opts.reloadOnLocaleMismatch) {
+        if (targetLocale === mountedLocale) {
+          clearLocaleReloadGuard();
+        } else if (claimLocaleReloadGuard(targetLocale)) {
+          // Match prefs.ts / SettingRow.tsx: static labels are captured at mount,
+          // so a stale cached locale reloads once cleanly instead of remounting App.
+          const doReload = typeof opts.reloadOnLocaleMismatch === 'function' ? opts.reloadOnLocaleMismatch : () => location.reload();
+          doReload();
+          return ok;
+        }
+      }
+      await loadLocale(actualLocale);
     }
     return ok;
   });
   const keybindings = loadKeybindings();
   const config = loadConfig();
   const settings = Promise.all([ui, backend]).then((results) => results.every(Boolean));
-  loads = { ui, backend, settings, keybindings, config };
+  const mountReady = (savedLocale !== undefined ? initialLocale : ui).then(() => {});
+  loads = { ui, backend, settings, mountReady, keybindings, config };
   return loads;
 }
 
@@ -98,7 +165,9 @@ export async function retryFailedBootstrap(boot: BootstrapLoads, owner: 'ui' | '
     retries.push(
       loadOwner[owner]().then(async (ok) => {
         if (ok && current() && owner === 'ui') {
-          await loadLocale(getPrefs().locale);
+          const actualLocale = getPrefs().locale;
+          rememberLocale(actualLocale);
+          await loadLocale(actualLocale);
           rememberFontWeight(currentAppearance().fontWeight);
         }
       }),
@@ -110,4 +179,6 @@ export async function retryFailedBootstrap(boot: BootstrapLoads, owner: 'ui' | '
 /** Clears cached bootstrap state (tests only). */
 export function resetBootstrapForTests(): void {
   loads = undefined;
+  stopPrefsWatch?.();
+  stopPrefsWatch = undefined;
 }

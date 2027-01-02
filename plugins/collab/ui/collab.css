@@ -226,6 +226,10 @@
   user-select: text;
   -webkit-user-select: text;
 }
+html.select-scoped .collab-message-body:not([data-select-active], [data-select-active] *) {
+  -webkit-user-select: none;
+  user-select: none;
+}
 /* Configuring a workspace: a form in a popover under the button that
    asked, its fields, settings and Apply at the end. */
 .collab-configure-popover {

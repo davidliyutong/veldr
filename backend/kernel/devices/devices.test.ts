@@ -7,9 +7,10 @@ import { hooks } from '#shared/host/userfile.ts';
 import { testHublink } from '../hublink/testing.ts';
 import { memoryAudit } from '../testingMachines.ts';
 import { Access } from '../access/index.ts';
-import { MIGRATIONS as ACCESS_MIGRATIONS } from '../access/store.ts';
-import { withShared, type DB } from '#shared/store/index.ts';
-import { MAX_PAIRED_DEVICES, MIGRATIONS, PairedDevices, loadOrCreateHubIdentity, normalizeX25519Pubkey } from './index.ts';
+import { loadNativeAddonSync } from '#shared/native/index.ts';
+import { NewerError, withShared, type DB } from '#shared/store/index.ts';
+import { canonical } from '#shared/store/service.ts';
+import { MAX_PAIRED_DEVICES, PairedDevices, loadOrCreateHubIdentity, normalizeX25519Pubkey } from './index.ts';
 
 const randPubHex = () => Buffer.from(generateX25519KeyPair().publicKey).toString('hex');
 
@@ -203,10 +204,33 @@ describe('PairedDevices SQLite store, 32-device cap, revocation & Access wiring'
 
 const randPushB64 = () => Buffer.from(generateX25519KeyPair().publicKey).toString('base64url');
 
+const FIRST_RELEASE_DEVICES_V1 = [
+  `CREATE TABLE paired_devices (
+    id TEXT PRIMARY KEY,
+    pubkey TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    user TEXT NOT NULL,
+    device_class TEXT NOT NULL DEFAULT 'desktop',
+    created_at INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL
+  );
+  CREATE INDEX paired_devices_user ON paired_devices (user);`,
+];
+
+const FIRST_RELEASE_ACCESS_V1 = [
+  `CREATE TABLE access_grants (
+    subject TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    level TEXT NOT NULL,
+    PRIMARY KEY (subject, tag)
+  );
+  INSERT INTO access_grants (subject, tag, level) VALUES ('*', '*', 'admin');`,
+];
+
 describe('push targets of Cloud-paired phones', () => {
   function firstReleaseDevice(db: DB) {
     const pubkey = randPubHex();
-    db.migrate('devices', MIGRATIONS.slice(0, 1));
+    db.migrate('devices', FIRST_RELEASE_DEVICES_V1);
     db.run("INSERT INTO paired_devices VALUES ('d1', ?, 'iPhone', 'owner', 'mobile', 1, 1)", pubkey);
     return pubkey;
   }
@@ -219,7 +243,7 @@ describe('push targets of Cloud-paired phones', () => {
     const first = live.devices.register({ pubkey: randPubHex(), name: 'First' });
     renameSync(path, original);
     const pubkey = withShared(path, (db) => {
-      db.migrate('access', ACCESS_MIGRATIONS.slice(0, 1));
+      db.migrate('access', FIRST_RELEASE_ACCESS_V1);
       const key = firstReleaseDevice(db);
       db.exec('PRAGMA user_version = 99');
       return key;
@@ -253,13 +277,13 @@ describe('push targets of Cloud-paired phones', () => {
       now += 120_000;
       devices.touchLastSeen(d.id);
       expect(db.get('SELECT last_seen, routing_id FROM paired_devices')).toEqual({ last_seen: d.lastSeen, routing_id: null });
-      const rev = devices.rev;
       db.exec('ALTER TABLE paired_devices RENAME COLUMN push_pubkey TO new_push_key');
-      expect(() => devices.reload()).toThrow();
-      expect(devices.rev).toBe(rev);
-      expect(devices.findByPubkey(d.pubkey)?.id).toBe(d.id);
-      expect(devices.pushOf(d.id)).toEqual(push);
     });
+    const rev = devices.rev;
+    expect(() => devices.reload()).toThrow();
+    expect(devices.rev).toBe(rev);
+    expect(devices.findByPubkey(d.pubkey)?.id).toBe(d.id);
+    expect(devices.pushOf(d.id)).toEqual(push);
   });
 
   test('a database of the first release migrates its devices, and push targets persist and go with a revoked device', () => {
@@ -485,5 +509,105 @@ describe('push targets of Cloud-paired phones', () => {
     } finally {
       await stop();
     }
+  });
+});
+
+describe('Rust device-registry / TypeScript validation parity & schema errors', () => {
+  test('Rust and TS agree on pubkey normalization, trailing base64 bits, sanitization, user validation, SetPush, and legacy normalization', () => {
+    const dir = tempDir('pair-contract-');
+    const path = join(dir, 'hub.db');
+    const devices = PairedDevices.open(path);
+    const addon = loadNativeAddonSync();
+    const rawCall = (cmd: object) => JSON.parse(addon.deviceRegistry(canonical(path), JSON.stringify(cmd)));
+
+    const kp = generateX25519KeyPair();
+    const hex = Buffer.from(kp.publicKey).toString('hex');
+    const b64 = Buffer.from(kp.publicKey).toString('base64');
+    const b64url = Buffer.from(kp.publicKey).toString('base64url');
+
+    // Legacy non-canonical base64 row in SQLite is updated & normalized in place without duplicates.
+    withShared(path, (db) => {
+      db.run(
+        "INSERT INTO paired_devices(id,pubkey,name,user,device_class,created_at,last_seen) VALUES('legacy1', ?, 'Old', 'alice', 'mobile', 10, 10)",
+        b64,
+      );
+    });
+    const repaired = devices.register({
+      pubkey: `\uFEFF ${hex.toUpperCase()} \uFEFF`,
+      name: '\u202EMy\u200B Phone\u0007 ',
+      user: 'owner',
+      deviceClass: 'mobile',
+    });
+    expect(repaired).toMatchObject({ id: 'legacy1', user: 'alice', pubkey: hex, name: 'My Phone' });
+    withShared(path, (db) => {
+      expect(db.all('SELECT id, pubkey FROM paired_devices')).toEqual([{ id: 'legacy1', pubkey: hex }]);
+    });
+
+    // Cross-language check: every 43rd base64 char (trailing bits), U+FEFF vs U+0085.
+    const prefix = 'A'.repeat(42);
+    const validLast = new Set('AEIMQUYcgkosw048');
+    for (const ch of 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/') {
+      const candidate = `${prefix}${ch}`;
+      const tsOk = normalizeX25519Pubkey(candidate) !== null;
+      expect(tsOk).toBe(validLast.has(ch));
+      if (!tsOk) {
+        expect(() =>
+          rawCall({
+            op: 'register',
+            pubkey: candidate,
+            name: 'X',
+            user: 'owner',
+            deviceClass: 'desktop',
+            now: 1,
+          }),
+        ).toThrow('invalid');
+      }
+    }
+    expect(normalizeX25519Pubkey(`\u0085${hex}`)).toBeNull();
+    expect(() => rawCall({ op: 'register', pubkey: `\u0085${hex}`, name: 'X', user: 'owner', deviceClass: 'desktop', now: 1 })).toThrow(
+      'invalid',
+    );
+
+    // Rust rejects invisible-only names and invalid users identically to TS.
+    expect(() =>
+      rawCall({ op: 'register', pubkey: randPubHex(), name: '\u202E\u200B\uFEFF', user: 'owner', deviceClass: 'desktop', now: 1 }),
+    ).toThrow('invalid');
+    for (const badUser of ['', '*', 'a b', 'a\x1fb', 'a\x7fb', 'x'.repeat(129)]) {
+      expect(() => rawCall({ op: 'register', pubkey: randPubHex(), name: 'Ok', user: badUser, deviceClass: 'desktop', now: 1 })).toThrow(
+        'invalid',
+      );
+    }
+
+    // SetPush validates device existence, mobile class, key, routingId, and enabled consistency.
+    const desk = devices.register({ pubkey: randPubHex(), name: 'Desk', deviceClass: 'desktop' });
+    expect(() => rawCall({ op: 'setPush', id: 'missing', enabled: false })).toThrow('not_found');
+    expect(() => rawCall({ op: 'setPush', id: desk.id, pushPubkey: b64url, enabled: false })).toThrow('push_unavailable');
+    expect(() => rawCall({ op: 'setPush', id: 'legacy1', pushPubkey: 'bad', enabled: false })).toThrow('invalid');
+    expect(() => rawCall({ op: 'setPush', id: 'legacy1', routingId: 'rt_ok', enabled: false })).toThrow('invalid');
+    expect(() => rawCall({ op: 'setPush', id: 'legacy1', pushPubkey: b64url, enabled: true })).toThrow('invalid');
+    expect(() => rawCall({ op: 'setPush', id: 'legacy1', pushPubkey: b64url, routingId: 'bad/id', enabled: true })).toThrow('invalid');
+    rawCall({ op: 'setPush', id: 'legacy1', pushPubkey: hex, routingId: 'rt_ok-1', enabled: true });
+    withShared(path, (db) => {
+      expect(db.get("SELECT push_pubkey, routing_id, push_enabled FROM paired_devices WHERE id = 'legacy1'")).toEqual({
+        push_pubkey: b64url,
+        routing_id: 'rt_ok-1',
+        push_enabled: 1,
+      });
+    });
+  });
+
+  test('newer layout without devices v1 throws NewerError, while missing store_features throws database_unavailable', () => {
+    const dir = tempDir('pair-schema-err-');
+    const newerPath = join(dir, 'newer.db');
+    withShared(newerPath, (db) => {
+      db.exec('PRAGMA user_version = 99');
+    });
+    expect(() => PairedDevices.open(newerPath)).toThrow(NewerError);
+
+    const corruptPath = join(dir, 'corrupt.db');
+    withShared(corruptPath, (db) => {
+      db.exec('DROP TABLE store_features');
+    });
+    expect(() => PairedDevices.open(corruptPath)).toThrow('database_unavailable');
   });
 });

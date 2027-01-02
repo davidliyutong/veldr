@@ -1,4 +1,4 @@
-import { commandWindow } from '@workspace/ui/window';
+import { commandWindow, isHtmlElement } from '@workspace/ui/window';
 // Window-scoped rAF placement & [data-float] occlusion coordinator for native
 // Electron WebContentsView surfaces (Browser tabs and isolated-origin VS Code
 // panes). Builds on SlotTracker's frame-sync model so every native view calls
@@ -11,6 +11,7 @@ import { commandWindow } from '@workspace/ui/window';
 
 import { useLayoutEffect, useRef } from 'react';
 import { publishNativeRects } from '@workspace/ui/nativeHints';
+import { registeredFloats, watchFloats } from '@workspace/ui/overlay';
 import type { ViewRect } from '../host';
 import { measureElementRect, slotTrackerFor, type SlotHandle } from '@workspace/terminal/vt/slotTracker';
 
@@ -74,12 +75,33 @@ function isFloatVisible(el: HTMLElement): boolean {
   return true;
 }
 
-/** Measures all currently visible `[data-float]` elements in `doc`. */
-export function visibleFloatRects(doc: Document): FloatBounds[] {
+function isBlockingOrEdgeFloat(node: Node): node is HTMLElement {
+  return isHtmlElement(node) && node.hasAttribute('data-float') && node.dataset.float !== 'hint';
+}
+
+/** Collects active non-hint floats in `doc`: registered floats from the window's
+ * overlay/float registry plus direct `document.body` children carrying
+ * `[data-float]` (safety net for third-party body portals and direct-DOM tests). */
+function collectFloats(doc: Document, win?: Window): Set<HTMLElement> {
+  const out = new Set<HTMLElement>();
+  const owner = win ?? (doc.defaultView as Window | null) ?? undefined;
+  for (const el of registeredFloats(owner)) {
+    if (el.ownerDocument === doc && el.isConnected && el.dataset.float !== 'hint') out.add(el);
+  }
+  const body = doc.body;
+  if (body) {
+    const children = body.children;
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i]!;
+      if (isBlockingOrEdgeFloat(child)) out.add(child);
+    }
+  }
+  return out;
+}
+
+function measureFloats(nodes: Iterable<HTMLElement>): FloatBounds[] {
   const out: FloatBounds[] = [];
-  const nodes = doc.querySelectorAll<HTMLElement>('[data-float]');
-  for (let i = 0; i < nodes.length; i++) {
-    const el = nodes[i]!;
+  for (const el of nodes) {
     if (el.dataset.float === 'hint' || !isFloatVisible(el)) continue;
     const r = el.getBoundingClientRect();
     if (r.width > 0 && r.height > 0) {
@@ -90,10 +112,9 @@ export function visibleFloatRects(doc: Document): FloatBounds[] {
   return out;
 }
 
-function nodeContainsFloat(node: Node): boolean {
-  if (node.nodeType !== 1) return false;
-  const el = node as Element;
-  return el.hasAttribute('data-float') || el.querySelector('[data-float]') !== null;
+/** Measures all currently visible blocking/edge `[data-float]` elements in `doc`. */
+export function visibleFloatRects(doc: Document): FloatBounds[] {
+  return measureFloats(collectFloats(doc));
 }
 
 type Place = (rect: ViewRect | null) => void;
@@ -121,9 +142,10 @@ export class NativeViewCoordinator {
   private readonly pendingHides = new Map<string, PendingHide>();
   private readonly trackedFloats = new Set<HTMLElement>();
   private readonly win: (Window & typeof globalThis) | undefined;
-  private bodyMo?: MutationObserver;
+  private bodyChildMo?: MutationObserver;
   private floatAttrMo?: MutationObserver;
   private floatRo?: ResizeObserver;
+  private offFloats?: () => void;
   private offFrame?: () => void;
   private raf?: number;
   private microScheduled = false;
@@ -158,20 +180,23 @@ export class NativeViewCoordinator {
       if (changed && this.slots.size > 0) this.flushNow();
     });
 
+    this.offFloats = watchFloats(this.win, () => {
+      this.refreshFloatObservers();
+      this.scheduleFlush();
+    });
+
     if (typeof ResizeObserver !== 'undefined') {
       this.floatRo = new ResizeObserver(() => this.scheduleFlush());
     }
     if (typeof MutationObserver !== 'undefined') {
       this.floatAttrMo = new MutationObserver(() => this.scheduleFlush());
-      this.bodyMo = new MutationObserver((records) => {
+      // Shallow safety net on direct body children only (zero subtree cost):
+      // catches third-party body portals and direct-DOM tests without observing #root.
+      this.bodyChildMo = new MutationObserver((records) => {
         let relevant = false;
         for (const rec of records) {
-          if (rec.type === 'attributes') {
-            relevant = true;
-            break;
-          }
           for (let i = 0; i < rec.addedNodes.length; i++) {
-            if (nodeContainsFloat(rec.addedNodes[i]!)) {
+            if (isBlockingOrEdgeFloat(rec.addedNodes[i]!)) {
               relevant = true;
               break;
             }
@@ -179,7 +204,7 @@ export class NativeViewCoordinator {
           if (relevant) break;
           for (let i = 0; i < rec.removedNodes.length; i++) {
             const n = rec.removedNodes[i]!;
-            if (nodeContainsFloat(n) || (n.nodeType === 1 && this.trackedFloats.has(n as HTMLElement))) {
+            if (isBlockingOrEdgeFloat(n) || (isHtmlElement(n) && this.trackedFloats.has(n))) {
               relevant = true;
               break;
             }
@@ -191,17 +216,11 @@ export class NativeViewCoordinator {
           this.scheduleFlush();
         }
       });
-      const root = this.doc.body ?? this.doc.documentElement;
-      if (root) {
-        this.bodyMo.observe(root, {
-          childList: true,
-          subtree: true,
-          attributes: true,
-          attributeFilter: ['data-float'],
-        });
+      if (this.doc.body) {
+        this.bodyChildMo.observe(this.doc.body, { childList: true, subtree: false });
       }
-      this.refreshFloatObservers();
     }
+    this.refreshFloatObservers();
   }
 
   private stopObserving(): void {
@@ -209,8 +228,10 @@ export class NativeViewCoordinator {
     this.observingFloats = false;
     this.offFrame?.();
     this.offFrame = undefined;
-    this.bodyMo?.disconnect();
-    this.bodyMo = undefined;
+    this.offFloats?.();
+    this.offFloats = undefined;
+    this.bodyChildMo?.disconnect();
+    this.bodyChildMo = undefined;
     this.floatAttrMo?.disconnect();
     this.floatAttrMo = undefined;
     this.floatRo?.disconnect();
@@ -218,9 +239,8 @@ export class NativeViewCoordinator {
     this.trackedFloats.clear();
   }
 
-  private refreshFloatObservers(): void {
-    if (!this.observingFloats) return;
-    const current = new Set<HTMLElement>(this.doc.querySelectorAll<HTMLElement>('[data-float]'));
+  private refreshFloatObservers(current = collectFloats(this.doc, this.win)): Set<HTMLElement> {
+    if (!this.observingFloats) return current;
     let changed = false;
     for (const el of this.trackedFloats) {
       if (!current.has(el)) {
@@ -239,9 +259,10 @@ export class NativeViewCoordinator {
     if (changed && this.floatAttrMo) {
       this.floatAttrMo.disconnect();
       for (const el of this.trackedFloats) {
-        this.floatAttrMo.observe(el, { attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
+        this.floatAttrMo.observe(el, { attributes: true, attributeFilter: ['style', 'class', 'hidden', 'data-float'] });
       }
     }
+    return current;
   }
 
   register(key: string, el: HTMLElement, place: Place) {
@@ -323,10 +344,10 @@ export class NativeViewCoordinator {
     const hides: Array<{ entry: TrackedSlot }> = [];
 
     if (this.slots.size > 0) {
-      this.refreshFloatObservers();
+      const currentFloats = this.refreshFloatObservers();
 
       // Phase 1: batched DOM reads (floats + slots).
-      const floats = visibleFloatRects(this.doc);
+      const floats = measureFloats(currentFloats);
       const dpr = this.dpr();
 
       for (const entry of this.slots.values()) {

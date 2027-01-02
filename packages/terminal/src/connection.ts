@@ -1,5 +1,5 @@
 import { isSyncKind, type TerminalSync, type Display, type SyncKind } from '@workspace/hub-contract/terminal';
-import { decodeFrame, encodeFrame, frameGrid, FrameKind, TermError } from './protocol';
+import { creditFrame, decodeFrame, encodeFrame, frameGrid, FrameKind, TermError } from './protocol';
 import { SocketCycle, type Attempt } from '@workspace/client-core/retry';
 
 /** What a stream delivers to the pane that attached it, in the order the hub sent it. */
@@ -35,6 +35,8 @@ export interface Socket {
   onmessage: ((ev: { data: unknown }) => void) | null;
   send(data: string | Uint8Array): void;
   close(): void;
+  /** Optional internal PortSocket zero-slice Uint8Array subview delivery mode. */
+  setBinaryViewMode?(enabled: boolean): void;
 }
 
 const RETRY_MIN_MS = 500;
@@ -88,6 +90,7 @@ export class TermConnection {
   private bind(attempt: Attempt<Socket>) {
     const { socket } = attempt;
     socket.binaryType = 'arraybuffer';
+    socket.setBinaryViewMode?.(true);
     socket.onopen = () => {
       if (!attempt.opened()) return;
       if (this.opens) this.send({ t: 'opens' });
@@ -104,7 +107,7 @@ export class TermConnection {
     socket.onmessage = (ev) => {
       if (this.channel.active !== attempt) return;
       if (typeof ev.data === 'string') this.text(ev.data);
-      else this.binary(ev.data as ArrayBuffer);
+      else this.binary(ev.data as ArrayBuffer | Uint8Array);
     };
   }
 
@@ -134,7 +137,7 @@ export class TermConnection {
     this.channel.active?.socket.send(JSON.stringify(msg));
   }
 
-  private binary(data: ArrayBuffer): void {
+  private binary(data: ArrayBuffer | Uint8Array): void {
     const frame = decodeFrame(data);
     const handler = frame && this.streams.get(frame.stream);
     if (!frame || !handler) return;
@@ -268,7 +271,7 @@ export class TermConnection {
 
   /** Returns the credit of output bytes the terminal has drawn. */
   ack(stream: number, count: number): void {
-    if (count > 0 && this.streams.has(stream)) this.send({ t: 'ack', s: stream, n: count });
+    if (count > 0 && this.streams.has(stream)) this.channel.active?.socket.send(creditFrame(stream, count));
   }
 
   resize(stream: number, cols: number, rows: number): void {

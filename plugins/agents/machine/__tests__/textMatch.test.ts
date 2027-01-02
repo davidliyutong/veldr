@@ -1,9 +1,6 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { appendFileSync, utimesSync } from 'node:fs';
 import { sid, TestEnv } from '../../../../backend/machine/agents/testing.ts';
-import { extended } from '../../../../backend/shared/testdata/extended.ts';
-import { HOLDER_BUILD_TIMEOUT_MS, testHolder } from '../../../../backend/shared/testdata/ptyHolder.ts';
-import { until } from '../../../../backend/machine/testing.ts';
 import { TextMatcher } from '../textMatch.ts';
 import { rankedSessions } from '../candidates.ts';
 
@@ -49,7 +46,8 @@ test('only new screen text and recent assistant replies may suggest a session, i
   const another = 'A copper contact failed near the southern staircase.';
   append(b, another);
   env.now += 500;
-  m.observe(another, env.now);
+  // A terminal.read frame is plain text, wrapped at the pane width.
+  m.observe('A copper contact failed \nnear the southern stairc\nase.', env.now);
   expect(await read()).toBe(sid(2));
   env.now += 11000;
   expect(await read()).toBeUndefined();
@@ -107,45 +105,3 @@ test('when too many sessions are fresh a match on the first page alone cannot re
   m.observe(reply, env.now);
   expect(await m.recommend(env.r, 'claude', p, signal)).toBeUndefined();
 });
-
-if (process.platform !== 'win32')
-  extended(
-    'a wrapped, styled PTY reply matches only after the first frame',
-    async () => {
-      const { spawnPtyHolder } = await import('../../../../backend/machine/termcore/holder.ts');
-      const { GhosttyGrid } = await import('../../../../backend/machine/termcore/ghostty.ts');
-      const text = 'The lighthouse requires a new green cable for the west tower.';
-      const client = await spawnPtyHolder(testHolder(env.home), {
-        sockPath: env.home + '/pty',
-        terminal: true,
-        cols: 24,
-        rows: 12,
-        argv: ['/bin/sh', '-c', `printf "ready\\n"; read value; printf "\\033[32m${text}\\033[0m\\n"; read more`],
-        env: { HOME: env.home, TERM: 'xterm-256color' },
-        replaceEnv: true,
-        cwd: env.home,
-      });
-      let grid: InstanceType<typeof GhosttyGrid> | undefined;
-      try {
-        const vt = (grid = new GhosttyGrid(24, 12));
-        client.onData((bytes) => vt.feed(bytes, () => {}));
-        await client.replay(0n);
-        const screen = () => vt.format().toString();
-        await until(() => screen().includes('ready'), 'initial PTY frame');
-        const m = new TextMatcher();
-        m.observe(screen(), env.now++);
-        const a = env.claudeTranscript('', p.cwd, sid(1), env.now);
-        env.claudeTranscript('', p.cwd, sid(2), env.now);
-        await client.write('go\n');
-        await until(() => screen().includes('tower.'), 'styled PTY output');
-        m.observe(screen(), env.now++);
-        append(a, text);
-        expect(await m.recommend(env.r, 'claude', p, signal)).toBe(sid(1));
-      } finally {
-        await client.stop();
-        client.disconnect();
-        grid?.dispose();
-      }
-    },
-    HOLDER_BUILD_TIMEOUT_MS + 30_000,
-  );

@@ -67,17 +67,7 @@ import {
 import { BackgroundTasks, type TasksHost } from './tasks.ts';
 import { TurnController, type TurnHost } from './turns.ts';
 
-export {
-  CODEX_TIMING,
-  MAX_TRACKED,
-  agentVersion,
-  callError,
-  initialize,
-  listModels,
-  refuse,
-  startError,
-  type CodexTiming,
-} from './protocol.ts';
+export { CODEX_TIMING, agentVersion, callError, initialize, listModels, refuse, startError, type CodexTiming } from './protocol.ts';
 
 /** A chat's Codex thread on an app-server process. */
 export class CodexSession implements Session {
@@ -120,7 +110,7 @@ export class CodexSession implements Session {
   private readonly notifications: NotificationRouter;
   private readonly turns: TurnController;
 
-  constructor(p: StartParams, sink: Sink, t: CodexTiming, forget: (s: CodexSession) => void) {
+  constructor(p: StartParams, sink: Sink, t: CodexTiming, forget: (s: CodexSession) => void, maxTracked?: number) {
     this.p = p;
     this.sink = sink;
     this.logger = p.logger;
@@ -193,7 +183,7 @@ export class CodexSession implements Session {
     };
     this.tasks = new BackgroundTasks(host);
     this.approvals = new ApprovalBridge(host, this.pending);
-    this.notifications = new NotificationRouter(host);
+    this.notifications = new NotificationRouter(host, maxTracked);
     this.turns = new TurnController(host);
   }
 
@@ -280,7 +270,7 @@ export class CodexSession implements Session {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(this.t.start)]);
     let proc: AgentProcess;
     try {
-      proc = await this.p.procs.spawn(this.p.argv, { cwd: this.p.cwd, env: this.p.env });
+      proc = await this.p.procs.spawn(this.p.argv, { cwd: this.p.cwd, env: this.p.env, signal: deadline, drain: this.t.drain });
     } catch (e) {
       throw perr(Code.StartFailed, (e as Error).message);
     }

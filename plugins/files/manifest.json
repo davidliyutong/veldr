@@ -1,9 +1,18 @@
 {
   "id": "files",
-  "exports": { "hub": ["protocol.ts"] },
+  "exports": {
+    "hub": [
+      "protocol.ts"
+    ]
+  },
   "order": 24,
   "ui": "startup",
-  "hub": { "reload": false, "uses": ["git"] },
+  "hub": {
+    "reload": false,
+    "uses": [
+      "git"
+    ]
+  },
   "operation": "files",
   "machine": true,
   "machineOrder": 115,
@@ -16,13 +25,30 @@
       "defaults": [
         {
           "key": "cmd+shift+e",
-          "platforms": ["mac"]
+          "platforms": [
+            "mac"
+          ]
         },
         {
           "key": "ctrl+shift+e",
-          "platforms": ["windows", "linux"]
+          "platforms": [
+            "windows",
+            "linux"
+          ]
         }
       ]
     }
-  ]
+  ],
+  "version": "1.0.1",
+  "engines": {
+    "host": "^1.0.0"
+  },
+  "api": "workbench",
+  "category": "development",
+  "entrypoints": {
+    "hub": "hub/package.ts",
+    "machine": "machine/package.ts",
+    "ui": "ui/package.ts"
+  },
+  "service": true
 }

@@ -6,7 +6,7 @@ A project can be remote and much larger than the files open in editors. The pane
 
 ## Decisions
 
-The machine sends aggregates only. A folder change discards pending results because two machines can have identical paths. A budget or read failure leaves explicitly partial counts. Cancellation discards the response.
+The machine sends aggregates only. Active scans and completed counts are keyed by machine and folder, continue in the background (reported in status bar tasks) across sidebar hides or switches, and end only on explicit cancellation or plugin, machine or access loss. A budget or read failure leaves explicitly partial counts. Cancellation discards the response.
 
 Language detection shares filename and interpreter precedence with highlighting. A script header is a hint. A leading UTF-8 BOM and the editor's normalization of line endings must not change the result. The detector reads simple literal interpreter arguments without evaluating shell expressions. A truncated word cannot name a language. Physical lines follow the editor's CR, LF and CRLF boundaries while byte counts describe the saved file.
 

@@ -54,6 +54,8 @@ make test-win WIN_ARGS='--dockur --suite all'
 WIN_TEST_HOST=my-win-vm make test-win
 ```
 
+Use `make test-win WIN_ARGS='--dist --stage1'` to package the local Stage 1 release on Windows. Build it first with `WITH_WINDOWS=1 make build`. The VM checks the staged inputs and also builds a Windows core from source. A successful run returns the NSIS installer and its verification receipt to `dist/winvm` before disposing of the snapshot.
+
 ### A Windows host on Google Compute Engine
 
 With `WINVM_GCE_PROJECT`, `WINVM_GCE_ZONE` and `WINVM_GCE_INSTANCE` in `.env` and `gcloud` signed in, `winvm.py gce create` makes a Windows Server host that prepares itself at every boot (`winvm-gce-startup.ps1`), then checks it; it writes the host's ssh block into `WINVM_GCE_SSH_CONFIG`, which `WINVM_SSH_OPTS="-F …"` names, with `WIN_TEST_HOST` set to the instance's name.

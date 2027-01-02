@@ -16,7 +16,7 @@ import { updateCommand, type UpdateDeps } from './update.ts';
 const KEY = 'linux-amd64';
 const ARCHIVE = `${HUB_BIN}-${KEY}.tar.gz`;
 const sha256 = (b: Uint8Array | string) => createHash('sha256').update(b).digest('hex');
-const says = (version: string) => `#!/bin/sh\necho ${HUB_BIN} ${version}\n`;
+const says = (version: string) => `#!/bin/sh\nif [ "$1" = verify-host ]; then echo host-ok; exit; fi\necho ${HUB_BIN} ${version}\n`;
 const OLD = says('v1.1.0');
 
 const files = new Map<string, Buffer>();
@@ -124,9 +124,12 @@ describe.skipIf(process.platform === 'win32')('update', () => {
     expect(await update()).toBe(1);
     await publish('v1.2.0', says('v1.1.9'));
     expect(await update()).toBe(1);
+    await publish('v1.2.0', says('v1.2.0').replace('host-ok', 'wrong-host'));
+    expect(await update()).toBe(1);
+    untouched();
     files.clear();
     expect(await update()).toBe(1);
-    expect(err).toHaveLength(4);
+    expect(err).toHaveLength(5);
     expect(err[0]).toContain('SHA-256 mismatch');
     expect(err[1]).toContain('does not run on this system');
     untouched();

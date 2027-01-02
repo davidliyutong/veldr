@@ -1,67 +1,38 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { t } from '@host/i18n';
-import { readFileHead } from '@host/files';
+import { useWork } from '@host/workOwner';
 import { ErrorState, LoadingState } from '@workspace/ui';
 import type { EditorSnapshot, FileEditorApi } from '@host/services';
-import { projectText } from './projectInput';
-import { citationText, citationIndex, MAX_SOURCE } from './model';
+import { citationText } from './model';
+import { bibKey, cancelBibliography, latexVisibility, latexWork, startBibliographyLoad, useBibStaleNotice } from './work';
 
 export function Bibliography({ editor, snapshot, names }: { names: readonly string[]; editor: FileEditorApi; snapshot: EditorSnapshot }) {
-  const [entries, setEntries] = useState<ReturnType<typeof citationIndex> | null>();
+  const key = bibKey(snapshot.machine, snapshot.pane, snapshot.path, names.join('\0'));
+  const workState = useWork(latexWork, key, { visibility: latexVisibility });
+  const staleNotice = useBibStaleNotice(key);
   const [query, setQuery] = useState('');
-  const [error, setError] = useState<string>();
-  const current = useRef<AbortController | undefined>(undefined);
-  useLayoutEffect(() => {
-    setEntries(undefined);
-    setError(undefined);
-    return () => {
-      current.current?.abort();
-      current.current = undefined;
-    };
-  }, [editor]);
-  const load = async (live: boolean) => {
-    current.current?.abort();
-    const ctl = new AbortController();
-    current.current = ctl;
-    const stale = () => {
-      if (ctl.signal.aborted) return;
-      ctl.abort();
-      setEntries(undefined);
-      setError(t('latex.bibChanged'));
-    };
-    setError(undefined);
-    setEntries(null);
-    const texts = new Map<string, string>();
-    const dir = snapshot.path.slice(0, snapshot.path.lastIndexOf('/') + 1);
-    let total = 0;
-    try {
-      for (const name of names) {
-        const read = async () => {
-          const data = await readFileHead(snapshot.machine, dir + name, MAX_SOURCE + 1, ctl.signal);
-          if (!data || data.length > MAX_SOURCE) throw new Error();
-          return { text: new TextDecoder('utf-8', { fatal: true }).decode(data) };
-        };
-        const text = live ? await projectText(snapshot, editor, name, ctl.signal, stale, read) : (await read()).text;
-        if (ctl.signal.aborted) return;
-        if (!editor.currentVersion(snapshot)) return stale();
-        if (text.length > MAX_SOURCE) throw new Error();
-        const size = new TextEncoder().encode(text).length;
-        total += size;
-        if (size > MAX_SOURCE || total > 2 << 20) throw new Error();
-        texts.set(name, text);
-      }
-      setEntries(citationIndex(texts));
-    } catch {
-      if (ctl.signal.aborted) return;
-      ctl.abort();
-      setEntries(undefined);
-      setError(t('latex.badBib'));
-    }
+  const [insertError, setInsertError] = useState<string>();
+
+  const busy = workState?.kind === 'running';
+  const loaded =
+    workState?.kind === 'done' &&
+    workState.value.kind === 'bib' &&
+    workState.value.editor === editor &&
+    workState.value.source.version === snapshot.version &&
+    !workState.value.watchCtl.signal.aborted
+      ? workState.value
+      : undefined;
+  const entries = loaded?.entries;
+  const error = insertError ?? staleNotice ?? (workState?.kind === 'failed' ? workState.error : undefined);
+
+  const load = (live: boolean) => {
+    setInsertError(undefined);
+    void startBibliographyLoad(snapshot, editor, names, live);
   };
-  const insert = (key: string) => {
-    const text = citationText(key);
-    if (!text || !current.current || current.current.signal.aborted || !entries?.some((row) => row.name === key && !row.duplicate)) return;
-    setError(editor.replace(snapshot, snapshot.start, snapshot.end, text) ? undefined : t('latex.stale'));
+  const insert = (citationKey: string) => {
+    const text = citationText(citationKey);
+    if (!text || !loaded || loaded.watchCtl.signal.aborted || !entries?.some((row) => row.name === citationKey && !row.duplicate)) return;
+    setInsertError(editor.replace(snapshot, snapshot.start, snapshot.end, text) ? undefined : t('latex.stale'));
   };
   const matches = useMemo(() => {
     const search = query.trim().toLowerCase();
@@ -71,21 +42,21 @@ export function Bibliography({ editor, snapshot, names }: { names: readonly stri
   const name = names.join(', ');
   return (
     <>
-      <button className="btn sm" disabled={entries === null} onClick={() => void load(false)}>
+      <button className="btn sm" disabled={busy} onClick={() => load(false)}>
         {t('latex.bib', { name })}
       </button>
-      <button className="btn sm" disabled={entries === null} onClick={() => void load(true)}>
+      <button className="btn sm" disabled={busy} onClick={() => load(true)}>
         {t('latex.liveBib', { name })}
       </button>
       {error && <ErrorState>{error}</ErrorState>}
-      {entries === null && (
+      {busy && (
         <>
           <LoadingState />
           <button
             className="btn sm"
             onClick={() => {
-              current.current?.abort();
-              setEntries(undefined);
+              setInsertError(undefined);
+              cancelBibliography(key);
             }}
           >
             {t('latex.stopLookup')}

@@ -1,18 +1,20 @@
-// Full Disk Access on macOS (op privacy, docs/features/16). macOS grants
-// it to a process's responsible process, the one it attributes the file
+// Full Disk Access and Accessibility on macOS (op privacy,
+// docs/features/16). macOS grants them to a process's responsible process, the one it attributes the file
 // accesses to: the agent's is the hub's (or the ssh session's), and so is
 // code-server's, which the agent starts (VS Code has what the files side
 // reports); a terminal's programs have what their core's program was
-// granted: the pty-holder of the node's own core (each disclaims the node
+// granted: the veldr-holder of the node's own core (each disclaims the node
 // as its responsible process) or herdr-core's executable (it starts as a
 // launchd job).
-// Each side is checked by opening, and closing again, a folder only Full
+// Accessibility is asked of the system from a program of each side, which
+// answers without prompting. Full Disk Access is checked by opening, and closing again, a folder only Full
 // Disk Access opens; nothing is read.
+import { execFile } from 'node:child_process';
 import { closeSync, openSync } from 'node:fs';
 import { posix } from 'node:path';
 import { Access, type PrivacyStatus } from '#shared/proto/agentproto/index.ts';
 import type { TerminalCore } from './core.ts';
-import { dialHC } from './hidden.ts';
+import { dialHC } from './hcConnection.ts';
 
 /** Folders under home only Full Disk Access opens that a Mac has without
  * the user's doing: the user's privacy database's, and Safari's. */
@@ -50,11 +52,30 @@ export function filesAccess(folders: string[]): string {
  * true: on a special builtin such as : a failed one would end the shell. */
 export const FDA_SCRIPT = `for d; do [ -d "$d" ] || continue; { true <"$d"; } 2>/dev/null && exit 0; exit 1; done; exit 3`;
 
-/** Runs FDA_SCRIPT in the terminal core (machine.exec: herdr-core's
- * child, or a pty-holder of its own in the node's core, as a terminal's
- * programs run). Without a core
+/** The program that exits 0 when its responsible process has Accessibility
+ * and 1 when it has not. */
+export const ACCESSIBILITY_ARGV = [
+  '/usr/bin/osascript',
+  '-l',
+  'JavaScript',
+  '-e',
+  "ObjC.import('ApplicationServices'); ObjC.import('stdlib'); $.exit($.AXIsProcessTrusted() ? 0 : 1)",
+];
+
+const accessOfExit = (code: unknown): string => (code === 0 ? Access.Granted : code === 1 ? Access.Denied : Access.Unknown);
+
+/** Runs a probe as this process's child: what the app was granted. */
+export function childAccess([file, ...args]: string[], signal?: AbortSignal): Promise<string> {
+  return new Promise((resolve) => {
+    execFile(file, args, { timeout: 10_000, signal }, (err) => resolve(accessOfExit(err ? err.code : 0)));
+  });
+}
+
+/** Runs a probe (exit 0 granted, 1 denied) in the terminal core
+ * (machine.exec: herdr-core's child, or a veldr-holder of its own in the
+ * node's core, as a terminal's programs run). Without a core
  * answering on socket it is unknown; nothing is started. */
-export async function terminalsAccess(socket: string, folders: string[], signal?: AbortSignal): Promise<string> {
+export async function terminalsAccess(socket: string, argv: string[], signal?: AbortSignal): Promise<string> {
   const timeout = AbortSignal.timeout(20_000);
   const sig = signal ? AbortSignal.any([signal, timeout]) : timeout;
   let conn;
@@ -64,13 +85,9 @@ export async function terminalsAccess(socket: string, folders: string[], signal?
     return Access.Unknown;
   }
   try {
-    const res = await conn.call<{ code?: number | null; timed_out?: boolean }>(
-      'machine.exec',
-      { argv: ['/bin/sh', '-c', FDA_SCRIPT, 'sh', ...folders], timeout: 10 },
-      { signal: sig },
-    );
+    const res = await conn.call<{ code?: number | null; timed_out?: boolean }>('machine.exec', { argv, timeout: 10 }, { signal: sig });
     if (res?.code == null || res.timed_out) return Access.Unknown;
-    return res.code === 0 ? Access.Granted : res.code === 1 ? Access.Denied : Access.Unknown;
+    return accessOfExit(res.code);
   } catch {
     return Access.Unknown;
   } finally {
@@ -81,12 +98,24 @@ export async function terminalsAccess(socket: string, folders: string[], signal?
 /** op privacy's answer; os is the system the probes run on. */
 export async function privacyStatus(home: string, core: TerminalCore, signal?: AbortSignal, os = process.platform): Promise<PrivacyStatus> {
   const kind = (await core.running(signal)) ?? (await core.choose('auto', signal)).kind;
-  const program = kind === 'internal' ? ((await core.internal.binary().catch(() => null)) ?? core.internal.holder.path) : core.herdr.bin;
-  const p: PrivacyStatus = { files: Access.Unknown, terminals: Access.Unknown, hc: program, kind };
+  const program = kind === 'internal' ? core.internal.holderPath : core.herdr.bin;
+  const p: PrivacyStatus = {
+    files: Access.Unknown,
+    terminals: Access.Unknown,
+    accessibility: { app: Access.Unknown, terminals: Access.Unknown },
+    hc: program,
+    kind,
+  };
   if (os === 'darwin') {
     const folders = fdaFolders(home);
     p.files = filesAccess(folders);
-    p.terminals = await terminalsAccess(core.socket, folders, signal);
+    const [terminals, app, controls] = await Promise.all([
+      terminalsAccess(core.socket, ['/bin/sh', '-c', FDA_SCRIPT, 'sh', ...folders], signal),
+      childAccess(ACCESSIBILITY_ARGV, signal),
+      terminalsAccess(core.socket, ACCESSIBILITY_ARGV, signal),
+    ]);
+    p.terminals = terminals;
+    p.accessibility = { app, terminals: controls };
   }
   return p;
 }

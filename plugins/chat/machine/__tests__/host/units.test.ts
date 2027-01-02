@@ -20,7 +20,7 @@ import {
   promptTitle,
 } from '../../host/events.ts';
 import { startOptions } from '../../host/host.ts';
-import { LogFile, teeLogger } from '../../host/log.ts';
+import { LogFile, hostLogger } from '../../host/log.ts';
 import { cleanAbs, trustable } from '../../host/trust.ts';
 import { Client, eventually } from './testing.ts';
 
@@ -61,8 +61,6 @@ describe("the agents' environment", () => {
     expect(agentEnv(user, { B: '2', A: '1', 'BAD=': 'x' }, '/work')).toEqual({
       PATH: '/p',
       HOME: '/h',
-      HC_SCOPE: 's',
-      HC_SOCKET: 'k',
       ANTHROPIC_API_KEY: 'k',
       PWD: '/work',
       A: '1',
@@ -261,7 +259,7 @@ describe("the host's log", () => {
   test('started again past its bound, the one before kept, 0600', async () => {
     const base = temp();
     const log = await LogFile.open(base, 100);
-    const lines = teeLogger('p: ', (t) => log.write(t));
+    const lines = hostLogger('p: ', log);
     for (let i = 0; i < 10; i++) lines(`line ${i} ${'x'.repeat(20)}`);
     await log.close();
     const { readdirSync, statSync } = await import('node:fs');
@@ -282,7 +280,7 @@ describe("the host's log", () => {
   });
 });
 
-extendedDescribe("the host's end on the terminal core's signals", () => {
+extendedDescribe("the host's end on termination signals", () => {
   const HOST = join(import.meta.dir, '..', '..', '..', 'tests', 'fixtures', 'testdata', 'hostmain.ts');
 
   async function hostWithAgent(env: Record<string, string>) {

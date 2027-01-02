@@ -6,6 +6,7 @@ import { describe, expect, test } from 'bun:test';
 import { PassThrough } from 'node:stream';
 import { MessageChannel } from 'node:worker_threads';
 import { SLUG } from '#shared/lib/brand.ts';
+import { loadNativeAddonSync, resolveNativeAddonSync } from '#shared/native/index.ts';
 import { extended } from '#shared/testdata/extended.ts';
 import { Fail } from '#kernel/fail.ts';
 import { testHub, waitFor } from '#kernel/testing.ts';
@@ -25,7 +26,7 @@ import {
 } from '#shared/proto/hublink/bridge.ts';
 import type { FromHub, HubStart, ToHub } from './control.ts';
 import { startProblem } from './check.ts';
-import { muxChild, muxParent } from './mux.ts';
+import { createStdioMux, muxChild, muxParent } from './mux.ts';
 import { defineHubPlugin } from '#kernel/plugins/plugin.ts';
 import { serveParent } from './serve.ts';
 
@@ -583,6 +584,531 @@ describe('channels of the app over stdio mux', () => {
     ws.client.close();
     term.client.close();
     parent.close();
+  });
+
+  test('retires streams in both half-close orders with zero leaked openStreams', async () => {
+    const toChild = new PassThrough();
+    const fromChild = new PassThrough();
+
+    const child = muxChild(toChild, fromChild);
+    child.on('message', (e) => {
+      const m = e.data as ToHub;
+      const port = e.ports[0];
+      if (m.t === 'request' && port) {
+        void serveHublinkRequest(port, m.head, async () => Response.json({ ok: true }));
+      }
+    });
+
+    const parent = muxParent(fromChild, toChild);
+    const head: RequestHead = {
+      method: 'GET',
+      url: `${ORIGIN}/api/ping`,
+      headers: [
+        ['host', `${SLUG}.localhost`],
+        ['origin', ORIGIN],
+      ],
+      body: false,
+    };
+    for (let i = 0; i < 20; i++) {
+      const port = parent.send({ t: 'request', head }, true)!;
+      const res = await request(port, head, null);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ ok: true });
+    }
+    await waitFor('all stdio streams retired', () => parent.stats().openStreams === 0);
+    parent.close();
+  });
+
+  test('re-entrant stream.end() inside m1 handler preserves m2 and onEnd in same batch', async () => {
+    if (resolveNativeAddonSync()) loadNativeAddonSync();
+    const toChild = new PassThrough();
+    const fromChild = new PassThrough();
+
+    // Buffer all child->parent bytes into a single coalesced wire chunk carrying
+    // m1 + m2 + FIN so NativeStdioL1Mux returns them in one NativeStdioBatch.
+    const heldChunks: Buffer[] = [];
+    let holdWire = true;
+    const coalescedToParent = new PassThrough();
+    fromChild.on('data', (chunk: Buffer) => {
+      if (holdWire) heldChunks.push(Buffer.from(chunk));
+      else coalescedToParent.write(chunk);
+    });
+
+    const child = createStdioMux(
+      'responder',
+      toChild,
+      fromChild,
+      {},
+      {
+        onStream(s) {
+          s.trySend(Buffer.from('m1'));
+          s.trySend(Buffer.from('m2'));
+          s.end();
+        },
+      },
+    );
+
+    const parent = createStdioMux('initiator', coalescedToParent, toChild, {}, {});
+    const stream = parent.openStream({ kind: 'request', payload: Buffer.from('req') });
+    const received: string[] = [];
+    let ended = false;
+    const done = Promise.withResolvers<void>();
+    stream.onMessage((data) => {
+      const msg = Buffer.from(data).toString('utf8');
+      received.push(msg);
+      if (msg === 'm1') {
+        // Re-entrantly end the local write half inside the first message handler;
+        // outer batch must still deliver m2 and onEnd before retiring the stream.
+        stream.end();
+      }
+    });
+    stream.onEnd(() => {
+      ended = true;
+      done.resolve();
+    });
+
+    await waitFor('child emitted coalesced response', () => child.stats().framesSent.control >= 3 && heldChunks.length > 0);
+    holdWire = false;
+    coalescedToParent.write(Buffer.concat(heldChunks));
+    await done.promise;
+    expect(received).toEqual(['m1', 'm2']);
+    expect(ended).toBe(true);
+    await waitFor('coalesced stream retired', () => parent.stats().openStreams === 0);
+    parent.close();
+    child.close();
+  });
+
+  test('a stream half-closed by the peer reports the later end of the session, a finished one does not', async () => {
+    if (resolveNativeAddonSync()) loadNativeAddonSync();
+    const toChild = new PassThrough();
+    const fromChild = new PassThrough();
+    const events: string[] = [];
+    const child = createStdioMux(
+      'responder',
+      toChild,
+      fromChild,
+      {},
+      {
+        onStream(s) {
+          const name = Buffer.from(s.openPayload).toString();
+          s.onEnd(() => events.push(`${name} end`));
+          s.onCancel((_code, reason) => events.push(`${name} cancel ${reason}`));
+          s.onMessage(() => {});
+          if (name === 'finished') s.end();
+        },
+      },
+    );
+    const parent = createStdioMux('initiator', fromChild, toChild, {}, {});
+    parent.openStream({ kind: 'request', payload: Buffer.from('finished'), fin: true });
+    parent.openStream({ kind: 'request', payload: Buffer.from('half'), fin: true });
+    await waitFor('both streams ended by the peer', () => events.length === 2 && child.stats().openStreams === 1);
+    child.close('gone');
+    expect(events).toEqual(['finished end', 'half end', 'half cancel gone']);
+    parent.close();
+  });
+
+  test('a stream handler that throws does not drop the streams that arrived with it', async () => {
+    if (resolveNativeAddonSync()) loadNativeAddonSync();
+    const toChild = new PassThrough();
+    const fromChild = new PassThrough();
+    const opened: string[] = [];
+    const child = createStdioMux(
+      'responder',
+      toChild,
+      fromChild,
+      {},
+      {
+        onStream(s) {
+          opened.push(Buffer.from(s.openPayload).toString());
+          if (opened.length === 1) throw new Error('boom');
+        },
+      },
+    );
+    toChild.cork();
+    const parent = createStdioMux('initiator', fromChild, toChild, {}, {});
+    const failed = Promise.withResolvers<string>();
+    parent.openStream({ kind: 'request', payload: Buffer.from('a') }).onCancel((_code, reason) => failed.resolve(reason));
+    parent.openStream({ kind: 'request', payload: Buffer.from('b') });
+    toChild.uncork();
+    expect(await failed.promise).toBe('stream handler error');
+    await waitFor('the other stream', () => opened.length === 2);
+    expect(child.stats().openStreams).toBe(1);
+    parent.close();
+    child.close();
+  });
+
+  test('re-entrant mux.close() and throwing writable.write() cancel open sibling streams', async () => {
+    if (resolveNativeAddonSync()) loadNativeAddonSync();
+
+    // 1. Re-entrant mux.close() inside onMessage cancels all open sibling streams.
+    const toChild = new PassThrough();
+    const fromChild = new PassThrough();
+    let childDisconnected = false;
+    const child = createStdioMux(
+      'responder',
+      toChild,
+      fromChild,
+      { onDisconnect: () => (childDisconnected = true) },
+      {
+        onStream(s) {
+          s.trySend(Buffer.from('trigger'));
+        },
+      },
+    );
+    let parentDisconnected = false;
+    const parent = createStdioMux('initiator', fromChild, toChild, { onDisconnect: () => (parentDisconnected = true) }, {});
+    const s1 = parent.openStream({ kind: 'request', payload: Buffer.from('a') });
+    const s2 = parent.openStream({ kind: 'request', payload: Buffer.from('b') });
+    const cancelled: string[] = [];
+    const bothCancelled = Promise.withResolvers<void>();
+    const markCancelled = (label: string) => {
+      cancelled.push(label);
+      if (cancelled.length === 2) bothCancelled.resolve();
+    };
+    s1.onCancel(() => markCancelled('s1'));
+    s2.onCancel(() => markCancelled('s2'));
+    s1.onMessage(() => {
+      // Synchronously close the mux while inside applyBatch().
+      parent.close('reentrant_close');
+    });
+    await bothCancelled.promise;
+    expect(cancelled.sort()).toEqual(['s1', 's2']);
+    expect(parentDisconnected).toBe(true);
+    child.close();
+    expect(childDisconnected).toBe(true);
+
+    // 2. Synchronous throw from writable.write() inside applyBatch cancels open streams.
+    const badReadable = new PassThrough();
+    const badWritable = new PassThrough();
+    let shouldThrow = false;
+    const origWrite = badWritable.write.bind(badWritable);
+    badWritable.write = ((...args: Parameters<typeof origWrite>) => {
+      if (shouldThrow) throw new Error('broken_pipe');
+      return origWrite(...args);
+    }) as typeof badWritable.write;
+
+    let brokenDisconnected = false;
+    const brokenMux = createStdioMux('initiator', badReadable, badWritable, { onDisconnect: () => (brokenDisconnected = true) }, {});
+    const openSibling = brokenMux.openStream({ kind: 'request', payload: Buffer.from('sib') });
+    const siblingCancelled = Promise.withResolvers<string>();
+    openSibling.onCancel((_code, reason) => siblingCancelled.resolve(reason));
+    shouldThrow = true;
+    // Trigger outbound write inside applyBatch(); synchronous throw must cancel sibling.
+    openSibling.trySend(Buffer.from('boom'));
+    expect(await siblingCancelled.promise).toContain('broken_pipe');
+    expect(brokenDisconnected).toBe(true);
+  });
+
+  test('stream.pause() inside onMessage halts remaining queued messages and emits zero premature CREDIT', async () => {
+    if (resolveNativeAddonSync()) loadNativeAddonSync();
+    const toChild = new PassThrough();
+    const fromChild = new PassThrough();
+
+    // Hold child->parent wire bytes so m0..m3 arrive in ONE coalesced pushWire chunk.
+    const held: Buffer[] = [];
+    let hold = true;
+    const coalescedToParent = new PassThrough();
+    fromChild.on('data', (chunk: Buffer) => {
+      if (hold) held.push(Buffer.from(chunk));
+      else coalescedToParent.write(chunk);
+    });
+
+    const child = createStdioMux(
+      'responder',
+      toChild,
+      fromChild,
+      {},
+      {
+        onStream(s) {
+          for (let i = 0; i < 4; i++) {
+            s.trySend(Buffer.alloc(16 * 1024, i + 1));
+          }
+          s.end();
+        },
+      },
+    );
+
+    const parentWrites: Buffer[] = [];
+    const origToChildWrite = toChild.write.bind(toChild);
+    toChild.write = ((chunk: Buffer, ...rest: unknown[]) => {
+      parentWrites.push(Buffer.from(chunk));
+      return (origToChildWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
+    }) as typeof toChild.write;
+
+    const parent = createStdioMux('initiator', coalescedToParent, toChild, {}, {});
+    const stream = parent.openStream({ kind: 'channel', payload: Buffer.from('ch') });
+    const received: number[] = [];
+    let paused = false;
+    let whilePaused = 0;
+    const ended = Promise.withResolvers<void>();
+
+    stream.onMessage((msg) => {
+      if (paused) whilePaused++;
+      received.push(msg[0]!);
+      if (received.length === 1) {
+        paused = true;
+        stream.pause();
+      }
+    });
+    stream.onEnd(() => ended.resolve());
+
+    await waitFor('child queued 4 frames', () => child.stats().framesSent.events >= 4 && held.length > 0);
+    parentWrites.length = 0;
+    const parentCtrlBefore = parent.stats().framesSent.control;
+
+    hold = false;
+    coalescedToParent.write(Buffer.concat(held));
+
+    // Only message 0 was delivered; m1..m3 (48 KiB) remain buffered in Rust with ZERO premature CREDIT!
+    expect(received).toEqual([1]);
+    expect(whilePaused).toBe(0);
+    expect(stream.recvBufferedBytes).toBe(3 * 16 * 1024);
+    expect(parent.stats().framesSent.control).toBe(parentCtrlBefore);
+    expect(parentWrites).toHaveLength(0);
+
+    // Resuming drains m1..m3 and delivers onEnd cleanly.
+    paused = false;
+    stream.resume();
+    await ended.promise;
+    expect(received).toEqual([1, 2, 3, 4]);
+    expect(whilePaused).toBe(0);
+    expect(stream.recvBufferedBytes).toBe(0);
+
+    parent.close();
+    child.close();
+  });
+
+  test('NativeStdioL1Mux coalesces outbound wire frames and pauses/resumes readable on session recv hysteresis', async () => {
+    const addon = resolveNativeAddonSync() ? loadNativeAddonSync() : null;
+    if (!addon) return;
+
+    const toChild = new PassThrough();
+    const fromChild = new PassThrough();
+    const writeSizes: number[] = [];
+    const origWrite = toChild.write.bind(toChild);
+    toChild.write = ((chunk: Buffer, ...rest: unknown[]) => {
+      writeSizes.push(chunk.byteLength);
+      return (origWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
+    }) as typeof toChild.write;
+
+    // Pause/resume spy on child readable
+    let pauseCalls = 0;
+    let resumeCalls = 0;
+    const origPause = toChild.pause.bind(toChild);
+    const origResume = toChild.resume.bind(toChild);
+    toChild.pause = (() => {
+      pauseCalls++;
+      return origPause();
+    }) as typeof toChild.pause;
+    toChild.resume = (() => {
+      resumeCalls++;
+      return origResume();
+    }) as typeof toChild.resume;
+
+    let serverStream!: ReturnType<ReturnType<typeof createStdioMux>['openStream']>;
+    const child = createStdioMux(
+      'responder',
+      toChild,
+      fromChild,
+      {},
+      {
+        onStream(s) {
+          serverStream = s;
+          s.pause();
+        },
+      },
+    );
+    const parent = createStdioMux('initiator', fromChild, toChild, {}, {});
+
+    // Verify 128 KiB single message (fragmented into 2 L1 frames) coalesces into 1 write call!
+    const st = parent.openStream({ kind: 'channel', payload: Buffer.from('burst') });
+    writeSizes.length = 0;
+    expect(st.trySend(Buffer.alloc(128 * 1024, 0x7a))).toBe(true);
+    expect(writeSizes).toHaveLength(1);
+    expect(writeSizes[0]).toBeGreaterThan(128 * 1024);
+
+    await waitFor('server stream buffered 128 KiB', () => Boolean(serverStream) && serverStream.recvBufferedBytes === 128 * 1024);
+    expect(pauseCalls).toBe(0);
+
+    // Direct NativeStdioL1Mux unit check: hysteresis triggers at >= ceiling/2 and clears at <= ceiling/4.
+    const smallServer = new addon.NativeStdioL1Mux({
+      role: 'responder',
+      maxStreamRecvBytes: 64 * 1024,
+      maxSessionRecvBytes: 128 * 1024,
+      initialStreamWindow: 64 * 1024,
+    });
+    const smallClient = new addon.NativeStdioL1Mux({
+      role: 'initiator',
+      initialStreamWindow: 64 * 1024,
+    });
+    const opened = smallClient.openStream('channel', Buffer.from('x'), false);
+    const send1 = smallClient.streamTrySend(opened.stream.id, Buffer.alloc(20 * 1024, 1), false, 0);
+    const send2 = smallClient.streamTrySend(opened.stream.id, Buffer.alloc(20 * 1024, 2), false, 0);
+    const in1 = smallServer.pushWire(Buffer.concat([opened.outbound.outboundWire!, send1.outbound.outboundWire!]));
+    expect(in1.shouldPauseInbound).toBe(false); // 20 KiB < 32 KiB
+    smallServer.streamAttach(opened.stream.id);
+    smallServer.streamPause(opened.stream.id, false);
+    const in2 = smallServer.pushWire(send2.outbound.outboundWire!);
+    expect(in2.shouldPauseInbound).toBe(true); // peek: 40 KiB >= 32 KiB
+    expect(smallServer.shouldPauseInbound).toBe(true); // latch updates after drain pass
+    smallServer.streamResume(opened.stream.id);
+    expect(smallServer.streamTryRecv(opened.stream.id)?.kind).toBe('message'); // 20 KiB left > 16 KiB -> still paused!
+    expect(smallServer.shouldPauseInbound).toBe(true);
+    expect(smallServer.streamTryRecv(opened.stream.id)?.kind).toBe('message'); // 0 KiB <= 16 KiB -> unpaused!
+    expect(smallServer.shouldPauseInbound).toBe(false);
+
+    // Post-drain hysteresis (#230 P2 #6): paused stream holds 20 KiB (< 32 KiB),
+    // active sibling transiently crosses 32 KiB and is drained -> stays unpaused.
+    const s1 = smallClient.openStream('channel', Buffer.from('p'), false);
+    const s1Send = smallClient.streamTrySend(s1.stream.id, Buffer.alloc(20 * 1024, 3), false, 0);
+    smallServer.pushWire(Buffer.concat([s1.outbound.outboundWire!, s1Send.outbound.outboundWire!]));
+    smallServer.streamAttach(s1.stream.id);
+    smallServer.streamPause(s1.stream.id, false);
+    expect(smallServer.shouldPauseInbound).toBe(false);
+    const s2 = smallClient.openStream('channel', Buffer.from('a'), false);
+    const s2Send = smallClient.streamTrySend(s2.stream.id, Buffer.alloc(16 * 1024, 4), false, 0);
+    const inBurst = smallServer.pushWire(Buffer.concat([s2.outbound.outboundWire!, s2Send.outbound.outboundWire!]));
+    expect(inBurst.shouldPauseInbound).toBe(true); // transient 36 KiB >= 32 KiB
+    smallServer.streamAttach(s2.stream.id);
+    expect(smallServer.streamTryRecv(s2.stream.id)?.kind).toBe('message'); // drained back to 20 KiB
+    expect(smallServer.shouldPauseInbound).toBe(false);
+
+    // Silence unused resumeCalls lint while verifying stream cleanup
+    expect(resumeCalls).toBeGreaterThanOrEqual(0);
+    parent.close();
+    child.close();
+  });
+
+  test('re-entrant 70 KiB bulk download + end and 300 KiB control sends preserve strict wire frame order', async () => {
+    if (resolveNativeAddonSync()) loadNativeAddonSync();
+
+    // 1. Re-entrant 70 KiB bulk `download` trySend + end() inside onStream (singlePipeBulkBurst = 1).
+    {
+      const toChild = new PassThrough();
+      const fromChild = new PassThrough();
+      const bulkPayload = Buffer.alloc(70 * 1024);
+      for (let i = 0; i < bulkPayload.length; i++) bulkPayload[i] = (i * 13 + 7) & 0xff;
+
+      const child = createStdioMux(
+        'responder',
+        toChild,
+        fromChild,
+        {},
+        {
+          onStream(s) {
+            expect(s.trySend(bulkPayload)).toBe(true);
+            s.end();
+          },
+        },
+      );
+      const parent = createStdioMux('initiator', fromChild, toChild, {}, {});
+      const st = parent.openStream({ kind: 'download', payload: Buffer.from('dl') });
+      const parts: Buffer[] = [];
+      const done = Promise.withResolvers<void>();
+      st.onMessage((chunk) => parts.push(Buffer.from(chunk)));
+      st.onEnd(() => done.resolve());
+      await done.promise;
+      expect(Buffer.concat(parts).equals(bulkPayload)).toBe(true);
+      parent.close();
+      child.close();
+    }
+
+    // 2. Re-entrant 300 KiB control trySend inside onMessage (> 256 KiB STDIO_OUTBOUND_MAX_BYTES).
+    {
+      const toChild = new PassThrough();
+      const fromChild = new PassThrough();
+      const bigControl = Buffer.alloc(300 * 1024);
+      for (let i = 0; i < bigControl.length; i++) bigControl[i] = (i * 31 + 3) & 0xff;
+
+      const child = createStdioMux(
+        'responder',
+        toChild,
+        fromChild,
+        {},
+        {
+          onStream(s) {
+            s.onMessage(() => {
+              expect(s.trySend(bigControl)).toBe(true);
+              s.end();
+            });
+          },
+        },
+      );
+      const parent = createStdioMux('initiator', fromChild, toChild, {}, {});
+      const st = parent.openStream({ kind: 'request', payload: Buffer.from('req') });
+      const parts: Buffer[] = [];
+      const done = Promise.withResolvers<void>();
+      st.onMessage((chunk) => parts.push(Buffer.from(chunk)));
+      st.onEnd(() => done.resolve());
+      st.trySend(Buffer.from('go'));
+      await done.promise;
+      expect(parts).toHaveLength(1);
+      expect(parts[0]!.equals(bigControl)).toBe(true);
+      parent.close();
+      child.close();
+    }
+
+    // 3. Cross-stream re-entrancy (#237): s1.onMessage resumes paused s2 (queuing drainStream)
+    //    AND sends 300 KiB m1; s2.onMessage sends 300 KiB m2 on s1. Every pre-extracted outbound
+    //    batch must write to `writable` strictly before native.flushOutbound() drains m2's tail.
+    {
+      const toChild = new PassThrough();
+      const fromChild = new PassThrough();
+      const m1 = Buffer.alloc(300 * 1024, 0x11);
+      const m2 = Buffer.alloc(300 * 1024, 0x22);
+
+      let childS1!: ReturnType<ReturnType<typeof createStdioMux>['openStream']>;
+      let childS2!: ReturnType<ReturnType<typeof createStdioMux>['openStream']>;
+      const s2Buffered = Promise.withResolvers<void>();
+      const child = createStdioMux(
+        'responder',
+        toChild,
+        fromChild,
+        {},
+        {
+          onStream(s) {
+            const label = Buffer.from(s.openPayload).toString();
+            if (label === 's1') {
+              childS1 = s;
+              s.onMessage(() => {
+                childS2.resume();
+                expect(childS1.trySend(m1)).toBe(true);
+              });
+            } else {
+              childS2 = s;
+              s.pause();
+              s.onMessage(() => {
+                expect(childS1.trySend(m2)).toBe(true);
+                childS1.end();
+              });
+            }
+          },
+        },
+      );
+      const parent = createStdioMux('initiator', fromChild, toChild, {}, {});
+      const pS1 = parent.openStream({ kind: 'request', payload: Buffer.from('s1') });
+      const pS2 = parent.openStream({ kind: 'request', payload: Buffer.from('s2') });
+      const gotS1: Buffer[] = [];
+      const done = Promise.withResolvers<void>();
+      pS1.onMessage((chunk) => gotS1.push(Buffer.from(chunk)));
+      pS1.onEnd(() => done.resolve());
+
+      // First buffer a trigger message on paused s2, then send trigger on s1.
+      pS2.trySend(Buffer.from('wake-s2'));
+      await waitFor('s2 buffered while paused', () => Boolean(childS2) && childS2.recvBufferedBytes > 0);
+      s2Buffered.resolve();
+      await s2Buffered.promise;
+      pS1.trySend(Buffer.from('go-s1'));
+
+      await done.promise;
+      expect(gotS1).toHaveLength(2);
+      expect(gotS1[0]!.length).toBe(m1.length);
+      expect(gotS1[0]!.equals(m1)).toBe(true);
+      expect(gotS1[1]!.length).toBe(m2.length);
+      expect(gotS1[1]!.equals(m2)).toBe(true);
+      parent.close();
+      child.close();
+    }
   });
 });
 

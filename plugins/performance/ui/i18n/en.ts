@@ -1,4 +1,5 @@
 export const en = {
+  'performance.description': 'Check CPU and memory use by each part of the app to find the source of slowdowns.',
   'perf.usage': 'Usage now',
   'perf.part': 'Part of the app',
   'perf.cpu': 'CPU',

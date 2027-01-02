@@ -188,7 +188,7 @@ function classifySingle(node: unknown, outerMessage: string): ClassifiedSystemEr
     if (hit) return hit;
   }
 
-  // 4. Symbolic string code (Node SystemError, PG SQLSTATE, MySQL code, pty-holder/ready_fd code)
+  // 4. Symbolic string code (Node SystemError, PG SQLSTATE, MySQL code, veldr-holder/ready_fd code)
   if (typeof e.code === 'string' && e.code) {
     const hit = classifyErrnoName(e.code, msg);
     if (hit) return hit;

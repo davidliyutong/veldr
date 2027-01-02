@@ -63,6 +63,7 @@ import { selectScope } from '@workspace/session-views/selectionScope';
 import { FileOpenerService, serviceRegistry, useService, useServiceValue } from '@host/services';
 import { ensurePluginLoaded, usePluginOn } from '@host/registry';
 import { captureWrite } from '@host/writeContext';
+import { confirmWork, useWork } from '@host/workOwner';
 import {
   ActionBar,
   Badge,
@@ -154,9 +155,17 @@ import {
   showWorkspace,
   STATE_STATUS,
   stateText,
-  useCollabAction,
   WorkspaceName,
 } from './agents';
+import {
+  COLLAB_WORK_AGENTS,
+  COLLAB_WORK_CONFIG,
+  COLLAB_WORK_WORKSPACES,
+  collabMessageWorkKey,
+  collabVisibility,
+  collabWork,
+  useCollabWork,
+} from './work';
 import { linkText, MCP_STATUS, reasonText } from './reach';
 import { actionText, PageLink } from './Approvals';
 import { COLLAB_PLUGIN } from './constants';
@@ -604,13 +613,13 @@ function WorkspacesTab({
   const workspaces = useCollab((s) => s.workspaces);
   const sessions = useCollab((s) => s.sessions);
   const machines = useStore((s) => s.machines);
-  const [run, { busy, error }] = useCollabAction();
+  const { run, busy, error } = useCollabWork(COLLAB_WORK_WORKSPACES);
   const [edit, setEdit] = useState<WorkspaceEdit>();
   const renaming = edit?.kind === 'rename' ? edit : undefined;
   const finishEdit = () => setEdit((current) => (current === edit ? undefined : current));
   const [selection, setSelection] = useState<SelectionStore['value']>({ selection: [] });
   const mode = useSelectionMode();
-  const layouts = useTerms((s) => s.machines);
+  const layouts = useTerms((s) => s.layouts);
   // What the popover is anchored to: the button that opened it while it is
   // there (the empty state's), else the header's New, else the panel.
   const opener = edit?.kind === 'configure' ? edit.from : null;
@@ -646,11 +655,10 @@ function WorkspacesTab({
     run(() => setWorkspaceToggles(n, w, patch));
 
   /** The workspace as the sidebar has it, once this page read its layout. */
-  const inLayout = (ws: CollabWorkspace, snapshots = layouts) =>
-    snapshots[ws.nodeId]?.layout?.workspaces.find((w) => w.id === ws.workspaceId);
+  const inLayout = (ws: CollabWorkspace, snapshots = layouts) => snapshots[ws.nodeId]?.workspaces.find((w) => w.id === ws.workspaceId);
   const beginRename = (ws: CollabWorkspace) => {
     // A row can belong to a machine other than the one currently shown.
-    const workspace = inLayout(ws, useTerms.getState().machines);
+    const workspace = inLayout(ws, useTerms.getState().layouts);
     if (!workspace) return;
     const save = actions.captureWorkspaceRename(ws.nodeId, ws.workspaceId);
     if (save)
@@ -667,6 +675,10 @@ function WorkspacesTab({
     const w = inLayout(ws);
     return w ? workspaceTitle(ws.nodeId, w) : ws.workspaceId;
   };
+  const nameOfLive = (ws: CollabWorkspace): string => {
+    const w = inLayout(ws, useTerms.getState().layouts);
+    return w ? workspaceTitle(ws.nodeId, w) : ws.workspaceId;
+  };
   const sessionsOf = (ws: CollabWorkspace) => sessions.filter((s) => s.nodeId === ws.nodeId && s.workspaceId === ws.workspaceId);
 
   const setMcp = async (list: CollabWorkspace[], mcpEnabled: boolean) => {
@@ -679,69 +691,81 @@ function WorkspacesTab({
     const changed = list.filter((w) => w.mcpEnabled !== enabled);
     const n = changed.length;
     if (!n) return;
-    if (!enabled) {
-      const c = offCount(changed);
-      if (c.approvals + c.questions + c.agents > 0) {
-        const ok = await confirmDialog({
-          title: n === 1 ? t('collab.workspaces.mcpOffTitle', { name: nameOf(changed[0]!) }) : t('collab.workspaces.mcpOffNTitle', { n }),
-          message: [
-            n > 1 ? t('collab.workspaces.named', { names: quotedNames(changed.map(nameOf)) }) : '',
-            t('collab.workspaces.mcpOffMessage', c),
-          ]
-            .filter(Boolean)
-            .join(' '),
-          confirm: t('collab.workspaces.mcpOff'),
-          danger: true,
-        });
-        if (!ok) return;
-      }
-    }
-    await run(async () => {
+    const applyMcp = async () => {
       await setMcp(changed, enabled);
       if (n > 1)
         undoToast(t(enabled ? 'collab.workspaces.mcpOnDone' : 'collab.workspaces.mcpOffDone', { n }), () => setMcp(changed, !enabled));
-    });
+    };
+    if (!enabled) {
+      const c = offCount(changed);
+      if (c.approvals + c.questions + c.agents > 0) {
+        await confirmWork(
+          collabWork,
+          COLLAB_WORK_WORKSPACES,
+          (signal) =>
+            confirmDialog(
+              {
+                title:
+                  n === 1 ? t('collab.workspaces.mcpOffTitle', { name: nameOf(changed[0]!) }) : t('collab.workspaces.mcpOffNTitle', { n }),
+                message: [
+                  n > 1 ? t('collab.workspaces.named', { names: quotedNames(changed.map(nameOf)) }) : '',
+                  t('collab.workspaces.mcpOffMessage', c),
+                ]
+                  .filter(Boolean)
+                  .join(' '),
+                confirm: t('collab.workspaces.mcpOff'),
+                danger: true,
+              },
+              signal,
+            ),
+          applyMcp,
+        );
+        return;
+      }
+    }
+    await run(applyMcp);
   };
 
-  const finish = (list: CollabWorkspace[], kind: 'stop' | 'delete') =>
-    run(async () => {
-      const change = kind === 'stop' ? stopWorkspace : removeWorkspace;
-      let agents = 0;
-      let terminals = 0;
-      const result = await runBatch(list, async (w) => {
-        const ended = await change(w.nodeId, w.workspaceId);
-        if ('failed' in ended && ended.failed?.length) {
-          // The switch changed even though some resources could not be stopped.
-          // This workspace must stay out of the success count and Undo.
-          const failedAgents = ended.failed.filter((f) => f.kind === 'agent').length;
-          throw new Error(
-            t('collab.workspaces.stopPartial', {
-              name: nameOf(w),
-              stopped: ended.stoppedAgents.length,
-              closed: ended.closedTerminals.length,
-              agents: failedAgents,
-              terminals: ended.failed.length - failedAgents,
-            }),
-          );
-        }
-        agents += ended.stoppedAgents.length;
-        terminals += ended.closedTerminals.length;
-      });
-      setSelection((current) => (current === selection ? { selection: [] } : current));
-      const n = result.done.length;
-      if (n) {
-        const action = kind === 'stop' ? 'stopped' : 'deleted';
-        const msg =
-          list.length === 1
-            ? t(`collab.workspaces.${action}`, { name: nameOf(list[0]!), agents, terminals })
-            : t(`collab.workspaces.${action}N`, { n, agents, terminals });
-        // Undo applies only to successful stops that changed nothing else.
-        const back = result.done.filter((w) => w.mcpEnabled);
-        if (kind === 'stop' && agents + terminals === 0 && back.length) undoToast(msg, () => setMcp(back, true));
-        else showToast(msg);
+  const performFinish = async (list: CollabWorkspace[], kind: 'stop' | 'delete') => {
+    const change = kind === 'stop' ? stopWorkspace : removeWorkspace;
+    let agents = 0;
+    let terminals = 0;
+    const result = await runBatch(list, async (w) => {
+      const ended = await change(w.nodeId, w.workspaceId);
+      if ('failed' in ended && ended.failed?.length) {
+        // The switch changed even though some resources could not be stopped.
+        // This workspace must stay out of the success count and Undo.
+        const failedAgents = ended.failed.filter((f) => f.kind === 'agent').length;
+        throw new Error(
+          t('collab.workspaces.stopPartial', {
+            name: nameOfLive(w),
+            stopped: ended.stoppedAgents.length,
+            closed: ended.closedTerminals.length,
+            agents: failedAgents,
+            terminals: ended.failed.length - failedAgents,
+          }),
+        );
       }
-      failed(result, list.length);
+      agents += ended.stoppedAgents.length;
+      terminals += ended.closedTerminals.length;
     });
+    setSelection((current) => (current === selection ? { selection: [] } : current));
+    const n = result.done.length;
+    if (n) {
+      const action = kind === 'stop' ? 'stopped' : 'deleted';
+      const msg =
+        list.length === 1
+          ? t(`collab.workspaces.${action}`, { name: nameOfLive(list[0]!), agents, terminals })
+          : t(`collab.workspaces.${action}N`, { n, agents, terminals });
+      // Undo applies only to successful stops that changed nothing else.
+      const back = result.done.filter((w) => w.mcpEnabled);
+      if (kind === 'stop' && agents + terminals === 0 && back.length) undoToast(msg, () => setMcp(back, true));
+      else showToast(msg);
+    }
+    failed(result, list.length);
+  };
+
+  const finish = (list: CollabWorkspace[], kind: 'stop' | 'delete') => run(() => performFinish(list, kind));
 
   // Delete always asks and offers a stop that leaves the setup in place.
   // Choosing it has already confirmed the same list and consequences.
@@ -759,15 +783,33 @@ function WorkspacesTab({
     };
     if (kind === 'stop') {
       const confirm = n === 1 ? t('collab.workspaces.stop') : t('collab.workspaces.stopN', { n });
-      if (await confirmDialog({ ...question, confirm })) await finish(list, 'stop');
+      await confirmWork(
+        collabWork,
+        COLLAB_WORK_WORKSPACES,
+        (signal) => confirmDialog({ ...question, confirm }, signal),
+        () => performFinish(list, 'stop'),
+      );
       return;
     }
-    const { answer } = await choiceDialog({
-      ...question,
-      confirm: n === 1 ? t('collab.workspaces.delete') : t('collab.workspaces.deleteNConfirm', { n }),
-      alt: t('collab.workspaces.stopInstead'),
-    });
-    if (answer === 'confirm' || answer === 'alt') await finish(list, answer === 'confirm' ? 'delete' : 'stop');
+    let chosen: 'delete' | 'stop' | undefined;
+    await confirmWork(
+      collabWork,
+      COLLAB_WORK_WORKSPACES,
+      async (signal) => {
+        const { answer } = await choiceDialog({
+          ...question,
+          confirm: n === 1 ? t('collab.workspaces.delete') : t('collab.workspaces.deleteNConfirm', { n }),
+          alt: t('collab.workspaces.stopInstead'),
+        });
+        if (signal.aborted) return false;
+        if (answer === 'confirm' || answer === 'alt') {
+          chosen = answer === 'confirm' ? 'delete' : 'stop';
+          return true;
+        }
+        return false;
+      },
+      () => performFinish(list, chosen!),
+    );
   };
 
   const stop = (list: CollabWorkspace[]): StopAction => {
@@ -962,7 +1004,7 @@ function ConfigureWorkspace({
   open: boolean;
   anchor: RefObject<Element | null>;
   busy: boolean;
-  run(fn: () => Promise<unknown>): Promise<void>;
+  run(fn: () => Promise<unknown>): Promise<unknown>;
   onClose(): void;
 }) {
   const workspaces = useCollab((s) => s.workspaces);
@@ -981,7 +1023,7 @@ function ConfigureWorkspace({
     scope: nodeId ?? '',
     restore: restoreOptionalString,
   });
-  const layout = useTerms((s) => (nodeId ? s.machines[nodeId]?.layout : undefined));
+  const layout = useTerms((s) => (nodeId ? s.layouts[nodeId] : undefined));
   const choices = useMemo(
     () => (nodeId ? workspaceItems(nodeId, layout, workspaces, sessions) : []),
     [nodeId, layout, workspaces, sessions],
@@ -1150,14 +1192,14 @@ function AgentsTab({ onWorkspaces }: { onWorkspaces(): void }) {
   const takeovers = useCollab((s) => s.takeovers);
   const machines = useStore((s) => s.machines);
   const filesOn = usePluginOn('files');
-  const [run, { busy, error }] = useCollabAction();
+  const { run, busy, error } = useCollabWork(COLLAB_WORK_AGENTS);
   const mode = useSelectionMode();
   // Which agents' permissions are unfolded comes back with the panel.
   const [open, setOpen] = usePersistentState<Record<string, boolean>>('collab.agents.permissions', {}, { restore: restoreBooleanMap });
   const tree = useMemo(() => agentTree(sessions), [sessions]);
   const { names, byId } = useSessionIndex(sessions);
   // Followed, so that a workspace this page reads later becomes a link.
-  useTerms((s) => s.machines);
+  const layouts = useTerms((s) => s.layouts);
 
   useTabHeader({ selection: sessions.length === 0 ? undefined : mode });
 
@@ -1166,79 +1208,101 @@ function AgentsTab({ onWorkspaces }: { onWorkspaces(): void }) {
     const chat = await ensurePluginLoaded('chat');
     await chat?.viewStatus?.renameTarget?.({ kind: 'chat', machine: s.nodeId, chat: s.sessionId, agent: s.agentKind }, title);
   };
-  const ask = (list: CollabSession[], what: 'stop' | 'delete') => {
+  const ask = (list: CollabSession[], what: 'stop' | 'delete', signal?: AbortSignal) => {
     const n = list.length;
     if (n > 1)
-      return confirmDialog({
-        title: t(`collab.agents.${what}NTitle`, { n }),
-        message: t(`collab.agents.${what}NMessage`, { names: quotedNames(list.map(agentName)) }),
-        confirm: t(`collab.agents.${what}NConfirm`, { n }),
-        danger: true,
-      });
+      return confirmDialog(
+        {
+          title: t(`collab.agents.${what}NTitle`, { n }),
+          message: t(`collab.agents.${what}NMessage`, { names: quotedNames(list.map(agentName)) }),
+          confirm: t(`collab.agents.${what}NConfirm`, { n }),
+          danger: true,
+        },
+        signal,
+      );
     const name = agentName(list[0]!);
-    return confirmDialog({
-      title: t(`collab.agents.${what}Title`, { name }),
-      message: what === 'stop' ? t('collab.agents.stopWorking', { name }) : t('collab.agents.deleteMessage'),
-      confirm: t(`collab.agents.${what}`),
-      danger: true,
-    });
+    return confirmDialog(
+      {
+        title: t(`collab.agents.${what}Title`, { name }),
+        message: what === 'stop' ? t('collab.agents.stopWorking', { name }) : t('collab.agents.deleteMessage'),
+        confirm: t(`collab.agents.${what}`),
+        danger: true,
+      },
+      signal,
+    );
   };
 
   const stop = (list: CollabSession[]): StopAction => {
-    const execute = () =>
-      run(async () => {
-        const r = await runBatch(list, (s) => stopAgent(s.nodeId, s.sessionId));
-        if (list.length > 1 && r.done.length) {
-          // Messages may resume. An interrupted turn cannot be restored.
-          const idle = r.done.filter((s) => !atWork(s));
-          const msg = t('collab.agents.stoppedN', { n: r.done.length });
-          if (idle.length)
-            undoToast(
-              msg,
-              async () => {
-                const back = await runBatch(idle, (s) => resumeAgent(s.sessionId));
-                if (back.failed.length) throw back.failed[0]!.error;
-              },
-              { label: t('collab.agents.resume') },
-            );
-          else showToast(msg);
-        }
-        failed(r, list.length);
-      });
-    if (!list.some(atWork)) return { kind: 'press', run: execute };
+    const performStop = async () => {
+      const r = await runBatch(list, (s) => stopAgent(s.nodeId, s.sessionId));
+      if (list.length > 1 && r.done.length) {
+        // Messages may resume. An interrupted turn cannot be restored.
+        const idle = r.done.filter((s) => !atWork(s));
+        const msg = t('collab.agents.stoppedN', { n: r.done.length });
+        if (idle.length)
+          undoToast(
+            msg,
+            async () => {
+              const back = await runBatch(idle, (s) => resumeAgent(s.sessionId));
+              if (back.failed.length) throw back.failed[0]!.error;
+            },
+            { label: t('collab.agents.resume') },
+          );
+        else showToast(msg);
+      }
+      failed(r, list.length);
+    };
+    const execute = () => run(performStop);
+    if (!list.some(atWork)) return { kind: 'press', run: () => void execute() };
     return {
       kind: 'hold',
       hint:
         list.length === 1 ? t('collab.agents.stopHold', { name: agentName(list[0]!) }) : t('collab.agents.stopHoldN', { n: list.length }),
-      run: execute,
-      ask: async () => {
-        if (await ask(list, 'stop')) await execute();
+      run: () => void execute(),
+      ask: () => {
+        void confirmWork(collabWork, COLLAB_WORK_AGENTS, (signal) => ask(list, 'stop', signal), performStop);
       },
     };
   };
-  const removeMany = async (list: CollabSession[]) => {
-    if (!list.length || !(await ask(list, 'delete'))) return;
-    if (list.length === 1) return run(() => deleteAgent(list[0]!.nodeId, list[0]!.sessionId));
-    await run(async () => failed(await runBatch(list, (s) => deleteAgent(s.nodeId, s.sessionId)), list.length));
+  const removeMany = (list: CollabSession[]) => {
+    if (!list.length) return;
+    return confirmWork(
+      collabWork,
+      COLLAB_WORK_AGENTS,
+      (signal) => ask(list, 'delete', signal),
+      async () => {
+        if (list.length === 1) await deleteAgent(list[0]!.nodeId, list[0]!.sessionId);
+        else failed(await runBatch(list, (s) => deleteAgent(s.nodeId, s.sessionId)), list.length);
+      },
+    );
   };
   /** Removes sessions from collaboration; one that may still run is asked
    * about first. */
-  const endMany = async (list: CollabSession[]) => {
+  const endMany = (list: CollabSession[]) => {
     if (list.length === 0) return;
     const live = list.filter(mayRun);
+    const performEnd = async () => failed(await runBatch(list, (s) => endSession(s.sessionId)), list.length);
     if (live.length > 0) {
-      const ok = await confirmDialog({
-        title:
-          list.length === 1
-            ? t('collab.agents.endOneTitle', { name: agentName(list[0]!) })
-            : t('collab.agents.endNTitle', { n: list.length }),
-        message: t('collab.agents.endLive', { names: quotedNames(live.map(agentName)) }),
-        confirm: list.length === 1 ? t('collab.agents.end') : t('collab.agents.endN', { n: list.length }),
-        danger: true,
-      });
-      if (!ok) return;
+      return confirmWork(
+        collabWork,
+        COLLAB_WORK_AGENTS,
+        (signal) =>
+          confirmDialog(
+            {
+              title:
+                list.length === 1
+                  ? t('collab.agents.endOneTitle', { name: agentName(list[0]!) })
+                  : t('collab.agents.endNTitle', { n: list.length }),
+              message: t('collab.agents.endLive', { names: quotedNames(live.map(agentName)) }),
+              confirm: list.length === 1 ? t('collab.agents.end') : t('collab.agents.endN', { n: list.length }),
+              danger: true,
+            },
+            signal,
+          ),
+        performEnd,
+      );
     }
-    await run(async () => failed(await runBatch(list, (s) => endSession(s.sessionId)), list.length));
+    return run(performEnd);
   };
   const manyMenu = (list: CollabSession[]): MenuEntry[] => {
     const running = list.filter((s) => s.chat && s.running);
@@ -1272,7 +1336,7 @@ function AgentsTab({ onWorkspaces }: { onWorkspaces(): void }) {
       {
         label: t('collab.agents.showWorkspace'),
         icon: <FolderCog />,
-        disabled: !hasWorkspace(s.nodeId, s.workspaceId),
+        disabled: !hasWorkspace(s.nodeId, s.workspaceId, layouts),
         run: () => showWorkspace(s.nodeId, s.workspaceId),
       },
       ...folderEntries(s.nodeId, s.workspaceId, s.cwd),
@@ -1435,7 +1499,7 @@ function AgentsTab({ onWorkspaces }: { onWorkspaces(): void }) {
                 <ItemSub ellipsis hint={`${where} · ${s.cwd}`}>
                   {machine}/
                   <Link
-                    onShow={hasWorkspace(s.nodeId, s.workspaceId) ? () => showWorkspace(s.nodeId, s.workspaceId) : undefined}
+                    onShow={hasWorkspace(s.nodeId, s.workspaceId, layouts) ? () => showWorkspace(s.nodeId, s.workspaceId) : undefined}
                     title={t('collab.workspaces.show')}
                     data-link="workspace"
                   >
@@ -1545,12 +1609,17 @@ function activitySubject(e: CollabActivity, names: ReadonlyMap<string, string>):
 
 /** What shows a tool call's subject: the agent's chat, the terminal's pane,
  * the file in the editor; undefined where nothing shows it. */
-function subjectShow(e: CollabActivity, byId: ReadonlyMap<string, CollabSession>, filesOn: boolean): (() => void) | undefined {
+function subjectShow(
+  e: CollabActivity,
+  byId: ReadonlyMap<string, CollabSession>,
+  filesOn: boolean,
+  layouts?: Readonly<Record<string, Layout | undefined>>,
+): (() => void) | undefined {
   if (e.agent) {
     const s = byId.get(e.agent);
     return s && shownChat(s) ? () => void showAgent(s) : undefined;
   }
-  if (e.terminal) return hasPane(e.nodeId, e.terminal) ? () => actions.focusPane(e.nodeId, e.terminal!) : undefined;
+  if (e.terminal) return hasPane(e.nodeId, e.terminal, layouts) ? () => actions.focusPane(e.nodeId, e.terminal!) : undefined;
   if (e.path && filesOn) {
     const path = fileOf(e.path, byId.get(e.sessionId)?.cwd);
     return () => void openFile(e.nodeId, path);
@@ -1575,7 +1644,7 @@ function ActivityTab() {
   const [clearedAt, setClearedAt] = usePersistentState('collab.activity.clearedAt', 0);
   const { names, byId } = useSessionIndex(sessions);
   // Followed, so that a terminal this page places later becomes a link.
-  useTerms((s) => s.machines);
+  const layouts = useTerms((s) => s.layouts);
   const mine = useMemo(() => activity.filter((e) => !agent || e.sessionId === agent || e.agent === agent), [activity, agent]);
   const shown = useMemo(
     () =>
@@ -1623,7 +1692,7 @@ function ActivityTab() {
   };
   const menuOf = (e: CollabActivity): MenuEntry[] => {
     const caller = byId.get(e.sessionId);
-    const showSubject = subjectShow(e, byId, filesOn);
+    const showSubject = subjectShow(e, byId, filesOn, layouts);
     return [
       {
         label: t('collab.activity.showCaller', { name: names.get(e.sessionId) ?? e.sessionId }),
@@ -1758,26 +1827,30 @@ const MESSAGE_STATUS: Record<CollabMessage['status'], Status> = {
   failed: 'error',
 };
 
-/** Takes a message back, which cannot be undone: asked first; what failed
- * is said in err. */
-async function withdraw(m: CollabMessage, names: ReadonlyMap<string, string>, setErr: (e: string) => void) {
-  const ok = await confirmDialog({
-    title: t('collab.messages.withdrawTitle', { subject: m.subject || m.id }),
-    message: t('collab.messages.withdrawMessage', {
-      from: names.get(m.fromSessionId) ?? m.fromSessionId,
-      to: names.get(m.toSessionId) ?? m.toSessionId,
-    }),
-    confirm: t('collab.messages.withdraw'),
-    danger: true,
-  });
-  if (!ok) return;
-  setErr('');
-  try {
-    await withdrawMessage(m.id);
-    showToast(t('collab.messages.withdrawn'));
-  } catch (e) {
-    setErr(collabErrorText(e));
-  }
+/** Takes a message back, which cannot be undone: asked first; failures show
+ * inline while visible or toast if the panel/row is hidden or unmounted. */
+function withdraw(m: CollabMessage, key: string, names: ReadonlyMap<string, string>) {
+  return confirmWork(
+    collabWork,
+    key,
+    (signal) =>
+      confirmDialog(
+        {
+          title: t('collab.messages.withdrawTitle', { subject: m.subject || m.id }),
+          message: t('collab.messages.withdrawMessage', {
+            from: names.get(m.fromSessionId) ?? m.fromSessionId,
+            to: names.get(m.toSessionId) ?? m.toSessionId,
+          }),
+          confirm: t('collab.messages.withdraw'),
+          danger: true,
+        },
+        signal,
+      ),
+    async () => {
+      await withdrawMessage(m.id);
+      showToast(t('collab.messages.withdrawn'));
+    },
+  );
 }
 
 /** One message as the Messages tab shows it: whom it is from (received) or
@@ -1788,16 +1861,17 @@ function MessageRow({
   sent,
   names,
   byId,
-  err,
-  setErr,
+  workKey,
 }: {
   m: CollabMessage;
   sent: boolean;
   names: ReadonlyMap<string, string>;
   byId: ReadonlyMap<string, CollabSession>;
-  err?: string;
-  setErr(e: string): void;
+  workKey: string;
 }) {
+  const work = useWork(collabWork, workKey, { visibility: collabVisibility });
+  const busy = work?.kind === 'running';
+  const err = work?.kind === 'failed' ? work.error : undefined;
   const peer = sent ? m.toSessionId : m.fromSessionId;
   const name = names.get(peer) ?? peer;
   const icon = m.status === 'delivered' ? MailOpen : m.status === 'queued' ? Mail : MailX;
@@ -1851,7 +1925,8 @@ function MessageRow({
               kind: 'text',
               label: t('collab.messages.withdraw'),
               priority: PINNED,
-              onPress: () => void withdraw(m, names, setErr),
+              disabledReason: busy ? 'running' : undefined,
+              onPress: () => void withdraw(m, workKey, names),
             },
           ]}
         />
@@ -1874,8 +1949,6 @@ function MessagesTab() {
   const messagesBySession = useCollab((s) => s.messagesBySession);
   const [kept, setSelected] = usePersistentState('collab.messages.agent', '');
   const [box, setBox] = usePersistentChoice('collab.messages.box', 'received', MESSAGE_BOXES);
-  // What withdrawing a message failed with, by message.
-  const [rowErr, setRowErr] = useState<Record<string, string>>({});
   const { names, byId } = useSessionIndex(sessions);
   // The agent kept, while it is there; else the first.
   const selected = kept && byId.has(kept) ? kept : (sessions[0]?.sessionId ?? '');
@@ -1888,14 +1961,14 @@ function MessagesTab() {
   const thread = messagesBySession[selected];
   const current = thread?.scope === scope ? thread : undefined;
   const messages = current?.[box] ?? [];
-  const errorKey = (id: string) => JSON.stringify([scope, id]);
-  const setErrOf = (id: string) => (e: string) => setRowErr((all) => ({ ...all, [errorKey(id)]: e }));
+  const workKeyOf = (id: string) => collabMessageWorkKey(scope, id);
 
   const menuOf = (m: CollabMessage): MenuEntry[] => {
     const showOf = (id: string) => {
       const s = byId.get(id);
       return s && shownChat(s) ? () => void showAgent(s) : undefined;
     };
+    const key = workKeyOf(m.id);
     return [
       {
         label: t('collab.messages.showFrom', { name: names.get(m.fromSessionId) ?? m.fromSessionId }),
@@ -1915,7 +1988,13 @@ function MessagesTab() {
       ...(m.status === 'queued'
         ? ([
             'sep',
-            { label: t('collab.messages.withdraw'), icon: <MailX />, danger: true, run: () => void withdraw(m, names, setErrOf(m.id)) },
+            {
+              label: t('collab.messages.withdraw'),
+              icon: <MailX />,
+              danger: true,
+              disabled: collabWork.isRunning(key),
+              run: () => void withdraw(m, key, names),
+            },
           ] as MenuEntry[])
         : []),
     ];
@@ -1974,9 +2053,7 @@ function MessagesTab() {
           textValue={(m) => m.subject || m.id}
           rowMenu={rowMenuOf(menuOf)}
           blankMenu={blankMenu}
-          renderRow={(m) => (
-            <MessageRow m={m} sent={box === 'sent'} names={names} byId={byId} err={rowErr[errorKey(m.id)]} setErr={setErrOf(m.id)} />
-          )}
+          renderRow={(m) => <MessageRow m={m} sent={box === 'sent'} names={names} byId={byId} workKey={workKeyOf(m.id)} />}
         />
       )}
     </TabSection>
@@ -2070,8 +2147,8 @@ function ConfigFiles({
 }: {
   working: CollabConfigWorking | null;
   busy: boolean;
-  save(request: ConfigSave): Promise<void>;
-  run(fn: () => Promise<unknown>): Promise<void>;
+  save(request: ConfigSave): Promise<unknown>;
+  run(fn: () => Promise<unknown>): Promise<unknown>;
 }) {
   const { blankMenu, root } = useContext(Place);
   const scope = useCollab(configScopeOf);
@@ -2099,6 +2176,8 @@ function ConfigFiles({
 
   // The repository may live on a machine other than the selected one.
   // A provider can re-register the same object while the Hub prepares it.
+  // Gate on write authority, service binding, and repository scope (never the
+  // panel's DOM ref) so unmounting mid-request still opens the created file.
   const edit = (newPath?: string) =>
     run(async () => {
       if (!canEdit) return;
@@ -2106,7 +2185,7 @@ function ConfigFiles({
       const binding = serviceRegistry.binding(FileOpenerService);
       if (binding?.impl !== openerSvc) return;
       const current = () =>
-        root.current && target() && serviceRegistry.binding(FileOpenerService) === binding && configScopeOf(useCollab.getState()) === scope;
+        target() && serviceRegistry.binding(FileOpenerService) === binding && configScopeOf(useCollab.getState()) === scope;
       if (!current()) return;
       const file = newPath ? await createConfigFile(newPath) : await ensureConfigFolders();
       if (!current()) return;
@@ -2115,7 +2194,7 @@ function ConfigFiles({
       if (!current()) return;
       const first = files.find((f) => problemsOf(f.path).length > 0) ?? files[0];
       if (first) open(first.path);
-      else setAdding(true);
+      else if (root.current) setAdding(true);
     });
 
   const whyNot = !node || !ready ? t('collab.config.editOffline') : !filesOn || !openerSvc ? t('collab.config.editNoExplorer') : '';
@@ -2282,7 +2361,7 @@ function ManagedConfigTab() {
   const machines = useStore((s) => s.machines);
   const order = useStore((s) => s.order);
 
-  const [run, { busy: acting, error }] = useCollabAction();
+  const { run, busy: acting, error } = useCollabWork(COLLAB_WORK_CONFIG);
   const busy = acting || publication.kind === 'saving' || publication.kind === 'resave';
 
   // A version made while the tab is shown, by this page or by the hub as a
@@ -2307,55 +2386,68 @@ function ManagedConfigTab() {
   useEffect(() => {
     if (canSave) queueConfigSave('opened');
   }, [canSave]);
-  useEffect(() => {
-    if (canSave && !busy && publication.kind === 'queued') void run(() => saveManagedConfig({ kind: 'automatic' }));
-  }, [busy, canSave, publication, run]);
 
   // A removable version: not the newest, nor
   // one a machine runs or keeps.
   const removable = (r: CollabConfigRelease) =>
     !!repository && r !== releases[0] && !activations.some((a) => a.activeVersion === r.version || a.retainedVersions.includes(r.version));
-  const doRemove = async (r: CollabConfigRelease) => {
-    const ok = await confirmDialog({
-      title: t('collab.config.removeTitle', { version: r.version }),
-      message: t('collab.config.removeMessage'),
-      confirm: t('collab.config.remove'),
-      danger: true,
-    });
-    if (ok) await run(() => removeConfigRelease(r.version));
-  };
+  const doRemove = (r: CollabConfigRelease) =>
+    confirmWork(
+      collabWork,
+      COLLAB_WORK_CONFIG,
+      (signal) =>
+        confirmDialog(
+          {
+            title: t('collab.config.removeTitle', { version: r.version }),
+            message: t('collab.config.removeMessage'),
+            confirm: t('collab.config.remove'),
+            danger: true,
+          },
+          signal,
+        ),
+      async () => {
+        await removeConfigRelease(r.version);
+      },
+    );
 
   /** Activates a version on the machines connected now, which the question
    * names (and those it leaves out, not connected); each machine on its
    * own, so that one that fails stops none of the others. */
-  const doActivate = async (r: CollabConfigRelease) => {
+  const doActivate = (r: CollabConfigRelease) => {
     const ready = order.filter((id) => machines[id]?.status === 'ready');
     const away = order.filter((id) => machines[id] && machines[id]!.status !== 'ready');
-    const label = (id: string) => machines[id]?.label ?? id;
+    const label = (id: string) => useStore.getState().machines[id]?.label ?? id;
     if (ready.length === 0) return run(() => Promise.reject(new Error(t('collab.config.activateNone'))));
-    const ok = await confirmDialog({
-      title: t('collab.config.activateTitle', { version: r.version }),
-      message: [
-        t('collab.config.activateMessage', { names: quotedNames(ready.map(label)), n: ready.length }),
-        away.length ? t('collab.config.activateAway', { names: quotedNames(away.map(label)) }) : '',
-        r.hasExecutableMcp ? t('collab.config.activateExec', { n: r.executableMcp.length }) : '',
-      ]
-        .filter(Boolean)
-        .join(' '),
-      confirm: t('collab.config.activateConfirm', { n: ready.length }),
-    });
-    if (!ok) return;
-    await run(async () => {
-      const res = await runBatch(ready, (id) => activateManagedConfig([id], r.version));
-      if (res.done.length) showToast(t('collab.config.activated', { version: r.version, n: res.done.length }));
-      if (res.failed.length)
-        throw new Error(
-          t('collab.config.activateFailed', {
-            names: quotedNames(res.failed.map((f) => label(f.item))),
-            error: collabErrorText(res.failed[0]!.error),
-          }),
-        );
-    });
+    return confirmWork(
+      collabWork,
+      COLLAB_WORK_CONFIG,
+      (signal) =>
+        confirmDialog(
+          {
+            title: t('collab.config.activateTitle', { version: r.version }),
+            message: [
+              t('collab.config.activateMessage', { names: quotedNames(ready.map(label)), n: ready.length }),
+              away.length ? t('collab.config.activateAway', { names: quotedNames(away.map(label)) }) : '',
+              r.hasExecutableMcp ? t('collab.config.activateExec', { n: r.executableMcp.length }) : '',
+            ]
+              .filter(Boolean)
+              .join(' '),
+            confirm: t('collab.config.activateConfirm', { n: ready.length }),
+          },
+          signal,
+        ),
+      async () => {
+        const res = await runBatch(ready, (id) => activateManagedConfig([id], r.version));
+        if (res.done.length) showToast(t('collab.config.activated', { version: r.version, n: res.done.length }));
+        if (res.failed.length)
+          throw new Error(
+            t('collab.config.activateFailed', {
+              names: quotedNames(res.failed.map((f) => label(f.item))),
+              error: collabErrorText(res.failed[0]!.error),
+            }),
+          );
+      },
+    );
   };
 
   /** Stops a node injecting its active version, at once: activating that
@@ -2363,7 +2455,7 @@ function ManagedConfigTab() {
   const doDeactivate = (nodeId: string, version: string) =>
     run(async () => {
       await deactivateManagedConfig([nodeId]);
-      undoToast(t('collab.config.deactivated', { version, node: machines[nodeId]?.label ?? nodeId }), () =>
+      undoToast(t('collab.config.deactivated', { version, node: useStore.getState().machines[nodeId]?.label ?? nodeId }), () =>
         activateManagedConfig([nodeId], version),
       );
     });

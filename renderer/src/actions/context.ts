@@ -7,12 +7,12 @@ import { commandWindow, inWindow } from '@workspace/ui/window';
 import { askToSave, reviewChanges } from '../workbench/unsaved';
 import { captureNavigation, captureWrite } from '../state/writeContext';
 import * as L from '../core/layout';
-import { describeView, leafView } from '../plugin-host/registry';
+import { describeView, leafView, paneView } from '../plugin-host/registry';
 import { detachedRecordForPane, getDetachedCurrent, isDetachedWindow, shownTabs } from '../workbench/detachedWindow';
 import { isLive, type TerminalRecord } from '@workspace/terminal/protocol';
 import { terms, useTerms } from '../state/terms';
 import { TOAST_PAUSE_MAX, useStore, type SettingsView } from '../state/store';
-import { documentGuard, reviewUnsaved, unsavedPanes } from '../state/panes';
+import { documentGuard, documentOf, getUnsaved, reviewUnsaved, unsavedPanes } from '../state/panes';
 import { capturePane, withView } from '@workspace/terminal/panes';
 import { agentOf, agentStatus, paneName, terminalTitle } from '../lib/machine';
 import { procName, SHELLS } from '../core/terminalPlace';
@@ -29,7 +29,7 @@ import {
   type ClosedRecord,
 } from '../workbench/closedPanes';
 import { nameList } from '../workbench/multiSelect';
-import { isSettingsSpot, isWorkspaceSpot, noteFocus, paneOpen, type Place, type SettingsSpot } from '../core/paneHistory';
+import { isSettingsSpot, isWorkspaceSpot, noteFocus, type Place, type SettingsSpot } from '../core/paneHistory';
 import { pageOf } from '../plugin-host/settingsCatalog';
 import { t } from '../i18n';
 import { errorText } from '../lib/api';
@@ -38,17 +38,69 @@ import { setOverlayFocusFallback } from '@workspace/ui/overlay';
 /** Each pane's share of its tab, from the split tree. */
 export const paneRects = L.paneRects;
 
-/** Whether a place of the history is still there: a pane still open, a
- * page of the settings tab while the tab is open, a workspace still there
- * and not the one shown (going to it would change nothing: it got a pane
- * since, which the history has after it). */
+/** Whether a plugin view opts into single-cursor path history (`PaneViewDef.pathHistory`). */
+export const hasPathHistory = (m: string, view: L.PluginView): boolean => {
+  const { def, on } = paneView(view.plugin, view.kind, m);
+  return on && def?.pathHistory === true;
+};
+
+/** Finds another leaf in the same workspace already showing the target document
+ * of a path-history plugin leaf, so history restoration focuses it instead of
+ * duplicating it into the preview pane. */
+export function existingOpenLeaf(
+  layout: L.Layout,
+  m: string,
+  pane: string,
+  leaf: L.PluginLeaf,
+  targetPath: string,
+): { key: string; view: L.PluginView; tab: number } | undefined {
+  const nextView: L.PluginView = {
+    ...leaf.view,
+    path: targetPath,
+    line: undefined,
+    col: undefined,
+    endLine: undefined,
+    endCol: undefined,
+    reveal: undefined,
+  };
+  const wanted = documentOf(m, nextView);
+  const at = L.locate(layout, pane);
+  const ws = at ? layout.workspaces[at.workspace] : undefined;
+  return ws
+    ? L.pluginViews(ws, leaf.view.plugin, leaf.view.kind).find(({ key, view: other }) => {
+        if (key === pane) return false;
+        return wanted ? documentOf(m, other) === wanted : other.path === targetPath;
+      })
+    : undefined;
+}
+
+/** Whether a place of the history is still there: a pane still open (and for a
+ * path-bearing preview entry, still showing that path or still a clean
+ * replaceable preview whose redirect target is not already focused), a page of
+ * the settings tab while the tab is open, or a workspace still there and not
+ * the one shown (going to it would change nothing: it got a pane since, which
+ * the history has after it). */
 export const placeOpen = (p: Place) => {
   if (isSettingsSpot(p)) return !!useStore.getState().settingsTab;
   const layout = useTerms.getState().machines[p.m]?.layout;
-  if (!isWorkspaceSpot(p)) return paneOpen(layout, p.pane);
-  if (!layout?.workspaces.some((w) => w.id === p.ws)) return false;
   const c = useStore.getState().settingsTab?.active ? undefined : current();
-  return !(c?.m === p.m && c.ws?.id === p.ws);
+  if (isWorkspaceSpot(p)) {
+    if (!layout?.workspaces.some((w) => w.id === p.ws)) return false;
+    return !(c?.m === p.m && c.ws?.id === p.ws);
+  }
+  const leaf = layout ? L.findLeaf(layout, p.pane) : null;
+  if (!leaf) return false;
+  if (p.path === undefined) return !(c?.m === p.m && c.focused === p.pane);
+  if (L.isPreviewLeaf(leaf)) {
+    if (leaf.preview.path === p.path) return !(c?.m === p.m && c.focused === p.pane);
+    return true;
+  }
+  if (!L.isPluginLeaf(leaf) || !hasPathHistory(p.m, leaf.view)) return false;
+  if (leaf.view.path === p.path) return !(c?.m === p.m && c.focused === p.pane);
+  if (leaf.view.preview !== true || getUnsaved(p.m, p.pane)) return false;
+  const existing = existingOpenLeaf(layout!, p.m, p.pane, leaf, p.path);
+  if (existing) return !(c?.m === p.m && c.focused === existing.key);
+  return true;
 };
 
 /** The settings tab's view as a place of the history: the page it shows. */
@@ -57,14 +109,26 @@ const settingsSpot = (view: SettingsView): SettingsSpot => ({
   ...(view.machine ? { machine: view.machine } : {}),
 });
 
+export function pluginSpot(m: string, pane: string, view: L.PluginView) {
+  return view.preview === true && typeof view.path === 'string' && hasPathHistory(m, view) ? { m, pane, path: view.path } : { m, pane };
+}
+
 /** The place shown, as the history keeps it: the settings tab's page while
- * the settings tab is shown, else the focused pane of the tab shown, else
- * the workspace shown (one without a pane). */
+ * the settings tab is shown, else the focused pane of the tab shown (with its
+ * path when it is an opt-in unpinned preview or Quick Look leaf), else the
+ * workspace shown (one without a pane). */
 function shownPlace(): Place | undefined {
   const tab = useStore.getState().settingsTab;
   if (tab?.active) return settingsSpot(tab.view);
   const c = current();
-  if (c?.focused) return { m: c.m, pane: c.focused };
+  if (c?.focused) {
+    const leaf = c.tab ? L.leafOf(c.tab.root, c.focused) : null;
+    if (leaf && L.isPluginLeaf(leaf)) return pluginSpot(c.m, c.focused, leaf.view);
+    if (leaf && L.isPreviewLeaf(leaf)) {
+      return { m: c.m, pane: c.focused, path: leaf.preview.path };
+    }
+    return { m: c.m, pane: c.focused };
+  }
   return c?.ws ? { m: c.m, ws: c.ws.id } : undefined;
 }
 
@@ -107,6 +171,17 @@ export function moveTo(steps: () => void) {
     moving--;
   }
   noteShown();
+}
+
+/** Runs history traversal steps without pushing a new entry on top of the
+ * cursor just moved by go() or goForPane(). */
+export function duringHistoryMove(steps: () => void) {
+  moving++;
+  try {
+    steps();
+  } finally {
+    moving--;
+  }
 }
 
 /** The shown machine's selected workspace and tab, and the focused pane. */

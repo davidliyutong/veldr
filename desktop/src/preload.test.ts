@@ -12,7 +12,8 @@ import {
 import { LOCAL_ONLY, MAC_ONLY, MAIN_ONLY, booleanSchema, voidSchema } from '@workspace/desktop-contract/contract/schema';
 import { channels } from './bridge';
 import { answers, exposed, invoked, onDisk, receive, sent } from './fakeElectron';
-import { desktopShellFor } from './preload';
+import { desktopShellFor, initPreload } from './preload';
+import { APP_ORIGIN } from './origin';
 
 const shell = exposed.desktopShell as DesktopShell;
 const common = [
@@ -85,7 +86,7 @@ test('the page gets its channels and the desktopShell bridge, with these functio
   assert.deepEqual(Object.keys(desktopShellFor('darwin')).sort(), [...common, 'haptic', 'privacy', 'titlebar'].sort());
   for (const platform of ['win32', 'linux']) assert.deepEqual(Object.keys(desktopShellFor(platform)).sort(), common);
 
-  // Remote mode disables local-only folderQueue (onOpenFolders) & fullDiskAccess (privacy),
+  // Remote mode disables local-only folderQueue (onOpenFolders) & privacy,
   // exposes remote loopback forwards, and keeps hubs + verifyUser.
   assert.deepEqual(
     Object.keys(desktopShellFor('darwin', false, '15.5.0', 'remote')).sort(),
@@ -128,18 +129,19 @@ test("integrated title bar is macOS's: reports geometry and boolean full-screen 
   sent.length = 0;
 });
 
-test("Full Disk Access is macOS's: three requests on their own channels, carrying from the page only which core's program to show", () => {
+test("the privacy permissions are macOS's: the page names a permission and programs of a fixed set, never a path or URL", () => {
   const privacy = desktopShellFor('darwin').privacy!;
-  assert.deepEqual(Object.keys(privacy).sort(), ['openFullDiskAccess', 'relaunch', 'revealTerminalCore']);
+  assert.deepEqual(Object.keys(privacy).sort(), ['grant', 'relaunch']);
   sent.length = 0;
   const anything = privacy as unknown as Record<string, (arg: unknown) => void>;
-  anything.openFullDiskAccess('https://example.com');
-  anything.revealTerminalCore('/etc/passwd');
-  anything.revealTerminalCore('internal');
+  anything.grant('https://example.com');
+  anything.grant({ permission: 'accessibility', programs: ['/etc/passwd'] });
+  anything.grant({ permission: 'camera', programs: [] });
+  const request = { permission: 'accessibility', programs: ['internal', 'app'] };
+  anything.grant(request);
   anything.relaunch('--inspect');
   assert.deepEqual(sent, [
-    { channel: channels.openFullDiskAccess, value: undefined },
-    { channel: channels.revealTerminalCore, value: 'internal' },
+    { channel: channels.grantPrivacy, value: request },
     { channel: channels.relaunch, value: undefined },
   ]);
   sent.length = 0;
@@ -753,21 +755,26 @@ test('desktopShell exposes generic plugin(id) bridge without hardcoded inspectio
 
   // Invalid params drop before IPC and return endpoint fallback.
   invoked.length = 0;
-  assert.equal(await insp.call('allow', { machine: 'bad/id', workspace: 'ws1' }), false);
+  assert.deepEqual(await insp.call('allow', { machine: 'bad/id', workspace: 'ws1' }), { ok: false });
   assert.equal(await insp.call('undeclared'), undefined);
   assert.equal(await insp.call('stop'), undefined, 'send endpoint cannot be invoked via call');
   assert.deepEqual(invoked, []);
 
-  answers.set('desktop:plugin:inspection:allow', true);
-  assert.equal(await insp.call('allow', { machine: 'local', workspace: 'ws1' }), true);
+  answers.set('desktop:plugin:inspection:allow', { ok: true, grant: 1 });
+  assert.deepEqual(await insp.call('allow', { machine: 'local', workspace: 'ws1' }), { ok: true, grant: 1 });
   assert.deepEqual(invoked, [{ channel: 'desktop:plugin:inspection:allow', args: [{ machine: 'local', workspace: 'ws1' }] }]);
 
   insp.send('stop', 'unexpected');
+  insp.send('revoke', 0);
   insp.send('offer');
   insp.send('undeclared');
   assert.deepEqual(sent, []);
+  insp.send('revoke', 1);
   insp.send('stop');
-  assert.deepEqual(sent, [{ channel: 'desktop:plugin:inspection:stop', value: undefined }]);
+  assert.deepEqual(sent, [
+    { channel: 'desktop:plugin:inspection:revoke', value: 1 },
+    { channel: 'desktop:plugin:inspection:stop', value: undefined },
+  ]);
 
   // Empty plugin registry exposes no plugin bridges; mode/platform restrictions filter per window.
   assert.equal(desktopShellFor('darwin', false, '15.5.0', 'local', {}).plugin!('inspection'), undefined);
@@ -812,7 +819,28 @@ test('the opener routes commands and close replies to one child and forgets an a
     assert.deepEqual(sent, [{ channel: channels.closeAnswer, value: 'stay', extra: [{ id: 'detached:abc', request: 'once' }] }]);
     await child.windows!.dock();
     assert.deepEqual(invoked, [{ channel: channels.windowDock, args: [undefined, { id: 'detached:abc', request: undefined }] }]);
+    sent.length = 0;
+    shell.windows!.ready!();
+    child.windows!.ready!();
+    assert.deepEqual(sent, [
+      { channel: channels.windowReady, value: undefined },
+      { channel: channels.windowReady, value: undefined, extra: [{ id: 'detached:abc', request: undefined }] },
+    ]);
   } finally {
     for (const off of offs) off();
+  }
+});
+
+test('initPreload skips inherited about:blank auxiliary popups without exposing bridges', () => {
+  const prevChannels = exposed.desktopChannels;
+  const prevShell = exposed.desktopShell;
+  delete exposed.desktopChannels;
+  delete exposed.desktopShell;
+  try {
+    assert.equal(initPreload({ origin: APP_ORIGIN, pathname: 'blank' }, true), false);
+    assert.deepEqual(Object.keys(exposed), []);
+  } finally {
+    exposed.desktopChannels = prevChannels;
+    exposed.desktopShell = prevShell;
   }
 });

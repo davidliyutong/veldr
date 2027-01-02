@@ -10,7 +10,7 @@ import { pgidOf, startToken } from '../../../../backend/machine/sys/proc.ts';
 import { discard } from '../../../../backend/shared/lib/log.ts';
 import { chatMachine } from '../index.ts';
 import { AgentProcesses } from '../agentproc.ts';
-import { GROUPS_DIR, GroupLedger, groupMembers, parseRecord, sweepGroups, type GroupRecord } from '../groups.ts';
+import { GROUPS_DIR, GroupLedger, groupMembers, parseRecord, sessionKey, sweepGroups, type GroupRecord } from '../groups.ts';
 import { logs } from './adapterFixture.ts';
 import { Client, eventually } from './host/testing.ts';
 
@@ -105,14 +105,11 @@ async function housekeep(run: string) {
     base,
     host: join(base, 'host'),
     run,
-    hcSocket: join(run, 'hc.sock'),
     logger: discard,
-    expand: (p) => p,
     environ: () => ({}),
-    coreKind: async () => null,
-    runHidden: async () => {},
-    killHidden: async () => false,
-    sessions: () => [],
+    launchService: async () => {
+      throw Error('unexpected service launch');
+    },
     signal: new AbortController().signal,
   });
   await feature.housekeep!(new Date());
@@ -180,9 +177,17 @@ describe('records', () => {
     await sweepGroups({ dir, logger });
     expect([mine, later, fresh].every(existsSync)).toBe(true);
     expect([old, gone].some(existsSync)).toBe(false);
-    expect(log).toEqual([]);
+    expect(log.join(' ')).toContain('unreadable ownership record');
     // No directory: nothing to do.
     await sweepGroups({ dir: join(dir, 'none'), logger });
+
+    // Standalone macOS chat-host.mjs preserves native sysctl (non-`ps:`) records
+    // for the native node's sweepGroups() instead of deleting them.
+    const nativeRec = writeRecord(dir, record({ host: 999999, hostStart: '1700000000.123456' }), '6'.repeat(16));
+    const psGoneRec = writeRecord(dir, record({ host: 999999, hostStart: 'ps:Thu Jan 1 00:00:00 1970' }), '7'.repeat(16));
+    await sweepGroups({ dir, logger, standaloneDarwin: true });
+    expect(existsSync(nativeRec)).toBe(true);
+    expect(existsSync(psGoneRec)).toBe(false);
   });
 
   test('Linux groupMembers traverses /proc/<pid>/task/*/children without full /proc scan and falls back when a recorded member exits or children is unavailable', async () => {
@@ -371,6 +376,118 @@ extendedDescribe('what a host that was killed left', () => {
     expect(readdirSync(dir)).toEqual([]);
   });
 
+  test('aborting registration never releases the exec gate and leaves no active group', async () => {
+    const dir = tempDir('groups-');
+    const ready = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    class PausedLedger extends GroupLedger {
+      override async add(...args: Parameters<GroupLedger['add']>) {
+        await super.add(...args);
+        ready.resolve();
+        await release.promise;
+      }
+    }
+    const ledger = new PausedLedger({ dir: join(dir, GROUPS_DIR), logger: discard, lookMs: 100 });
+    const procs = new AgentProcesses({ ledger });
+    try {
+      const ac = new AbortController();
+      const pending = procs.spawn([SH, '-c', 'echo executed > ran'], { cwd: dir, env, signal: ac.signal });
+      await ready.promise;
+      ac.abort(Error('cancelled registration'));
+      release.resolve();
+      await expect(pending).rejects.toThrow('cancelled registration');
+      expect(existsSync(join(dir, 'ran'))).toBe(false);
+      expect(procs.size).toBe(0);
+    } finally {
+      release.resolve();
+      await procs.close();
+    }
+    expect(readdirSync(join(dir, GROUPS_DIR))).toEqual([]);
+  });
+
+  test('losing a holder ends only its proven group and releases its chat after cleanup', async () => {
+    const dir = tempDir('groups-');
+    const ledger = new GroupLedger({ dir: join(dir, GROUPS_DIR), logger: discard, lookMs: 50 });
+    const procs = new AgentProcesses({ ledger });
+    await procs.recover(200);
+    try {
+      const group = procs.forSession('first');
+      const p = await group.spawn([SH, '-c', `trap '' TERM; sleep 30 & echo $! > ${dir}/bg; cat`], { cwd: dir, env });
+      own(p.pid, true);
+      const member = own(await pidIn(join(dir, 'bg')));
+      await eventually('group committed', () => recorded(join(dir, GROUPS_DIR), member), 5000);
+      const sibling = await procs.forSession('second').spawn([SH, '-c', 'cat'], { cwd: dir, env });
+      expect(ledger.ownsHolder(p)).toBe(true);
+      process.kill(p.supervisor, 'SIGKILL');
+      await p.exited;
+      expect(p.status()).toContain('holder exited');
+      await expect(group.spawn([SH, '-c', 'exit 1'], { cwd: dir, env })).rejects.toThrow('cannot restart');
+      await p.stop({ grace: 100, term: 200 });
+      await eventually('orphaned group gone', () => !groupThere(p.pid));
+      expect(alive(sibling.pid)).toBe(true);
+      const next = await group.spawn([SH, '-c', 'exit 0'], { cwd: dir, env });
+      await next.stop({ grace: 500, term: 200 });
+      expect(next.status()).toBe('exit status 0');
+    } finally {
+      await procs.close();
+    }
+    expect(readdirSync(join(dir, GROUPS_DIR))).toEqual([]);
+  }, 20000);
+
+  test('a corrupt record quarantines its chat and provider session even after reimport', async () => {
+    const dir = tempDir('groups-');
+    const opts = { dir, logger: discard, lookMs: 100 };
+    const first = new AgentProcesses({ ledger: new GroupLedger(opts) });
+    const other = new AgentProcesses({ ledger: new GroupLedger(opts) });
+    try {
+      const original = first.forSession('original', 'codex', 'provisional');
+      const p = await original.spawn([SH, '-c', 'cat'], { cwd: dir, env });
+      await original.bindSession('codex', 'private-thread');
+      const [file] = readdirSync(dir).filter((n) => n.endsWith('.json'));
+      expect(file).not.toContain('private-thread');
+      writeFileSync(join(dir, file!), '{');
+      const probe = (id: string, kind: string, session: string) =>
+        other.forSession(id, kind, session).spawn([SH, '-c', 'exit 0'], { cwd: dir, env, drain: 0 });
+      await expect(probe('original', 'codex', '')).rejects.toThrow('incomplete agent ownership');
+      await expect(probe('reimport', 'codex', 'private-thread')).rejects.toThrow('incomplete agent ownership');
+      const fresh = await probe('different', 'pi', 'private-thread');
+      await fresh.stop({ grace: 500, term: 200, drain: 0 });
+      expect(fresh.status()).toBe('exit status 0');
+      expect(alive(p.pid)).toBe(true);
+    } finally {
+      await Promise.all([first.close(), other.close()]);
+    }
+  });
+
+  test('an unverifiable group blocks only its recorded chat on a later host', async () => {
+    const dir = tempDir('groups-');
+    const unrelated = detached('exec sleep 30', dir);
+    const file = writeRecord(
+      dir,
+      record({
+        session: sessionKey('blocked'),
+        conversation: sessionKey(JSON.stringify(['kimi', 'chat-key'])),
+        supervisor: { pid: GONE.host, start: GONE.hostStart },
+        pgid: unrelated.pid!,
+        start: 'another process',
+      }),
+    );
+    const procs = new AgentProcesses({ ledger: new GroupLedger({ dir, logger: discard, lookMs: 100 }) });
+    try {
+      await expect(procs.forSession('blocked').spawn([SH, '-c', 'exit 0'], { cwd: dir, env })).rejects.toThrow('cannot restart');
+      await expect(procs.forSession('new-chat', 'kimi', 'chat-key').spawn([SH, '-c', 'exit 0'], { cwd: dir, env })).rejects.toThrow(
+        'cannot restart',
+      );
+      expect(existsSync(file)).toBe(true);
+      const other = await procs.forSession('other').spawn([SH, '-c', 'exit 0'], { cwd: dir, env });
+      await other.stop({ grace: 500, term: 100 });
+      expect(other.status()).toBe('exit status 0');
+      expect(alive(unrelated.pid!)).toBe(true);
+    } finally {
+      await procs.close();
+    }
+  }, 10000);
+
   describe('a chat host that is killed', () => {
     const HOST = join(import.meta.dir, '..', '..', 'tests', 'fixtures', 'testdata', 'hostmain.ts');
 
@@ -441,21 +558,19 @@ extendedDescribe('what a host that was killed left', () => {
       return { run, cwd, records: join(run, GROUPS_DIR) };
     }
 
-    test('the next host ends what its agent left in its group after the agent ended on its input', async () => {
+    test('control EOF ends the whole group before a replacement host starts', async () => {
       const { run, cwd, records } = setup();
       const { host, pid } = await hostWithAgent(run, cwd, `sleep 300 & echo $! > ${cwd}/bg; cat > /dev/null`);
       const bg = own(await pidIn(join(cwd, 'bg')));
       await eventually('the host looked at the group', () => recorded(records, bg), 5000);
       await killed(host);
-      // The agent ends on its input's end; what it left runs on, in its group.
       await eventually("the agent's program is gone", () => !alive(pid), 5000);
-      expect(alive(bg)).toBe(true);
-      expect(pgidOf(bg)).toBe(pid);
+      await eventually('the holder reaps the background process', () => !alive(bg), 5000);
       const next = startHost(run, 'cat > /dev/null');
       await eventually('the group is gone', () => !groupThere(pid), 10_000);
       await eventually('its record is gone', () => readdirSync(records).length === 0, 5000);
       expect(next.exitCode).toBeNull();
-    });
+    }, 15000);
 
     test('chatMachine.housekeep wires sweepGroups to <run>/chat-agents', async () => {
       const { run, cwd, records } = setup();
@@ -469,7 +584,7 @@ extendedDescribe('what a host that was killed left', () => {
       expect(readdirSync(records)).toEqual([]);
     });
 
-    test('the next host ends an agent that ignores its input and SIGTERM, SIGKILL after the grace', async () => {
+    test('the holder ends an agent ignoring input and SIGTERM as the next host starts', async () => {
       const { run, cwd, records } = setup();
       const { host, pid } = await hostWithAgent(run, cwd, null);
       await killed(host);
@@ -478,6 +593,6 @@ extendedDescribe('what a host that was killed left', () => {
       startHost(run, 'cat > /dev/null');
       await eventually('the group is gone', () => !groupThere(pid), 10_000);
       await eventually('its record is gone', () => readdirSync(records).length === 0, 5000);
-    });
+    }, 15000);
   });
 });

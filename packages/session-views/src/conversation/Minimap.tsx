@@ -15,6 +15,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -27,7 +28,7 @@ import { ChevronsUp } from 'lucide-react';
 import { locale, t } from '@workspace/session-i18n';
 import { disabledTriggerProps } from '@workspace/ui/disabled';
 import { Tooltip } from '@workspace/ui/Tooltip';
-import type { Item, MessageItem } from '@workspace/conversation/model';
+import { itemsChangeIndex, type Item, type MessageItem } from '@workspace/conversation/model';
 import type { VirtualLayout } from './virtual';
 import './minimap.css';
 
@@ -101,8 +102,6 @@ export function minimapMarks(items: readonly Item[], layout: VirtualLayout): Min
   return out;
 }
 
-const marksKey = (marks: readonly MinimapMark[]): string => marks.map((m) => `${m.id}\t${m.pos}\t${m.text}\t${m.at ?? ''}`).join('\n');
-
 /** When a message was written, shortly: the time today, else the day too. */
 export function markTime(at: string | undefined, now = new Date()): string | undefined {
   if (!at) return undefined;
@@ -141,12 +140,47 @@ export interface MinimapProps {
   onJump(id: string): void;
 }
 
+/** Minimum layout height change (px or 2% of total height) before the minimap
+ * recomputes mark positions during live tail streaming. */
+const STREAM_HEIGHT_THRESHOLD_PX = 80;
+const STREAM_HEIGHT_THRESHOLD_RATIO = 0.02;
+
+function sameMinimapProps(a: MinimapProps, b: MinimapProps): boolean {
+  if (
+    a.scrollRef !== b.scrollRef ||
+    a.agent !== b.agent ||
+    a.earlier !== b.earlier ||
+    a.onLoadEarlier !== b.onLoadEarlier ||
+    a.onJump !== b.onJump
+  ) {
+    return false;
+  }
+  if (a.items === b.items && a.layout === b.layout) return true;
+  const n = b.items.length;
+  if (n === 0 || a.items.length !== n) return false;
+  if (a.layout.totalHeight <= 0 || b.layout.totalHeight <= 0) return false;
+  if (a.layout.prefixVersion !== b.layout.prefixVersion) return false;
+  if (itemsChangeIndex(a.items, b.items) < n - 1) return false;
+  const aLast = a.items[n - 1];
+  const bLast = b.items[n - 1];
+  if (aLast.id !== bLast.id || aLast.kind !== bLast.kind) return false;
+  const liveTail =
+    (aLast.kind === 'message' || aLast.kind === 'thought') &&
+    (bLast.kind === 'message' || bLast.kind === 'thought') &&
+    aLast.live === true &&
+    bLast.live === true;
+  const runningToolTail =
+    aLast.kind === 'tool' && bLast.kind === 'tool' && aLast.status === 'in_progress' && bLast.status === 'in_progress';
+  if (!liveTail && !runningToolTail) return false;
+  if (aLast.kind === 'message' && bLast.kind === 'message') {
+    if (aLast.role !== bLast.role || aLast.at !== bLast.at || firstLine(aLast) !== firstLine(bLast)) return false;
+  }
+  const threshold = Math.max(STREAM_HEIGHT_THRESHOLD_PX, a.layout.totalHeight * STREAM_HEIGHT_THRESHOLD_RATIO);
+  return Math.abs(b.layout.totalHeight - a.layout.totalHeight) < threshold;
+}
+
 export const Minimap = memo(function Minimap({ items, layout, scrollRef, agent, earlier, onLoadEarlier, onJump }: MinimapProps) {
-  const computed = minimapMarks(items, layout);
-  const key = marksKey(computed);
-  // The same marks while they look the same (streamed text moves none).
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const marks = useMemo(() => computed, [key]);
+  const marks = useMemo(() => minimapMarks(items, layout), [items, layout]);
   const rootRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<HTMLDivElement>(null);
   /** The rail item the Tab key reaches (roving focus): a mark's id or EARLIER. */
@@ -156,7 +190,9 @@ export const Minimap = memo(function Minimap({ items, layout, scrollRef, agent, 
 
   const hasEarlier = earlier !== undefined;
   const hasEarlierRef = useRef(hasEarlier);
-  hasEarlierRef.current = hasEarlier;
+  useLayoutEffect(() => {
+    hasEarlierRef.current = hasEarlier;
+  });
 
   // The part in view, and whether there is more than it (data-fits, which
   // the rail is drawn with until it is known): written straight to the rail
@@ -307,4 +343,4 @@ export const Minimap = memo(function Minimap({ items, layout, scrollRef, agent, 
       </div>
     </div>
   );
-});
+}, sameMinimapProps);

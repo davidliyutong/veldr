@@ -1,8 +1,15 @@
 /* ---------- dragging panes, tabs and workspaces ---------- */
-body.dragging,
-body.dragging * {
-  cursor: grabbing !important;
+body.dragging {
+  -webkit-user-select: none;
   user-select: none;
+}
+body.dragging::after {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--ds-layer-drag) - 1);
+  cursor: grabbing;
+  -webkit-app-region: no-drag;
 }
 .drag-ghost {
   position: fixed;
@@ -27,16 +34,15 @@ body.dragging * {
 }
 .drop-marker {
   position: fixed;
+  left: 0;
+  top: 0;
   z-index: var(--ds-layer-drag);
   pointer-events: none;
   border: 2px solid var(--accent);
   border-radius: var(--radius);
   background: var(--accent-soft);
-  transition:
-    left 0.08s,
-    top 0.08s,
-    width 0.08s,
-    height 0.08s;
+  transform-origin: 0 0;
+  will-change: transform;
 }
 .drop-marker[data-zone='center'] {
   border-style: dashed;

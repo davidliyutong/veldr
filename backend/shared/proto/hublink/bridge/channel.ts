@@ -16,6 +16,7 @@ import {
   errMsg,
   exceedsLimit,
   isChannelControl,
+  restartClose,
   later,
   utf8Encoder,
   type ChannelControl,
@@ -143,6 +144,7 @@ export async function serveHublinkChannel(
       finish('channel', code, reason);
     },
   };
+  if (port instanceof HublinkStreamPort) port.bindChannel(ch);
   const take = (data: Message | Ack) => {
     if (state.kind !== 'open') return;
     try {
@@ -206,6 +208,7 @@ export async function serveHublinkChannel(
     port.listen(receive, gone);
     if (state !== opening) return;
     const req = new Request(head.url, { headers: head.headers, signal: opening.request.signal });
+    if (port instanceof HublinkStreamPort) port.bindRequest(req);
     res = await handle(req, upgrade);
   } catch {
     open = undefined;
@@ -256,7 +259,7 @@ export function channelClient(
     port.close();
     on.close?.(code, reason);
   };
-  const gone = () => ended(ABNORMAL, port.closeReason || '');
+  const gone = () => ended(restartClose(port.closeReason)?.code ?? ABNORMAL, port.closeReason || '');
   const post = channelWriter(port, gone);
   const ack = () => {
     clearTimeout(ackTimer);

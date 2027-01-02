@@ -9,16 +9,18 @@ import {
   net,
   powerMonitor,
   safeStorage,
+  screen,
   session,
   shell,
   systemPreferences,
   WebContentsView,
   type WebContentsViewConstructorOptions,
 } from 'electron';
-import { spawn } from 'node:child_process';
+import { startDial } from '../../../backend/shared/native/dial';
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { electronPort, type ElectronPort } from '../../../backend/shared/proto/hublink/bridge';
+import { getLoadedNativeAddonSync } from '../../../backend/shared/native/index';
 import { dataDir, NAME, SLUG } from '../../../backend/shared/lib/brand';
 import type { OpenedFolders } from '@workspace/desktop-contract';
 import { BrowserCdpController } from '../browserCdp';
@@ -45,7 +47,6 @@ import {
   hubEnv,
   hubSpawnSpec,
   nodeInstance,
-  resolveRtcBin,
   stdioChild,
   userHome,
   verifyKey,
@@ -53,9 +54,11 @@ import {
 } from '../hub';
 import { DesktopBrowserBridge } from '../hubBridge';
 import { formatRemoteAgentNotification, RemoteHubManager } from '../hubs';
+import { DEFAULT_MATERIAL } from '../material';
 import { remoteHubPartition } from '../origin';
+import { sweepReclaimStagingDirs } from '../partition';
 import { foldersOf, hubResources, quitsWithLastWindow, uiDir } from '../platform';
-import { APP_PARTITION, blocksWebAuthn, BROWSER_PARTITION, hostResolver } from '../policy';
+import { APP_PARTITION, blocksWebAuthn, hostResolver } from '../policy';
 import { DesktopPresenceMonitor } from '../presence';
 import { serveApp } from '../protocol';
 import { RemoteBrowserLinks } from '../remoteBrowser';
@@ -63,6 +66,7 @@ import { RemoteForwardsManager } from '../remoteForwards';
 import { fileRemoteForwardStore, REMOTE_FORWARDS_FILE } from '../remoteForwards/saved';
 import { RemoteVaultRouter } from '../remoteVault';
 import { startupGate } from '../startup';
+import { createStartupStateStore, readStartupState, resolveStartupBounds, STARTUP_STATE_FILE } from '../startupState';
 import { dirAssets } from '../uiAssets';
 import { unlockStore } from '../unlockStore';
 import { verifier } from '../verify';
@@ -70,12 +74,14 @@ import { DEFAULT_LOCAL_HUB_ID, VscodeHost } from '../vscodeHost';
 import { electronIconFetcher, WebAppIcons } from '../webAppIcons';
 import { FaviconCache, ProfileWhitelist } from '../webApps';
 import { WebAppsCatalog } from '../webAppsCatalog';
+import { BrowserProxy, BROWSER_PROXY_FILE } from '../browser/proxy';
 import { helloFor, helloKeysFor } from '../windowsHello';
 import { buildAppMenu } from './menu';
 import {
   applyBindings,
   applySettings,
   describeError,
+  drawnMaterial,
   keychainStep,
   proofPurpose,
   runPowerShell,
@@ -86,21 +92,49 @@ import {
 import { ensureRemoteHubRouter, installWindowPermissions, openExternal } from './protocol';
 import {
   broadcastAppIcon,
+  broadcastProxyRules,
   broadcastWebAppsCatalog,
   broadcastDiagnostic,
   broadcastForwardsChanged,
   broadcastHubStatus,
   broadcastPairProgress,
   broadcastPresence,
+  captureMainWindowGeometry,
   liveWindows,
   advanceQuit,
   hubOfWindow,
+  MAIN_WINDOW_ID,
   type MainState,
 } from './state';
 import { appUpdates } from './updates';
 import type { WindowController } from './windows';
 
+const postReadyCancels = new WeakMap<MainState, () => void>();
+
+/** Schedules non-critical post-ready startup work via `setImmediate`, cancelling
+ * it if the app quits, shuts down, or enters fatal error teardown before it runs. */
+function schedulePostReady(state: MainState, task: () => void): void {
+  postReadyCancels.get(state)?.();
+  if (state.quitting || state.reportingError || state.systemShutdown) return;
+  let active = true;
+  const id = setImmediate(() => {
+    if (!active) return;
+    active = false;
+    postReadyCancels.delete(state);
+    if (state.quitting || state.reportingError || state.systemShutdown) return;
+    task();
+  });
+  postReadyCancels.set(state, () => {
+    if (!active) return;
+    active = false;
+    clearImmediate(id);
+    postReadyCancels.delete(state);
+  });
+}
+
 function disposeRuntimeServices(state: MainState): void {
+  postReadyCancels.get(state)?.();
+  state.startupState?.dispose();
   state.extensions?.dispose();
   state.plugins?.dispose();
   state.stopDevWatch();
@@ -110,6 +144,7 @@ function disposeRuntimeServices(state: MainState): void {
   state.desktopBrowserBridge?.dispose();
   state.browserCdp?.dispose();
   state.remoteForwards?.closeAll();
+  state.browserProxy?.close();
   state.remoteHubs?.dispose();
   state.browserHost?.dispose();
   state.vscodeHost?.dispose();
@@ -119,6 +154,7 @@ export async function failApp(state: MainState, error: unknown): Promise<void> {
   if (state.reportingError || state.quitting) return;
   state.reportingError = true;
   state.bootGate?.abort();
+  state.bootGate = undefined;
   console.error(error);
   // Stop before showing a modal dialog, including after a startup timeout.
   disposeRuntimeServices(state);
@@ -140,6 +176,11 @@ export async function failApp(state: MainState, error: unknown): Promise<void> {
 /** Registers OS quit, activate, second-instance, open-file, and signal handlers. */
 export function registerAppLifecycle(state: MainState, windows: WindowController): void {
   app.on('before-quit', (event) => {
+    if (!state.screenshotMode.enabled && state.startupState) {
+      const main = state.windows.get(MAIN_WINDOW_ID);
+      const geom = main?.kind === 'main' && main.revealed ? captureMainWindowGeometry(main.win) : undefined;
+      state.startupState.flush(geom?.bounds, geom?.maximized);
+    }
     // Close tracked windows sequentially (dirty windows first) so cancelling quit
     // on any window with unsaved changes never destroys clean windows.
     if (!state.stopped && !state.systemShutdown && liveWindows(state).length) {
@@ -154,6 +195,7 @@ export function registerAppLifecycle(state: MainState, windows: WindowController
     }
     state.quitting = true;
     state.bootGate?.abort();
+    state.bootGate = undefined;
     disposeRuntimeServices(state);
     state.notifications.closeAll();
     if (state.stopped) return;
@@ -259,6 +301,7 @@ export async function bootApp(
   });
   powerMonitor.on('suspend', () => {
     state.plugins?.emitPowerEvent('suspend');
+    state.extensions?.pauseHeartbeat();
     if (!state.quitting) state.presence?.onSuspend();
   });
   powerMonitor.on('unlock-screen', () => {
@@ -269,6 +312,7 @@ export async function bootApp(
   // VPN tunnels such as NetBird that need handshake time after wake).
   powerMonitor.on('resume', () => {
     if (state.quitting) return;
+    state.extensions?.resumeHeartbeat();
     state.presence?.onResume();
     state.remoteHubs?.onSystemResume();
     if (state.serving && state.hub) {
@@ -302,23 +346,20 @@ export async function bootApp(
   const ui = devPath('UI_DIR') ?? uiDir(app.getAppPath(), app.isPackaged);
   if (!devMode.viteOrigin && !existsSync(join(ui, 'index.html'))) throw new DesktopError('desktop.uiMissing', ui);
   state.assets = devMode.viteOrigin ? viteAssets(devMode.viteOrigin) : dirAssets(ui);
-  const rtcBin = resolveRtcBin({
+  const nativeAddon = {
     env: process.env,
     hubBin,
-    repoRoot,
-    isPackaged: app.isPackaged,
+    devDir: !app.isPackaged && repoRoot ? join(repoRoot, 'dist', 'native') : null,
+    resourcesPath: process.resourcesPath,
     platform,
-  });
+    standalone: app.isPackaged,
+  };
+  if (!getLoadedNativeAddonSync(nativeAddon)) throw Error('native desktop transport required');
   const hubSpawn = hubSpawnSpec(devMode.hubCommand, devMode.hubArgs, platform);
   const spawner: HubSpawner = {
     fork: () =>
       stdioChild(
-        spawn(hubSpawn.command, hubSpawn.args, {
-          stdio: ['pipe', 'pipe', 'pipe'],
-          env: hubEnv(process.env, home, platform),
-          cwd: home,
-          windowsHide: true,
-        }),
+        startDial({ executable: hubSpawn.command, args: hubSpawn.args, env: hubEnv(process.env, home, platform), cwd: home }),
         (end) => electronPort(end as ElectronPort),
       ),
     pair: () => {
@@ -338,8 +379,26 @@ export async function bootApp(
       payload: devPath('DESKTOP_PAYLOAD'),
       agentDir: devPath('AGENT_DIR') ?? resources.machines,
       aiRuntimeDir: devPath('AI_RUNTIME_DIR') ?? resources.aiRuntime,
-      ...(rtcBin ? { rtcBin } : {}),
       seedDirs: seed ? [seed] : undefined,
+    },
+    workspaceChanged: (retry) => {
+      if (state.quitting || state.reportingError) return;
+      buildAppMenu(state, windows.showMain);
+      if (!retry || unattended(state.dev)) return;
+      void dialog
+        .showMessageBox({
+          type: 'warning',
+          title: NAME,
+          message: translateFor(state, 'desktop.workspacePaused'),
+          detail: translateFor(state, 'desktop.workspaceRecovery'),
+          buttons: [translateFor(state, 'desktop.menu.restartWorkspace'), translateFor(state, 'dialog.cancel')],
+          defaultId: 0,
+          cancelId: 1,
+        })
+        .then(({ response }) => {
+          if (response === 0) retry();
+        })
+        .catch((err) => console.error(err));
     },
     lost: (error) => {
       state.diagnostics.flushChannel('shell:hub', 'error');
@@ -369,10 +428,63 @@ export async function bootApp(
   installWindowPermissions(ses, origin, platform);
 
   const userDataDir = app.getPath('userData');
+  // Pre-seed appearance, locale, and validated window geometry from the
+  // lightweight startup cache BEFORE building the menu or creating BrowserWindow
+  // so frame 0 matches the user's theme, material, zoom, and traffic lights.
+  const startupFile = join(userDataDir, STARTUP_STATE_FILE);
+  const cachedStartup = state.screenshotMode.enabled ? undefined : readStartupState(startupFile);
+  let initialWindowOpts: { bounds?: Electron.Rectangle; maximized?: boolean } | undefined;
+  if (cachedStartup) {
+    nativeTheme.themeSource = cachedStartup.theme;
+    state.theme = cachedStartup.theme;
+    state.material = state.screenshotMode.disableMaterial ? DEFAULT_MATERIAL : cachedStartup.material;
+    state.zoomFactor = cachedStartup.zoom;
+    state.uiFontSize = cachedStartup.uiFontSize;
+    state.language = cachedStartup.language;
+    if (state.platform === 'darwin') state.adapters.browserVibrancy.setEnabled(!!drawnMaterial(state)?.vibrancy);
+    if (cachedStartup.bounds) {
+      const workArea = screen.getDisplayMatching(cachedStartup.bounds).workArea;
+      initialWindowOpts = {
+        bounds: resolveStartupBounds(cachedStartup.bounds, workArea),
+        maximized: cachedStartup.maximized,
+      };
+    } else if (cachedStartup.maximized) {
+      initialWindowOpts = { maximized: true };
+    }
+  }
+  if (!state.screenshotMode.enabled) {
+    state.startupState = createStartupStateStore(
+      startupFile,
+      {
+        theme: state.theme,
+        material: state.material,
+        zoom: state.zoomFactor,
+        uiFontSize: state.uiFontSize,
+        language: state.language,
+        ...(cachedStartup?.bounds ? { bounds: cachedStartup.bounds } : {}),
+        ...(cachedStartup?.maximized !== undefined ? { maximized: cachedStartup.maximized } : {}),
+      },
+      { persisted: cachedStartup !== undefined },
+    );
+  }
+  // Create the hidden main window immediately after protocol and startup state
+  // setup so Chromium renderer boot and asset loading overlap initializing the
+  // remaining main-process services and the built-in hub.
+  const gate = startupGate(() => {
+    state.bootGate = undefined;
+    const main = state.windows.get(MAIN_WINDOW_ID);
+    if (main?.kind === 'main' && main.showWindow) main.showWindow();
+    else if (state.mainWindow && !state.mainWindow.isDestroyed()) state.mainWindow.show();
+  });
+  state.bootGate = gate;
+  windows.createWindow(initialWindowOpts);
+
   // Where the windows' downloads were saved, for the downloads panel's Show
   // in Finder and Open (downloads.ts); a paired hub's sessions are followed
   // as they are set up (protocol.ts ensureRemoteHubRouter).
-  state.downloads = new DownloadRecords(fileDownloadsHost(join(userDataDir, 'downloads.json'), shell));
+  state.downloads = new DownloadRecords(fileDownloadsHost(join(userDataDir, 'downloads.json'), shell), undefined, (hubId) =>
+    hubId === DEFAULT_LOCAL_HUB_ID ? () => {} : (state.remoteHubs?.acquireActivity(hubId, 'download') ?? (() => {})),
+  );
   ses.on('will-download', (_ev, item) => state.downloads?.track(DEFAULT_LOCAL_HUB_ID, origin, item));
   // A web page's right-click in the browser pane: the shell's menu.
   state.adapters.onBrowserContextMenu = (wc, params) => browserContextMenu(state, wc, params);
@@ -382,7 +494,7 @@ export async function bootApp(
   const hubsManager = new RemoteHubManager({
     userDataDir,
     safeStorage,
-    rtcBin,
+    nativeAddon,
     localHub: (path, init) => host.fetch(path, init),
     appVersion: app.getVersion(),
     platform,
@@ -435,6 +547,7 @@ export async function bootApp(
       state.remoteVault?.invalidate(hubId);
       state.downloads?.forgetHub(hubId);
       state.remoteForwards?.onHubRemoved(hubId);
+      state.browserProxy?.forgetHub(hubId);
       state.remoteBrowserLinks?.disconnect(hubId);
       for (const entry of liveWindows(state)) {
         if (entry.kind === 'detached' && entry.hubId === hubId) entry.win.destroy();
@@ -481,6 +594,7 @@ export async function bootApp(
   const forwardsManager = new RemoteForwardsManager({
     sessions: hubsManager,
     getDeviceId: (hubId) => hubsManager.store.get(hubId)?.deviceId || hubsManager.deviceKeys.cachedPublicKeyHex(),
+    acquireActivity: (hubId) => hubsManager.acquireActivity(hubId, 'forward'),
     onChanged: (ev) => broadcastForwardsChanged(state, ev),
     // The manual forwards come back once their Hub is connected.
     store: fileRemoteForwardStore(join(userDataDir, REMOTE_FORWARDS_FILE)),
@@ -521,6 +635,10 @@ export async function bootApp(
       }),
   });
   state.profileWhitelist = profiles;
+  // Populate allowed profiles and UA modes synchronously before any early
+  // browser.create IPC arrives; icon fetching stays deferred until post-ready
+  // (state.webAppIcons is constructed below) so persist:browser stays lazy.
+  profiles.sync();
   webApps.onChange((rev) => {
     profiles.sync();
     broadcastWebAppsCatalog(state, rev);
@@ -545,10 +663,31 @@ export async function bootApp(
       if (!part.ok || !state.browserHost) return undefined;
       state.browserHost.configureSession(part.partition);
       const partSes = session.fromPartition(part.partition);
-      return electronIconFetcher((o) => net.request({ ...o, session: partSes }));
+      const fetchIcon = electronIconFetcher((o) => net.request({ ...o, session: partSes }));
+      return async (url, init) => {
+        await state.browserHost?.proxyReady(part.partition);
+        return fetchIcon(url, init);
+      };
     },
     onIcon: (update) => broadcastAppIcon(state, update),
   });
+
+  const browserProxy = new BrowserProxy({
+    path: join(home, dataDir(nodeInstance(instance)), BROWSER_PROXY_FILE),
+    open: (hubId, path, on) => {
+      if (hubId === DEFAULT_LOCAL_HUB_ID) return host.channel(path, on);
+      const router = ensureRemoteHubRouter(state, hubId);
+      if (!router) throw new Error('unknown hub');
+      return router.channel(path, on);
+    },
+    systemProxy: (url) => app.resolveProxy(url),
+    onChange: (moved) => {
+      state.browserHost?.applyProxy(moved);
+      broadcastProxyRules(state);
+    },
+    log: (message) => state.diagnostics.record({ channel: 'shell:browser', level: 'warn', code: 'proxy_rules', message }),
+  });
+  state.browserProxy = browserProxy;
 
   const browserHost = new BrowserHost({
     origin,
@@ -563,6 +702,7 @@ export async function bootApp(
       else state.presence?.noteViewInput(windowId);
     },
     profiles,
+    proxy: browserProxy,
     favicons,
     getWindow: (windowId) => adapters.getHostWindow(state, windowId),
     getSession: (part) => adapters.adaptBrowserSession(session.fromPartition(part)),
@@ -574,7 +714,6 @@ export async function bootApp(
     },
   });
   state.browserHost = browserHost;
-  browserHost.configureSession(BROWSER_PARTITION);
 
   const browserExtractor = new BrowserExtractor({ host: browserHost, origin });
   const browserCdp = new BrowserCdpController({ host: browserHost, origin });
@@ -653,11 +792,6 @@ export async function bootApp(
   let lookedForUpdate = false;
   const rebuildMenu = () => buildAppMenu(state, windows.showMain);
   rebuildMenu();
-  const gate = startupGate(() => {
-    state.bootGate = undefined;
-    if (state.mainWindow && !state.mainWindow.isDestroyed()) state.mainWindow.show();
-  });
-  state.bootGate = gate;
   const followCallbacks = {
     bindings: (b: Parameters<typeof applyBindings>[1]) => applyBindings(state, b, rebuildMenu),
     settings: (s: Parameters<typeof applySettings>[1]) => {
@@ -669,43 +803,46 @@ export async function bootApp(
     },
   };
   state.stopFollowing = followHub(host, state.keys, followCallbacks);
-  windows.createWindow();
   await starting;
+  if (state.quitting || state.reportingError || state.systemShutdown) return;
   state.serving = true;
-  if (state.quitting || state.reportingError) return;
-  // Startup discovers registrations. Only explicit removals authorize cleanup.
-  profiles.sync();
-  void hubsManager.start();
-  if (debugPort.kind === 'enabled') {
-    const endpoint = readDevToolsEndpoint(userDataDir);
-    if (endpoint) process.stderr.write(`[dev] CDP endpoint: ${endpoint.httpUrl}\n`);
-  }
-  if (devMode.watchBackendDir) {
-    const restarter = createDevHubRestarter({
-      hub: host,
-      getWindows: () => liveWindows(state).map(({ win }) => win),
-      onReattached: () => {
-        state.stopFollowing();
-        state.stopFollowing = followHub(host, state.keys, followCallbacks);
-      },
-      log: (line) => process.stderr.write(line),
-    });
-    const unwatch = watchBackendSources(devMode.watchBackendDir, (file) => restarter.schedule(file), {
-      log: (line) => process.stderr.write(line),
-    });
-    const unwatchPackages = watchBackendSources(
-      join(devMode.watchBackendDir, '..', 'plugins'),
-      (file) => restarter.schedule('plugins/' + file),
-      {
-        accepts: isPluginServerSource,
-        log: (line) => process.stderr.write(line),
-      },
-    );
-    state.stopDevWatch = () => {
-      unwatchPackages();
-      unwatch();
-      restarter.dispose();
-    };
-  }
   gate.hubReady();
+  schedulePostReady(state, () => {
+    // Sync web app auto-icons lazily after reveal so persist:browser stays
+    // uninstantiated during cold start.
+    state.webAppIcons?.sync(profiles.apps());
+    void hubsManager.start();
+    if (debugPort.kind === 'enabled') {
+      const endpoint = readDevToolsEndpoint(userDataDir);
+      if (endpoint) process.stderr.write(`[dev] CDP endpoint: ${endpoint.httpUrl}\n`);
+    }
+    if (devMode.watchBackendDir) {
+      const restarter = createDevHubRestarter({
+        hub: host,
+        getWindows: () => liveWindows(state).map(({ win }) => win),
+        onReattached: () => {
+          state.stopFollowing();
+          state.stopFollowing = followHub(host, state.keys, followCallbacks);
+        },
+        log: (line) => process.stderr.write(line),
+      });
+      const unwatch = watchBackendSources(devMode.watchBackendDir, (file) => restarter.schedule(file), {
+        log: (line) => process.stderr.write(line),
+      });
+      const unwatchPackages = watchBackendSources(
+        join(devMode.watchBackendDir, '..', 'plugins'),
+        (file) => restarter.schedule('plugins/' + file),
+        {
+          accepts: isPluginServerSource,
+          log: (line) => process.stderr.write(line),
+        },
+      );
+      state.stopDevWatch = () => {
+        unwatchPackages();
+        unwatch();
+        restarter.dispose();
+      };
+    }
+    sweepReclaimStagingDirs(userDataDir);
+  });
 }

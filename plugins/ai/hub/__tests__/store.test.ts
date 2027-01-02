@@ -170,7 +170,7 @@ describe('AiStore (SQLite hub DB)', () => {
       const store = new AiStore(dbPath, () => {});
       const e1 = sampleEntry(1);
       store.putReviewBatch([e1], 1000);
-      expect(AI_SCHEMA_VERSION).toBe(6);
+      expect(AI_SCHEMA_VERSION).toBe(7);
       expect(store.queryUsage('all').totals.costs).toEqual([{ status: 'legacy', version: '', requests: 3, costUsdMicros: 101 }]);
       const db = openShared(dbPath);
       try {
@@ -188,6 +188,93 @@ describe('AiStore (SQLite hub DB)', () => {
         model: e1.model,
         createdAt: 1000,
       });
+      store.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('tracks ai_review_cache_meta.total_bytes via triggers and defers read-path touches until flush/eviction/dispose', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ai-meta-touches-'));
+    try {
+      const dbPath = join(dir, 'hub-meta.db');
+      const store = new AiStore(dbPath, () => {});
+      const e1 = sampleEntry(1, { path: 'src/a.ts', explanation: 'short' });
+      const e2 = sampleEntry(2, { path: 'src/b.ts', explanation: 'medium explanation text' });
+      const assertExactBytes = () => {
+        const db = openShared(dbPath);
+        try {
+          const meta = db.get<{ total_bytes: number }>('SELECT total_bytes FROM ai_review_cache_meta WHERE id = 1')?.total_bytes;
+          const sum = db.get<{ total: number }>('SELECT COALESCE(SUM(bytes), 0) AS total FROM ai_review_cache')?.total;
+          expect(Number(meta)).toBe(Number(sum));
+        } finally {
+          db.close();
+        }
+      };
+
+      store.putReviewBatch([e1, e2], 1000);
+      assertExactBytes();
+
+      // Upsert with larger payload updates total_bytes via AFTER UPDATE OF bytes trigger.
+      store.putReviewBatch([{ ...e1, explanation: 'a'.repeat(500) }], 1500);
+      assertExactBytes();
+
+      // getReviewBatch does NOT synchronously write last_accessed_at, but overlays cacheFiles.
+      const hit = store.getReviewBatch([e1.cacheKey, e2.cacheKey, 'missing'], 5000);
+      expect(Object.keys(hit).sort()).toEqual([e1.cacheKey, e2.cacheKey].sort());
+      const inspectBefore = openShared(dbPath);
+      try {
+        expect(
+          inspectBefore.get<{ last_accessed_at: number }>('SELECT last_accessed_at FROM ai_review_cache WHERE cache_key = ?', e1.cacheKey)
+            ?.last_accessed_at,
+        ).toBe(1500);
+      } finally {
+        inspectBefore.close();
+      }
+      expect(store.cacheFiles('local', '/repo/app', [], 6000).files.map((f) => [f.path, f.lastAccessedAt])).toEqual([
+        ['src/a.ts', 5000],
+        ['src/b.ts', 5000],
+      ]);
+
+      // clearCache removes matching pending touches and updates total_bytes via AFTER DELETE trigger.
+      expect(store.clearCache({ scope: 'file', machine: 'local', repo: '/repo/app', path: 'src/b.ts' })).toBe(1);
+      assertExactBytes();
+
+      // dispose() flushes remaining pending touches to SQLite.
+      store.dispose();
+      const inspectAfter = openShared(dbPath);
+      try {
+        expect(
+          inspectAfter.get<{ last_accessed_at: number }>('SELECT last_accessed_at FROM ai_review_cache WHERE cache_key = ?', e1.cacheKey)
+            ?.last_accessed_at,
+        ).toBe(5000);
+      } finally {
+        inspectAfter.close();
+      }
+
+      // Immediate flush at >= 512 pending touches.
+      const bulk = new AiStore(dbPath, () => {});
+      try {
+        const batch = Array.from({ length: 512 }, (_, i) => sampleEntry(1000 + i));
+        bulk.putReviewBatch(batch, 10_000);
+        assertExactBytes();
+        const got = bulk.getReviewBatch(
+          batch.map((e) => e.cacheKey),
+          20_000,
+        );
+        expect(Object.keys(got)).toHaveLength(512);
+        const checkFlushed = openShared(dbPath);
+        try {
+          const updated = checkFlushed.get<{ n: number }>('SELECT COUNT(*) AS n FROM ai_review_cache WHERE last_accessed_at = 20000')?.n;
+          expect(Number(updated)).toBe(512);
+        } finally {
+          checkFlushed.close();
+        }
+        expect(bulk.clearCache({ scope: 'all' })).toBeGreaterThan(0);
+        assertExactBytes();
+      } finally {
+        bulk.dispose();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -195,8 +282,8 @@ describe('AiStore (SQLite hub DB)', () => {
 
   test('lists a repository’s cached explanations per file, sorted by path, narrowed to paths and bounded', () => {
     const dir = mkdtempSync(join(tmpdir(), 'ai-files-'));
+    const store = new AiStore(join(dir, 'hub-files.db'), () => {});
     try {
-      const store = new AiStore(join(dir, 'hub-files.db'), () => {});
       store.putReviewBatch(
         [
           sampleEntry(1, { path: 'src/b.ts' }),
@@ -229,6 +316,28 @@ describe('AiStore (SQLite hub DB)', () => {
       expect(bounded.files).toHaveLength(CACHE_FILES_LIMIT);
       expect(bounded.files[0]!.path).toBe('f0000.ts');
     } finally {
+      store.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('deferred LRU touch flush skips without recreating a deleted database file', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ai-touch-deleted-'));
+    const dbPath = join(dir, 'hub-deleted.db');
+    const store = new AiStore(dbPath, () => {});
+    try {
+      const e1 = sampleEntry(1);
+      store.putReviewBatch([e1], 1000);
+      expect(store.getReviewBatch([e1.cacheKey], 5000)[e1.cacheKey]).toBeDefined();
+      rmSync(dir, { recursive: true, force: true });
+      expect(existsSync(dir)).toBe(false);
+
+      // dispose() triggers #flushPendingTouches(); it must clear touches without recreating dir or DB.
+      store.dispose();
+      expect(existsSync(dir)).toBe(false);
+      expect(existsSync(dbPath)).toBe(false);
+    } finally {
+      store.dispose();
       rmSync(dir, { recursive: true, force: true });
     }
   });

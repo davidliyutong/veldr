@@ -35,7 +35,7 @@ import { createPortal } from 'react-dom';
 import { CircleAlert, CircleCheck, TriangleAlert, X } from 'lucide-react';
 import { t } from '../i18n/kit';
 import { IconButton, IconButtonSize } from './IconButton';
-import { useOverlay } from './overlay';
+import { useFloatSurface, useOverlay } from './overlay';
 import { exitDuration } from './presence';
 import type { KitToast, KitToastKind } from './toast';
 import { useHistoryShown } from './notifyHistory';
@@ -119,6 +119,7 @@ export function NotificationRegion(props: NotificationRegionProps) {
  * region of its own for it. Render it only while it has cards. */
 export function RequestStack({ label, children, ...data }: { label: string; children: ReactNode } & Data) {
   const { state, subscribe, changed } = notificationState(useWindow());
+  const floatRef = useFloatSurface<HTMLDivElement>();
   const slot = useSyncExternalStore(
     subscribe,
     () => state.requestSlot,
@@ -135,13 +136,13 @@ export function RequestStack({ label, children, ...data }: { label: string; chil
   const cards = <IconButtonSize.Provider value="sm">{children}</IconButtonSize.Provider>;
   if (slot)
     return createPortal(
-      <div {...data} className="ui-request-stack" role="group" aria-label={label} data-float="">
+      <div ref={floatRef} {...data} className="ui-request-stack" role="group" aria-label={label} data-float="">
         {cards}
       </div>,
       slot,
     );
   const group = (
-    <div {...data} className="ui-request-stack" role="group" aria-label={label} data-float="">
+    <div ref={floatRef} {...data} className="ui-request-stack" role="group" aria-label={label} data-float="">
       {cards}
     </div>
   );
@@ -167,13 +168,14 @@ interface Drawn {
  * plays (--ds-motion-exit, presence.tsx), each where it was; with reduced
  * motion, or no stylesheet, one that leaves is gone at once. */
 function useLeaving(toasts: readonly KitToast[]): Drawn[] {
+  const doc = useWindow()?.document;
   const [drawn, setDrawn] = useState<Drawn[]>(() => toasts.map((toast) => ({ toast })));
   const [seen, setSeen] = useState(toasts);
   if (seen !== toasts) {
     // Decided in the render that removes it, so it never vanishes for a frame.
     setSeen(toasts);
     const now = new Map(toasts.map((x) => [x.id, x]));
-    const ms = exitDuration();
+    const ms = exitDuration(doc);
     const at = Date.now();
     const next: Drawn[] = [];
     for (const d of drawn) {
@@ -190,7 +192,7 @@ function useLeaving(toasts: readonly KitToast[]): Drawn[] {
   useEffect(() => {
     const left = drawn.flatMap((d) => (d.left === undefined ? [] : [d.left]));
     if (!left.length) return;
-    const ms = exitDuration();
+    const ms = exitDuration(doc);
     const timer = setTimeout(
       () => {
         const at = Date.now();
@@ -199,7 +201,7 @@ function useLeaving(toasts: readonly KitToast[]): Drawn[] {
       Math.max(0, Math.min(...left) + ms - Date.now()),
     );
     return () => clearTimeout(timer);
-  }, [drawn]);
+  }, [drawn, doc]);
   return drawn;
 }
 
@@ -214,10 +216,12 @@ function ToastView({
   onDismiss(id: number): void;
   onAction?(id: number): void;
 }) {
+  const floatRef = useFloatSurface<HTMLDivElement>();
   const kind = toast.kind ?? 'info';
   const Icon = ICONS[kind];
   return (
     <div
+      ref={floatRef}
       className="ui-toast"
       data-toast={toast.id}
       data-kind={kind}

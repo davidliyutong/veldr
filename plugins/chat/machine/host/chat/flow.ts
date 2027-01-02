@@ -1,7 +1,7 @@
 // Ordered journal-backed event flow, live delta streaming, and subscriber fan-out.
 import * as chat from '../../../../../backend/shared/proto/chatproto/index.ts';
 import { capStderr, fit, hasStderr, lineOf } from '../events.ts';
-import { msOf, timeOf, type Journal, type Row } from '../journal.ts';
+import { msOf, timeOf, type Journal, type Row, type Stored } from '../journal.ts';
 import type { Subscriber } from '../subscriber.ts';
 import type { ChatLifecycle } from './lifecycle.ts';
 import { MAX_BACKLOG, MAX_LIVE_BYTES, MAX_LIVE_EVENTS, now } from './policy.ts';
@@ -102,79 +102,104 @@ export class ChatFlow {
    * error of an event's error (and of an info's chat's) goes to the
    * connections attached then, never into the journal. */
   emit(ev: chat.Event): Emitted {
+    return this.emitBatch([ev]);
+  }
+
+  /** Stores a contiguous batch of events in one journal transaction, handing
+   * them to attached connections once committed; a refused batch rolls back
+   * atomically via refused(firstOut, err). */
+  emitBatch(evs: readonly chat.Event[]): Emitted {
     const h = this.host;
-    if (h.lifecycle.deleted || h.lifecycle.stopped) return NOT;
+    if (evs.length === 0 || h.lifecycle.deleted || h.lifecycle.stopped) return NOT;
     const t = now();
-    const seq = this.made.seq + 1;
-    const e: chat.Event = { ...ev, seq };
-    delete e.live;
-    if (!e.at) e.at = timeOf(t);
-    if (e.error) e.error = capStderr(e.error);
-    if (e.t === chat.EventType.Info) {
-      const c = h.snapshot();
-      c.seq = seq;
-      c.updated = timeOf(t);
-      if (c.error) c.error = capStderr(c.error);
-      e.chat = c;
+    const firstPrev = this.made.seq;
+    let mark: Mark = this.made;
+    const toStore: Stored[] = [];
+    const outs: Out[] = [];
+    const clients: string[] = [];
+    let totalBytes = 0;
+    let allAsIs = true;
+
+    for (const ev of evs) {
+      const seq = mark.seq + 1;
+      const e: chat.Event = { ...ev, seq };
+      delete e.live;
+      if (!e.at) e.at = timeOf(t);
+      if (e.error) e.error = capStderr(e.error);
+      if (e.t === chat.EventType.Info) {
+        const c = h.snapshot();
+        c.seq = seq;
+        c.updated = timeOf(t);
+        if (c.error) c.error = capStderr(c.error);
+        e.chat = c;
+      }
+      const f = fit(chat.redactedEvent(e));
+      if (!f) {
+        h.logf(`an event ${e.t} that is no JSON was left out`);
+        allAsIs = false;
+        continue;
+      }
+      const st = f.ev;
+      if (st.t !== e.t) allAsIs = false;
+      mark = {
+        seq,
+        historyAfter: st.item && !st.parent ? st.item : mark.historyAfter,
+        turnEnd:
+          st.t === chat.EventType.Turn && (st.state === chat.TurnState.End || st.state === chat.TurnState.Error) ? seq : mark.turnEnd,
+      };
+      let out = f.line;
+      if (st.t === e.t && hasStderr(e)) {
+        const l = lineOf(e);
+        if (l !== null && Buffer.byteLength(l) <= chat.MAX_LINE) out = l;
+      }
+      outs.push({ line: out + '\n', seq, done: false, epoch: this.epoch });
+      toStore.push({ seq, t: st.t, item: st.item ?? '', at: msOf(st.at) || t, line: f.line });
+      totalBytes += Buffer.byteLength(f.line);
+      const client = st.t === chat.EventType.User || st.t === chat.EventType.Queued ? st.clientId : undefined;
+      if (client) clients.push(client);
     }
-    const f = fit(chat.redactedEvent(e));
-    if (!f) {
-      h.logf(`an event ${e.t} that is no JSON was left out`);
-      return NOT;
-    }
+
+    if (toStore.length === 0) return NOT;
     if (h.journal.backlog > MAX_BACKLOG) {
       h.journalFailed(new Error('the journal does not keep up'));
       return NOT;
     }
-    const st = f.ev;
-    const prev = this.made;
-    const mark: Mark = {
-      seq,
-      historyAfter: st.item && !st.parent ? st.item : prev.historyAfter,
-      turnEnd: st.t === chat.EventType.Turn && (st.state === chat.TurnState.End || st.state === chat.TurnState.Error) ? seq : prev.turnEnd,
-    };
+
     this.made = mark;
-    let out = f.line;
-    if (st.t === e.t && hasStderr(e)) {
-      const l = lineOf(e);
-      if (l !== null && Buffer.byteLength(l) <= chat.MAX_LINE) out = l;
-    }
-    const o: Out = { line: out + '\n', seq, done: false, epoch: this.epoch };
-    this.flow.push(o);
-    const n = Buffer.byteLength(f.line);
-    const client = st.t === chat.EventType.User || st.t === chat.EventType.Queued ? st.clientId : undefined;
+    for (const o of outs) this.flow.push(o);
     // A prompt whose event is on its way is one the host took: its answer
     // may reach the page before the journal took the event.
-    h.markStoringClient(client);
+    for (const c of clients) h.markStoringClient(c);
+    const firstOut = outs[0]!;
     const stored = h.journal
-      .appendEvent(
-        h.id,
-        prev.seq,
-        { seq, t: st.t, item: st.item ?? '', at: msOf(st.at) || t, line: f.line },
-        { updated: t, turnEnd: mark.turnEnd, historyAfter: mark.historyAfter, fresh: h.row.fresh },
-      )
+      .appendEvents(h.id, firstPrev, toStore, {
+        updated: t,
+        turnEnd: mark.turnEnd,
+        historyAfter: mark.historyAfter,
+        fresh: h.row.fresh,
+      })
       .then(
         () => {
-          this.stored(o, mark, t, n, client);
+          this.storedBatch(outs, mark, t, totalBytes, clients);
           return true;
         },
         (err: Error) => {
-          this.refused(o, err);
+          this.refused(firstOut, err);
           return false;
         },
       )
       .finally(() => {
-        h.unmarkStoringClient(client);
+        for (const c of clients) h.unmarkStoringClient(c);
         this.pendingWrites.delete(stored);
       });
     this.pendingWrites.add(stored);
-    return { asIs: st.t === e.t, stored };
+    return { asIs: allAsIs, stored };
   }
 
-  /** The journal took the event of o. */
-  private stored(o: Out, mark: Mark, at: number, n: number, client: string | undefined): void {
+  /** The journal took the batch of outs. */
+  private storedBatch(outs: readonly Out[], mark: Mark, at: number, n: number, clients: readonly string[]): void {
     const h = this.host;
-    o.done = true;
+    for (const o of outs) o.done = true;
     const turnEnd = h.row.turnEnd;
     h.row.chat.seq = mark.seq;
     h.row.chat.updated = timeOf(at);
@@ -182,7 +207,7 @@ export class ChatFlow {
     h.row.turnEnd = mark.turnEnd;
     h.row.bytes += n;
     this.brokenLog = false;
-    h.tookClient(client);
+    for (const c of clients) h.tookClient(c);
     this.pump();
     if (h.row.turnEnd !== turnEnd) h.notify();
     h.wrote(n);

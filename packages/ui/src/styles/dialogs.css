@@ -34,6 +34,10 @@
   background: var(--field);
   border: 1px solid var(--line);
 }
+html.select-scoped .dialog-comparison pre:not([data-select-active], [data-select-active] *) {
+  -webkit-user-select: none;
+  user-select: none;
+}
 .dialog-comparison del {
   background: color-mix(in srgb, var(--error) 16%, transparent);
   text-decoration: underline dotted var(--error);
@@ -204,7 +208,12 @@ button.primary.danger {
 @media (hover: hover) {
   button.primary:hover,
   .btn.primary:hover {
-    background: var(--accent);
-    filter: brightness(1.1);
+    background: color-mix(in srgb, var(--accent) 88%, var(--on-accent));
+    border-color: color-mix(in srgb, var(--accent) 88%, var(--on-accent));
+  }
+  button.primary.danger:hover,
+  .btn.primary.danger:hover {
+    background: color-mix(in srgb, var(--error) 88%, var(--on-accent));
+    border-color: color-mix(in srgb, var(--error) 88%, var(--on-accent));
   }
 }

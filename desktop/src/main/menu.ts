@@ -60,6 +60,7 @@ export function buildAppMenu(state: MainState, showMain: () => void): void {
     state.platform,
     effectiveDisabled(state),
     state.updates && (() => void state.updates?.check('asked')),
+    state.hub?.retryWorkspace,
   );
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }

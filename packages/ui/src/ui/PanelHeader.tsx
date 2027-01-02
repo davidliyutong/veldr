@@ -547,3 +547,16 @@ export function usePanelHeaderConfig(store: PanelHeaderStore | null | undefined)
     () => store?.get() ?? NOTHING,
   );
 }
+
+/** Whether the enclosing panel or panel view is currently visible and active.
+ * Defaults to true outside keep-alive containers (e.g. panels opened as panes or tests). */
+export const PanelShownContext = createContext<boolean>(true);
+
+/** Returns whether this panel or view is currently shown. Panels opting into
+ * `keepMounted` use this hook to pause polling, watches, timers and find targets
+ * while hidden and resume cleanly when shown again. */
+export function usePanelShown(): boolean {
+  return useContext(PanelShownContext);
+}
+
+export { useWhenShown, type SubscribableStore } from './whenShown';

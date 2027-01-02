@@ -13,22 +13,26 @@ import { withTestRoot } from '@test/teardown';
 
 const { panes } = vi.hoisted(() => ({
   panes: [] as Array<{
+    scrollOffsetCss: number;
     canvas: HTMLCanvasElement | null;
     o: Record<string, (...a: unknown[]) => void>;
     setAppearance: ReturnType<typeof vi.fn>;
     setScrollback: ReturnType<typeof vi.fn>;
     setOptionIsMeta: ReturnType<typeof vi.fn>;
+    scrollTo: ReturnType<typeof vi.fn>;
   }>,
 }));
 
 vi.mock('@workspace/terminal/vt/pane', () => ({
   TermPane: class {
     attached = false;
+    scrollOffsetCss = 0;
     canvas: HTMLCanvasElement | null;
     o: Record<string, (...a: unknown[]) => void>;
     setAppearance = vi.fn();
     setScrollback = vi.fn();
     setOptionIsMeta = vi.fn();
+    scrollTo = vi.fn();
     off: () => void;
     constructor(_h: HTMLElement, c: HTMLCanvasElement | null, _t: HTMLTextAreaElement, o: Record<string, (...a: unknown[]) => void>) {
       this.canvas = c;
@@ -46,7 +50,6 @@ vi.mock('@workspace/terminal/vt/pane', () => ({
     screenText() {
       return '';
     }
-    scrollTo() {}
     dispose() {
       this.off();
     }
@@ -186,5 +189,31 @@ describe('TerminalView P1 render isolation & imperative scrollbar', () => {
       pane.o.setTitle('');
     });
     expect((termHost.querySelector('.term-link-anchor') as HTMLSpanElement)?.style.top).toBe('96px');
+
+    // Sub-pixel scrollOffsetCss shifts link tooltip anchor upward and scrollbar drag passes fractional offsets.
+    pane.scrollOffsetCss = 6;
+    await act(async () => {
+      pane.o.setTitle('https://example.com/sub', [{ y: 6, from: 4, to: 12 }]);
+    });
+    expect((termHost.querySelector('.term-link-anchor') as HTMLSpanElement)?.style.top).toBe('90px');
+
+    pane.o.onScroll({ total: 100, offset: 40.25, len: 20 });
+    expect(parseFloat(thumb.style.top)).toBeCloseTo(40.25, 2);
+    vi.spyOn(track, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 10,
+      bottom: 200,
+      width: 10,
+      height: 200,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    } as DOMRect);
+    pane.scrollTo.mockClear();
+    track.dispatchEvent(new MouseEvent('mousedown', { clientY: 67, bubbles: true, cancelable: true }));
+    window.dispatchEvent(new MouseEvent('mouseup'));
+    // f = 67 / 200 = 0.335 -> 0.335 * 100 - 20 / 2 = 23.5 (fractional, not rounded to 24!).
+    expect(pane.scrollTo).toHaveBeenCalledWith(23.5);
   });
 });

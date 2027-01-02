@@ -13,7 +13,7 @@ import { readBrandSlug } from '../../scripts/lib/runner-utils.ts';
 import { DEFAULT_BASE_URLS } from '../../plugins/providers/shared/contract.ts';
 import { DEFAULT_URLS as USAGE_DEFAULT_URLS } from '../../plugins/usage/machine/env.ts';
 import { MODEL_CATALOG } from '../shared/artifacts/model-catalog.ts';
-import { CLAUDE_SDK, NPM_REGISTRY } from '../shared/artifacts/pins/claude-sdk.ts';
+import { NPM_REGISTRY } from '../shared/artifacts/pins/claude-sdk.ts';
 import {
   ALL_ASSETS as CODE_SERVER_ASSETS,
   DEFAULT_EXTENSIONS as CODE_SERVER_EXTENSIONS,
@@ -24,6 +24,7 @@ import {
   extensionFile,
   tarballFile,
 } from '../shared/artifacts/pins/code-server.ts';
+import { JS_RUNTIME, JS_RUNTIME_PLATFORMS, jsRuntimeUrlOf } from '../shared/artifacts/pins/js-runtime.ts';
 import { LITELLM_URL, STATUS_URLS, strictUrlRefusal } from '../shared/lib/http.ts';
 import { VERSION as HC_VERSION, PLATFORMS as HC_PLATFORMS, forPlatform as hcForPlatform, urlOf as hcUrlOf } from './hcdist.ts';
 import {
@@ -184,6 +185,12 @@ export function declaredExternalSources(slug: string): readonly DeclaredExternal
     },
     // Pinned runtime artifacts and local AI models
     {
+      file: 'site/src/plugins.ts',
+      host: 'github.com',
+      category: 'artifact-pin',
+      purpose: 'Signed plugin index and release downloads',
+    },
+    {
       file: 'backend/shared/artifacts/model-catalog.ts',
       host: 'huggingface.co',
       category: 'artifact-pin',
@@ -212,6 +219,12 @@ export function declaredExternalSources(slug: string): readonly DeclaredExternal
       host: 'open-vsx.org',
       category: 'artifact-pin',
       purpose: 'Pinned default VS Code extension downloads (SHA-256 verified)',
+    },
+    {
+      file: 'backend/shared/artifacts/pins/js-runtime.ts',
+      host: 'github.com',
+      category: 'artifact-pin',
+      purpose: 'Pinned managed JS runtime archives across all POSIX machine targets (SHA-256 verified)',
     },
     {
       file: 'backend/shared/ai-runtime/manifest.ts',
@@ -380,6 +393,12 @@ export function declaredExternalSources(slug: string): readonly DeclaredExternal
       purpose: 'Pinned Ghostty source for native and WebAssembly terminal snapshots',
     },
     {
+      file: 'native/scripts/sqlite.sh',
+      host: 'www.sqlite.org',
+      category: 'build-download',
+      purpose: 'Pinned official SQLite amalgamation source for standalone termcore (SHA-256 verified)',
+    },
+    {
       file: 'native/scripts/toolchains.env',
       host: 'ziglang.org',
       category: 'toolchain-pin',
@@ -387,9 +406,9 @@ export function declaredExternalSources(slug: string): readonly DeclaredExternal
     },
     {
       file: 'native/scripts/toolchains.env',
-      host: 'go.dev',
+      host: 'static.rust-lang.org',
       category: 'toolchain-pin',
-      purpose: 'Pinned official Go toolchain archives (SHA-256 verified)',
+      purpose: 'Pinned official Rust compiler, Cargo, clippy, rustfmt, and rust-std archives (SHA-256 verified)',
     },
     {
       file: 'scripts/install.sh',
@@ -762,39 +781,12 @@ export function checkWorkflows(root: string): string[] {
 }
 
 /** Validates embedded artifact pins and static external endpoint constant tables not covered by fetch-deps/native. */
-export function checkEmbeddedPins(root: string): string[] {
+export function checkEmbeddedPins(): string[] {
   const errors: string[] = [];
 
-  // 1. Claude Agent SDK pin + lockstep check with backend/package.json devDependencies.
-  if (!SEMVER.test(CLAUDE_SDK.version)) {
-    errors.push(`claude-sdk.ts: CLAUDE_SDK.version "${CLAUDE_SDK.version}" is not valid semver`);
-  }
-  if (CLAUDE_SDK.file !== `claude-agent-sdk-${CLAUDE_SDK.version}.tgz`) {
-    errors.push(`claude-sdk.ts: CLAUDE_SDK.file "${CLAUDE_SDK.file}" does not match version ${CLAUDE_SDK.version}`);
-  }
-  if (!CLAUDE_SDK.integrity.startsWith('sha512-')) {
-    errors.push('claude-sdk.ts: CLAUDE_SDK.integrity must use sha512- SRI');
-  } else {
-    const decoded = Buffer.from(CLAUDE_SDK.integrity.slice('sha512-'.length), 'base64');
-    if (decoded.byteLength !== 64) {
-      errors.push(`claude-sdk.ts: CLAUDE_SDK.integrity decoded length is ${decoded.byteLength} bytes (expected 64)`);
-    }
-  }
-  if (!HEX_64.test(CLAUDE_SDK.entrySha256)) {
-    errors.push(`claude-sdk.ts: CLAUDE_SDK.entrySha256 "${CLAUDE_SDK.entrySha256}" is not a 64-hex SHA-256`);
-  }
+  // 1. The npm registry. The Agent SDK's pin is read from the lockfile (pins/claude-sdk-tested.ts).
   const npmWhy = strictUrlRefusal(NPM_REGISTRY, { label: 'NPM_REGISTRY' });
   if (npmWhy) errors.push(`claude-sdk.ts: ${npmWhy}`);
-  const pkgPath = join(root, 'backend', 'package.json');
-  if (existsSync(pkgPath)) {
-    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { devDependencies?: Record<string, string> };
-    const devVer = pkg.devDependencies?.[CLAUDE_SDK.name];
-    if (devVer !== CLAUDE_SDK.version) {
-      errors.push(
-        `claude-sdk.ts: CLAUDE_SDK.version (${CLAUDE_SDK.version}) does not match backend/package.json devDependencies[${CLAUDE_SDK.name}] (${devVer ?? 'missing'})`,
-      );
-    }
-  }
 
   // 2. code-server + default extension pins.
   if (!SEMVER.test(CODE_SERVER_VERSION)) {
@@ -824,6 +816,32 @@ export function checkEmbeddedPins(root: string): string[] {
   for (const file of Object.keys(CODE_SERVER_PINNED)) {
     if (!expectedCodeServerFiles.has(file)) {
       errors.push(`code-server.ts: PINNED has stale/unreferenced entry "${file}"`);
+    }
+  }
+
+  // 2b. Managed JS runtime pins (all 6 POSIX machine targets).
+  if (!SEMVER.test(JS_RUNTIME.version)) {
+    errors.push(`js-runtime.ts: JS_RUNTIME.version "${JS_RUNTIME.version}" is not valid semver`);
+  }
+  const expectedJsPlatforms = new Set<string>(JS_RUNTIME_PLATFORMS);
+  for (const plat of JS_RUNTIME_PLATFORMS) {
+    const art = JS_RUNTIME.artifacts[plat];
+    if (!art) {
+      errors.push(`js-runtime.ts: JS_RUNTIME.artifacts is missing platform "${plat}"`);
+      continue;
+    }
+    if (!HEX_64.test(art.sha256)) {
+      errors.push(`js-runtime.ts: ${plat} has invalid sha256 "${art.sha256}"`);
+    }
+    if (art.sizeBytes !== undefined && (!Number.isInteger(art.sizeBytes) || art.sizeBytes <= 0)) {
+      errors.push(`js-runtime.ts: ${plat} has invalid sizeBytes ${art.sizeBytes}`);
+    }
+    const urlWhy = strictUrlRefusal(jsRuntimeUrlOf(art, JS_RUNTIME), { label: `js-runtime ${plat}` });
+    if (urlWhy) errors.push(`js-runtime.ts: ${urlWhy}`);
+  }
+  for (const plat of Object.keys(JS_RUNTIME.artifacts)) {
+    if (!expectedJsPlatforms.has(plat)) {
+      errors.push(`js-runtime.ts: JS_RUNTIME.artifacts has unreferenced platform "${plat}"`);
     }
   }
 
@@ -959,7 +977,7 @@ export function checkExternalSources(
   }
   const staleDeclarations = [...declaredKeys].filter((k) => !foundKeys.has(k)).sort();
 
-  const pinErrors = opts.includePins === false ? [] : checkEmbeddedPins(root);
+  const pinErrors = opts.includePins === false ? [] : checkEmbeddedPins();
   const wranglerErrors = opts.includeWrangler === false ? [] : checkWranglerTemplates(root);
   const workflowErrors = opts.includeWorkflows === false ? [] : checkWorkflows(root);
 

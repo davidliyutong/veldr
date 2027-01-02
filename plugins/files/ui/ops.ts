@@ -11,7 +11,7 @@
 // the page (copyAcross), an upload of the status bar's transfers each, never
 // moved: the source stays where it was (docs/features/28-file-explorer.md).
 
-import { saveAs, saveCopy } from './writeReceipt';
+import { saveAs, saveCopy, saveIssue } from './writeReceipt';
 import { dismissToast } from '@workspace/ui/toast';
 import { setClipboard, useFileClipboard } from './clipboard';
 import {
@@ -53,7 +53,7 @@ import type { MenuEntry } from '@workspace/ui/contextMenu';
 import { copyWithFeedback, undoToast } from '@workspace/ui';
 import { FILES_PANEL, FILES_PLUGIN } from './view';
 import { compareEntries } from './compare';
-import { ConflictError, errorText, filesApi, FilesError, type Result } from './api';
+import { errorText, filesApi, FilesError, type Result } from './api';
 import { decorationsOf } from './decorations';
 import { recheckGone } from './gone';
 import { followMove } from './followMove';
@@ -1371,7 +1371,7 @@ export const fileExplorerApi: FileExplorerApi = {
   stat: (m, paths) => filesApi.stat(m, paths),
   saveAs,
   saveCopy,
+  saveIssue,
   errorText,
-  isConflictError: (err): err is ConflictError => err instanceof ConflictError,
   isPartialWriteError: (err) => err instanceof FilesError && err.code === 'partial_write',
 };

@@ -14,7 +14,8 @@ import { OPTION_ALLOW_ONCE, OPTION_REJECT_ONCE, planOption } from '../../adapter
 import { MAX_LINE } from '../../../../../backend/shared/proto/chatproto/index.ts';
 import { Models, Opt, policy } from '../../codex/config.ts';
 import { RpcError } from '../../codex/rpc.ts';
-import { MAX_TRACKED, callError, type CodexSession } from '../../codex/session.ts';
+import { codexAdapter } from '../../codex/adapter.ts';
+import { callError, type CodexSession } from '../../codex/session.ts';
 import {
   FakeRun,
   HANDSHAKE,
@@ -156,33 +157,31 @@ describe('the app-server and its requests', () => {
   test('lines that are no JSON-RPC message, one longer than the most, and unknown notifications and items are passed over; the turn goes on', async () => {
     const sc = Script.thread();
     sc.startTurn('t1');
-    sc.raw('{not json');
+    sc.raw('privateFrame123 {not json');
     sc.raw('[1,2,3]');
     sc.raw('{"id":99,"result":{}}');
     sc.line({ dir: 'in', big: MAX_LINE + 10 });
-    sc.notify('vendor/somethingNew', { x: 1 });
+    sc.notify('vendor/privateFrame123', { x: 1 });
     sc.item(false, { type: 'someNewItem', id: 'n1' });
     sc.item(false, agentMessage('msg1', 'still here'));
     sc.turnCompleted('t1', 'completed');
-    const { s, k } = await start(sc);
+    const { f, s, k } = await start(sc);
     await prompt(s, 'm1', 'go');
     await k.wait("the turn's end", turnEnds(1));
     expect(k.events.length).toBe(3);
     expect(JSON.stringify(k.events[1]!.update)).toContain('still here');
     const c = s.conn!;
+    expect(f.log.lines.join(' ')).not.toContain('privateFrame123');
     expect([c.malformed, c.oversized, c.strayReplies, c.unknownCount()]).toEqual([2, 1, 1, 2]);
   });
 
-  // An app-server that starts tool calls and subagents it never completes
-  // grows no map without end: the oldest go beyond MAX_TRACKED.
-  extended('the tool calls that never complete and the subagents it tells of are bounded', async () => {
-    const n = 5000;
+  test('unfinished commands and subagents lose their oldest entry only when a new one exceeds capacity', async () => {
     const sc = Script.thread();
-    sc.startTurn('t1');
-    for (let i = 0; i < n; i++) {
+    sc.startTurn('t');
+    const track = (id: string) => {
       sc.item(true, {
         type: 'commandExecution',
-        id: `c${i}`,
+        id,
         command: 'sleep 1',
         cwd: '/work',
         status: 'inProgress',
@@ -190,29 +189,24 @@ describe('the app-server and its requests', () => {
         exitCode: null,
         commandActions: [],
       });
-      sc.item(true, { type: 'subAgentActivity', id: `a${i}`, kind: 'started', agentThreadId: `th${i}`, agentPath: 'helper' });
-    }
-    sc.item(false, agentMessage('last', 'all told'));
-    const { s, k } = await start(sc);
+      sc.item(true, { type: 'subAgentActivity', id: 'call-' + id, kind: 'started', agentThreadId: 'child-' + id, agentPath: 'helper' });
+    };
+    const output = (itemId: string) =>
+      sc.notify('item/commandExecution/outputDelta', { threadId: THREAD, turnId: 't', itemId, delta: 'log' });
+    track('old');
+    track('kept');
+    track('kept');
+    output('old');
+    track('new');
+    for (const id of ['old', 'kept', 'new']) output(id);
+
+    const f = new FakeRun('', HANDSHAKE, sc.file());
+    const k = new TestSink();
+    const s = await launch(f.params(tempDir()), k, codexAdapter({ timing: TEST_TIMING, maxTracked: 2 }));
     await prompt(s, 'm1', 'go');
-    let seen = 0;
-    await k.wait(
-      'the last message',
-      (k) => {
-        while (seen < k.events.length) {
-          if (JSON.stringify(k.events[seen++]!.update ?? '').includes('all told')) return true;
-        }
-        return false;
-      },
-      30_000,
-    );
-    const st = s as unknown as { items: Map<string, unknown>; children: Map<string, unknown> };
-    expect(st.items.size).toBeLessThanOrEqual(MAX_TRACKED);
-    expect(st.children.size).toBeLessThanOrEqual(MAX_TRACKED);
-    // The newest are kept.
-    expect(st.items.has(`c${n - 1}`)).toBe(true);
-    expect(st.items.has('c0')).toBe(false);
-    expect(st.children.has(`th${n - 1}`)).toBe(true);
+    await k.wait('output from the newest command', (sink) => sink.events.some((e) => e.live && e.item === 'new'));
+    expect(k.events.filter((e) => e.live).map((e) => e.item)).toEqual(['old', 'kept', 'new']);
+    expect(k.chat.tasks?.map((task) => task.id)).toEqual(['child-kept', 'child-new']);
   });
 
   test('an app-server that ends in a turn ends the session with an error, and the turn with it', async () => {
@@ -259,10 +253,11 @@ describe('the app-server and its requests', () => {
     for (const crash of [false, true]) {
       const sc = Script.thread();
       if (crash) {
-        sc.line({ dir: 'in', sleep: 1000 });
+        // Trigger the crash only after the child has installed its signal handler.
+        sc.startTurn('crash');
         sc.line({ dir: 'in', exit: 3 });
       }
-      const f = new FakeRun('', HANDSHAKE, sc.file());
+      const f = new FakeRun('', HANDSHAKE, { realProcess: true }, sc.file());
       const pidFile = join(tempDir(), 'child');
       f.env = { ...f.env, FAKE_CHILD: pidFile };
       const { s } = await start(f);
@@ -282,7 +277,8 @@ describe('the app-server and its requests', () => {
           // gone
         }
       });
-      if (!crash) await s.close(AbortSignal.timeout(PATIENCE));
+      if (crash) await prompt(s, 'm1', 'go');
+      else await s.close(AbortSignal.timeout(PATIENCE));
       await s.done;
       const alive = () => {
         try {

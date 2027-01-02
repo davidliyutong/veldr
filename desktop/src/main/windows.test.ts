@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { BrowserWindow } from 'electron';
+import { channels } from '../bridge';
 import { closeGuard } from '../closeGuard';
+import { startupGate } from '../startup';
 import {
   advanceQuit,
+  auxiliaryTarget,
+  captureMainWindowGeometry,
   detachedWindowId,
   hubOfWindow,
   MAIN_WINDOW_ID,
@@ -93,4 +97,61 @@ test('a window opened during confirmation cannot be discarded by a hub switch', 
   main.guard.answer('close');
   assert.equal(await pending, false);
   assert.equal(state.windows.size, 2);
+});
+
+test('retireWindow cancels pending reveal gates, clears stale bootGate, and auxiliaryTarget accepts windows.ready', () => {
+  const { state, open } = shell();
+  let mainCancelled = 0;
+  let detachedCancelled = 0;
+  let shown = 0;
+  const boot = startupGate(() => shown++);
+  state.bootGate = boot;
+  const main = open('main');
+  main.cancelReveal = () => mainCancelled++;
+  const det = open('detached');
+  det.cancelReveal = () => detachedCancelled++;
+
+  // windows.ready requires no closeRequest token, only a live detached window on the active hub.
+  assert.equal(auxiliaryTarget(state, det.id, undefined, channels.windowReady), det);
+  state.mainHubId = 'local';
+  assert.equal(auxiliaryTarget(state, det.id, undefined, channels.windowReady), undefined);
+  state.mainHubId = 'remote';
+
+  assert.equal(retireWindow(state, det), true);
+  assert.equal(detachedCancelled, 1);
+  // Retiring a detached window leaves bootGate untouched.
+  assert.equal(state.bootGate, boot);
+  // Stale retire does not re-cancel.
+  assert.equal(retireWindow(state, det), false);
+  assert.equal(detachedCancelled, 1);
+
+  assert.equal(retireWindow(state, main), true);
+  assert.equal(mainCancelled, 1);
+  // Retiring an unrevealed main window aborts and clears state.bootGate so a
+  // recreated main window gets a fresh gate instead of binding an aborted one.
+  assert.equal(state.bootGate, undefined);
+  boot.hubReady();
+  boot.pageReady();
+  assert.equal(shown, 0);
+});
+
+test('captureMainWindowGeometry uses normal bounds and returns undefined when minimized or fullscreen', () => {
+  const normal = { x: 100, y: 80, width: 1400, height: 900 };
+  const makeWin = (opts: { destroyed?: boolean; maximized?: boolean; minimized?: boolean; fullScreen?: boolean }) =>
+    ({
+      isDestroyed: () => Boolean(opts.destroyed),
+      isMaximized: () => Boolean(opts.maximized),
+      isMinimized: () => Boolean(opts.minimized),
+      isFullScreen: () => Boolean(opts.fullScreen),
+      getNormalBounds: () => normal,
+    }) as unknown as BrowserWindow;
+
+  assert.equal(captureMainWindowGeometry(undefined), undefined);
+  assert.equal(captureMainWindowGeometry(makeWin({ destroyed: true })), undefined);
+  assert.deepEqual(captureMainWindowGeometry(makeWin({})), { bounds: normal, maximized: false });
+  assert.deepEqual(captureMainWindowGeometry(makeWin({ maximized: true })), { bounds: normal, maximized: true });
+  assert.equal(captureMainWindowGeometry(makeWin({ minimized: true })), undefined);
+  assert.equal(captureMainWindowGeometry(makeWin({ minimized: true, maximized: true })), undefined);
+  assert.equal(captureMainWindowGeometry(makeWin({ fullScreen: true, maximized: true })), undefined);
+  assert.equal(captureMainWindowGeometry(makeWin({ fullScreen: true, maximized: false })), undefined);
 });

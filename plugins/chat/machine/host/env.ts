@@ -154,7 +154,7 @@ export async function loginEnv(
   } catch {
     // the root, then
   }
-  const p = await o.procs.spawn(argv, { cwd, env: o.env });
+  const p = await o.procs.spawn(argv, { cwd, env: o.env, signal: o.signal, drain: t.pipesMs });
   p.closeInput();
   const chunks: Buffer[] = [];
   let n = 0;
@@ -284,24 +284,7 @@ export class Environment {
 export { AGENT_SESSION_VARS };
 
 /** Whether a variable of the user's environment is passed on to an agent.
- * The host runs in a hidden terminal of the terminal core, started by the
- * machine's agent that ssh may have started, and the user's login shell may
- * have been started in another terminal or multiplexer still; an agent that
- * saw their variables would take itself for a program of a terminal it does
- * not run in. Left out:
- *
- *   - the terminal core's variables of the host's own terminal
- *     (HC_TERMINAL_*), which would name the hidden terminal to what the
- *     agent runs; the terminal core's others stay: HC_SCOPE, by which its
- *     sweep finds the agents should the host's terminal be lost, and
- *     HC_SESSION and HC_SOCKET, which name the terminal core itself;
- *   - herdr's and this product's (HERDR_*, ENV_PREFIX);
- *   - tmux's (TMUX, TMUX_PANE), GNU screen's (STY), zellij's (ZELLIJ,
- *     ZELLIJ_*);
- *   - ssh's (SSH_*), and the terminal's identity (TERM_PROGRAM*,
- *     COLORTERM): no terminal is there;
- *   - PWD and OLDPWD, the shell's (agentEnv sets PWD);
- *   - the coding agents' session markers (AGENT_SESSION_VARS). */
+ * Discard terminal and parent session identity even if a login shell restores it. */
 export function agentVar(k: string): boolean {
   switch (k) {
     case 'TMUX':
@@ -314,7 +297,7 @@ export function agentVar(k: string): boolean {
       return false;
   }
   if (AGENT_SESSION_VARS.has(k)) return false;
-  for (const prefix of ['HC_TERMINAL_', 'HERDR_', ENV_PREFIX, 'ZELLIJ_', 'SSH_', 'TERM_PROGRAM']) if (k.startsWith(prefix)) return false;
+  for (const prefix of ['HC_', 'HERDR_', ENV_PREFIX, 'ZELLIJ_', 'SSH_', 'TERM_PROGRAM']) if (k.startsWith(prefix)) return false;
   return true;
 }
 

@@ -1,6 +1,7 @@
 // Transcript/live page reconciliation (join/prepend/take) and conversation selectors/queries.
 import { clientItem, concat, isObject, isUserMessage, MAX_LIST, mergeMeta, sameText } from './decode';
 import { indexOf, indexOfList, served, storedSeq, withSeq } from './liveOverlay';
+import { bucketsOf, EMPTY_STRING_SET, EMPTY_STRINGS } from './meta';
 import { reduceAll } from './reducer';
 import {
   emptyConversation,
@@ -220,11 +221,9 @@ export function take(state: Conversation, events: readonly SourceEvent[]): Conve
   return c;
 }
 
-/** The blocking permissions and questions of the current turn that wait for
- * the user (excludes non-blocking async questions). If the chat host states it
- * is waiting after a reconnect whose turnStart moved past an unresolved card,
- * recovers the latest unresolved blocking card. */
-export function blockingWaitingItems(c: Conversation): string[] {
+function computeBlockingWaitingItems(c: Conversation): readonly string[] {
+  const b = bucketsOf(c).waiting;
+  if (b.blocking !== undefined) return b.blocking;
   const start = c.turnStart ?? 0;
   const out: string[] = [];
   for (let i = start; i < c.items.length; i++) {
@@ -240,17 +239,53 @@ export function blockingWaitingItems(c: Conversation): string[] {
       }
     }
   }
-  return out;
+  b.blocking = out.length ? out : EMPTY_STRINGS;
+  return b.blocking;
+}
+
+/** The blocking permissions and questions of the current turn that wait for
+ * the user (excludes non-blocking async questions). If the chat host states it
+ * is waiting after a reconnect whose turnStart moved past an unresolved card,
+ * recovers the latest unresolved blocking card. */
+export function blockingWaitingItems(c: Conversation): string[] {
+  return [...computeBlockingWaitingItems(c)];
+}
+
+/** O(1) cached set form of `blockingWaitingItems(c)`, reference-stable across
+ * streaming ticks that do not change permissions, questions, turnStart, or state. */
+export function blockingWaitingItemSet(c: Conversation): ReadonlySet<string> {
+  const b = bucketsOf(c).waiting;
+  if (b.blockingSet !== undefined) return b.blockingSet;
+  const list = computeBlockingWaitingItems(c);
+  b.blockingSet = list.length ? new Set(list) : EMPTY_STRING_SET;
+  return b.blockingSet;
+}
+
+function computeWaitingItems(c: Conversation): readonly string[] {
+  const b = bucketsOf(c).waiting;
+  if (b.waiting !== undefined) return b.waiting;
+  const blocking = blockingWaitingItemSet(c);
+  const out: string[] = [];
+  for (const it of c.items) {
+    if (blocking.has(it.id) || (it.kind === 'question' && !it.done && it.async === true)) out.push(it.id);
+  }
+  b.waiting = out.length ? out : EMPTY_STRINGS;
+  return b.waiting;
 }
 
 /** Every unresolved card that can be answered: the current turn's blocking
  * permissions and questions, plus any unresolved non-blocking async questions
  * (which survive turn completion and reconnects). */
 export function waitingItems(c: Conversation): string[] {
-  const blocking = new Set(blockingWaitingItems(c));
-  const out: string[] = [];
-  for (const it of c.items) {
-    if (blocking.has(it.id) || (it.kind === 'question' && !it.done && it.async === true)) out.push(it.id);
-  }
-  return out;
+  return [...computeWaitingItems(c)];
+}
+
+/** O(1) cached set form of `waitingItems(c)`, reference-stable across streaming
+ * ticks that do not change permissions, questions, turnStart, or state. */
+export function waitingItemSet(c: Conversation): ReadonlySet<string> {
+  const b = bucketsOf(c).waiting;
+  if (b.waitingSet !== undefined) return b.waitingSet;
+  const list = computeWaitingItems(c);
+  b.waitingSet = list.length ? new Set(list) : EMPTY_STRING_SET;
+  return b.waitingSet;
 }

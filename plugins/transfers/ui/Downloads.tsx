@@ -15,7 +15,8 @@ import { formatSize } from '@host/files';
 import { shortPath } from '@host/machine';
 import { isMac } from '@workspace/input/keys';
 import { FileOpenerService, serviceRegistry } from '@host/services';
-import { copyWithFeedback, IconButton } from '@workspace/ui';
+import { IconButton } from '@workspace/ui/IconButton';
+import { copyWithFeedback } from '@workspace/ui/toast';
 import {
   cancelDownload,
   clearDownloadHistory,

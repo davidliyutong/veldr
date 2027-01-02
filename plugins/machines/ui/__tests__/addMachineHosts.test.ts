@@ -214,4 +214,67 @@ describe('the Add Machine dialog', () => {
       useStore.setState({ machines });
     }
   });
+
+  it('still shows added toast, watches SSH login, and toasts errors when dialog closes while POST /api/machines is in flight', async () => {
+    const { machines } = useStore.getState();
+    useStore.setState({ toasts: [] });
+    let finishSuccess!: (res: Response) => void;
+    post.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          finishSuccess = resolve;
+        }),
+    );
+    await type('u@bg-box');
+    await act(async () => submit().click());
+    await act(async () => closeDialog(currentDialog()));
+    expect(currentDialog().kind).toBe('closed');
+
+    await act(async () => finishSuccess(Response.json({ id: 'bg-new' }, { status: 201 })));
+    await act(settle);
+    expect(useStore.getState().toasts.at(-1)?.msg).toBe('Added u@bg-box.');
+    try {
+      await act(async () =>
+        useStore.setState({
+          machines: {
+            'bg-new': {
+              id: 'bg-new',
+              kind: 'ssh',
+              label: 'u@bg-box',
+              target: 'u@bg-box',
+              status: 'auth_required',
+              enabled: true,
+              updated_at: 0,
+            },
+          },
+        }),
+      );
+      expect(currentDialog()).toMatchObject({ kind: 'login', machine: 'bg-new' });
+    } finally {
+      await act(async () => {
+        closeDialog(currentDialog());
+        useStore.setState({ machines });
+      });
+    }
+
+    // Failure after dialog closes surfaces as a global error toast.
+    useStore.setState({ toasts: [] });
+    await act(async () => openAddMachine());
+    let finishFail!: (res: Response) => void;
+    post.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          finishFail = resolve;
+        }),
+    );
+    await type('u@dup');
+    await act(async () => submit().click());
+    await act(async () => closeDialog(currentDialog()));
+    await act(async () => finishFail(Response.json({ error: 'machine_exists' }, { status: 409 })));
+    await act(settle);
+    expect(useStore.getState().toasts.at(-1)).toMatchObject({
+      kind: 'error',
+      msg: 'Could not add u@dup: the machine is there already.',
+    });
+  });
 });

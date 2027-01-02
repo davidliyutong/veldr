@@ -15,7 +15,7 @@ import { inWindow, mainWindow, useWindow } from '@workspace/ui/window';
 // once the palette has closed, in the kit's quick input where the palette
 // was: run without an anchor (RunOptions.anchor), it opens at the top of
 // the window, centered, and takes the keyboard.
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { History, X } from 'lucide-react';
 import { useKeys } from '../commands/keybindings';
 import { usePluginList } from '../plugin-host/catalog';
@@ -34,6 +34,17 @@ import { IconButton } from '@workspace/ui/IconButton';
 // listed by paletteItems.ts.
 export { matchScore } from '@workspace/ui/match';
 export { agentStartItems } from '../commands/paletteItems';
+
+function buildPaletteItems(
+  window: Window,
+  mode: PaletteMode,
+  targets: ReturnType<typeof paletteTargets>,
+  _plugins: unknown,
+  _generation: unknown,
+  _keys: unknown,
+): PaletteEntry[] {
+  return inWindow(window, () => (targets ? targetedItems(targets) : paletteItems(mode)));
+}
 
 export function Palette() {
   const mode = useWindowUI((s) => s.mode);
@@ -63,10 +74,9 @@ function PaletteView({ mode }: { mode: PaletteMode }) {
   // the keyboard goes back where it was.
   const overlay = useOverlay<HTMLDivElement>({ layer: 'dialog', onClose: close });
 
-  useEffect(() => {
-    const id = setTimeout(() => inputRef.current?.focus(), 0);
-    return () => clearTimeout(id);
-  }, []);
+  useLayoutEffect(() => {
+    inputRef.current?.focus({ preventScroll: true });
+  }, [mode]);
 
   // A package can be replaced while the palette is open. Keep the original
   // targets, but rebuild command callbacks for their current owners.
@@ -74,7 +84,7 @@ function PaletteView({ mode }: { mode: PaletteMode }) {
   const generation = useHubPlugins((s) => s.document);
   const keys = useKeys();
   const items = useMemo<PaletteEntry[]>(
-    () => inWindow(window, () => (targets ? targetedItems(targets) : paletteItems(mode))),
+    () => buildPaletteItems(window, mode, targets, plugins, generation, keys),
     [mode, targets, window, plugins, generation, keys],
   );
   const byId = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);

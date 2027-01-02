@@ -8,9 +8,11 @@
 // grid, which is the one it always was while no panel is at the bottom.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement } from 'react';
+import { act, createElement, useEffect } from 'react';
 import { withTestRoot } from '@test/teardown';
 import { Files, GitBranch, Search } from 'lucide-react';
+import { usePanelShown } from '@workspace/ui';
+import { definePlugins } from '../../plugin-host/registry';
 
 import { DOCK_HEIGHT, panelPlace, panelShown, placeRailId, useStore } from '../../state/store';
 import { appGrid, Dock, WorkbenchPanels } from '../../components/Dock';
@@ -268,33 +270,67 @@ describe('the dock', () => {
     });
 
     it('drags its height by its top edge, hides when dragged far down, and gets the default back on a double click', () => {
-      useStore.getState().setPanelPlace('git', 'bottom');
-      useStore.getState().setDock('git');
-      renderDock();
-      const app = ui.host.querySelector<HTMLElement>('.app')!;
-      const sash = () => ui.host.querySelector<HTMLElement>('.dock-resizer')!;
-      const at = (type: string, clientY: number, target: EventTarget = window) =>
-        act(() => void target.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerId: 1, clientY })));
+      vi.useFakeTimers();
+      try {
+        useStore.getState().setPanelPlace('git', 'bottom');
+        useStore.getState().setDock('git');
+        renderDock();
+        const app = ui.host.querySelector<HTMLElement>('.app')!;
+        const sash = () => ui.host.querySelector<HTMLElement>('.dock-resizer')!;
+        const at = (type: string, clientY: number, target: EventTarget = window) =>
+          act(
+            () => void target.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerId: 1, clientY })),
+          );
 
-      at('pointerdown', 500, sash());
-      at('pointermove', 400);
-      // Followed without a render; kept on release.
-      expect(app.style.getPropertyValue('--dock-h')).toBe(`${DOCK_HEIGHT.def + 100}px`);
-      expect(useStore.getState().dockHeight).toBe(DOCK_HEIGHT.def);
-      expect(sash().hasAttribute('data-dragging')).toBe(true);
-      at('pointerup', 400);
-      expect(useStore.getState().dockHeight).toBe(DOCK_HEIGHT.def + 100);
-      expect(saved('dockHeight')).toBe(DOCK_HEIGHT.def + 100);
-      expect(sash().hasAttribute('data-dragging')).toBe(false);
+        const setPropSpy = vi.spyOn(app.style, 'setProperty');
+        at('pointerdown', 500, sash());
+        at('pointermove', 450);
+        at('pointermove', 400);
+        // Coalesced to one rAF write per frame.
+        expect(setPropSpy).toHaveBeenCalledTimes(0);
+        act(() => void vi.advanceTimersToNextFrame());
+        expect(setPropSpy).toHaveBeenCalledTimes(1);
+        // Followed without a render; kept on release.
+        expect(app.style.getPropertyValue('--dock-h')).toBe(`${DOCK_HEIGHT.def + 100}px`);
+        expect(useStore.getState().dockHeight).toBe(DOCK_HEIGHT.def);
+        expect(sash().hasAttribute('data-dragging')).toBe(true);
+        // Sub-pixel move that rounds to the same integer skips DOM writes.
+        at('pointermove', 400.2);
+        act(() => void vi.advanceTimersToNextFrame());
+        expect(setPropSpy).toHaveBeenCalledTimes(1);
+        at('pointerup', 400);
+        expect(useStore.getState().dockHeight).toBe(DOCK_HEIGHT.def + 100);
+        expect(saved('dockHeight')).toBe(DOCK_HEIGHT.def + 100);
+        expect(sash().hasAttribute('data-dragging')).toBe(false);
 
-      act(() => void sash().dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
-      expect(useStore.getState().dockHeight).toBe(DOCK_HEIGHT.def);
+        act(() => void sash().dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+        expect(useStore.getState().dockHeight).toBe(DOCK_HEIGHT.def);
 
-      // Far down: hidden, its height as it was.
-      at('pointerdown', 500, sash());
-      at('pointermove', 900);
-      at('pointerup', 900);
-      expect(useStore.getState()).toMatchObject({ dock: undefined, dockHeight: DOCK_HEIGHT.def });
+        // Far down: hidden, its height as it was.
+        at('pointerdown', 500, sash());
+        at('pointermove', 900);
+        at('pointerup', 900);
+        expect(useStore.getState()).toMatchObject({ dock: undefined, dockHeight: DOCK_HEIGHT.def });
+
+        // Blur mid-drag cancels cleanly, clears body.resizing-row, and ignores foreign pointerIds.
+        act(() => useStore.getState().setDock('git'));
+        at('pointerdown', 500, sash());
+        expect(document.body.classList.contains('resizing-row')).toBe(true);
+        // Foreign pointerId is ignored.
+        act(() => void window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 99, clientY: 400 })));
+        expect(document.body.classList.contains('resizing-row')).toBe(true);
+        act(() => void window.dispatchEvent(new Event('blur')));
+        expect(document.body.classList.contains('resizing-row')).toBe(false);
+        expect(sash().hasAttribute('data-dragging')).toBe(false);
+
+        // Unmounting mid-drag (e.g. dock hides) removes body.resizing-row so the cursor shield never sticks.
+        at('pointerdown', 500, sash());
+        expect(document.body.classList.contains('resizing-row')).toBe(true);
+        act(() => useStore.getState().setDock(undefined));
+        expect(document.body.classList.contains('resizing-row')).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('on a narrow window lies over the panes: a press beside it or Escape hides it; on a wide one Escape is the panes’', () => {
@@ -567,6 +603,107 @@ describe('the dock', () => {
       const dock = read('dock.css').replace(/\/\*[\s\S]*?\*\//g, '');
       for (const rule of dock.matchAll(/([^{}]+)\{([^}]*)\}/g)) {
         if (/grid-template|grid-row/.test(rule[2])) expect(rule[1].trim()).toMatch(/^\.app\.(with-dock|dock-max)/);
+      }
+    });
+  });
+
+  describe('keepMounted panels in the dock', () => {
+    it('preserves DOM, pauses polling on hide/switch, keeps DockTabs focus on ArrowRight, and never double-mounts when moved to right', () => {
+      vi.useFakeTimers();
+      try {
+        const stats = new Map<string, { mounts: number; active: number; maxActive: number; polls: number; shown: boolean }>();
+        const keptPlugin = (id: string, icon: PluginDef['icon']): PluginDef => ({
+          id,
+          title: 'plugins.gui.title',
+          icon,
+          panels: [
+            {
+              id,
+              title: `command.view.panel.${id}` as MessageKey,
+              icon,
+              keepMounted: true,
+              component: function KeptDockBody() {
+                const shown = usePanelShown();
+                useEffect(() => {
+                  const s = stats.get(id) ?? { mounts: 0, active: 0, maxActive: 0, polls: 0, shown };
+                  s.mounts++;
+                  s.active++;
+                  s.maxActive = Math.max(s.maxActive, s.active);
+                  stats.set(id, s);
+                  return () => {
+                    s.active--;
+                  };
+                }, []);
+                useEffect(() => {
+                  const s = stats.get(id);
+                  if (s) s.shown = shown;
+                  if (!shown) return;
+                  const timer = setInterval(() => {
+                    const cur = stats.get(id);
+                    if (cur) cur.polls++;
+                  }, 100);
+                  return () => clearInterval(timer);
+                }, [shown]);
+                return createElement('div', { className: `kept-${id}`, 'data-shown': String(shown) }, id);
+              },
+            },
+          ],
+        });
+        definePlugins([keptPlugin('git', GitBranch), keptPlugin('search', Search)]);
+        const s = useStore.getState();
+        s.setPanelPlace('git', 'bottom');
+        s.setPanelPlace('search', 'bottom');
+        s.setDock('git');
+        ui.render(createElement('div', { className: 'app' }, createElement(WorkbenchPanels, { focusSource: () => {} })));
+
+        const gitEl = ui.host.querySelector('.kept-git')!;
+        expect(gitEl).not.toBeNull();
+        expect(stats.get('git')).toMatchObject({ mounts: 1, active: 1, maxActive: 1, shown: true });
+        act(() => void vi.advanceTimersByTime(250));
+        expect(stats.get('git')!.polls).toBe(2);
+
+        // Switch via ArrowRight on DockTabs: focus follows to search tab, git stays mounted & paused.
+        const tab = (id: string) => ui.host.querySelector<HTMLElement>(`.dock-head [role="tab"][data-value="${id}"]`)!;
+        act(() => tab('git').focus());
+        act(() => void tab('git').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true })));
+        expect(useStore.getState().dock).toBe('search');
+        expect(document.activeElement).toBe(tab('search'));
+        expect(ui.host.querySelector('.dock-body .kept-search')).not.toBeNull();
+        const gitKept = ui.host.querySelector<HTMLElement>('[data-panel-kept="git"]')!;
+        expect(gitKept.hidden).toBe(true);
+        expect(gitKept.hasAttribute('inert')).toBe(true);
+        expect(gitKept.querySelector('.kept-git')).toBe(gitEl);
+        expect(stats.get('git')!.shown).toBe(false);
+        const gitPollsBefore = stats.get('git')!.polls;
+        act(() => void vi.advanceTimersByTime(300));
+        expect(stats.get('git')!.polls).toBe(gitPollsBefore);
+        expect(stats.get('search')!.polls).toBe(3);
+
+        // Closing the dock leaves no .dock or .dock-backdrop while keeping visited bodies mounted & paused.
+        act(() => useStore.getState().setDock(undefined));
+        expect(ui.host.querySelector('.dock')).toBeNull();
+        expect(ui.host.querySelector('.dock-backdrop')).toBeNull();
+        expect(ui.host.querySelector('.kept-git')).toBe(gitEl);
+        const searchPollsBefore = stats.get('search')!.polls;
+        act(() => void vi.advanceTimersByTime(300));
+        expect(stats.get('git')!.polls).toBe(gitPollsBefore);
+        expect(stats.get('search')!.polls).toBe(searchPollsBefore);
+
+        // Re-opening git reuses the same DOM node and resumes polling.
+        act(() => useStore.getState().setDock('git'));
+        expect(ui.host.querySelector('.dock-body .kept-git')).toBe(gitEl);
+        expect(stats.get('git')).toMatchObject({ mounts: 1, active: 1, shown: true });
+        act(() => void vi.advanceTimersByTime(150));
+        expect(stats.get('git')!.polls).toBe(gitPollsBefore + 1);
+
+        // Moving git from bottom to right evicts it from Dock without ever double-mounting.
+        act(() => useStore.getState().setPanelPlace('git', 'right'));
+        expect(ui.host.querySelector('aside.panel[data-panel="git"] .kept-git')).not.toBeNull();
+        expect(ui.host.querySelectorAll('.kept-git')).toHaveLength(1);
+        expect(stats.get('git')!.active).toBe(1);
+        expect(stats.get('git')!.maxActive).toBe(1);
+      } finally {
+        vi.useRealTimers();
       }
     });
   });

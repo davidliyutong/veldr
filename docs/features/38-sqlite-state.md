@@ -8,17 +8,23 @@ The features need transactions and crash safety without a compiled addon, on hom
 
 ## Decisions
 
-### `node:sqlite`, one database per owner
+### One database per owner
 
-`open` and `openShared` of `backend/shared/store` use `node:sqlite`, which Bun and the desktop app's Node both have. Rejected: a native SQLite module, a compiled addon per platform. No two processes of different roles write one database (the hub's, a machine agent's, the chat host's), and several features of one owner share its database, each versioning its own tables. Non-goals: a database shared by processes of different roles, and replication.
+In installed hubs Rust owns the namespace lock and the only connections to `hub-<host>.db` and the host’s `plugins.db`. Features version their own tables and retain their transaction callbacks. Their [store adapter](../../backend/shared/store/service.ts) submits operations on a scoped connection over the private host channel. The service determines the database from its namespace. It drains accepted operations and rolls back uncommitted transactions before replacing a host. An interrupted caller must read back durable state before another write.
+
+Only the native device registry changes or migrates `paired_devices` and `access_pending_pair_requests` ([state ownership](../state-ownership.md#related-state-with-separate-owners)); workspace SQL storage reserves both tables against DML, DDL and triggers. Pending-request approval and pair-code registration consume matching pending requests atomically in the registration transaction, and only membership mutations hold the revocation write lock so pending requests, `Touch` and push updates do not block Noise handshakes. Revocation excludes final admission until the delete commits and all sessions of that pairing are retired. No workspace acknowledgement is needed to make revocation effective.
+
+The machine, Chat Host and terminal core can all outlive a hub. Each owns its private database and commits independently.
 
 ### Plugin state
 
-The hub owns installation records. The workspace Extension Host opens one SQLite database per plugin ID on this host. Updates keep the same database so an independent release can migrate its own tables without migrating the hub. Keep user settings in the settings service, and large files and replaceable cache entries in separate plugin directories so uninstall can discard the cache safely.
+Only the namespace owner can publish installation records. A ZIP may exceed the RPC window, so transfer its SQLite blob incrementally within the transaction that selected or allocated it. This keeps the digest, signer and exact bytes together across cancellation or recovery. The workspace Extension Host opens one SQLite database per plugin ID on this host. Updates keep the same database so an independent release can migrate its own tables without migrating the hub. Keep user settings in the settings service, and large files and replaceable cache entries in separate plugin directories so uninstall can discard the cache safely.
 
 ### Off the event loop
 
-Keep synchronous `node:sqlite` work off the event loop for the hub and machine state databases. Pairing registration is a bounded synchronous operation. Store the device and consume its pending request in one durable transaction. Only publish the key for handshakes after commit.
+Run SQLite operations away from the transport loop. Workspace store workers share scheduling for the hub database so bulk cache writes cannot monopolize vault access logging. The private I/O worker continues processing storage replies while plugin code awaits a synchronous query. Pairing writes the device and consumes its request in one transaction. Publish the key only after commit.
+
+Cancellation can end a caller’s wait while a write may still commit. Keep the work slot and database lease until the worker has answered or stopped. A successor on the same tables must follow the previous store’s writes and disposal. A blocked system call can outlast a thread termination request, so do not start a competing worker on a timeout.
 
 ### Write-ahead log, durable where it matters
 

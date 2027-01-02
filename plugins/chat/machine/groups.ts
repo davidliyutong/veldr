@@ -30,29 +30,62 @@
 // number by now is another program, so the recorded group is gone; and a
 // group none of whose processes is on record (the program gone, everything
 // in the group started after the host last looked) cannot be told from one
-// that took the number since: it is left alone, said in the log, and its
-// record goes. (A process is taken not to move itself into another
+// that took the number since. Leave it alone and keep the affected
+// session blocked until the group disappears. (A process is taken not to move itself into another
 // existing group: shells put only children they start into a job's group.)
 //
 // Hosts and nodes of other releases read the records: fields are added,
 // never changed, and a record of a later format (v) is left to a build
 // that knows it.
-import { randomBytes } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
 import * as fsp from 'node:fs/promises';
 import { posix } from 'node:path';
+import { daemonRunning } from '../../../backend/shared/host/daemon.ts';
+import { readRegular } from '../../../backend/shared/host/regular.ts';
+import { ensurePrivateDir } from '../../../backend/shared/host/hostdirs.ts';
 import type { Logger } from '../../../backend/shared/lib/log.ts';
 import { sleep } from '../../../backend/shared/lib/wait.ts';
 import { folders } from '../../../backend/machine/sys/dirnames.ts';
 import { darwin, linux } from '../../../backend/machine/sys/libc.ts';
 import { pgidOf, processGroup, startToken } from '../../../backend/machine/sys/proc.ts';
 
+const PS_TOKEN_PREFIX = 'ps:';
+const PS_ENV: NodeJS.ProcessEnv = { LC_ALL: 'C', TZ: 'UTC', PATH: '/bin:/usr/bin' };
+
+/** Reads a macOS process start token via `/bin/ps` for records written by
+ * standalone Node chat-host.mjs (which lacks sysctl FFI). */
+function psStartToken(pid: number): string | null {
+  if (!darwin || !(pid > 0)) return null;
+  try {
+    const out = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], {
+      encoding: 'utf8',
+      env: PS_ENV,
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    return out ? `${PS_TOKEN_PREFIX}${out.replace(/\s+/g, ' ')}` : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Matches a recorded start token against process pid, supporting both native
+ * tokens (`sec.usec` / `bootId:ticks`) and standalone `ps:` tokens on macOS. */
+function tokenOf(pid: number, expected: string): string | null {
+  if (expected.startsWith(PS_TOKEN_PREFIX)) return psStartToken(pid);
+  return startToken(pid);
+}
+
 /** The records' directory in the run directory. */
 export const GROUPS_DIR = 'chat-agents';
 /** The format of a record; a sweep leaves a record of a later one alone. */
 const RECORD_VERSION = 1;
 /** A record's name, and a record's file while it is written. */
-const RECORD = /^[0-9a-f]{16}\.json$/;
-const TEMP = /^[0-9a-f]{16}\.json\.[0-9a-f]{8}\.tmp$/;
+// Include the opaque keys in the filename. Even a torn or unreadable
+// record can then quarantine its own chat without blocking other agents.
+const RECORD = /^([0-9a-f]{16})(?:\.([0-9a-f]{64})(?:\.([0-9a-f]{64}))?)?\.json$/;
+const TEMP = /^[0-9a-f]{16}(?:\.[0-9a-f]{64}){0,2}\.json\.[0-9a-f]{8}\.tmp$/;
 /** A record that cannot be read, or a file left while one was written, goes
  * after this long. */
 const BAD_RECORD_MS = 24 * 60 * 60_000;
@@ -72,6 +105,15 @@ export interface Member {
   start: string;
 }
 
+export interface SessionScope {
+  session: string;
+  conversation?: string;
+}
+
+function recordName(random: string, scope?: SessionScope): string {
+  return [random, scope?.session, scope?.conversation, 'json'].filter(Boolean).join('.');
+}
+
 /** A record (a file of GROUPS_DIR). */
 export interface GroupRecord {
   v: number;
@@ -82,12 +124,17 @@ export interface GroupRecord {
   /** The host that started it: its pid and startToken. */
   host: number;
   hostStart: string;
+  supervisor?: Member;
+  /** Opaque stable chat key. The journal and conversation stay private. */
+  session?: string;
+  conversation?: string;
   /** The group's other processes as the host last found them. */
   members: Member[];
 }
 
 /** A program a ledger keeps a record of (AgentProcess). */
 export interface Leader {
+  readonly supervisor?: number;
   readonly pid: number;
   /** Whether the program exited. */
   readonly gone: boolean;
@@ -104,7 +151,7 @@ export interface SweepTiming {
 export const SWEEP_TIMING: SweepTiming = { termMs: 5000, pollMs: 100 };
 
 /** Whether process group pgid has a process (a zombie too). */
-function groupThere(pgid: number): boolean {
+export function groupThere(pgid: number): boolean {
   if (pgid <= 1) return false;
   try {
     process.kill(-pgid, 0);
@@ -119,7 +166,7 @@ function groupThere(pgid: number): boolean {
  * is read again after its group: the number may have gone to another
  * process in between. */
 function inGroup(pid: number, start: string, pgid: number): boolean {
-  return startToken(pid) === start && pgidOf(pid) === pgid && startToken(pid) === start;
+  return tokenOf(pid, start) === start && pgidOf(pid) === pgid && tokenOf(pid, start) === start;
 }
 
 /** Whether one of the processes known (pid → start) is still in group
@@ -200,6 +247,9 @@ async function linuxChildrenMembers(
     if (expectedStart !== undefined && startOf(spid) !== expectedStart) {
       return 'fallback';
     }
+    // WNOWAIT keeps the group number reserved after leader exit. Linux
+    // already reparented its descendants, so task/*/children is incomplete.
+    if (s[s.lastIndexOf(')') + 2] === 'Z') return 'fallback';
     const pgid = parseStatPgid(s);
     if (pgid === null) return 'fallback';
     statPgid.set(spid, pgid);
@@ -222,6 +272,10 @@ async function linuxChildrenMembers(
             s = await fsp.readFile(posix.join(procRoot, String(pid), 'stat'), 'latin1');
           } catch {
             // Transient child vanished mid-traversal: may have reparented grandchildren.
+            fallback = true;
+            return;
+          }
+          if (s[s.lastIndexOf(')') + 2] === 'Z') {
             fallback = true;
             return;
           }
@@ -378,10 +432,25 @@ export function parseRecord(text: string): GroupRecord | 'later' | null {
     const x = m as Partial<Member> | null;
     if (x && pid(x.pid) && token(x.start)) members.push({ pid: x.pid, start: x.start });
   }
-  return { v: v.v, pgid: v.pgid, start: v.start, host: v.host, hostStart: v.hostStart, members };
+  for (const key of [v.session, v.conversation])
+    if (key !== undefined && (typeof key !== 'string' || !/^[0-9a-f]{64}$/.test(key))) return null;
+  const supervisor = v.supervisor;
+  if (supervisor !== undefined && (!supervisor || !pid(supervisor.pid) || !token(supervisor.start))) return null;
+  return {
+    ...(v.session && { session: v.session }),
+    ...(v.conversation && { conversation: v.conversation }),
+    ...(supervisor && { supervisor }),
+    v: v.v,
+    pgid: v.pgid,
+    start: v.start,
+    host: v.host,
+    hostStart: v.hostStart,
+    members,
+  };
 }
 
 interface Entry {
+  scope?: SessionScope;
   leader: Leader;
   file: string;
   rec: GroupRecord;
@@ -402,8 +471,8 @@ export interface LedgerOptions {
 
 /** The records of a host's programs (AgentProcesses keeps it told): one is
  * written as a program starts, its members as the host looks at its group,
- * and it is removed once the group is gone. A record that cannot be
- * written is not: the program runs anyway. */
+ * and it is removed once the group is gone. A supervised program waits
+ * at its exec gate until the first record is durable. */
 export class GroupLedger {
   private readonly o: LedgerOptions;
   /** This process: the host the records name. */
@@ -416,6 +485,106 @@ export class GroupLedger {
   private dirMade: Promise<boolean> | null = null;
   private closed = false;
   private failed = false;
+  private recovery?: Promise<void>;
+  private readonly unresolved = new Map<number, Set<string>>();
+  private readonly damaged = new Set<string>();
+  private incomplete = false;
+  private timing = SWEEP_TIMING;
+
+  private readonly block = (rec: GroupRecord) => {
+    if (!rec.session) return;
+    const keys = this.unresolved.get(rec.pgid) ?? new Set<string>();
+    keys.add(rec.session);
+    if (rec.conversation) keys.add(rec.conversation);
+    this.unresolved.set(rec.pgid, keys);
+  };
+
+  recover(termMs = SWEEP_TIMING.termMs): Promise<void> {
+    if (!this.recovery) {
+      this.timing = { ...SWEEP_TIMING, termMs };
+      this.recovery = sweepGroups({
+        dir: this.o.dir,
+        logger: this.o.logger,
+        timing: this.timing,
+        uncertain: this.block,
+        unreadable: (session, conversation) => {
+          if (!session) this.incomplete = true;
+          else this.damaged.add(session);
+          if (conversation) this.damaged.add(conversation);
+        },
+      });
+    }
+    return this.recovery;
+  }
+
+  check(scope?: SessionScope) {
+    if (this.closed) throw Error('agent registry closed');
+    if (!scope) return;
+    const matches = (keys: Set<string>) => keys.has(scope.session) || (!!scope.conversation && keys.has(scope.conversation));
+    if (this.incomplete || matches(this.damaged)) throw Error('cannot restart this session: incomplete agent ownership records');
+    for (const [pgid, keys] of this.unresolved) {
+      if (!groupThere(pgid)) this.unresolved.delete(pgid);
+      else if (matches(keys)) throw Error(`cannot restart this session: process group ${pgid} has not been confirmed stopped`);
+    }
+  }
+
+  /** A provider may assign its own id only in the initialization response.
+   * Bind it durably before the journal or a client can observe that id.
+   * The name carries the binding across a crash during the next rewrite. */
+  async bind(scope: SessionScope, conversation: string): Promise<void> {
+    this.check({ ...scope, conversation });
+    if (scope.conversation === conversation) return;
+    scope.conversation = conversation;
+    const writes: Promise<void>[] = [];
+    for (const e of this.entries.values()) {
+      if (e.scope !== scope || e.leader.gone) continue;
+      e.rec.conversation = conversation;
+      writes.push(
+        this.chain(e, async () => {
+          if (e.removed) return;
+          const next = posix.join(this.o.dir, recordName(posix.basename(e.file).slice(0, 16), scope));
+          await fsp.rename(e.file, next);
+          e.file = next;
+          await this.syncDirectory();
+        }),
+      );
+    }
+    await Promise.all(writes);
+  }
+
+  private async syncDirectory() {
+    const directory = await fsp.open(this.o.dir, 'r');
+    try {
+      await directory.sync();
+    } finally {
+      await directory.close();
+    }
+  }
+
+  ownsHolder(p: Leader): boolean {
+    const member = this.entries.get(p)?.rec.supervisor;
+    return !!member && tokenOf(member.pid, member.start) === member.start;
+  }
+
+  /** Called only from the child exit notification, never on control EOF. */
+  async lost(p: Leader): Promise<void> {
+    const e = this.entries.get(p);
+    if (!e) return;
+    this.block(e.rec);
+    await e.io;
+    if (!e.removed && groupThere(e.rec.pgid)) {
+      try {
+        await endStale([{ file: e.file, rec: e.rec, known: known(e.rec) }], this.timing, this.o.logger, this.block);
+      } catch (error) {
+        // Keep the record and quarantine until we can prove the group is gone.
+        this.o.logger(`process group ${e.rec.pgid}: recovery failed: ${(error as Error).message}`);
+      }
+    }
+    if (!groupThere(e.rec.pgid)) {
+      this.unresolved.delete(e.rec.pgid);
+      this.remove(p);
+    }
+  }
 
   constructor(o: LedgerOptions) {
     this.o = o;
@@ -424,25 +593,39 @@ export class GroupLedger {
   }
 
   /** Puts program p, which leads a group of its own, on record. */
-  add(p: Leader): void {
+  add(p: Leader, scope?: SessionScope): Promise<void> | undefined {
     if (this.closed || !this.self || this.entries.has(p) || p.pid <= 1) return;
     const start = startToken(p.pid);
     // Gone already, or no start to tell it by: nothing could be proven.
     if (start === null) return;
+    const owner = p.supervisor ?? this.self.pid;
+    const ownerStart = p.supervisor ? startToken(owner) : this.self.start;
+    if (!ownerStart) return;
     const e: Entry = {
       leader: p,
-      file: posix.join(this.o.dir, `${randomBytes(8).toString('hex')}.json`),
-      rec: { v: RECORD_VERSION, pgid: p.pid, start, host: this.self.pid, hostStart: this.self.start, members: [] },
+      scope,
+      file: posix.join(this.o.dir, recordName(randomBytes(8).toString('hex'), scope)),
+      rec: {
+        v: RECORD_VERSION,
+        pgid: p.pid,
+        start,
+        host: this.self.pid,
+        hostStart: this.self.start,
+        ...scope,
+        ...(p.supervisor && { supervisor: { pid: owner, start: ownerStart } }),
+        members: [],
+      },
       json: '',
       io: Promise.resolve(),
       removed: false,
     };
     this.entries.set(p, e);
-    this.write(e);
+    const registration = this.write(e, !!p.supervisor);
     if (!this.timer) {
       this.timer = setInterval(() => void this.look(), this.o.lookMs);
       this.timer.unref?.();
     }
+    if (p.supervisor) return registration;
   }
 
   /** Removes p's record: its group is gone (or ended). */
@@ -503,35 +686,41 @@ export class GroupLedger {
     return this.looking;
   }
 
-  private chain(e: Entry, step: () => Promise<unknown>): void {
-    const p = e.io.then(step).then(
-      () => {},
-      () => {},
-    );
+  private chain(e: Entry, step: () => Promise<void>): Promise<void> {
+    // A failed registration closes the exec gate but must not prevent an
+    // already queued removal from running.
+    const action = e.io.then(step);
+    const p = action.catch(() => {});
     e.io = p;
     this.io.add(p);
     void p.finally(() => this.io.delete(p));
+    return action;
   }
 
-  private write(e: Entry): void {
+  private write(e: Entry, registration = false): Promise<void> | undefined {
     const json = JSON.stringify(e.rec);
     if (json === e.json) return;
     e.json = json;
-    this.chain(e, async () => {
-      if (e.removed || !(await this.mkdir())) return;
+    return this.chain(e, async () => {
+      if (e.removed || !(await this.mkdir())) {
+        if (registration) throw Error('agent registration unavailable');
+        return;
+      }
       const tmp = `${e.file}.${randomBytes(4).toString('hex')}.tmp`;
       try {
-        await fsp.writeFile(tmp, json, { mode: 0o600, flag: 'wx' });
+        await fsp.writeFile(tmp, json, { mode: 0o600, flag: 'wx', flush: registration });
         await fsp.rename(tmp, e.file);
+        if (registration) await this.syncDirectory();
       } catch (err) {
         await fsp.rm(tmp, { force: true }).catch(() => {});
         this.fail(err as Error);
+        if (registration) throw err;
       }
     });
   }
 
   private mkdir(): Promise<boolean> {
-    this.dirMade ??= fsp.mkdir(this.o.dir, { recursive: true, mode: 0o700 }).then(
+    this.dirMade ??= ensurePrivateDir(this.o.dir, GROUPS_DIR).then(
       () => true,
       (err: Error) => {
         this.dirMade = null;
@@ -542,7 +731,7 @@ export class GroupLedger {
     return this.dirMade;
   }
 
-  /** Says the first failure only: the host goes on without records. */
+  /** Log a failing filesystem only once. */
   private fail(err: Error): void {
     if (this.failed) return;
     this.failed = true;
@@ -587,50 +776,113 @@ function signalProven(s: Stale, sig: NodeJS.Signals): boolean {
 /** Ends the groups of the stale records in dir (their hosts are gone) that
  * are provably theirs, and removes those records; a host's records while
  * it runs are its own and stay. */
-export async function sweepGroups(o: { dir: string; logger: Logger; timing?: Partial<SweepTiming>; now?: number }): Promise<void> {
+export async function sweepGroups(o: {
+  dir: string;
+  logger: Logger;
+  timing?: Partial<SweepTiming>;
+  now?: number;
+  standaloneDarwin?: boolean;
+  uncertain?: (rec: GroupRecord) => void;
+  unreadable?: (session?: string, conversation?: string) => void;
+}): Promise<void> {
   const t = { ...SWEEP_TIMING, ...o.timing };
   const now = o.now ?? Date.now();
   let names: string[];
   try {
-    if (!(await fsp.lstat(o.dir)).isDirectory()) return;
-    names = (await fsp.readdir(o.dir)).slice(0, MAX_RECORDS);
-  } catch {
+    if (!(await fsp.lstat(o.dir)).isDirectory()) throw Error('unsafe records directory');
+    names = (await fsp.readdir(o.dir)).filter((name) => RECORD.test(name) || TEMP.test(name));
+    if (names.length > MAX_RECORDS) {
+      o.logger(`${GROUPS_DIR}: too many ownership records to verify`);
+      o.unreadable?.();
+      names.length = MAX_RECORDS;
+    }
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
+      o.unreadable?.();
+      o.logger(`${GROUPS_DIR}: cannot verify ownership records`);
+    }
     return;
   }
   const uid = process.getuid?.() ?? -1;
+  // Standalone macOS chat-host.mjs only has `ps:` start tokens and cannot
+  // verify native sysctl (`sec.usec`) host tokens; leave native records
+  // untouched for the native node's sweepGroups().
+  const standaloneDarwin = o.standaloneDarwin ?? (darwin && (startToken(process.pid)?.startsWith(PS_TOKEN_PREFIX) ?? false));
   const stale: Stale[] = [];
+  const deadline = Date.now() + 5000;
   for (const name of names) {
     const file = posix.join(o.dir, name);
+    const keys = RECORD.exec(name);
     try {
       const st = await fsp.lstat(file);
-      if (!st.isFile() || (uid >= 0 && st.uid !== uid)) continue;
-      if (TEMP.test(name)) {
+      if (!st.isFile() || (uid >= 0 && st.uid !== uid)) throw Error('unsafe ownership record');
+      if (!keys) {
         if (now - st.mtimeMs > BAD_RECORD_MS) await fsp.rm(file, { force: true });
         continue;
       }
-      if (!RECORD.test(name)) continue;
-      const rec = parseRecord(await fsp.readFile(file, 'utf8'));
-      if (rec === 'later') continue;
-      if (!rec) {
-        if (now - st.mtimeMs > BAD_RECORD_MS) await fsp.rm(file, { force: true });
+      const bytes = await readRegular(file, 64 << 10, { noFollow: true, uid });
+      if (!bytes) continue;
+      const rec = parseRecord(bytes.toString('utf8'));
+      if (!rec || rec === 'later') {
+        if (!rec && !keys[2] && now - st.mtimeMs > BAD_RECORD_MS) await fsp.rm(file, { force: true });
+        throw Error('unreadable ownership record');
+      }
+      if (keys[2]) rec.session = keys[2];
+      if (keys[3]) rec.conversation = keys[3];
+      if (standaloneDarwin && !rec.hostStart.startsWith(PS_TOKEN_PREFIX)) {
+        if (groupThere(rec.pgid)) o.uncertain?.(rec);
         continue;
       }
-      // Its host runs: its own.
-      if (startToken(rec.host) === rec.hostStart) continue;
+      // The live parent is the sole recovery owner after holder loss.
+      if (!confirmedGone({ pid: rec.host, start: rec.hostStart })) {
+        if (rec.supervisor && groupThere(rec.pgid)) o.uncertain?.(rec);
+        continue;
+      }
+      if (rec.supervisor) {
+        const holder = rec.supervisor;
+        const owns = () => !confirmedGone(holder);
+        // A killed host's private control pipe is already closed. Give the
+        // original supervisor its shutdown window before orphan recovery.
+        while (owns() && Date.now() < deadline) await sleep(t.pollMs);
+        if (owns()) {
+          o.uncertain?.(rec);
+          continue;
+        }
+      }
       stale.push({ file, rec, known: known(rec) });
     } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      if (keys) o.unreadable?.(keys[2], keys[3]);
       o.logger(`${GROUPS_DIR} ${name}: ${(e as Error).message}`);
     }
   }
-  if (stale.length > 0) await endStale(stale, t, o.logger);
+  if (stale.length > 0) await endStale(stale, t, o.logger, o.uncertain);
 }
 
-async function endStale(stale: Stale[], t: SweepTiming, logger: Logger): Promise<void> {
+function confirmedGone(member: Member): boolean {
+  try {
+    if (!daemonRunning(member.pid)) return true;
+    const current = tokenOf(member.pid, member.start);
+    return current !== null && current !== member.start;
+  } catch {
+    return false;
+  }
+}
+
+export const sessionKey = (session: string) => createHash('sha256').update(session).digest('hex');
+
+async function endStale(stale: Stale[], t: SweepTiming, logger: Logger, uncertain?: (rec: GroupRecord) => void): Promise<void> {
   const ownGroup = pgidOf(process.pid);
-  const drop = (s: Stale) => fsp.rm(s.file, { force: true }).catch(() => {});
+  const drop = async (s: Stale) => {
+    if (s.rec.supervisor && groupThere(s.rec.pgid)) {
+      uncertain?.(s.rec);
+      return;
+    }
+    await fsp.rm(s.file, { force: true }).catch(() => {});
+  };
   const leftAlone = (s: Stale) =>
     logger(
-      `process group ${s.rec.pgid}, left by a chat host that ended (pid ${s.rec.host}), left alone: none of its processes is provably one the host started`,
+      `process group ${s.rec.pgid}, after supervisor exit (chat host ${s.rec.host}), left alone: none of its processes is provably one the host started`,
     );
   const ending: Stale[] = [];
   const found = await groupMembers(
@@ -644,7 +896,7 @@ async function endStale(stale: Stale[], t: SweepTiming, logger: Logger): Promise
       continue;
     }
     if (learn(s, found) && signalProven(s, 'SIGTERM')) {
-      logger(`ending process group ${g}, left by a chat host that ended (pid ${s.rec.host})`);
+      logger(`ending process group ${g}, after supervisor exit (chat host ${s.rec.host})`);
       ending.push(s);
       continue;
     }
@@ -668,6 +920,8 @@ async function endStale(stale: Stale[], t: SweepTiming, logger: Logger): Promise
   }
   for (const s of ending) {
     if (groupThere(s.rec.pgid) && !signalProven(s, 'SIGKILL') && groupThere(s.rec.pgid)) leftAlone(s);
-    await drop(s);
   }
+  const reap = Date.now() + 1000;
+  while (ending.some((s) => s.rec.supervisor && groupThere(s.rec.pgid)) && Date.now() < reap) await sleep(t.pollMs);
+  for (const s of ending) await drop(s);
 }

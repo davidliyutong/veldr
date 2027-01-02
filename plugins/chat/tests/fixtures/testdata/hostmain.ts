@@ -1,5 +1,4 @@
-// A chat host for the open action's tests (machine.test.ts), run as the
-// terminal core would run one: `hostmain.ts chat-host --base DIR --run DIR`,
+// A chat host for the open action's tests (machine.test.ts), invoked as: `hostmain.ts chat-host --base DIR --run DIR`,
 // with the fake adapter, its build's version from TEST_HOST_VERSION. With
 // TEST_HOST_PROTO selects a scripted peer. TEST_HOST_SILENT serves
 // nothing at all (a stuck host).
@@ -118,6 +117,7 @@ if (process.env.TEST_HOST_SILENT) {
     };
   }
   await serveHost({
+    pluginVersion: args.includes('--plugin-version') ? flag('--plugin-version') : undefined,
     base,
     run,
     logger: (l) => process.stderr.write(`host ${process.pid}: ${l}\n`),

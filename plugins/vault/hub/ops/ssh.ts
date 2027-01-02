@@ -12,7 +12,7 @@ import type { SSHSecret, Store } from '../store.ts';
 import { commitRelease } from './access.ts';
 import type { VaultHost } from './types.ts';
 
-import type { SSHSecrets, SSHVaultState } from '../contract.ts';
+import type { SSHSecrets, SSHVaultState } from '../../../machines/hub/contract.ts';
 
 export const SSH_TOOL = 'ssh';
 

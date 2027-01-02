@@ -88,6 +88,7 @@ describe('terminal screen vectors', () => {
         const read = () => {
           t.update(frame);
           return frame.lines
+            .slice(0, frame.rows)
             .map((row) => rowText(row).trimEnd())
             .join('\n')
             .trimEnd();
@@ -326,7 +327,7 @@ describe('Terminal', () => {
     expect(t.clearHistory()).toBe(true);
     let f = frameOf(t);
     // The prompt's row is the first, the cursor still after it, nothing kept above.
-    expect(f.lines.map((r) => rowText(r).trimEnd())).toEqual(['$ ab', '', '', '', '']);
+    expect(f.lines.slice(0, f.rows).map((r) => rowText(r).trimEnd())).toEqual(['$ ab', '', '', '', '']);
     expect(f.cursor).toMatchObject({ x: 4, y: 0 });
     expect(t.scrollbar()).toEqual({ total: 5, offset: 0, len: 5 });
     t.writeText('c\r\nnext');
@@ -685,7 +686,7 @@ describe('screen-text fidelity, narrow screens, real transcripts, and boundary r
         }
       }
       t.update(f);
-      const lines = f.lines.map((r) => rowText(r).trimEnd());
+      const lines = f.lines.slice(0, f.rows).map((r) => rowText(r).trimEnd());
       while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
       return lines.join('\n');
     } finally {
@@ -818,7 +819,7 @@ describe('screen-text fidelity, narrow screens, real transcripts, and boundary r
 
     expect(t.clearHistory()).toBe(true);
     let f = frameOf(t);
-    expect(f.lines.map((r) => rowText(r).trimEnd())).toEqual(['HDR', 'L1', 'L2', '$ ab', 'STATUS']);
+    expect(f.lines.slice(0, f.rows).map((r) => rowText(r).trimEnd())).toEqual(['HDR', 'L1', 'L2', '$ ab', 'STATUS']);
     expect(f.cursor).toMatchObject({ x: 4, y: 3 });
     expect(t.scrollbar()).toEqual({ total: 5, offset: 0, len: 5 });
     expect(t.mode(6)).toBe(true);
@@ -832,7 +833,7 @@ describe('screen-text fidelity, narrow screens, real transcripts, and boundary r
     // Scrolling inside the region must keep row 1 header and row 5 status intact.
     t.writeText('\x1b[3;1H\r\nN1\r\nN2\r\nN3');
     f = frameOf(t);
-    expect(f.lines.map((r) => rowText(r).trimEnd())).toEqual(['HDR', 'N1', 'N2', 'N3', 'STATUS']);
+    expect(f.lines.slice(0, f.rows).map((r) => rowText(r).trimEnd())).toEqual(['HDR', 'N1', 'N2', 'N3', 'STATUS']);
 
     // DECRC must still restore the program's saved cursor slot untouched.
     t.writeText('\x1b8');

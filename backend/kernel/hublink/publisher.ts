@@ -1,3 +1,5 @@
+import { network } from '#shared/host/network.ts';
+import { installation } from '#shared/host/executable.ts';
 // The hub's remote publishing (docs/features/46-remote-mode.md): what the
 // `remote.*` settings (kernel/config/remote.ts) ask for, applied to the
 // hublink server as they change, the same for the desktop app's built-in hub
@@ -32,13 +34,22 @@ import type { Settings } from '../config/settings/index.ts';
 import type { HubIdentity } from '../devices/index.ts';
 import { hubName, macComputerName } from './hubname.ts';
 import { HubCloudConnector, type HubCloudConnectorOptions } from './cloud.ts';
-import { advertisedUrl, isWildcardHost, MAX_ADVERTISED, MAX_ADVERTISED_URL, parseListenAddress, urlHost, wssUrl } from './listen.ts';
+import {
+  advertisedUrl,
+  isWildcardHost,
+  MAX_ADVERTISED,
+  MAX_ADVERTISED_URL,
+  parseListenAddress,
+  urlHost,
+  WSS_PATH,
+  wssUrl,
+} from './listen.ts';
 import { RemoteErrorCode, type OfferEndpoints, type RemoteStatus } from './remote-types.ts';
 import { HublinkCloseReason, type HublinkServer } from './server.ts';
 import { Fail } from '../fail.ts';
 import { normalizeCloudUrl, cloudUrlRefusal } from './listen.ts';
 import { type CloudOwnerCommand, type CloudOwnerResult, clientSocketPath } from './socket-owner.ts';
-import { RENEW_BEFORE_DAYS, startWssEndpoint, WssEndpointError, type WssEndpoint } from './wss.ts';
+import { loadWssTls, RENEW_BEFORE_DAYS, startWssEndpoint, WssEndpointError, type WssEndpoint } from './wss.ts';
 
 /** Fallback/retry interval (ms) when checking or renewing a WSS certificate. */
 export const CERT_CHECK_MS = 60 * 60_000;
@@ -63,8 +74,6 @@ export interface PublisherHost {
   readonly selfSignedFile: string;
   /** Where Cloud credentials are kept (`<data>/hub-cloud.json`; '': in-memory only). */
   readonly cloudFile?: string;
-  /** Optional path to the Go/Pion WebRTC helper binary (`<slug>-rtc`). */
-  readonly rtcBin?: string;
   /** A headless hub (`serve`): client.sock is bound always. */
   readonly headless: boolean;
   /** A failure of what a flag asks for (or of a headless hub's client.sock)
@@ -202,6 +211,8 @@ export class HubPublisher {
   private sshError?: RemoteErrorCode;
   private readonly changes = new SerialQueue();
   private unsubscribe?: () => void;
+  private unsubscribePlugins?: () => void;
+  private unsubscribeListenerClosed?: () => void;
   private certTimer?: ReturnType<typeof setTimeout>;
   private certWatchAc?: AbortController;
   private started = false;
@@ -213,7 +224,7 @@ export class HubPublisher {
     const platform = o.system?.platform ?? process.platform;
     this.sys = {
       platform,
-      execPath: process.execPath,
+      execPath: installation(),
       env: process.env,
       interfaces: networkInterfaces,
       hostname,
@@ -231,10 +242,10 @@ export class HubPublisher {
       audit: o.audit,
       logger: o.logger,
       credentialsFile: o.host.cloudFile ?? '',
-      rtcBin: o.host.rtcBin,
       hubName: () => this.hubName() ?? o.identity.hubId,
       offerEndpoints: () => this.offerEndpoints(),
       onStateChange: () => o.access.notify('remote'),
+      instance: o.host.nodeInstance,
       platform: this.sys.platform,
       env: this.sys.env,
       ...(o.host.offline ? { offline: o.host.offline } : {}),
@@ -251,6 +262,16 @@ export class HubPublisher {
     this.unsubscribe = this.o.settings.onChange((changes) => {
       if (changes.some((c) => c.key.startsWith('remote.'))) this.schedule();
     });
+    this.unsubscribePlugins = this.o.hublink.onCapabilitiesChange(() => {
+      if (this.closed) return;
+      void this.changes
+        .run(async () => {
+          if (this.closed) return;
+          await this.o.hublink.publishAdmission();
+        })
+        .catch((e) => this.o.logger(`remote publishing: ${(e as Error).message}`));
+    });
+    this.unsubscribeListenerClosed = network?.onListenerClosed((listener, reason) => this.handleListenerClosed(listener, reason));
     await this.changes.run(() => this.apply(this.o.host.strictFlags));
   }
 
@@ -317,6 +338,8 @@ export class HubPublisher {
     this.closed = true;
     this.o.hublink.setCloudOwner(undefined);
     this.unsubscribe?.();
+    this.unsubscribePlugins?.();
+    this.unsubscribeListenerClosed?.();
     this.clearCertMonitor();
     await this.changes.idle();
     await this.cloud.close();
@@ -372,13 +395,51 @@ export class HubPublisher {
     return this.o.settings.state('backend').values[key]?.locked === true;
   }
 
+  private handleListenerClosed(listener: number, reason: string): void {
+    if (listener !== 2 || this.closed) return;
+    void this.changes
+      .run(async () => {
+        if (this.closed || !this.wss || network?.liveListener(2)) return;
+        const ep = this.wss;
+        this.clearCertMonitor();
+        this.wss = undefined;
+        this.wssError = RemoteErrorCode.WssListenDenied;
+        this.o.logger(`WSS endpoint ${ep.url} closed unexpectedly: ${reason}`);
+        this.o.audit.log(null, 'remote.publish', {
+          endpoint: 'wss',
+          state: 'failed',
+          address: ep.url,
+          error: this.wssError,
+        });
+        const d = this.desired();
+        await this.cloud.reconcile({
+          url: d.cloudUrl,
+          publish: d.cloudPublish,
+          locked: this.locked(RemoteKey.CloudUrl),
+          endpoints: this.offerEndpoints(),
+        });
+        this.o.access.notify('remote');
+      })
+      .catch((e) => this.o.logger(`remote publishing: ${(e as Error).message}`));
+  }
+
   private async apply(strict: boolean): Promise<void> {
     if (this.closed) return;
     const d = this.desired();
     const { hublink, access } = this.o;
     hublink.setPolicy({ relay: this.sshEnabled(d), pairingRequests: d.requests, pairingCode: d.code });
+    // Configure admission policy before binding listeners so early peers never hit not_published.
+    await hublink.publishAdmission({ syncListeners: false });
     await this.applySsh(d, strict);
     await this.applyWss(d, strict);
+    const rtcUrl =
+      d.cloudPublish && !this.o.host.offline && this.cloud.signedInFor(d.cloudUrl) ? normalizeCloudUrl(d.cloudUrl) || undefined : undefined;
+    try {
+      await this.cloud.syncRtcListener(rtcUrl);
+    } catch (e) {
+      this.o.logger(`cloud rtc publish: ${(e as Error).message}`);
+    }
+    await hublink.publishAdmission({ syncListeners: true });
     await this.cloud.reconcile({
       url: d.cloudUrl,
       publish: d.cloudPublish,
@@ -398,6 +459,12 @@ export class HubPublisher {
     const enabled = this.sshEnabled(d);
     const bind = this.o.host.headless || enabled;
     const listening = hublink.socketPath !== undefined;
+    if (!enabled) {
+      // Close sessions with the business reason before withdrawing the listener.
+      // Relayed sessions end; a headless hub's direct client.sock ones stay.
+      if (this.o.host.headless) hublink.closeRelayed(PublishCloseReason.SshDisabled);
+      else hublink.closeTransportKind('socket', PublishCloseReason.SshDisabled);
+    }
     if (bind && !listening) {
       try {
         await hublink.listen(this.sys.socketPath);
@@ -411,15 +478,10 @@ export class HubPublisher {
         if (strict && this.o.host.headless) throw new Error(why);
       }
     } else if (!bind && listening) {
-      hublink.stopListening();
+      await hublink.stopListening();
       audit.log(null, 'remote.publish', { endpoint: 'ssh', state: 'stopped' });
     }
     if (!bind) this.sshError = undefined;
-    if (!enabled) {
-      // Relayed sessions end; a headless hub's direct client.sock ones stay.
-      if (this.o.host.headless) hublink.closeRelayed(PublishCloseReason.SshDisabled);
-      else hublink.closeTransportKind('socket', PublishCloseReason.SshDisabled);
-    }
   }
 
   private clearCertMonitor(): void {
@@ -526,7 +588,39 @@ export class HubPublisher {
       logger(`WSS endpoint ${ep.url} (${ep.selfSigned ? 'self-signed certificate' : `certificate ${d.cert}`}, pin ${ep.spkiPin})`);
       audit.log(null, 'remote.publish', { endpoint: 'wss', state: 'listening', address: ep.url, self_signed: ep.selfSigned });
     } catch (e) {
-      this.wssError = e instanceof WssEndpointError ? e.code : RemoteErrorCode.WssListenDenied;
+      const errorCode = e instanceof WssEndpointError ? e.code : RemoteErrorCode.WssListenDenied;
+      const live =
+        !restart && d.cert && d.key && (errorCode === RemoteErrorCode.WssCertUnreadable || errorCode === RemoteErrorCode.WssCertKeyPair)
+          ? network?.liveListener(2)
+          : undefined;
+      if (live?.kind === 'wss') {
+        const preserved = network?.preserveListener(2, {
+          accept: (connection, _relay, remote) => hublink.acceptCore(connection, 'network', remote),
+        });
+        if (preserved) {
+          const url = `wss://${urlHost(live.host)}:${live.port}${WSS_PATH}`;
+          const ep: WssEndpoint = {
+            url,
+            host: live.host,
+            port: live.port,
+            spkiPin: '',
+            selfSigned: false,
+            cert: { subject: '', dnsNames: [], notAfter: Number.NaN },
+            certChanged() {
+              loadWssTls({ certFile: d.cert, keyFile: d.key, host: live.host });
+              return true;
+            },
+            close: preserved.close,
+          };
+          this.wss = ep;
+          this.wssError = errorCode;
+          this.armCertMonitor(ep, d);
+          logger(`WSS endpoint ${url}: operator certificate unreadable after restart, keeping live listener: ${(e as Error).message}`);
+          audit.log(null, 'remote.publish', { endpoint: 'wss', state: 'failed', address: d.listen, error: this.wssError });
+          return;
+        }
+      }
+      this.wssError = errorCode;
       const why = `WSS endpoint ${d.listen}: ${(e as Error).message}`;
       logger(why);
       audit.log(null, 'remote.publish', { endpoint: 'wss', state: 'failed', address: d.listen, error: this.wssError });
@@ -549,6 +643,13 @@ export class HubPublisher {
       } catch (e) {
         this.wssError = e instanceof WssEndpointError ? e.code : RemoteErrorCode.WssCertUnreadable;
         this.o.logger(`WSS endpoint ${ep.url}: the certificate cannot be read again, the one served stays: ${(e as Error).message}`);
+        const d = this.desired();
+        await this.cloud.reconcile({
+          url: d.cloudUrl,
+          publish: d.cloudPublish,
+          locked: this.locked(RemoteKey.CloudUrl),
+          endpoints: this.offerEndpoints(),
+        });
         this.o.access.notify('remote');
         if (this.wss === ep && !this.closed && (ep.selfSigned || this.certCheckOverride !== undefined)) {
           this.armCertMonitor(ep, this.desired(), this.certCheckOverride ?? this.sys.certCheckMs);
@@ -573,6 +674,13 @@ export class HubPublisher {
           ...(next.selfSigned ? { pin: next.spkiPin } : {}),
         });
       }
+      const d = this.desired();
+      await this.cloud.reconcile({
+        url: d.cloudUrl,
+        publish: d.cloudPublish,
+        locked: this.locked(RemoteKey.CloudUrl),
+        endpoints: this.offerEndpoints(),
+      });
       this.o.access.notify('remote');
     });
   }

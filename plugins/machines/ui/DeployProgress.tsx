@@ -15,7 +15,8 @@ import type { ReactNode } from 'react';
 import { t } from '@host/i18n';
 import { deployText, type MachineState } from '@host/machine';
 import { useStore } from '@host/windowState';
-import { registerTask, TaskProgress, tasks, useTask, type TaskHandle, type TaskInit } from '@workspace/ui';
+import { TaskProgress } from '@workspace/ui/TaskProgress';
+import { registerTask, tasks, useTask, type TaskHandle, type TaskInit } from '@workspace/ui/tasks';
 
 export const deployTaskId = (m: string) => `deploy:${m}`;
 
@@ -48,7 +49,11 @@ export const installDeployProgress = shareResident((own) => {
       const step = x.deploy!.step;
       const had = kept.get(x.id);
       if (had && had.step === step && registered.has(init.id!))
-        had.handle.update({ title: init.title, done: init.done, total: init.total });
+        had.handle.update({
+          title: init.title,
+          done: init.done,
+          total: init.total,
+        });
       else {
         had?.handle.remove();
         kept.set(x.id, { handle: registerTask(init), step });

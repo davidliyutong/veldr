@@ -3,6 +3,8 @@
 //
 //   - "settings": each setting's default, which the web UI uses until the
 //     hub's values arrive;
+//   - "pluginSettings": which exact keys belong to each plugin, even when
+//     its package is absent from this build;
 //   - "commands" and "keybindings": the commands and the default bindings
 //     of each platform, which the web UI and the desktop app's shell use
 //     until they have read the hub's;
@@ -22,23 +24,37 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import * as agentkinds from '#shared/agents/kinds.ts';
+import type { NativeTarget } from '#shared/plugins/manifest.ts';
 import { COMMANDS, Keybindings, SECTIONS, type Command, type Platform } from './keybindings/index.ts';
 import { DOMAINS, domainOf, hintsOf, Settings, type Def, type Module } from './settings/index.ts';
-import { hubModules, type StoreModule } from './modules.ts';
+import { hubModules, pluginSettingKeys, type StoreModule } from './modules.ts';
 export { catalogModules, hubModules, type StoreModule } from './modules.ts';
+
+export interface NativePluginRegistryEntry {
+  readonly id: string;
+  readonly rust: string;
+  readonly targets: readonly NativeTarget[];
+}
 
 export interface RegistryInput {
   modules: readonly Module[];
+  pluginSettings: Record<string, string[]>;
   commands: readonly Command[];
   agents: readonly agentkinds.Kind[];
+  nativePlugins?: readonly NativePluginRegistryEntry[];
 }
 
 /** The hub plugins' registry input: their settings, every
- * command, every kind of coding agent. */
-export const registryInput = (features: readonly StoreModule[]): RegistryInput => ({
+ * command, every kind of coding agent, and declared native plugin crates. */
+export const registryInput = (
+  features: readonly StoreModule[],
+  nativePlugins: readonly NativePluginRegistryEntry[] = [],
+): RegistryInput => ({
   modules: hubModules(features),
+  pluginSettings: Object.fromEntries(features.map((f) => [f.id, pluginSettingKeys(f)])),
   commands: COMMANDS,
   agents: agentkinds.all(),
+  nativePlugins,
 });
 
 const sorted = (list: Iterable<string>) => [...new Set(list)].sort();
@@ -86,6 +102,8 @@ function registryDocument(i: RegistryInput) {
     commands: keys.commands(),
     i18n: translationKeys(i),
     keybindings: keys.allDefaults(),
+    nativePlugins: i.nativePlugins ?? [],
+    pluginSettings: i.pluginSettings,
     sections: Object.fromEntries(
       [...settings.sections()].sort((a, b) => (a.id < b.id ? -1 : 1)).map((s) => [s.id, { domain: domainOf(s), order: s.order }]),
     ),

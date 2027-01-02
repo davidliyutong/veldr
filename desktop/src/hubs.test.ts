@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { chmod, readFile, mkdir, mkdtemp, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createConnection, createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -27,6 +28,7 @@ import {
   type Transport,
   type X25519KeyPair,
 } from '../../backend/shared/proto/hublink/index';
+import { WssEndpointServer, connectWssTransport } from '../../backend/shared/proto/hublink-transports/wss';
 import { writeAtomic, type SafeStorage } from './unlockStore';
 import {
   DEVICE_KEY_FILE,
@@ -46,6 +48,7 @@ import { createIpcRouter, type IpcEventLike, type IpcWebContentsLike } from './i
 import { APP_ORIGIN, HUB_DIR_PREFIX, remoteHubOrigin, remoteHubPartition } from './origin';
 import { serveRemoteHub } from './protocol';
 import { openRelay, relayKey } from './relay';
+import { DownloadRecords, type DownloadsHost } from './downloads';
 import { RemoteForwardsManager } from './remoteForwards';
 import { AUX_JSON } from '../../backend/shared/proto/hublink/bridgewire';
 import { HublinkStreamPort } from '../../backend/shared/proto/hublink/streamport';
@@ -83,11 +86,13 @@ interface MockRemoteHub {
   readonly keyPair: X25519KeyPair;
   readonly pubkeyHex: string;
   readonly requests: Array<{ method: string; path: string; headers: Record<string, string>; body: string }>;
-  readonly channels: Array<{ path: string; received: string[]; send: (msg: unknown) => void; close: () => void }>;
+  readonly channels: Array<{ path: string; received: string[]; closed: boolean; send: (msg: unknown) => void; close: () => void }>;
   readonly forwardRequests: Array<{ m: string; port: number }>;
   readonly pairRequests: Array<Record<string, unknown>>;
   lastServerSession?: HublinkSession;
-  waitForChannel(path: string): Promise<{ path: string; received: string[]; send: (msg: unknown) => void; close: () => void }>;
+  waitForChannel(
+    path: string,
+  ): Promise<{ path: string; received: string[]; closed: boolean; send: (msg: unknown) => void; close: () => void }>;
   acceptTransport(
     transport: Transport,
     opts?: {
@@ -189,6 +194,7 @@ function createMockRemoteHub(hubId: string): MockRemoteHub {
                   const entry = {
                     path,
                     received: [] as string[],
+                    closed: false,
                     send: (m: unknown) => ch.send(typeof m === 'string' ? m : JSON.stringify(m)),
                     close: () => ch.close(),
                   };
@@ -203,6 +209,9 @@ function createMockRemoteHub(hubId: string): MockRemoteHub {
                         entry.received.push(data);
                         ch.send(`${hubId}:${data}`);
                       } else ch.send(asBytes(data));
+                    },
+                    close: () => {
+                      entry.closed = true;
                     },
                   };
                 }),
@@ -223,6 +232,7 @@ function createMockRemoteHub(hubId: string): MockRemoteHub {
                 opts.onForward(stream, meta.m, meta.port);
                 return;
               }
+              stream.onEnd(() => stream.end());
               stream.onMessage((payload) => {
                 const prefix = Buffer.from(`[${hubId}]`);
                 stream.trySend(Buffer.concat([prefix, Buffer.from(payload)]));
@@ -324,18 +334,18 @@ function tcpExchange(port: number, payload: string): Promise<string> {
     const sock = createConnection({ host: '127.0.0.1', port });
     const chunks: Buffer[] = [];
     sock.on('connect', () => {
-      sock.write(payload);
+      sock.end(payload);
     });
+    sock.setTimeout(5000, () => sock.destroy(Error('forward did not close')));
     sock.on('data', (d) => {
       chunks.push(typeof d === 'string' ? Buffer.from(d) : d);
-      sock.end();
-      resolve(Buffer.concat(chunks).toString('utf8'));
     });
     sock.on('error', (err) => {
       reject(err);
     });
     sock.on('close', () => {
       if (chunks.length === 0) reject(new Error('closed_without_data'));
+      else resolve(Buffer.concat(chunks).toString('utf8'));
     });
   });
 }
@@ -407,6 +417,48 @@ test('DeviceKeyStore & RemoteHubManager never touch prepareKeychain or safeStora
     assert.equal(prepareCalls, 0);
     assert.deepEqual(spy1.calls, { available: 0, encrypt: 0, decrypt: 0 });
     mgrEmpty.dispose();
+
+    // 1b. Calling listSnapshot() BEFORE start() loads hubs.json single-flight without false catalogError: true.
+    const dirPre = await mkdtemp(join(tmpdir(), 'hubs-pre-start-'));
+    try {
+      const mgrMissing = new RemoteHubManager({
+        userDataDir: dirPre,
+        safeStorage: fakeSafeStorage(true),
+        appVersion: '1.0.0-test',
+      });
+      const missingSnap = await mgrMissing.listSnapshot('local');
+      assert.equal(missingSnap.catalogError, undefined);
+      assert.deepEqual(missingSnap.hubs, []);
+      mgrMissing.dispose();
+
+      await writeFile(
+        join(dirPre, 'hubs.json'),
+        JSON.stringify({
+          version: 1,
+          hubs: [{ id: 'lab', name: 'Lab', pubkey: 'aa'.repeat(32), address: { kind: 'ssh', target: 'lab' }, notifications: false }],
+        }),
+        { mode: 0o600 },
+      );
+      const mgrEarly = new RemoteHubManager({
+        userDataDir: dirPre,
+        safeStorage: fakeSafeStorage(true),
+        appVersion: '1.0.0-test',
+      });
+      let loadCalls = 0;
+      const origLoad = mgrEarly.store.load.bind(mgrEarly.store);
+      mgrEarly.store.load = () => {
+        loadCalls++;
+        return origLoad();
+      };
+      const [earlySnap] = await Promise.all([mgrEarly.listSnapshot('local'), mgrEarly.start()]);
+      assert.equal(loadCalls, 1);
+      assert.equal(earlySnap.catalogError, undefined);
+      assert.equal(earlySnap.hubs.length, 1);
+      assert.equal(earlySnap.hubs[0]?.id, 'lab');
+      mgrEarly.dispose();
+    } finally {
+      await rm(dirPre, { recursive: true, force: true });
+    }
 
     // 2. Corrupt device-key.json: load() and loadOrCreate() return null without touching keychain.
     await writeFile(join(dir, DEVICE_KEY_FILE), '{not-json', { mode: 0o600 });
@@ -1691,10 +1743,10 @@ test('RemoteWindowRouter & serveRemoteHub route ui routes/WS to local Hub, backe
 });
 
 // ---------------------------------------------------------------------------
-// 6. Mode-gated IPC ports (folderQueue & fullDiskAccess blocked in remote mode,
+// 6. Mode-gated IPC ports (folderQueue & privacy blocked in remote mode,
 //    forwards blocked in local mode, hubs blocked in detached windows)
 // ---------------------------------------------------------------------------
-test('createIpcRouter enforces remote-mode port gating for folderQueue, fullDiskAccess, forwards, and hubs', async () => {
+test('createIpcRouter enforces remote-mode port gating for folderQueue, privacy, forwards, and hubs', async () => {
   const remoteOrigin = remoteHubOrigin('prod-hub');
   const localMainSender: IpcWebContentsLike = { mainFrame: { origin: APP_ORIGIN, url: `${APP_ORIGIN}/` } };
   const remoteMainSender: IpcWebContentsLike = { mainFrame: { origin: remoteOrigin, url: `${remoteOrigin}/` } };
@@ -1721,7 +1773,7 @@ test('createIpcRouter enforces remote-mode port gating for folderQueue, fullDisk
 
   const called: string[] = [];
   router.on('folderQueue.wanted', () => called.push('folderQueue.wanted'));
-  router.on('fullDiskAccess.open', () => called.push('fullDiskAccess.open'));
+  router.on('privacy.grant', () => called.push('privacy.grant'));
   router.handle('forwards.list', async () => {
     called.push('forwards.list');
     return { ok: true, available: true, rev: 1, forwards: [] };
@@ -1733,22 +1785,28 @@ test('createIpcRouter enforces remote-mode port gating for folderQueue, fullDisk
 
   const ev = (sender: IpcWebContentsLike): IpcEventLike => ({ sender, senderFrame: sender.mainFrame });
 
-  // Local main: folderQueue & fullDiskAccess allowed; forwards.list BLOCKED!
+  // Local main: folderQueue & privacy allowed; forwards.list BLOCKED!
   const localFolder = await router.dispatch(channels.foldersWanted, 'send', ev(localMainSender), true);
   assert.equal(localFolder.allowed, true);
-  const localFda = await router.dispatch(channels.openFullDiskAccess, 'send', ev(localMainSender));
-  assert.equal(localFda.allowed, true);
+  const localPrivacy = await router.dispatch(channels.grantPrivacy, 'send', ev(localMainSender), {
+    permission: 'accessibility',
+    programs: [],
+  });
+  assert.equal(localPrivacy.allowed, true);
   const localForwards = await router.dispatch(channels.forwardsList, 'call', ev(localMainSender));
   assert.equal(localForwards.allowed, false);
   assert.equal(localForwards.code, 'mode_not_allowed');
 
-  // Remote main: folderQueue & fullDiskAccess BLOCKED; forwards.list & hubs.list ALLOWED!
+  // Remote main: folderQueue & privacy BLOCKED; forwards.list & hubs.list ALLOWED!
   const remoteFolder = await router.dispatch(channels.foldersWanted, 'send', ev(remoteMainSender), true);
   assert.equal(remoteFolder.allowed, false);
   assert.equal(remoteFolder.code, 'mode_not_allowed');
-  const remoteFda = await router.dispatch(channels.openFullDiskAccess, 'send', ev(remoteMainSender));
-  assert.equal(remoteFda.allowed, false);
-  assert.equal(remoteFda.code, 'mode_not_allowed');
+  const remotePrivacy = await router.dispatch(channels.grantPrivacy, 'send', ev(remoteMainSender), {
+    permission: 'accessibility',
+    programs: [],
+  });
+  assert.equal(remotePrivacy.allowed, false);
+  assert.equal(remotePrivacy.code, 'mode_not_allowed');
   const remoteForwards = await router.dispatch(channels.forwardsList, 'call', ev(remoteMainSender));
   assert.equal(remoteForwards.allowed, true);
   const remoteHubs = await router.dispatch(channels.hubsList, 'call', ev(remoteMainSender));
@@ -1779,13 +1837,25 @@ test('createIpcRouter enforces remote-mode port gating for folderQueue, fullDisk
 //    disconnect keeps listener / rejects conns / resumes on reconnect,
 //    revoke & stop close listeners immediately, idle expiry, port_in_use)
 // ---------------------------------------------------------------------------
-test('RemoteForwardsManager binds loopback, isolates listeners by hub, preserves listener across disconnect/reconnect, and closes on revoke/stop', async () => {
+test('RemoteForwardsManager binds loopback, isolates listeners by hub, preserves listener across disconnect/reconnect, and closes on revoke/stop', async (t) => {
   const hubA = createMockRemoteHub('hub-a');
   const hubB = createMockRemoteHub('hub-b');
   const devKey = generateX25519KeyPair();
 
   const connectHub = async (hub: MockRemoteHub, caps: string[] = ['forward.stream']) => {
-    const { client, server } = createMemoryTransportPair();
+    // Both halves must support transfer of a native stream handle.
+    const accepted = Promise.withResolvers<Transport>();
+    const endpoint = new WssEndpointServer({
+      enabled: true,
+      host: '127.0.0.1',
+      port: 0,
+      tls: { mode: 'self-signed' },
+      onConnection: (link) => accepted.resolve(link),
+    });
+    t.after(() => endpoint.close());
+    const { url, spkiPin } = await endpoint.start();
+    const client = await connectWssTransport({ url, tls: { mode: 'pinned', pinnedSpkiSha256: spkiPin! } });
+    const server = await accepted.promise;
     const [cSession] = await Promise.all([
       openClientSession(client, {
         hello: makeServerHello({ caps }),
@@ -1817,11 +1887,20 @@ test('RemoteForwardsManager binds loopback, isolates listeners by hub, preserves
   });
 
   try {
-    // The same machine and port on two hubs need independent listeners.
-    const openA = await mgr.open('hub-a', { m: 'local', port: 8080 });
-    const openB = await mgr.open('hub-b', { m: 'local', port: 8080 });
-    assert.equal(openA.ok, true);
+    // Advance the fake clock before any native splice can report real-time activity.
+    const target = { m: 'local', port: 8080 };
+    assert.ok((await mgr.open('hub-a', target)).ok);
+    const openB = await mgr.open('hub-b', target);
     assert.equal(openB.ok, true);
+    assert.ok((await mgr.set('hub-b', { ...target, mode: 'manual' })).ok);
+    nowMs += 120_000;
+    mgr.reap(60_000);
+    assert.equal(mgr.list('hub-a').forwards.length, 0, 'auto forward should expire after idle timeout');
+    assert.equal(mgr.list('hub-b').forwards.length, 1, 'manual forward must NOT expire on idle');
+
+    // The same machine and port on two hubs need independent listeners.
+    const openA = await mgr.open('hub-a', target);
+    assert.equal(openA.ok, true);
     if (!openA.ok || !openB.ok) throw new Error('unreachable');
 
     assert.notEqual(openA.forward.local, openB.forward.local);
@@ -1866,14 +1945,6 @@ test('RemoteForwardsManager binds loopback, isolates listeners by hub, preserves
     mgr.onHubReconnected('hub-a', sessionA);
     assert.equal(mgr.list('hub-a').forwards[0]?.suspended, undefined);
     assert.equal(await tcpExchange(savedPort, 'after-reconnect'), '[hub-a]after-reconnect');
-
-    // Auto vs manual idle expiry: switch hub-b to manual, advance clock past 1 minute.
-    const setManual = await mgr.set('hub-b', { m: 'local', port: 8080, mode: 'manual' });
-    assert.equal(setManual.ok, true);
-    nowMs += 120_000;
-    mgr.reap(60_000);
-    assert.equal(mgr.list('hub-a').forwards.length, 0, 'auto forward should expire after idle timeout');
-    assert.equal(mgr.list('hub-b').forwards.length, 1, 'manual forward must NOT expire on idle');
 
     // Revocation closes the loopback listener immediately.
     const portB = openB.forward.local;
@@ -2483,6 +2554,201 @@ test('RemoteHubManager.sendPresence feeds background /ws channels and sends urge
     await settle();
     assert.equal(ws.received.length, 4);
 
+    mgr.dispose();
+    await mgr.store.whenIdle();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('RemoteHubManager activity leases keep session alive across detachWindow and setNotifications(false), preserve across register(), and fire onDisconnected once on idle release', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hubs-activity-leases-'));
+  try {
+    const settle = async (turns = 10) => {
+      for (let i = 0; i < turns; i++) await new Promise((r) => setImmediate(r));
+    };
+    const remote = createMockRemoteHub('activity-hub');
+    const disconnected: Array<{ hubId: string; reason: string }> = [];
+    const revoked: Array<{ hubId: string; reason: string }> = [];
+    const removed: string[] = [];
+
+    const mgr = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: fakeSafeStorage(true),
+      appVersion: '1.0.0-test',
+      defaultDeviceName: 'Test Desktop',
+      onAgentEvent: () => {},
+      onDisconnected: (hubId, reason) => disconnected.push({ hubId, reason }),
+      onRevoked: (hubId, reason) => revoked.push({ hubId, reason }),
+      onRemoved: (hubId) => {
+        removed.push(hubId);
+      },
+      runSshPair: async () => ({
+        code: 0,
+        stdout: JSON.stringify({ ok: true, hubId: remote.hubId, pubkey: remote.pubkeyHex, deviceId: 'dev-repaired' }),
+        stderr: '',
+      }),
+      dialTransport: async () => {
+        const { client, server } = createMemoryTransportPair();
+        void remote.acceptTransport(server).catch(() => {});
+        return client;
+      },
+    });
+
+    await mgr.start();
+    await mgr.store.upsert({
+      id: remote.hubId,
+      name: 'Activity Hub',
+      address: { kind: 'ssh', target: 'dev@activity' },
+      pubkey: remote.pubkeyHex,
+      notifications: true,
+    });
+
+    // 1. RemoteForwardsManager acquires one 'forward' lease per hub and keeps the session alive
+    // across detachWindow and setNotifications(false) while closing /ws notifications.
+    const forwards = new RemoteForwardsManager({
+      sessions: mgr,
+      getDeviceId: () => 'dev-1',
+      acquireActivity: (hubId) => mgr.acquireActivity(hubId, 'forward'),
+      listen: async (pref) => ({ local: pref, servers: [] }),
+    });
+    const fakeDlHost: DownloadsHost = {
+      stat: () => undefined,
+      showItemInFolder: () => {},
+      openPath: async () => '',
+      load: () => [],
+      save: () => {},
+      now: () => 1000,
+    };
+    const downloads = new DownloadRecords(fakeDlHost, undefined, (hubId) => mgr.acquireActivity(hubId, 'download'));
+
+    mgr.attachWindow('main', remote.hubId);
+    assert.equal((await mgr.connect(remote.hubId)).state, 'connected');
+    const ws = await remote.waitForChannel('/ws');
+    await settle();
+
+    assert.equal((await forwards.open(remote.hubId, { m: 'box', port: 8080 })).ok, true);
+    assert.equal((await forwards.set(remote.hubId, { m: 'box', port: 9090 })).ok, true);
+
+    // Detach window and disable notifications -> /ws closes, but Hublink session MUST stay connected!
+    mgr.detachWindow('main');
+    assert.equal(await mgr.setNotifications(remote.hubId, false), true);
+    await settle();
+    assert.equal(ws.closed, true, 'disabling notifications must close /ws channel');
+    assert.equal(mgr.snapshot(remote.hubId).state, 'connected', 'active forwards must keep Hublink session alive');
+    assert.equal(disconnected.length, 0);
+
+    // Stopping one of two forwards still keeps the session alive.
+    assert.equal(forwards.stop(remote.hubId, 'box', 8080), true);
+    assert.equal(mgr.snapshot(remote.hubId).state, 'connected');
+    assert.equal(disconnected.length, 0);
+
+    // Start a remote download too, then disable the last forward -> download still keeps session alive!
+    const dlOrigin = remoteHubOrigin(remote.hubId);
+    const makeDl = (id: string, resumable = true) => {
+      const ev = new EventEmitter();
+      const it = Object.assign(ev, {
+        getURL: () => `${dlOrigin}/api/m/box/download?path=%2Fa.bin&dl=${id}`,
+        getSavePath: () => '/tmp/a.bin',
+        canResume: () => resumable,
+        resume: () => {},
+      });
+      return {
+        it,
+        finish: (state: 'completed' | 'cancelled' | 'interrupted') => ev.emit('done', {}, state),
+      };
+    };
+    const dl1 = makeDl('AbCdEfGhIjKlMnOpQrStUv');
+    downloads.track(remote.hubId, dlOrigin, dl1.it);
+    assert.equal(forwards.disable(remote.hubId, 'box', 9090), true);
+    assert.equal(mgr.snapshot(remote.hubId).state, 'connected', 'active download must keep Hublink session alive');
+    assert.equal(disconnected.length, 0);
+
+    // Interrupting the download releases the 'download' lease -> session goes idle & fires onDisconnected ONCE!
+    dl1.finish('interrupted');
+    await settle();
+    assert.equal(mgr.snapshot(remote.hubId).state, 'disconnected');
+    assert.deepEqual(disconnected, [{ hubId: remote.hubId, reason: 'idle' }]);
+
+    // Resuming the interrupted download re-acquires the 'download' lease and holds a newly connected session.
+    assert.equal((await mgr.connect(remote.hubId)).state, 'connected');
+    assert.equal(downloads.resume(remote.hubId, 'AbCdEfGhIjKlMnOpQrStUv'), 'resumed');
+    mgr.attachWindow('main', remote.hubId);
+    mgr.detachWindow('main');
+    assert.equal(mgr.snapshot(remote.hubId).state, 'connected');
+    assert.equal(disconnected.length, 1);
+
+    // Completing the download releases the lease -> idle disconnect fires onDisconnected ONCE more.
+    dl1.finish('completed');
+    await settle();
+    assert.equal(mgr.snapshot(remote.hubId).state, 'disconnected');
+    assert.deepEqual(disconnected, [
+      { hubId: remote.hubId, reason: 'idle' },
+      { hubId: remote.hubId, reason: 'idle' },
+    ]);
+
+    // 2. register() (triggered via pairSsh re-pairing the same hub) MUST preserve active activities!
+    assert.equal((await mgr.connect(remote.hubId)).state, 'connected');
+    const releaseDirect = mgr.acquireActivity(remote.hubId, 'forward');
+    const repaired = await mgr.pairSsh({ target: 'dev@activity', name: 'Activity Hub Re-paired' });
+    assert.equal(repaired.ok, true);
+    assert.equal(mgr.snapshot(remote.hubId).state, 'connected');
+    // Still maintained across detachWindow & setNotifications(false) after register() rebuilt HubRuntime!
+    mgr.attachWindow('w2', remote.hubId);
+    mgr.detachWindow('w2');
+    assert.equal(await mgr.setNotifications(remote.hubId, false), true);
+    assert.equal(mgr.snapshot(remote.hubId).state, 'connected');
+    const beforeRelease = disconnected.length;
+    releaseDirect();
+    releaseDirect(); // Idempotent double release must not double-fire.
+    await settle();
+    assert.equal(mgr.snapshot(remote.hubId).state, 'disconnected');
+    assert.equal(disconnected.length, beforeRelease + 1);
+    assert.equal(disconnected.at(-1)?.reason, 'idle');
+
+    // 3. Reaping the last auto forward and forgetHub release their leases cleanly.
+    let nowMs = 1_000;
+    const autoForwards = new RemoteForwardsManager({
+      sessions: mgr,
+      getDeviceId: () => 'dev-1',
+      acquireActivity: (hubId) => mgr.acquireActivity(hubId, 'forward'),
+      listen: async (pref) => ({ local: pref, servers: [] }),
+      now: () => nowMs,
+    });
+    assert.equal((await mgr.connect(remote.hubId)).state, 'connected');
+    assert.equal((await autoForwards.open(remote.hubId, { m: 'box', port: 7070 })).ok, true);
+    mgr.attachWindow('w3', remote.hubId);
+    mgr.detachWindow('w3');
+    assert.equal(mgr.snapshot(remote.hubId).state, 'connected');
+    nowMs += 60_000;
+    assert.equal(autoForwards.reap(30_000), 1);
+    await settle();
+    assert.equal(mgr.snapshot(remote.hubId).state, 'disconnected');
+    assert.equal(disconnected.length, beforeRelease + 2);
+
+    // 4. Cancelled download and forgetHub release leases without leaking; removeHub does not fire onDisconnected.
+    assert.equal((await mgr.connect(remote.hubId)).state, 'connected');
+    const dl2 = makeDl('ZyXwVuTsRqPoNmLkJiHgFe', false);
+    downloads.track(remote.hubId, dlOrigin, dl2.it);
+    const dl3 = makeDl('MmNnOoPpQqRrSsTtUuVvWw', false);
+    downloads.track(remote.hubId, dlOrigin, dl3.it);
+    dl2.finish('cancelled');
+    assert.equal(mgr.snapshot(remote.hubId).state, 'connected', 'second active download still holds lease');
+    downloads.forgetHub(remote.hubId);
+    await settle();
+    assert.equal(mgr.snapshot(remote.hubId).state, 'disconnected');
+    assert.equal(disconnected.length, beforeRelease + 3);
+
+    // Removing a connected hub fires onRemoved, never onDisconnected.
+    assert.equal((await mgr.connect(remote.hubId)).state, 'connected');
+    const discBeforeRemove = disconnected.length;
+    assert.equal(await mgr.removeHub(remote.hubId), true);
+    assert.deepEqual(removed, [remote.hubId]);
+    assert.equal(disconnected.length, discBeforeRemove);
+    assert.deepEqual(revoked, []);
+
+    autoForwards.closeAll();
+    forwards.closeAll();
     mgr.dispose();
     await mgr.store.whenIdle();
   } finally {

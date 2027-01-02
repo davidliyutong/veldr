@@ -7,6 +7,18 @@
 
 import { isMac } from '@workspace/input/keys';
 
+// Folding is immediate. Limit the browser's double-click interval on rows
+// where a second click can also mean undoing the first fold.
+export class FoldClicks {
+  private first?: { id: string; timeStamp: number };
+
+  double(id: string, { detail, timeStamp }: Pick<MouseEvent, 'detail' | 'timeStamp'>): boolean {
+    const first = this.first;
+    this.first = detail === 1 ? { id, timeStamp } : undefined;
+    return detail === 2 && first?.id === id && timeStamp - first.timeStamp <= 220;
+  }
+}
+
 export interface Selection {
   /** The selected ids, in the order they were selected. */
   selection: string[];

@@ -20,21 +20,14 @@ import {
 import { hasMessage, t, type MessageKey } from '../../i18n';
 import { codeText } from '../../lib/api';
 import { openMenu, openMenuAt, type MenuEntry } from '@workspace/ui/contextMenu';
-import {
-  Badge,
-  copyWithFeedback,
-  IconButton,
-  NoticeBar,
-  Popover,
-  StatusBadge,
-  StatusDot,
-  TabPanel,
-  Tabs,
-  Tooltip,
-  usePopoverTrigger,
-  type Status,
-} from '@workspace/ui';
-import { IconButtonSize } from '@workspace/ui/IconButton';
+import { Badge, StatusBadge, StatusDot } from '@workspace/ui/Badge';
+import { NoticeBar } from '@workspace/ui/NoticeBar';
+import { Popover, usePopoverTrigger } from '@workspace/ui/Popover';
+import { TabPanel, Tabs } from '@workspace/ui/Segmented';
+import type { Status } from '@workspace/ui/status';
+import { copyWithFeedback } from '@workspace/ui/toast';
+import { Tooltip } from '@workspace/ui/Tooltip';
+import { IconButton, IconButtonSize } from '@workspace/ui/IconButton';
 import { useSecondTick } from '@workspace/ui/scheduler';
 import { DesktopCloudAccount } from './CloudPair';
 export { DesktopCloudAccount };

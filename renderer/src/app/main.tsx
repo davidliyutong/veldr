@@ -12,7 +12,7 @@ import { loadedVt } from '@workspace/terminal/vt/module';
 import { useStore } from '../state/store';
 import { initAppearance } from '../core/appearance';
 import { applyTitlebar } from '../shell/desktop';
-import { hostCaps } from '../host';
+import { host, hostCaps } from '../host';
 import { initUpdateCheck } from '../shell/update';
 import { initDebugHandle } from '../platform/debugHandle';
 import { followStandalonePage, matchStandaloneRoute } from '../platform/windowMode';
@@ -26,7 +26,10 @@ import { containSelections } from '@workspace/session-views/selectionScope';
 import { startBootstrap } from './bootstrap';
 import { initLongTaskObserver, pageUsage, renderMetrics, resetPerfMetrics, startFrameCollector } from '../platform/perf';
 import { t } from '../i18n';
-import { configureTooltips, configureWheelSteps, ErrorState, UiProvider } from '@workspace/ui';
+import { ErrorState } from '@workspace/ui/States';
+import { configureTooltips } from '@workspace/ui/Tooltip';
+import { UiProvider } from '@workspace/ui/UiProvider';
+import { configureWheelSteps } from '@workspace/ui/useWheelStep';
 import { keyHint } from '../commands/keymap';
 import { installDesktopMentions } from '../mentions/desktop';
 
@@ -59,6 +62,21 @@ guardImeKeys();
 containSelections();
 const standalone = matchStandaloneRoute(location.pathname, location.search);
 
+let windowReadySignaled = false;
+function signalWindowReadyAfterPaint() {
+  if (windowReadySignaled) return;
+  windowReadySignaled = true;
+  const win = mainWindow();
+  const fire = () => host(win).window.signalReady();
+  if (typeof win?.requestAnimationFrame === 'function') {
+    win.requestAnimationFrame(() => {
+      win.requestAnimationFrame(fire);
+    });
+  } else {
+    fire();
+  }
+}
+
 if (standalone) {
   // Fetch settings and the standalone page chunk in parallel.
   const { settings } = startBootstrap({ preloadFont: standalone.route.preloadFont ?? false });
@@ -68,22 +86,25 @@ if (standalone) {
     root.render(
       <UiProvider>{Page && page ? <Page {...page.params} /> : <ErrorState>{t('app.secondaryUnavailable')}</ErrorState>}</UiProvider>,
     );
+    signalWindowReadyAfterPaint();
   });
   if (import.meta.hot) import.meta.hot.dispose(stop);
   initDesktopPresence({ unlockSound: false });
 } else {
   applyTitlebar();
-  // Fetch settings, keybindings, config and the bundled terminal font in
-  // parallel. Render as soon as settings (locale) resolve without waiting on
-  // font decoding; terminals adopt the bundled font once loaded (whenTermFont).
-  const { settings } = startBootstrap({ preloadFont: true });
+  // Fetch settings, keybindings, config, /ws, /api/v1/term and the bundled
+  // terminal font in parallel. Render as soon as the cached locale chunk (or
+  // first-boot UI settings) resolves without waiting on /api/backend/settings
+  // or font decoding; terminals adopt the bundled font once loaded (whenTermFont).
+  const { mountReady } = startBootstrap({ preloadFont: true, connect: true, reloadOnLocaleMismatch: true });
   initUpdateCheck();
-  void settings.then(() => {
+  void mountReady.then(() => {
     createRoot(mainWindow()?.document.getElementById('root')!).render(
       <UiProvider>
         <App />
       </UiProvider>,
     );
+    signalWindowReadyAfterPaint();
     // The page's Notification permission needs a user gesture (windows without the shell's notification port).
     if (!hostCaps().notifications) mainWindow().addEventListener('pointerdown', () => void requestNotifyPermission(), { once: true });
   });

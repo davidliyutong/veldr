@@ -50,7 +50,7 @@ export const ClientCode = {
 } as const;
 
 /** Public inbound message types (`t`) accepted on `/api/v1/term`. */
-export const INBOUND_TYPES = ['ack', 'attach', 'call', 'detach', 'facts', 'focus', 'opens', 'ping', 'resize', 'sub', 'unsub'] as const;
+export const INBOUND_TYPES = ['attach', 'call', 'detach', 'facts', 'focus', 'opens', 'ping', 'resize', 'sub', 'unsub'] as const;
 
 /** Public outbound message types (`t`) emitted on `/api/v1/term`. */
 export const OUTBOUND_TYPES = ['attached', 'backend', 'closed', 'event', 'open', 'pong', 'res', 'snapshot'] as const;
@@ -78,7 +78,6 @@ export interface Inbound {
   /** null when absent or null. */
   display: Display | null;
   focused: boolean;
-  n: number;
   /** sub: follow the machine only while a terminal core runs, starting
    * none (a client that only reads, the phone's home list). */
   passive: boolean;
@@ -92,7 +91,6 @@ export const INBOUND_FIELDS = [
   'history',
   'm',
   'method',
-  'n',
   'observe',
   'params',
   'passive',
@@ -150,7 +148,6 @@ export function parseInbound(text: string): Inbound | null {
     observe: bool('observe'),
     display: parseDisplay(o.display),
     focused: bool('focused'),
-    n: int('n'),
     passive: bool('passive'),
   };
   for (const [k, x] of Object.entries(m)) if (x === undefined && k !== 'params') return null;

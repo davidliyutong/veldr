@@ -187,22 +187,23 @@ describe('WSS direct endpoint server & client', () => {
         t.lanes.control.onMessage((m) => t.lanes.control.send(m));
       },
     });
-    const { port } = await server.start();
-    const localhostUrl = `wss://localhost:${port}/hublink`;
+    // Dial the bound address directly while verifying the certificate's DNS name.
+    const { url } = await server.start();
+    const system = { mode: 'system', servername: 'localhost' } as const;
 
     try {
       // Untrusted self-signed cert without CA fails system verification.
       await expect(
         connectWssTransport({
-          url: localhostUrl,
-          tls: { mode: 'system' },
+          url,
+          tls: system,
         }),
       ).rejects.toMatchObject({ code: 'connect_failed' });
 
       // Trusted via explicit CA + matching hostname succeeds.
       const client = await connectWssTransport({
-        url: localhostUrl,
-        tls: { mode: 'system', ca: cert.certPem, pinnedSpkiSha256: cert.spkiPin },
+        url,
+        tls: { ...system, ca: cert.certPem, pinnedSpkiSha256: cert.spkiPin },
       });
       const echoed = new Promise<string>((resolve) => {
         client.lanes.control.onMessage((m) => resolve(Buffer.from(m).toString('utf8')));
@@ -214,8 +215,8 @@ describe('WSS direct endpoint server & client', () => {
       // Trusted CA but mismatched SPKI pin fails inside checkServerIdentity.
       await expect(
         connectWssTransport({
-          url: localhostUrl,
-          tls: { mode: 'system', ca: cert.certPem, pinnedSpkiSha256: otherCert.spkiPin },
+          url,
+          tls: { ...system, ca: cert.certPem, pinnedSpkiSha256: otherCert.spkiPin },
         }),
       ).rejects.toMatchObject({
         name: 'WssTransportError',
@@ -228,6 +229,7 @@ describe('WSS direct endpoint server & client', () => {
 
   test('enforces path, maxConnections, binary-only frames, and backpressure drain', async () => {
     let closedCount = 0;
+    const bothAccepted = Promise.withResolvers<void>();
     const bothClosed = Promise.withResolvers<void>();
     const server = new WssEndpointServer({
       enabled: true,
@@ -235,6 +237,7 @@ describe('WSS direct endpoint server & client', () => {
       maxConnections: 2,
       tls: { mode: 'self-signed' },
       onConnection: (t) => {
+        if (server.activeConnectionCount === 2) bothAccepted.resolve();
         t.lanes.control.onMessage(() => {});
         t.onClose(() => {
           if (++closedCount === 2) bothClosed.resolve();
@@ -262,6 +265,7 @@ describe('WSS direct endpoint server & client', () => {
         url,
         tls: { mode: 'pinned', pinnedSpkiSha256: spkiPin! },
       });
+      await bothAccepted.promise;
       expect(server.activeConnectionCount).toBe(2);
 
       // 3rd connection exceeds maxConnections (503).

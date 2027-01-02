@@ -5,7 +5,7 @@
 // keyboard (a pane brought back is focused). The others are greyed, each
 // saying why it cannot be undone: undone already, its time is over, or why
 // undoing it failed. Below, the key that undoes the newest.
-import { useEffect, useReducer } from 'react';
+import { useEffect, useState } from 'react';
 import { AlertTriangle, Check, Clock, Undo2 } from 'lucide-react';
 import { closeDialog, type DialogRequest } from '@workspace/ui/dialogState';
 import { t } from '../i18n';
@@ -20,9 +20,9 @@ const ICONS = { ready: Undo2, running: Undo2, undone: Check, expired: Clock, fai
 export function UndoHistoryDialog({ req }: { req: Extract<DialogRequest, { kind: 'undoHistory' }> }) {
   const entries = useUndoHistory();
   // "2 minutes ago" moves on while it is open.
-  const [, tick] = useReducer((n: number) => n + 1, 0);
+  const [now, setNow] = useState(Date.now);
   useEffect(() => {
-    const id = setInterval(tick, 10_000);
+    const id = setInterval(() => setNow(Date.now()), 10_000);
     return () => clearInterval(id);
   }, []);
   const close = () => {
@@ -49,7 +49,7 @@ export function UndoHistoryDialog({ req }: { req: Extract<DialogRequest, { kind:
             const why = undoStateText(e);
             return (
               <span className="undo-history-entry" data-undo-state={e.state}>
-                <RowContent icon={<Icon />} title={e.label} meta={why ? `${since(e.at)} · ${why}` : since(e.at)} />
+                <RowContent icon={<Icon />} title={e.label} meta={why ? `${since(e.at, now)} · ${why}` : since(e.at, now)} />
               </span>
             );
           }}

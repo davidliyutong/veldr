@@ -2,13 +2,16 @@
 // work ending with a switch, the install mode, bridge commands and idle
 // code-servers.
 import { afterEach, expect, test } from 'bun:test';
+import { connect } from 'node:net';
+import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
+import { HIGH_WATER, relay } from '../relay.ts';
 import { extended } from '../../../../backend/shared/testdata/extended.ts';
 import { restartRequest } from '../../../../packages/hub-contract/src/plugins.ts';
 import { Reader } from '../../../../backend/shared/lib/streamio.ts';
 import { Op } from '../../../../backend/shared/proto/agentproto/index.ts';
 import { checkGuarded, sleep, waitFor, type TestHub } from '../../../../backend/kernel/testing.ts';
 import { INSTALL, PATH } from '../settings.ts';
-import { vscodeHub, type VSCodeHub, type VSCodeHubOptions } from '../../tests/fixtures/testdata/hub.ts';
+import { fakeCodeServer, vscodeHub, type VSCodeHub, type VSCodeHubOptions } from '../../tests/fixtures/testdata/hub.ts';
 
 const hubs: VSCodeHub[] = [];
 afterEach(async () => {
@@ -252,32 +255,78 @@ test('bridge commands', async () => {
   w.stream.end();
 });
 
+test('POST /bridge abort or timeout ends only the HTTP wait while shared prepare(m) finishes, and replacement Machine starts fresh', async () => {
+  const vc = await newHub({ timing: { bridgeCommandMs: 80, bridgeWindowMs: 25, bridgeGraceMs: 10, bridgePollMs: 5 } });
+  const hold1 = Promise.withResolvers<void>();
+  vc.agent.hold = hold1.promise;
+
+  // Concurrent /code/start and /bridge deduplicate onto one prepare(m).
+  const startRes = await vc.request('POST', '/api/m/local/code/start');
+  expect(startRes.status).toBe(202);
+  await waitFor('first start reached agent', () => vc.agent.headers.filter((h) => h.action === 'start').length === 1);
+
+  const clientAbort = new AbortController();
+  const abortedBridge = vc.request('POST', '/api/m/local/bridge', {
+    body: JSON.stringify({ cmd: 'openFile', path: '/srv/a', folder: '/srv' }),
+    signal: clientAbort.signal,
+  });
+  const timedOutBridge = vc.request('POST', '/api/m/local/bridge', {
+    body: JSON.stringify({ cmd: 'openFile', path: '/srv/b', folder: '/srv' }),
+  });
+
+  // Abort one caller and let the other hit bridgeCommandMs timeout.
+  clientAbort.abort(new Error('client disconnected'));
+  const [abortedRes, timedOutRes] = await Promise.all([abortedBridge, timedOutBridge]);
+  expect([abortedRes.status, await errorOf(abortedRes)]).toEqual([503, 'code_server_unavailable']);
+  expect([timedOutRes.status, await errorOf(timedOutRes)]).toEqual([504, 'timeout']);
+
+  // Still only one start RPC, and releasing hold completes preparation cleanly to ready: true.
+  expect(vc.agent.headers.filter((h) => h.action === 'start')).toHaveLength(1);
+  hold1.resolve();
+  await waitFor('code-server ready after bridge abort/timeout', async () => {
+    const s = (await (await vc.request('GET', '/api/m/local/code/status')).json()) as { ready: boolean };
+    return s.ready;
+  });
+
+  // Replacement Machine instance with the same id does not reuse the retired Machine's prepare promise.
+  await vc.machines.add({ id: 'box', label: 'box', target: 'box' });
+  await waitFor('box ready', () => vc.machines.get('box')?.ready === true);
+  const holdBox1 = Promise.withResolvers<void>();
+  vc.agent.hold = holdBox1.promise;
+  expect((await vc.request('POST', '/api/m/box/code/start')).status).toBe(202);
+  await waitFor('box1 start', () => vc.agent.headers.filter((h) => h.action === 'start').length === 2);
+
+  const removing = vc.machines.remove('box');
+  holdBox1.resolve();
+  await removing;
+
+  const holdBox2 = Promise.withResolvers<void>();
+  vc.agent.hold = holdBox2.promise;
+  await vc.machines.add({ id: 'box', label: 'box', target: 'box' });
+  await waitFor('box2 ready', () => vc.machines.get('box')?.ready === true);
+  const bridgeBox2 = vc.request('POST', '/api/m/box/bridge', {
+    body: JSON.stringify({ cmd: 'gitGraph', repo: '/srv', folder: '/srv' }),
+  });
+  await waitFor('box2 fresh start', () => vc.agent.headers.filter((h) => h.action === 'start').length === 3);
+  holdBox2.resolve();
+  const box2Res = await bridgeBox2;
+  // Preparation completed on box2 before bridge.command timed out with no_window.
+  expect([box2Res.status, await errorOf(box2Res)]).toEqual([503, 'no_window']);
+});
+
 // A code-server without connections or requests for --code-server-idle
 // is released; an open WebSocket keeps it.
 extended('idle code-servers are released', async () => {
-  const vc = await newHub({ idle: 150 });
+  const vc = await newHub({ idle: 100 });
   await ready(vc);
   const ws = await vc.websocket('/m/local/code/stable');
-  await sleep(400);
+  await sleep(200);
   expect(vc.agent.headers.some((h) => h.action === 'release')).toBe(false);
   ws.ch!.close(1000, '');
-  await waitFor('released', () => vc.agent.headers.some((h) => h.action === 'release'), 3000);
-  expect(vc.audit.records().find((r) => r.event === 'code_server.idle_stop')).toMatchObject({ machine: 'local' });
+  await waitFor('released', () => vc.audit.records().some((r) => r.event === 'code_server.idle_stop' && r.machine === 'local'), 3000);
+  expect(vc.agent.headers.some((h) => h.action === 'release')).toBe(true);
   const s = (await (await vc.request('GET', '/api/m/local/code/status')).json()) as { ready: boolean; phase: string };
   expect([s.ready, s.phase]).toEqual([false, 'idle']);
-});
-
-// Event-driven per-machine idle timer fires after idleMs (without waiting for
-// the old 60 s idleCheckMs poll) and is cancelled while a connection is open.
-extended('per-machine idle timer arms when refs drop to 0 and cancels on new connection', async () => {
-  const vc = await newHub({ idle: 80 });
-  await ready(vc);
-  const ws = await vc.websocket('/m/local/code/stable');
-  await sleep(140);
-  expect(vc.agent.headers.some((h) => h.action === 'release')).toBe(false);
-  ws.ch!.close(1000, '');
-  await waitFor('released by per-machine timer', () => vc.agent.headers.some((h) => h.action === 'release'), 2000);
-  expect(vc.audit.records().find((r) => r.event === 'code_server.idle_stop')).toMatchObject({ machine: 'local' });
 });
 
 // Changing the pinned code-server version invalidates readiness without
@@ -301,53 +350,62 @@ test('version override invalidation still releases idle code-server instead of o
   const st = (await (await vc.request('GET', '/api/m/local/code/status')).json()) as { ready: boolean; phase: string };
   expect(st).toEqual({ phase: 'idle', ready: false });
   ws.ch!.close(1000, '');
-  await waitFor('idle release after version override', () => vc.agent.headers.some((h) => h.action === 'release'), 2000);
-  expect(vc.audit.records().find((r) => r.event === 'code_server.idle_stop')).toMatchObject({ machine: 'local' });
+  await waitFor(
+    'idle release after version override',
+    () => vc.audit.records().some((r) => r.event === 'code_server.idle_stop' && r.machine === 'local'),
+    2000,
+  );
+  expect(vc.agent.headers.some((h) => h.action === 'release')).toBe(true);
 });
 
-// The browsers' WebSocket channel holds code-server back while it is
-// behind: code-server's stream is not read until the channel drains.
-extended('backpressure', async () => {
-  const vc = await newHub();
-  await ready(vc);
-  // Behind until drained once.
-  let behind = true;
-  let buffered = 0;
-  const got: number[] = [];
-  let drain: (() => void) | undefined;
-  const res = await vc.request('GET', '/m/local/code/stable', {
-    headers: {
-      Upgrade: 'websocket',
-      Connection: 'Upgrade',
-      'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
-      'Sec-WebSocket-Version': '13',
-    },
-    upgrade: (open) => {
-      const h = open({
-        send: (d) => {
-          got.push(d.length);
-          if (behind) buffered += d.length;
-        },
-        get buffered() {
-          return buffered;
-        },
-        close() {},
-      });
-      drain = () => h.drain?.();
-      queueMicrotask(() => h.message('ready'));
-      return new Response(null);
-    },
-  });
-  expect(res.status).toBe(200);
-  await waitFor('echo', () => got.length === 1);
-  const ws = [...vc.cs.sockets][0];
-  const chunk = Buffer.alloc(256 << 10, 'y');
-  for (let i = 0; i < 64; i++) ws.send(chunk); // 16 MiB
-  await sleep(300);
-  const before = got.length;
-  expect(before).toBeLessThan(24);
-  behind = false;
-  buffered = 0;
-  drain!();
-  await waitFor('the rest', () => got.length === 65, 5000);
+extended('the relay stops reading a backed-up socket until the browser drains', async () => {
+  const server = fakeCodeServer(tempDir('vsc-'));
+  const sock = connect(server.path);
+  const ac = new AbortController();
+  const received: string[] = [];
+  // One more message will push the browser across the high-water mark.
+  let buffered = HIGH_WATER;
+  let drain!: () => void;
+  try {
+    await relay({
+      sock,
+      path: '/stable',
+      headers: {},
+      protocols: [],
+      compress: false,
+      handshakeMs: 5000,
+      signal: ac.signal,
+      ended() {},
+      upgrade: (open) => {
+        const channel = open({
+          send(data) {
+            received.push(String(data));
+            buffered += data.length;
+          },
+          get buffered() {
+            return buffered;
+          },
+          close() {},
+        });
+        drain = () => channel.drain?.();
+        channel.message('first');
+        return new Response(null);
+      },
+    });
+    await waitFor('paused after the first echo', () => received.length === 1 && sock.isPaused());
+    const ws = [...server.sockets][0]!;
+    ws.send('second');
+    await waitFor('unread bytes on the paused socket', () => sock.readableLength > 0);
+    drain();
+    expect(sock.isPaused()).toBe(true);
+    expect(received).toEqual(['first']);
+    buffered = 0;
+    drain();
+    await waitFor('the buffered message', () => received.length === 2);
+    expect(received).toEqual(['first', 'second']);
+  } finally {
+    ac.abort();
+    sock.destroy();
+    server.stop();
+  }
 });

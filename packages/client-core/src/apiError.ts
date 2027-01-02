@@ -8,13 +8,13 @@ export class ApiError extends Error {
    * code's text; undefined when nothing was said. */
   detail?: string;
 
-  constructor(
-    readonly code: string,
-    message = code,
-    readonly status = 0,
-    detail?: string,
-  ) {
+  readonly code: string;
+  readonly status: number;
+
+  constructor(code: string, message = code, status = 0, detail?: string) {
     super(message);
+    this.code = code;
+    this.status = status;
     this.name = 'ApiError';
     if (detail) this.detail = detail;
   }

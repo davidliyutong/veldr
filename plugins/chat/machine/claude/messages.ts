@@ -131,7 +131,7 @@ export class MessageHandler {
         // Known, and nothing the chat shows.
         return;
     }
-    this.host.pass('frame ' + str(m.type));
+    this.host.pass('frame');
   }
 
   private streamEvent(m: Obj): void {
@@ -186,7 +186,7 @@ export class MessageHandler {
       case 'message_stop':
         return;
     }
-    this.host.pass('stream event ' + str(ev.type));
+    this.host.pass('stream event');
   }
 
   private assistant(m: Obj): void {
@@ -340,7 +340,7 @@ export class MessageHandler {
         // Known, and nothing the chat shows.
         return;
     }
-    this.host.pass('system/' + str(m.subtype));
+    this.host.pass('system message');
   }
 
   /** Ends the turn: its stop reason, or its error; the chat's cost and
@@ -413,7 +413,7 @@ export class MessageHandler {
       case 'cancelled':
         return this.host.cancelPrompt(uuid);
     }
-    this.host.pass('command_lifecycle ' + str(f.state));
+    this.host.pass('command lifecycle');
   }
 
   /** States the subscription's windows. */

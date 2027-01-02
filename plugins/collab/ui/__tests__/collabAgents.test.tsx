@@ -29,6 +29,7 @@ import { actions } from '../../../../renderer/src/actions';
 import { definePlugins } from '../../../../renderer/src/plugin-host/registry';
 import { filesPlugin } from '../../../files/ui';
 import { stubPlugin, withPlugins } from '@test/plugins';
+import { useSettings } from '@host/settings';
 import { inPanel } from '@test/panel';
 import { collabMessage, loadCollab, loadMessages, useCollab, type CollabSession } from '../api';
 import { collabPlugin } from '..';
@@ -61,6 +62,7 @@ async function seedLayout() {
 let calls: { url: string; method: string }[] = [];
 let root: Root | undefined;
 beforeEach(() => {
+  useSettings.setState({ values: { 'plugins.collab.enabled': { value: true, source: 'global' } } });
   // What the panel keeps between showings (its tab, filters) starts afresh.
   localStorage.clear();
   setLocale('en');

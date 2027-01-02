@@ -5,7 +5,7 @@ import { testHub, waitFor } from '../../../../backend/kernel/testing.ts';
 import { handleMcpJsonRpc } from '../mcp.ts';
 import { buildCollabTerminalBridge } from '../bridges.ts';
 import { createTerminalControl } from '../../../terminals/hub/control.ts';
-import { CHAT_HOST_NAME, HIDDEN_LABEL, hiddenValue } from '../../../../backend/shared/proto/agentproto/index.ts';
+import { CHAT_HOST_NAME, HIDDEN_LABEL, HIDDEN_CHAT_HOST } from '../../../../backend/shared/proto/agentproto/index.ts';
 import {
   DESKTOP_PRINCIPAL,
   devicePrincipal,
@@ -668,7 +668,7 @@ describe('Agent collaboration MCP and hub routes', () => {
         if (method === 'terminal.get') {
           const p = params as { terminal: string };
           if (p.terminal === 't_hidden') {
-            return { address: 't_hidden', name: CHAT_HOST_NAME, labels: { [HIDDEN_LABEL]: hiddenValue(CHAT_HOST_NAME) } };
+            return { address: 't_hidden', name: CHAT_HOST_NAME, labels: { [HIDDEN_LABEL]: HIDDEN_CHAT_HOST } };
           }
           return { address: p.terminal, name: 'bash', labels: {} };
         }
@@ -698,7 +698,7 @@ describe('Agent collaboration MCP and hub routes', () => {
       isHidden: (addr: string) => addr === 't_hidden',
       record: (addr: string) =>
         addr === 't_hidden'
-          ? { address: 't_hidden', name: CHAT_HOST_NAME, labels: { [HIDDEN_LABEL]: hiddenValue(CHAT_HOST_NAME) } }
+          ? { address: 't_hidden', name: CHAT_HOST_NAME, labels: { [HIDDEN_LABEL]: HIDDEN_CHAT_HOST } }
           : { address: addr, title: 'shell', state: 'live', labels: addr === 't_vis' || addr === 't_run' ? { workspace: 'ws1' } : {} },
       connection: () => fakeConn,
       localTarget: (addr: string) => addr,
@@ -708,6 +708,7 @@ describe('Agent collaboration MCP and hub routes', () => {
       { id: 'terminals', toggle: false, routes: [] },
       (ctx) => {
         ctx.provide(cores, {
+          paneEnv: () => undefined,
           shells: () => undefined,
           control: createTerminalControl((m) => (m === 'local' ? (fakeBackend as never) : undefined)),
         });

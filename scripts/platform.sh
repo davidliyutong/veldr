@@ -13,4 +13,7 @@ case "$(uname -m)" in
   arm64|aarch64) arch=arm64 ;;
   *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;;
 esac
+if [[ "$os" == windows && ( "${PROCESSOR_ARCHITECTURE:-}" == ARM64 || "${PROCESSOR_ARCHITEW6432:-}" == ARM64 ) ]]; then
+  arch=arm64
+fi
 if [[ "${1:-}" == --slash ]]; then echo "$os/$arch"; else echo "$os-$arch"; fi

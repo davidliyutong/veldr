@@ -22,10 +22,11 @@ import {
   isolatedRun,
   validPathDir,
   withPath,
+  attachViewer,
   type AttachParams,
   type Conn,
   type Output,
-  type Stream,
+  type ViewerStream as Stream,
 } from '../../../backend/plugin-api/terminal.ts';
 import type { Audit, AuditFields } from '../../../backend/plugin-api/log.ts';
 import { CloseCode, type Channel, type ChannelHandlers, type Message } from '../../../backend/plugin-api/channels.ts';
@@ -36,7 +37,7 @@ import type { Vars } from '../../../backend/plugin-api/http.ts';
 import type { PresenceArbitrator } from '../../../backend/plugin-api/channels.ts';
 import { addEnv, AUDITED_METHODS, envOf, isStringMap, ROUTING_PARAM, TARGET_PARAMS, type Params } from './allowlist.ts';
 import { NotClients, type Backend, type ClientStream, type Subscriber } from './backend.ts';
-import { decodeFrame, encodeFrame, FrameKind, resizeFrame } from '../../../backend/plugin-api/terminal.ts';
+import { frameCredit, decodeFrame, encodeFrame, FrameKind, resizeFrame } from '../../../backend/plugin-api/terminal.ts';
 import { Code, METHODS, parseInbound, type Inbound } from '../shared/messages.ts';
 import { cleanRecord, hiddenRecord, isObject, otherMachine } from './records.ts';
 import type { Timing } from './timing.ts';
@@ -68,14 +69,12 @@ export interface ClientDeps {
 
 interface TermStream extends ClientStream {
   readonly observe: boolean;
-  /** The connection it is attached through. */
-  readonly conn: Conn;
   /** Ends its pump without closing it. */
   readonly pumping: AbortController;
-  /** The backend that counts it as a stream setting its terminal's size
-   * (Backend.joined), null for an observer: it is handed back there
-   * whether or not the client still follows the machine. */
-  readonly sizing: Backend | null;
+  /** The connection whose Backend.joined count includes this stream.
+   * An observer or a viewer inherited from a former owner has no claim
+   * on this backend's parked stream. */
+  readonly sizing: Conn | null;
   /** The backend of the machine it was attached through, which knows it
    * while it lasts (Backend.track). */
   readonly backend: Backend;
@@ -242,23 +241,36 @@ export class TermClient implements Subscriber {
     if (m) this.dispatch(m);
   }
 
+  private typed(ts: TermStream) {
+    ts.typed = performance.now();
+    if (this.caller.deviceClass !== 'mobile') {
+      this.d.presence?.touchImplicitDesktopInput({
+        client: this.caller.client,
+        user: this.caller.who.user,
+        deviceClass: this.caller.deviceClass,
+        deviceId: this.caller.deviceId,
+        sessionId: this.presenceSessionId,
+      });
+    }
+  }
+
   /** Forwards a binary frame from the client to its stream. */
   private input(data: Uint8Array): void {
     const f = decodeFrame(data);
     if (!f) return;
     const ts = this.attached.get(f.stream);
-    if (!ts || ts.observe) return;
+    if (!ts || 'play' in ts.stream) return;
+    if (f.kind === FrameKind.Credit) {
+      // Observers return credit too, bounded by the output delivered to this viewer.
+      const n = Math.min(frameCredit(f), ts.unacked);
+      ts.unacked -= n;
+      const stream = ts.stream;
+      if (n) this.quietly(() => stream.ack(n));
+      return;
+    }
+    if (ts.observe) return;
     if (f.kind === FrameKind.Data) {
-      ts.typed = performance.now();
-      if (this.caller.deviceClass !== 'mobile') {
-        this.d.presence?.touchImplicitDesktopInput({
-          client: this.caller.client,
-          user: this.caller.who.user,
-          deviceClass: this.caller.deviceClass,
-          deviceId: this.caller.deviceId,
-          sessionId: this.presenceSessionId,
-        });
-      }
+      this.typed(ts);
     }
     try {
       if (f.kind === FrameKind.Data) ts.stream.write(f.payload);
@@ -294,17 +306,6 @@ export class TermClient implements Subscriber {
       case 'call':
       case 'attach':
         return void this.d.work.track(this.request(m));
-      case 'ack': {
-        // Credit for output the client was sent and has not returned yet,
-        // no more: a client cannot make the terminal core send ahead of
-        // what it draws.
-        const ts = this.attached.get(m.s);
-        if (!ts || m.n <= 0) return;
-        const n = Math.min(m.n, ts.unacked);
-        ts.unacked -= n;
-        if (n > 0) this.quietly(() => ts.stream.ack(n));
-        return;
-      }
       case 'resize': {
         const ts = this.attached.get(m.s);
         if (ts && !ts.observe) this.quietly(() => ts.stream.resize(m.cols, m.rows));
@@ -383,7 +384,7 @@ export class TermClient implements Subscriber {
     ts.backend.untrack(ts);
     if (!ts.sizing) return ts.stream.close();
     if (ts.focused) this.quietly(() => ts.stream.focus(false));
-    ts.sizing.left(ts.conn, ts.terminal, ts.stream, true);
+    ts.backend.left(ts.sizing, ts.terminal, ts.stream, true);
   }
 
   /** The backend of a machine the client subscribed to and its connection
@@ -408,7 +409,7 @@ export class TermClient implements Subscriber {
    * names each terminal the call names by its address (Backend.resolve).
    * Labels that are not an object of strings are refused as the terminal
    * core would (usage): what the core reads is what was checked. A run or a
-   * label that sets the hidden label, or a run that takes the chat host's
+   * label that sets the hidden label, or a run that takes the legacy chat host's
    * name, is refused; so is a call that names a hidden terminal or another
    * machine's, as its terminal, as who calls or as a new terminal's parent
    * (answered as for a terminal that does not exist). None of these
@@ -706,12 +707,13 @@ export class TermClient implements Subscriber {
       // with; an observer sends none, as it sends no facts later.
       p.display = m.display;
     }
+    const id = ++this.next;
     let stream: Stream;
     let rec: Record<string, unknown>;
     let automatic: boolean;
     let epoch: string | undefined;
     try {
-      const a = await conn.attach(p, { signal });
+      const a = await attachViewer(conn, this.ch, id, p, signal);
       stream = a.stream;
       rec = isObject(a.attached.terminal) ? a.attached.terminal : {};
       epoch = a.attached.epoch;
@@ -737,15 +739,13 @@ export class TermClient implements Subscriber {
       else stream.close();
       return this.fail(m.rid, 'unavailable');
     }
-    const id = ++this.next;
     // The stream is of the terminal's address, whatever the client named:
     // it ends when that terminal becomes hidden.
     const ts: TermStream = {
       stream,
       observe,
-      conn,
       pumping: new AbortController(),
-      sizing,
+      sizing: sizing ? conn : null,
       backend: b,
       machine: m.m,
       terminal: addr,
@@ -772,29 +772,36 @@ export class TermClient implements Subscriber {
   }
 
   /** Forwards a stream's output to the client until it ends. The client
-   * returns credit with "ack" as it draws, which reaches the terminal
+   * returns credit as it draws, which reaches the terminal
    * core. */
   private async pump(id: number, ts: TermStream): Promise<void> {
+    const complete = (x: { reason: string; exit_code?: number | null; signal?: number | null } | null) => {
+      if (this.attached.get(id) !== ts) return;
+      this.attached.delete(id);
+      // The stream is over: it no longer counts for its terminal's size.
+      ts.pumping.abort();
+      ts.backend.untrack(ts);
+      if (ts.sizing) ts.backend.left(ts.sizing, ts.terminal, ts.stream, false);
+      this.sendJSON(
+        x
+          ? { t: 'closed', s: id, reason: x.reason, exit_code: x.exit_code ?? null, signal: x.signal ?? null }
+          : { t: 'closed', s: id, reason: Code.Lost },
+      );
+    };
+    const stream = ts.stream;
+    if ('play' in stream) {
+      complete(await stream.play(() => this.typed(ts)).catch(() => null));
+      return;
+    }
     for (;;) {
       let out: Output | null | undefined;
       try {
-        out = await ts.stream.recv(ts.pumping.signal);
+        out = await stream.recv(ts.pumping.signal);
       } catch {
         out = undefined;
       }
       if (!out) {
-        if (this.attached.get(id) !== ts) return; // detached, or the client left
-        this.attached.delete(id);
-        // The stream is over: it no longer counts for its terminal's size.
-        ts.pumping.abort();
-        ts.backend.untrack(ts);
-        ts.sizing?.left(ts.conn, ts.terminal, ts.stream, false);
-        const x = out === null ? ts.stream.exit() : null;
-        this.sendJSON(
-          x
-            ? { t: 'closed', s: id, reason: x.reason, exit_code: x.exit_code ?? null, signal: x.signal ?? null }
-            : { t: 'closed', s: id, reason: Code.Lost },
-        );
+        complete(out === null ? stream.exit() : null);
         return;
       }
       if (this.attached.get(id) !== ts) return;

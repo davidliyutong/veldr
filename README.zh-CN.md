@@ -46,6 +46,7 @@
   批量导出对话时，ZIP 保留中文文件名，重名文件会自动编号。
   Pi 文字对话需要在目标机器上允许完全访问，并将对话权限设为完全访问。
   Pi 对话与终端会话独立保存。
+  停止终端服务不会中断由独立对话宿主运行的对话。
   所有对话空闲后，节点会自动重试待处理的对话宿主升级。
   消息送达情况未确认时，在同一窗口重新打开对话，内存中未修改的草稿会保留提示。
   重试前请先核对对话记录和队列。
@@ -62,14 +63,17 @@
 - **与机器互传文件**：把文件粘贴或拖到窗格里即可上传；把一台机器的文件拖到另一台机器的终端或文件资源管理器（或剪切后到那里粘贴），就会复制过去；任何路径都可以下载，文件夹打包成 zip；所有传输都可以在状态栏里查看（[06](docs/features/06-quick-look-and-files.md)、[52](docs/features/52-ui-components.md#drops-and-cut-and-paste)）。
   上传前若选中的项目同名，可以选择其中一个或保留两份。
   剪切粘贴后，跳过或未完成的项目仍留在文件资源管理器的剪贴板中，可以再次粘贴。
-- **每个终端里都有 `veldr`**：在应用启动的终端里运行 `veldr FILE`，就会在你的窗口的编辑器里打开该文件，就像 VS Code 的 `code FILE`（[49](docs/features/49-terminal-command.md)）。
+- **每个终端里都有 `veldr`**：在应用启动的终端里运行 `veldr FILE`，就会在你的窗口的编辑器里打开该文件，就像 VS Code 的 `code FILE`；运行 `veldr FOLDER` 会把该文件夹打开为工作区（[49](docs/features/49-terminal-command.md)）。
 - **公式**：鼠标停在智能体输出的 LaTeX 公式上，即可看到排版后的公式并复制源码（[19](docs/features/19-formulas-in-panes.md)）。
 - **文件资源管理器**：跟随当前终端的机器文件树，以及保存前检查文件变化的编辑器（[28](docs/features/28-file-explorer.md)）。
   在本应用内改名或移动文件，未保存的修改会跟着文件走。
-  如果其他设备移走或删除了文件，可以在原路径重新创建，也可以另存为新文件。
+  如果其他设备移走或删除了文件，保存会将草稿写回原路径。
+  如果在重建期间出现了同名文件，编辑器会提示冲突。
+  如果原文件夹也已消失，可用「另存为」将草稿保存到其他位置。
   双击文件夹进入目录，点击地址栏的当前文件夹可输入路径，用后退和前进重访目录。
   右键点击终端可以打开当前目录，或在这里新建工作区。
 文件树和文件名搜索共用 `files.exclude` 排除规则。
+文件名搜索和文本搜索都可以通过搜索框旁的按钮包含被 `.gitignore` 忽略的文件。
   在插件页或文件设置中开关 Markdown 预览，编辑器都会保留未保存的修改。
   如果桌面提示已配对的 Hub 无法核对更改，请升级 Hub 并重新连接后再保存。
   如果旧节点无法核对文件内容或暂存文件权限，请重新连接机器后再保存。
@@ -89,7 +93,7 @@
 编辑章节时，可以选择编译原主文件，把未保存的修改一并纳入，也可以单独编译该章节。
 检测到被引用的 TeX 文件有修改或被替换后，需要重新编译才能继续在源码和 PDF 之间跳转。
 窄窗中可用“显示源码”和“显示 LaTeX Studio”来回切换，编辑时保留 PDF 和缩放。
-- **浏览器与端口转发**：浏览器标签页通过打开时才建立的端口转发显示机器 `localhost` 上的服务，还有固定在侧栏的 Web Apps 和相互隔离的身份（[32](docs/features/32-browser-and-ports.md)、[45](docs/features/45-web-apps.md)）。
+- **浏览器与端口转发**：浏览器标签页通过打开时才建立的端口转发显示机器 `localhost` 上的服务，也可以让你指定的主机经某台机器的网络访问，还有固定在侧栏的 Web Apps 和相互隔离的身份（[32](docs/features/32-browser-and-ports.md)、[45](docs/features/45-web-apps.md)）。
 - **系统监控与任务管理器**：每台机器的 CPU、内存、GPU、网络、磁盘和进程树（[34](docs/features/34-system-monitor.md)）。
 - **白板**：标签页中的 Excalidraw 白板，边画边由 Hub 保存（[51](docs/features/51-whiteboard.md)）。
   所有窗口实时显示同一块板，同一时间只有一个窗口能画：同一个应用的其他窗口直接画就接管；正在画的窗口里这块板失去焦点后，另一台设备可以直接画，否则点**在这里画**接管。
@@ -119,15 +123,22 @@
 - **AI 提供方**：应用调用模型的所有方式（API 端点、各机器上已登录的编程智能体、本地模型）集中在一个列表里，按用途选择（[44](docs/features/44-ai-providers.md)）。
   更换端点或 API 密钥后，刷新模型列表即可查看新来源的模型。
   若其他窗口已修改同一提供方，请核对刷新后的设置再保存。
-- **AI 助手**：可选插件：提交说明、差异审查、解释和翻译选中的文字、行内补全和语音听写；除听写外，每项都可以另选一个备用模型，在所选模型用不了或请求失败时使用（[43](docs/features/43-ai-assistant.md)）。
-- **智能体协作**：按工作区开启：在该工作区开始的对话会获得一个 MCP 服务器，可以互相发消息，并在你确认后使用该工作区的终端和桌面应用的浏览器标签页；还有用 Git 管理版本、不修改 `$HOME` 的共享智能体配置（[47](docs/features/47-agent-collab.md)、[48](docs/features/48-agent-browser-cdp.md)）。
-- **插件**：在「设置 › 插件」中，大多数开关立即生效。
-  可以[从 ZIP 安装插件](docs/deployment.md#installing-plugins)，也可以在「本地源」中浏览随应用分发的插件和自己添加的多个目录。
-  安装前可核对并一并安装缺少的依赖。
+- **AI 助手**内置于应用，可生成提交说明、审查差异、解释和翻译选中的文字，还支持行内补全和语音听写。
+  除听写外，每项都可以另选一个备用模型，在所选模型用不了或请求失败时使用（[43](docs/features/43-ai-assistant.md)）。
+- **智能体协作（可选）**：先在设置中安装智能体协作插件，再为工作区开启协作。
+  在该工作区开始的对话会获得一个 MCP 服务器，可以互相发消息，并在你确认后使用该工作区的终端和桌面应用的浏览器标签页；还有用 Git 管理版本、不修改 `$HOME` 的共享智能体配置（[47](docs/features/47-agent-collab.md)、[48](docs/features/48-agent-browser-cdp.md)）。
+- **插件**。终端历史已并入终端。
+  安装包随附[核心插件](spec/plugin-distribution.json)，内置 AI 助手可以停用，对话和 VS Code 等可选功能按需安装。
+  在「设置 › 插件管理」中开关已安装的插件，大多数开关立即生效。
+  可以[从 ZIP 安装插件](docs/deployment.md#installing-plugins)，也可以在「插件市场」中浏览[官方目录](https://veldr.app/plugins)、随应用分发的插件和自己添加的目录。
+  插件市场可筛选全部、已安装或未安装的插件。
+  勾选多个插件后，可以连同缺少的依赖一起安装，也可以批量卸载。
   如果停用或卸载会影响其他插件，Hub 会阻止操作并列出原因。
+  卸载插件后，它的设置保留在文件中，重新安装后自动生效。
   打开「详情」可更新或卸载插件，查看版本、签名密钥、所在进程和各 Node 的同步状态。
+  应用会自动验证官方插件的更新，停止加载已吊销的插件。
   安装未签名包需要二次确认。
-  随应用分发的 12 个 ZIP 插件都能导出，也可以[独立开发替换版本](CONTRIBUTING.md#developing-a-shipped-plugin)。
+  随应用分发的 ZIP 插件都能导出，也可以[独立开发替换版本](CONTRIBUTING.md#developing-a-shipped-plugin)。
   在 Hub 安装一次即可，已连接和后来重连的 Node 都会自动接收已启用插件所需的机器端代码。
   需要重启的插件会保持当前状态，直到你确认「重启插件」。
   待处理的移除和更新也会在这时生效。
@@ -293,6 +304,10 @@ curl -fsSL https://veldr.app/cli/install.sh | sh
 veldr
 ```
 
+[一个可执行文件](docs/features/42-typescript-backend.md)就包含了 Hub、机器服务和随附插件需要的运行时。
+可以直接复制给同平台的另一台机器，无需安装 Node.js 或 Bun。
+首次运行时会校验并缓存内嵌程序，主目录需允许执行文件并留有可用空间。
+
 用 `veldr update` 更新到最新版本。
 它不开放任何 TCP 端口：桌面应用通过 SSH 连接它，其他发布方式见[远程访问](#远程访问)。
 在「设置 › 远程访问 › 配对设备」中配对设备，这里会显示一次性配对码及其二维码；有该主机 SSH 登录权限的桌面应用也可以通过 SSH（`veldr pair`）配对。
@@ -320,6 +335,7 @@ dist/packages/veldr-$(scripts/platform.sh)/veldr --agent-dir dist/release
 | Linux ARM64 | `veldr-linux-arm64.tar.gz` | `veldr-<version>-linux-arm64.deb`、`veldr-<version>-linux-arm64.AppImage` |
 | 使用 musl 的 Linux（Alpine） | `veldr-linux-amd64-musl.tar.gz`、`veldr-linux-arm64-musl.tar.gz` | – |
 | Windows x64 | –（Hub 在桌面应用内运行） | `veldr-<version>-win-x64.exe` |
+| Windows ARM64 | –（Hub 在桌面应用内运行） | `veldr-<version>-win-arm64.exe` |
 
 手动安装命令行程序：用 `SHA256SUMS` 校验压缩包，再运行其中的可执行文件：
 
@@ -353,9 +369,10 @@ tar -xzf "$name.tar.gz"
 
 - **macOS**：把 DMG 里的应用拖入 Applications。
   如果 macOS 提示无法检查该应用是否包含恶意软件，按住 Control 点按应用并选择「打开」（macOS 15 及以后：在“系统设置 → 隐私与安全性”中选择「仍要打开」）。
-  要让终端打开桌面、文稿、下载或外置磁盘，请在「设置 › 终端」中授予完全磁盘访问权限；采用临时签名（ad hoc）的版本每次更新后都需要重新授予。
-- **Windows**：运行安装程序；SmartScreen 提示时点「更多信息」→「仍要运行」。
+  要让终端打开桌面、文稿、下载或外置磁盘，请在「设置 › 终端」中授予完全磁盘访问权限（要控制其他应用的程序还需要辅助功能权限）；采用临时签名（ad hoc）的版本每次更新后都需要重新授予。
+- **Windows**：运行 x64 或 ARM64 安装程序；SmartScreen 提示时点「更多信息」→「仍要运行」。
   应用只能使用 SSH 机器（没有本机终端），经由 Windows 的 OpenSSH 客户端连接，且无法用密码登录：先用 `Push-Location "$env:USERPROFILE\.veldr"; ssh -F ssh_config <目标>; Pop-Location` 接受每台机器的主机密钥（应用的已知主机与你自己的分开），再把密钥加入 ssh agent（`ssh-add`）。
+  Windows ARM64 版本暂不包含内置本地 AI 运行时，需等待上游 `veldr-ai-runtime` 发布对应架构包。
 - **Linux**：`sudo apt install ./veldr-<version>-linux-amd64.deb`；Ubuntu 24.04 及以后请使用 deb 包，因为在那里 Chromium 的沙箱无法在 AppImage 中启动。
   AppImage 需要先 `chmod +x`，并需要 FUSE 2（`libfuse2`，Ubuntu 24.04 上为 `libfuse2t64`）。
 

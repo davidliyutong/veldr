@@ -101,6 +101,17 @@ describe('messages in SQLite', () => {
 
       now += MESSAGE_RETENTION_MS + 1000;
       expect(store.listReceived('s_cap')).toEqual([]);
+      expect(store.listSent('s1')).toEqual([]);
+      expect(store.getMessage(ids[1]!)).toBeUndefined();
+      expect(store.getMessageByDeliveryId('s1', 's3', 'deliv-1')).toBeUndefined();
+      expect(store.hasQueued('s_cap')).toBe(false);
+      expect(store.listQueued('s_cap')).toEqual([]);
+      expect(store.sessionsWithQueued()).toEqual([]);
+      expect(store.repliesTo([ids[1]!]).size).toBe(0);
+      expect(store.pendingSubjectsTo(['s1'], 's_cap')).toEqual([]);
+      // Read paths filter expired rows without deleting them; pruning removes them.
+      expect(store.oldestMessageAt()).toBeDefined();
+      expect(store.pruneExpiredMessages()).toBeGreaterThan(0);
       expect(store.oldestMessageAt()).toBeUndefined();
     } finally {
       store.close();
@@ -597,6 +608,94 @@ describe('the retention timer', () => {
       expect(svc.store.getSession('s_sup_from')).toBeUndefined();
       expect(svc.store.getSession('s_sup_to')?.status).toBe('idle');
       expect(feature.hasPruneTimer()).toBe(false);
+    } finally {
+      await stop();
+    }
+  });
+
+  test('supersedeSession prunes expired queued messages and avoids expired delivery_id collisions', async () => {
+    let now = 1_700_000_000_000;
+    const ft = fakePruneTimers();
+    const feature = collabPlugin({ hubId: 'hub_ret_sup_exp', now: () => now, pruneTimers: ft.timers });
+    const h = testHub({
+      catalog: [feature],
+      settings: { 'plugins.collab.enabled': true, 'collab.mcp.default': true, 'plugins.chat.enabled': false },
+    });
+    const stop = running(h.hub);
+    await h.hub.ready;
+    try {
+      const svc = feature.service()!;
+      svc.setWorkspace('local', 'ws1', { mcpEnabled: true });
+      const sender = svc.registerSession({
+        principal: DESKTOP_PRINCIPAL,
+        sessionId: 's_exp_sender',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        agentKind: 'claude',
+        cwd: '/repo',
+      });
+      const from = svc.registerSession({
+        principal: DESKTOP_PRINCIPAL,
+        sessionId: 's_exp_from',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        agentKind: 'claude',
+        cwd: '/repo',
+      });
+      const to = svc.registerSession({
+        principal: DESKTOP_PRINCIPAL,
+        sessionId: 's_exp_to',
+        nodeId: 'local',
+        workspaceId: 'ws1',
+        agentKind: 'codex',
+        cwd: '/repo',
+      });
+
+      // At t0, enqueue an expired message on `from` and an expired message with delivery_id 'dup-1' on `to`.
+      const expiredOnFrom = svc.store.sendMessage({
+        chainId: 'chain-exp',
+        fromSessionId: sender.sessionId,
+        fromWorkspaceKey: sender.workspaceKey,
+        toSessionId: from.sessionId,
+        toWorkspaceKey: from.workspaceKey,
+        body: 'old queued on from',
+      }).message;
+      const expiredOnTo = svc.store.sendMessage({
+        chainId: 'chain-exp',
+        fromSessionId: sender.sessionId,
+        fromWorkspaceKey: sender.workspaceKey,
+        toSessionId: to.sessionId,
+        toWorkspaceKey: to.workspaceKey,
+        deliveryId: 'dup-1',
+        body: 'old collision on to',
+      }).message;
+
+      // Just before t0 + MESSAGE_RETENTION_MS, enqueue a fresh message on `from` with the same delivery_id 'dup-1'
+      // (sendMessage does NOT prune the t0 rows yet because they have not expired).
+      now += MESSAGE_RETENTION_MS - 1_000;
+      const liveOnFrom = svc.store.sendMessage({
+        chainId: 'chain-exp',
+        fromSessionId: sender.sessionId,
+        fromWorkspaceKey: sender.workspaceKey,
+        toSessionId: from.sessionId,
+        toWorkspaceKey: from.workspaceKey,
+        deliveryId: 'dup-1',
+        body: 'fresh queued on from',
+      }).message;
+
+      // Advance past t0 + MESSAGE_RETENTION_MS so the t0 rows are expired while liveOnFrom is still live.
+      now += 2_000;
+      const res = svc.supersedeSession({ fromSessionId: from.sessionId, toSessionId: to.sessionId, reason: 'handoff' });
+
+      // Only the live message is redirected and stays queued (not withdrawn due to expiredOnTo's delivery_id).
+      expect(res.redirectedMessages).toBe(1);
+      const redirected = svc.store.getMessage(liveOnFrom.id);
+      expect(redirected?.status).toBe('queued');
+      expect(redirected?.toSessionId).toBe(to.sessionId);
+      expect(redirected?.redirectedFrom).toBe(from.sessionId);
+      expect(svc.store.getMessage(expiredOnFrom.id)).toBeUndefined();
+      expect(svc.store.getMessage(expiredOnTo.id)).toBeUndefined();
+      expect(svc.store.oldestMessageAt()).toBe(liveOnFrom.createdAt);
     } finally {
       await stop();
     }

@@ -2,5 +2,15 @@
   "id": "inspection",
   "order": 10,
   "ui": "resident",
-  "desktop": true
+  "desktop": true,
+  "version": "1.0.0",
+  "engines": {
+    "host": "^1.0.0"
+  },
+  "api": "workbench",
+  "category": "development",
+  "entrypoints": {
+    "ui": "ui/package.ts",
+    "desktop": "desktop/index.ts"
+  }
 }

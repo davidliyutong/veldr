@@ -1,5 +1,9 @@
 name: release
 
+concurrency:
+  group: signed-release
+  cancel-in-progress: false
+
 on:
   push:
     tags: ['v*']
@@ -13,13 +17,14 @@ env:
   RELEASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.ref_name }}
 
 jobs:
-  # Stage 1: Full-featured headless Bun executables for all 6 POSIX platforms
+  # Stage 1: Full-featured headless core executables for all 6 POSIX platforms
   # (with pinned encoders, herdr-core, the helpers built from native/ and the
-  # VS Code bridge embedded), packaged with
-  # licenses and SHA256SUMS, plus the Windows hub executable and the native
+  # selected plugin ZIPs embedded), packaged with
+  # licenses and SHA256SUMS, plus the Windows hub executables and the native
   # helpers (the transport helpers Stage 2 stages beside the hub) for Stage 2's
   # installers.
   archives:
+    environment: release
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,9 +58,39 @@ jobs:
       - run: pnpm -C backend test
       - name: Fetch pinned Hub AI runtimes
         run: bun backend/scripts/fetch-deps.ts --only ai-runtime --platform all --archives-only
-      - name: Stage 1 build
+      - name: Read previous plugin versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[] | select(.draft == false and .prerelease == false) | select(any(.assets[]; .name == "registry.json")) | .tag_name' > "$RUNNER_TEMP/registries"
+          prior=$(head -1 "$RUNNER_TEMP/registries")
+          if [[ -n "$prior" ]]; then
+            gh release download "$prior" -p roots.json -p registry.json -p registry.sig -D dist/previous
+          fi
+      - name: Build native helpers and plugin addons
+        run: native/build.sh release
+      - name: Build plugin assets
+        run: bash scripts/plugin-assets.sh
+      - name: Sign plugin packages and release index
+        run: |
+          set -euo pipefail
+          umask 077
+          export PLUGIN_SIGNING_KEY="$RUNNER_TEMP/plugins.pem"
+          trap 'rm -f "$PLUGIN_SIGNING_KEY"' EXIT
+          : "${SIGNING_PEM:?Configure PLUGIN_SIGNING_KEY in the release environment}"
+          printf '%s' "$SIGNING_PEM" > "$PLUGIN_SIGNING_KEY"
+          unset SIGNING_PEM
+          umask 022
+          args=()
+          if [[ -d dist/previous ]]; then args+=(dist/previous); fi
+          bun backend/scripts/plugin-registry.ts "${args[@]}"
+        env:
+          SIGNING_PEM: ${{ secrets.PLUGIN_SIGNING_KEY }}
+      - name: Build application with the signed plugin selection
         run: scripts/build.sh
         env:
+          SKIP_NATIVE: 1
+          PREBUILT_PLUGINS: dist/plugins
           VERSION: ${{ github.ref_name }}
           WITH_WINDOWS: 1
           SKIP_AI_RUNTIME: 1
@@ -73,8 +108,13 @@ jobs:
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          name: plugins
+          path: dist/registry/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
           name: hub-windows
-          path: dist/*-windows-amd64.exe
+          path: dist/*-windows-*.exe
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -90,10 +130,10 @@ jobs:
           if-no-files-found: error
 
   # Stage 2: The Electron desktop installers on each system, bundling all 6
-  # Stage 1 machine archives (plus SHA256SUMS), this target's Stage 1 Bun
+  # Stage 1 machine archives (plus SHA256SUMS), this target's Stage 1
   # hub executable and Stage 1's built web UI without recompiling the
   # backend or web UI. Only the Package
-  # step receives the optional macOS Developer ID signing and notarization
+  # step receives the macOS Developer ID signing and notarization
   # secrets.
   desktop:
     needs: [archives]
@@ -104,6 +144,7 @@ jobs:
           - { os: macos-26, platform: mac, arch: arm64 }
           - { os: macos-26, platform: mac, arch: x64 }
           - { os: windows-2025, platform: win, arch: x64 }
+          - { os: windows-11-arm, platform: win, arch: arm64 }
           - { os: ubuntu-24.04, platform: linux, arch: x64 }
           - { os: ubuntu-24.04-arm, platform: linux, arch: arm64 }
     runs-on: ${{ matrix.os }}
@@ -126,7 +167,6 @@ jobs:
             backend/pnpm-lock.yaml
             desktop/pnpm-lock.yaml
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        if: ${{ matrix.platform == 'mac' }}
         with:
           bun-version: 1.4.5
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -152,13 +192,19 @@ jobs:
           export STAGE1_ARCHIVES=dist/archives
           export STAGE1_UI=dist/ui
           if [[ "${{ matrix.platform }}" == "win" ]]; then
-            export STAGE1_HUB_EXE="dist/hub-windows/$slug-windows-amd64.exe"
+            win_cpu=$([[ "${{ matrix.arch }}" == "arm64" ]] && echo arm64 || echo amd64)
+            export STAGE1_HUB_EXE="dist/hub-windows/$slug-windows-$win_cpu.exe"
           fi
           scripts/desktop.sh build
+          if [[ "${{ matrix.platform }}" == "win" && "${{ matrix.arch }}" == "arm64" ]]; then
+            # windows-11-arm runners have a 14 GB SSD; drop redundant Stage 1 inputs once staged.
+            rm -rf dist/archives dist/hub-windows dist/native dist/ui
+          fi
       - name: Package
         run: scripts/desktop.sh dist
         env:
           SKIP_BUILD: 1
+          REQUIRE_MACOS_NOTARIZATION: 1
           CSC_LINK: ${{ matrix.platform == 'mac' && secrets.MACOS_SIGN_CERTIFICATE || '' }}
           CSC_KEY_PASSWORD: ${{ matrix.platform == 'mac' && secrets.MACOS_SIGN_CERTIFICATE_PASSWORD || '' }}
           APPLE_ID: ${{ matrix.platform == 'mac' && secrets.MACOS_NOTARY_APPLE_ID || '' }}
@@ -166,20 +212,10 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ matrix.platform == 'mac' && secrets.MACOS_NOTARY_PASSWORD || '' }}
       - name: Verify macOS signing and notarization
         if: ${{ matrix.platform == 'mac' }}
-        env:
-          HAS_SIGN: ${{ secrets.MACOS_SIGN_CERTIFICATE != '' }}
-          HAS_NOTARY: ${{ secrets.MACOS_NOTARY_APPLE_ID != '' }}
         run: |
           name=$(sed -n "s/^export const NAME = '\(.*\)';$/\1/p" backend/shared/lib/brand.ts)
           app="dist/desktop/mac$([[ "$ARCH" == x64 ]] || echo "-$ARCH")/$name.app"
-          args=(--macos-target "$app")
-          if [[ "$HAS_SIGN" == "true" ]]; then
-            args+=(--require-developer-id)
-            if [[ "$HAS_NOTARY" == "true" ]]; then
-              args+=(--require-notarized)
-            fi
-          fi
-          bun backend/scripts/release-verify.ts "${args[@]}"
+          bun backend/scripts/release-verify.ts --macos-target "$app" --require-developer-id --require-notarized
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-${{ matrix.platform }}-${{ matrix.arch }}
@@ -189,6 +225,7 @@ jobs:
             dist/desktop/*.exe
             dist/desktop/*.AppImage
             dist/desktop/*.deb
+            dist/desktop/evidence/*.json
           if-no-files-found: error
 
   publish:
@@ -213,12 +250,16 @@ jobs:
           pattern: desktop-*
           path: dist/release
           merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plugins
+          path: dist/release
       - name: Checksums
         run: |
           slug=$(sed -n "s/^export const SLUG = '\(.*\)';$/\1/p" backend/shared/lib/brand.ts)
           cd dist/release
           shopt -s nullglob
-          ls *.tar.gz *.dmg *.zip *.exe *.AppImage *.deb > ../assets
+          ls *.tar.gz *.dmg *.zip *.exe *.AppImage *.deb registry.json registry.sig roots.json > ../assets
           {
             shasum -a 256 $(cat ../assets)
             for a in *.tar.gz; do
@@ -230,6 +271,10 @@ jobs:
             done
           } > SHA256SUMS
           cat SHA256SUMS
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: backend/package.json
+      - run: pnpm -C backend install --frozen-lockfile --prod --ignore-scripts
       - name: Verify release artifacts
         run: bun backend/scripts/release-verify.ts --release-dir dist/release --expect-desktop
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

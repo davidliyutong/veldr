@@ -24,7 +24,7 @@ import { createHash, randomBytes, type BinaryToTextEncoding } from 'node:crypto'
 import { createReadStream } from 'node:fs';
 import { lstat, mkdir, open, readdir, rm, truncate } from 'node:fs/promises';
 import { posix } from 'node:path';
-import { entryMode, refusal, unpackTarGzSafe } from '#shared/artifacts/downloader.ts';
+import { entryMode, refusal, unpackTarGzSafe, unpackZipSafe } from '#shared/artifacts/downloader.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { subprocessProxyEnv } from '#shared/lib/proxy.ts';
@@ -211,6 +211,11 @@ export async function download(
             String(MAX_REDIRECTS),
             '--connect-timeout',
             '10',
+            // As wget's -T 10: a transfer that stalls ends.
+            '--speed-limit',
+            '1',
+            '--speed-time',
+            '10',
             '--proto',
             proto,
             '--proto-redir',
@@ -268,6 +273,18 @@ export { entryMode, refusal };
  * top directory it takes are written (every entry is still checked). */
 export async function unpack(tarball: string, dest: string, maxUnpacked: number, keep?: (rel: string) => boolean): Promise<void> {
   await unpackTarGzSafe(tarball, dest, maxUnpacked, { strip: 1, keep });
+}
+
+/** Unpacks a ZIP archive into dest (which exists), stripping `strip` leading
+ * directory components (default 1); refuses traversal, symlinks, encrypted
+ * entries and zip bombs past maxUnpacked bytes. */
+export async function unpackZip(
+  zipFile: string,
+  dest: string,
+  maxUnpacked: number,
+  opts: { strip?: number; keep?: (rel: string) => boolean; defaultFileMode?: number } = {},
+): Promise<void> {
+  await unpackZipSafe(zipFile, dest, maxUnpacked, opts);
 }
 
 /** Removes the entries of l's directory other than keep unused for

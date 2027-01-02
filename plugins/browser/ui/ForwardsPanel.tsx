@@ -38,16 +38,24 @@ import { isTag, useWindow } from '@workspace/ui/window';
 // Rows are selected together as in every list of the kit (⌘/Ctrl, Shift, a
 // band, the header's Select), across both groups, and stopped, disabled or
 // forwarded together from the selection bar or the menu of one of them.
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+} from 'react';
 import { Check, ExternalLink, Globe, Lock, Network, Pause, Pencil, Play, Plus, RefreshCw, Square, X } from 'lucide-react';
 import type { MenuEntry } from '@workspace/ui/contextMenu';
 import { commandItem, commandsFor } from '@host/commands';
 import { MachineScope } from '@host/machineScope';
-import { confirmDialog } from '@workspace/ui/dialogState';
 import { host, hostCaps } from '@host/desktop';
 import { hasMessage, t, type MessageKey } from '@host/i18n';
 import { isMac } from '@workspace/input/keys';
-import { apiErrorText } from '@host/http';
 import type { MachineState } from '@host/machine';
 import { isPageVisible, onVisibilityChange, startVisiblePolling, useMinuteClock } from '@workspace/ui/scheduler';
 import type { ObjectRef } from '@workspace/ui/objects';
@@ -70,10 +78,11 @@ import {
   StatusBadge,
   Tooltip,
   Tree,
-  undoToast,
   useAsyncAction,
   usePanelHeader,
+  usePanelShown,
   useSelectionMode,
+  useWhenShown,
   validators,
   type CollectionTargets,
   type DisabledReason,
@@ -85,13 +94,9 @@ import {
 } from '@workspace/ui';
 import {
   applyRemoteForwardsEvent,
-  browserApi,
-  BrowserError,
   errorText,
-  requestForward,
   isRemote,
   loadForwards,
-  noteForward,
   onListeningChanged,
   openBrowserTab,
   useForwards,
@@ -99,26 +104,38 @@ import {
   type ForwardChangeInput,
   type Unrestored,
 } from './api';
-import { transitionForward, unloadForward } from './frames';
+import {
+  forwardsVisibility,
+  forwardsWork,
+  forwardWorkKey,
+  LOCAL_MIN,
+  runAddForward,
+  runChangeForward,
+  runDisableForwards,
+  runEditForward,
+  runForwardPort,
+  runRemoveForwards,
+  runRenameForward,
+  runStopForwards,
+  runStopProcess,
+  scanListening,
+} from './forwardsWork';
 import { useDelayed } from './useDelayed';
 import {
   localAddress,
   localPort,
   noteFailure,
-  noteScan,
-  noteScanError,
-  noteStopped,
   openable,
   PORT_GROUPS,
   portRows,
   portStatus,
   remapOf,
-  rowId,
   schemeOf,
   usePorts,
   type PortGroupId,
   type PortRow,
 } from './ports';
+import { ProxyRules } from './ProxyRulesPanel';
 import { FORWARDS_PANEL } from './view';
 import './browser.css';
 
@@ -132,8 +149,8 @@ export const PORTS_TERM_DEBOUNCE_MS = 250;
 export const FORWARD_FORM = 'browser.forwards';
 /** The longest label the forms take (the hub cuts longer ones). */
 const LABEL_MAX = 64;
-/** A local port the user may name: the system's are below. */
-const LOCAL_MIN = 1024;
+
+const subscribePageVisibility = (onChange: () => void) => onVisibilityChange(() => onChange());
 
 /** The first port after `from` (from LOCAL_MIN on) that no forward of this
  * computer holds; none past the last port. */
@@ -209,22 +226,6 @@ function termActivitySignature(mt: MachineTermsState | undefined): string {
 
 const copy = (text: string) => void navigator.clipboard?.writeText(text).catch(() => {});
 
-/** Why the listening ports could not be read. */
-function scanErrorText(e: unknown, machine: string): string {
-  if (e instanceof BrowserError && e.code === 'offline') return t('browser.error.offline', { machine });
-  return t('browser.portsFailed');
-}
-
-/** Why the program could not be ended. */
-function stopProcessErrorText(e: unknown, machine: string): string {
-  if (e instanceof BrowserError) {
-    const key = `browser.forwardsPanel.stopProcessError.${e.code}`;
-    if (hasMessage(key)) return t(key as MessageKey, { machine });
-    return apiErrorText(e);
-  }
-  return errorText(e, machine);
-}
-
 /** Why a kept forward was not made again. */
 /** What forwarding a row's port is called: Enable for a disabled forward,
  * Retry after a failure or for a kept one not made, else Forward. */
@@ -262,6 +263,9 @@ function objectCommands(refs: readonly ObjectRef[]): MenuEntry[] {
 
 export function ForwardsPanel() {
   const window = useWindow();
+  const panelShown = usePanelShown();
+  const pageVisible = useSyncExternalStore(subscribePageVisibility, isPageVisible, () => true);
+  const effectivePanelVisible = panelShown && pageVisible;
 
   // The Listening group's machine: the pane's, or one it is pinned to.
   const scope = usePanelScope(FORWARDS_PANEL);
@@ -275,14 +279,12 @@ export function ForwardsPanel() {
   const available = useForwards((s) => s.available);
   const scans = usePorts((s) => s.scans);
   const failures = usePorts((s) => s.failures);
+  const workStates = useWhenShown(forwardsWork, (s) => s, panelShown);
 
   const caps = hostCaps();
   const remoteMode = caps.forwards || caps.mode === 'remote';
   const [hubs, setHubs] = useState<{ active?: string; labels: Record<string, string> }>({ labels: {} });
   const [collapsed, setCollapsed] = useState<Partial<Record<PortGroupId, boolean>>>({});
-  const [busy, setBusy] = useState<Record<string, true>>({});
-  /** A failed change of a row (rename, keep, ending its program), in the row. */
-  const [notes, setNotes] = useState<Record<string, string>>({});
   const [renaming, setRenaming] = useState<string | undefined>();
   /** The row whose forward is being changed in place. */
   const [editing, setEditing] = useState<string | undefined>();
@@ -292,9 +294,42 @@ export function ForwardsPanel() {
   const [draft, setDraft] = useState<Readonly<Record<string, string>>>({});
   const [selection, setSelection] = useState<SelectionStore['value']>({ selection: [] });
   const mode = useSelectionMode();
-  const timers = useRef(new Set<number>());
+  const mountedRef = useRef(true);
+  const panelVisibleRef = useRef(effectivePanelVisible);
+  panelVisibleRef.current = effectivePanelVisible;
+  const formLeasesRef = useRef(new Set<() => void>());
   /** The port the last form sent, for its failure's words. */
   const sentPort = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const leases = formLeasesRef.current;
+    return () => {
+      mountedRef.current = false;
+      for (const leave of leases) leave();
+      leases.clear();
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (effectivePanelVisible) return;
+    const leases = formLeasesRef.current;
+    for (const leave of leases) leave();
+    leases.clear();
+  }, [effectivePanelVisible]);
+
+  const withFormVisibility = async <R,>(key: string, fn: () => Promise<R>): Promise<R> => {
+    const leave = panelVisibleRef.current ? forwardsVisibility.enter(key) : undefined;
+    if (leave) formLeasesRef.current.add(leave);
+    try {
+      return await fn();
+    } finally {
+      if (leave) {
+        formLeasesRef.current.delete(leave);
+        leave();
+      }
+    }
+  };
 
   const machine = machineId ? machines[machineId] : undefined;
   const machineReady = machine?.status === 'ready';
@@ -340,21 +375,7 @@ export function ForwardsPanel() {
 
   /** Reads a machine's listening ports; why not, when it fails (the ports
    * read before stay). Local machines are never actively probed. */
-  const scan = useCallback(
-    async (m: string, signal?: AbortSignal): Promise<string | undefined> => {
-      try {
-        const ports = await browserApi.listening(m, signal, isRemote(m));
-        if (!signal?.aborted) noteScan(m, ports, Date.now());
-        return undefined;
-      } catch (e) {
-        if (signal?.aborted) return undefined;
-        const text = scanErrorText(e, labelOf(m));
-        noteScanError(m, text);
-        return text;
-      }
-    },
-    [labelOf],
-  );
+  const scan = useCallback((m: string, signal?: AbortSignal) => scanListening(m, signal), []);
 
   // The Listening group's machine (when ready and its group is not folded
   // on the local machine) and the other ready machines that hold forwards,
@@ -457,13 +478,6 @@ export function ForwardsPanel() {
     };
   }, [pollTargetsKey, scan]);
 
-  useEffect(() => {
-    const pending = timers.current;
-    return () => {
-      for (const id of pending) window.clearTimeout(id);
-    };
-  }, []);
-
   const [refresh, refreshing] = useAsyncAction(
     async () => {
       await loadForwards({ fresh: true });
@@ -501,189 +515,47 @@ export function ForwardsPanel() {
   const canExternal = (row: PortRow) => openable(row) && (localPort(row) !== undefined || canForward(row));
   const canStopProcess = (row: PortRow) => !readOnly && !foreign(row) && row.listening?.pid !== undefined;
 
-  const setBusyId = (id: string, on: boolean) =>
-    setBusy((b) => {
-      const next = { ...b };
-      if (on) next[id] = true;
-      else delete next[id];
-      return next;
-    });
-  const setNote = (id: string, text: string | undefined) =>
-    setNotes((n) => {
-      const next = { ...n };
-      if (text) next[id] = text;
-      else delete next[id];
-      return next;
-    });
+  const rowWork = (row: PortRow) => workStates[forwardWorkKey(row.m, row.port)];
+  const isRowBusy = (row: PortRow) => rowWork(row)?.kind === 'running';
+  const rowNote = (row: PortRow) => {
+    const st = rowWork(row);
+    return st?.kind === 'failed' ? st.error : undefined;
+  };
 
   /** Forwards the row's port: as it was before it was stopped here, else
    * kept until stopped. A failure stays in the row. */
-  const forward = async (row: PortRow, mode?: 'auto'): Promise<Forward | undefined> => {
-    if (busy[row.id]) return undefined;
-    if (row.saved || row.disabled) return restore(row);
-    const had = usePorts.getState().stopped[row.id];
-    const first: ForwardChangeInput = {
-      mode: mode ?? had?.mode ?? 'manual',
-      ...(had?.label ? { label: had.label } : {}),
-      ...(had && had.local !== row.port && had.local >= LOCAL_MIN ? { local: had.local } : {}),
-    };
-    setBusyId(row.id, true);
-    setNote(row.id, undefined);
-    noteFailure(row.id, undefined);
-    try {
-      let f: Forward;
-      try {
-        f = await browserApi.set(row.m, row.port, first);
-      } catch (e) {
-        // The port it had here was taken meanwhile: another one.
-        if (first.local === undefined || !(e instanceof BrowserError) || e.code !== 'port_in_use') throw e;
-        f = await browserApi.set(row.m, row.port, { mode: first.mode, ...(first.label ? { label: first.label } : {}) });
-      }
-      requestForward(row.m, row.port);
-      noteForward(f);
-      noteStopped(row.id, undefined);
-      return f;
-    } catch (e) {
-      noteFailure(row.id, { code: e instanceof BrowserError ? e.code : 'failed', text: errorText(e, labelOf(row.m), row.port) });
-      return undefined;
-    } finally {
-      setBusyId(row.id, false);
-    }
-  };
-
-  /** Retry of a kept forward that was not made again, or enabling a
-   * disabled one: as the hub keeps it, so on the local port it had and no
-   * other. Why not stays in its row: the hub's list gives it for a kept one;
-   * a disabled one stays disabled, with why. */
-  const restore = async (row: PortRow): Promise<Forward | undefined> => {
-    setBusyId(row.id, true);
-    setNote(row.id, undefined);
-    try {
-      const f = await browserApi.set(row.m, row.port, {});
-      requestForward(row.m, row.port);
-      noteForward(f);
-      return f;
-    } catch (e) {
-      if (row.disabled) setNote(row.id, errorText(e, labelOf(row.m), row.port));
-      await loadForwards();
-      return undefined;
-    } finally {
-      setBusyId(row.id, false);
-    }
-  };
+  const forward = (row: PortRow, mode?: 'auto'): Promise<Forward | undefined> => runForwardPort(row, mode);
 
   /** Forgets kept forwards that are not made. */
-  const remove = async (rows: PortRow[]) => {
-    const targets = rows.filter((r) => canRemove(r) && !busy[r.id]);
-    if (!targets.length) return;
-    for (const r of targets) setBusyId(r.id, true);
-    await Promise.all(targets.map((r) => browserApi.stop(r.m, r.port).catch(() => undefined)));
-    await loadForwards();
-    for (const r of targets) {
-      setBusyId(r.id, false);
-      setNote(r.id, undefined);
-    }
-  };
+  const remove = (rows: PortRow[]) => runRemoveForwards(rows.filter(canRemove));
 
   /** Stops forwards, asking nothing: what each had is kept for Forward, and
    * those whose rows go away come back with Undo. */
   const stop = async (rows: PortRow[]) => {
-    const targets = rows.filter((r) => canStop(r) && !busy[r.id]);
-    if (!targets.length) return;
-    const stoppedItems = targets.map((r) => ({ row: r, forward: r.forward! }));
-    const disappears = stoppedItems.some(({ row }) => !row.listening || row.m !== machineId);
-    for (const r of targets) setBusyId(r.id, true);
-    await Promise.all(
-      targets.map(async (r) => {
-        const f = r.forward!;
-        noteStopped(r.id, { local: f.local, label: f.label, mode: f.mode });
-        transitionForward(f.m, f.port, 'stopped');
-        try {
-          await browserApi.stop(f.m, f.port);
-        } catch {
-          /* already gone */
-        } finally {
-          unloadForward(f.m, f.port);
-        }
-      }),
-    );
-    await loadForwards();
-    for (const r of targets) {
-      setBusyId(r.id, false);
-      setNote(r.id, undefined);
-    }
-    setSelection({ selection: [] });
-    if (disappears) {
-      const msg =
-        stoppedItems.length === 1
-          ? t('browser.forwardsPanel.stoppedOne', { port: stoppedItems[0]!.forward.port })
-          : t('browser.forwardsPanel.stoppedN', { n: stoppedItems.length });
-      undoToast(msg, async () => {
-        await Promise.all(
-          stoppedItems.map(async ({ row, forward: f }) => {
-            const restored = await browserApi.set(f.m, f.port, {
-              mode: f.mode,
-              ...(f.label ? { label: f.label } : {}),
-              ...(f.local !== f.port && f.local >= LOCAL_MIN ? { local: f.local } : {}),
-            });
-            requestForward(f.m, f.port);
-            noteForward(restored);
-            noteStopped(row.id, undefined);
-          }),
-        );
-        await loadForwards();
-      });
+    if ((await runStopForwards(rows.filter(canStop), machineId)) && mountedRef.current) {
+      setSelection({ selection: [] });
     }
   };
 
   /** Disables kept forwards, asking nothing: each ends and stays listed,
    * disabled, until enabled. */
   const disable = async (rows: PortRow[]) => {
-    const targets = rows.filter((r) => canDisable(r) && !busy[r.id]);
-    if (!targets.length) return;
-    for (const r of targets) setBusyId(r.id, true);
-    await Promise.all(
-      targets.map(async (r) => {
-        setNote(r.id, undefined);
-        transitionForward(r.m, r.port, 'stopped');
-        try {
-          await browserApi.disable(r.m, r.port);
-        } catch (e) {
-          setNote(r.id, errorText(e, labelOf(r.m), r.port));
-        } finally {
-          unloadForward(r.m, r.port);
-        }
-      }),
-    );
-    await loadForwards();
-    for (const r of targets) setBusyId(r.id, false);
-    setSelection({ selection: [] });
+    if ((await runDisableForwards(rows.filter(canDisable))) && mountedRef.current) {
+      setSelection({ selection: [] });
+    }
   };
 
   const forwardAll = async (rows: PortRow[]) => {
     await Promise.all(rows.filter(canForward).map((r) => forward(r)));
-    setSelection({ selection: [] });
+    if (mountedRef.current) setSelection({ selection: [] });
   };
 
-  const change = async (row: PortRow, c: ForwardChangeInput) => {
-    setBusyId(row.id, true);
-    setNote(row.id, undefined);
-    try {
-      noteForward(await browserApi.set(row.m, row.port, c));
-    } catch (e) {
-      setNote(row.id, errorText(e, labelOf(row.m), row.port));
-    } finally {
-      setBusyId(row.id, false);
-    }
-  };
+  const change = (row: PortRow, c: ForwardChangeInput) => runChangeForward(row, c);
 
   /** Saves the label typed in place; why not, in the field, when it fails. */
   const rename = async (row: PortRow, label: string) => {
-    try {
-      noteForward(await browserApi.set(row.m, row.port, { label }));
-    } catch (e) {
-      throw new Error(errorText(e, labelOf(row.m), row.port));
-    }
+    const res = await withFormVisibility(forwardWorkKey(row.m, row.port), () => runRenameForward(row, label));
+    if (!res.ok && res.error && mountedRef.current) throw new Error(res.error);
   };
 
   const open = async (row: PortRow, external: boolean) => {
@@ -710,32 +582,8 @@ export function ForwardsPanel() {
 
   /** Ends the program on the machine: asked first, naming what ends. */
   const stopProcess = async (row: PortRow) => {
-    const p = row.listening;
-    if (!p?.pid || !canStopProcess(row)) return;
-    const args = { process: p.process ?? String(p.pid), pid: p.pid, port: row.port, machine: labelOf(row.m) };
-    const ok = await confirmDialog({
-      title: t('browser.forwardsPanel.stopProcessTitle', args),
-      message: t(row.forward ? 'browser.forwardsPanel.stopProcessMessageForward' : 'browser.forwardsPanel.stopProcessMessage', args),
-      confirm: t('browser.forwardsPanel.stopProcess'),
-      danger: true,
-    });
-    if (!ok) return;
-    setBusyId(row.id, true);
-    setNote(row.id, undefined);
-    try {
-      await browserApi.stopProcess(row.m, row.port, p.pid);
-      await scan(row.m);
-      // A program takes a moment to end: look once more.
-      const id = window.setTimeout(() => {
-        timers.current.delete(id);
-        void scan(row.m);
-      }, 1500);
-      timers.current.add(id);
-    } catch (e) {
-      setNote(row.id, stopProcessErrorText(e, labelOf(row.m)));
-    } finally {
-      setBusyId(row.id, false);
-    }
+    if (!canStopProcess(row)) return;
+    await runStopProcess(row);
   };
 
   const detailsOf = (row: PortRow): string => {
@@ -785,16 +633,12 @@ export function ForwardsPanel() {
     const local = v.local?.trim() ? Number(v.local.trim()) : undefined;
     const label = v.label?.trim() ?? '';
     sentPort.current = local ?? port;
-    const f = await browserApi.set(m, port, {
-      mode: 'manual',
-      ...(local !== undefined ? { local } : {}),
-      ...(label ? { label } : {}),
-    });
-    requestForward(m, port);
-    noteForward(f);
-    noteFailure(rowId(m, port), undefined);
-    noteStopped(rowId(m, port), undefined);
-    stopAdding();
+    const res = await withFormVisibility(forwardWorkKey(m, port), () =>
+      runAddForward(m, port, { ...(local !== undefined ? { local } : {}), ...(label ? { label } : {}) }),
+    );
+    if (!mountedRef.current) return;
+    if (res.status === 'failed') throw res.rawError;
+    if (res.status === 'done') stopAdding();
   };
 
   const editForward = async (row: PortRow, v: Record<string, string>) => {
@@ -806,14 +650,12 @@ export function ForwardsPanel() {
       ...(local !== had.local ? { local } : {}),
       ...(label !== (had.label ?? '') ? { label: label || null } : {}),
     };
-    if (Object.keys(c).length) {
-      sentPort.current = local;
-      noteForward(await browserApi.set(row.m, row.port, c));
-      noteFailure(row.id, undefined);
-      noteStopped(row.id, undefined);
-      setNote(row.id, undefined);
-    }
-    setEditing(undefined);
+    if (!Object.keys(c).length) return setEditing(undefined);
+    sentPort.current = local;
+    const res = await withFormVisibility(forwardWorkKey(row.m, row.port), () => runEditForward(row, c, local));
+    if (!mountedRef.current) return;
+    if (res.status === 'failed') throw res.rawError;
+    if (res.status === 'done') setEditing(undefined);
   };
 
   const privileged = (() => {
@@ -1051,7 +893,28 @@ export function ForwardsPanel() {
   // Listening shows while there is a machine to choose, its head holding
   // the choice; Forwarded while it has forwards or Listening shows.
   const showDetected = order.length > 0;
-  const visibleGroups = PORT_GROUPS.filter((g) => (g === 'detected' ? showDetected : groups.forwarded.length > 0 || showDetected));
+  const visibleGroups = useMemo(
+    () => PORT_GROUPS.filter((g) => (g === 'detected' ? showDetected : groups.forwarded.length > 0 || showDetected)),
+    [showDetected, groups.forwarded.length],
+  );
+
+  const visibleRowKeys = useMemo(() => {
+    if (!effectivePanelVisible) return [] as string[];
+    const keys = new Set<string>();
+    for (const g of visibleGroups) {
+      if (collapsed[g] ?? (g === 'detected' && localMachine)) continue;
+      for (const row of groups[g]) keys.add(forwardWorkKey(row.m, row.port));
+    }
+    return [...keys];
+  }, [effectivePanelVisible, visibleGroups, collapsed, localMachine, groups]);
+
+  useLayoutEffect(() => {
+    if (!visibleRowKeys.length) return;
+    const leaves = visibleRowKeys.map((key) => forwardsVisibility.enter(key));
+    return () => {
+      for (const leave of leaves) leave();
+    };
+  }, [visibleRowKeys]);
 
   /** The machines whose programs the forwarded rows name: this Hub's that
    * are read (connected). */
@@ -1069,7 +932,7 @@ export function ForwardsPanel() {
     const ats = forwardRead.map((m) => scans[m]?.at);
     return ats.length && ats.every((a) => a !== undefined) ? Math.min(...(ats as number[])) : undefined;
   };
-  useMinuteClock(
+  const now = useMinuteClock(
     visibleGroups.some((g) => readAt(g) !== undefined),
     30_000,
   );
@@ -1137,7 +1000,7 @@ export function ForwardsPanel() {
           else if (i.kind === 'note') {
             // A failed read: read again.
             if (i.error) void refresh();
-          } else if (!busy[i.row.id] && editing !== i.row.id) primary(i.row)?.();
+          } else if (!isRowBusy(i.row) && editing !== i.row.id) primary(i.row)?.();
         }}
         multiple
         selection={{ value: selection, set: setSelection }}
@@ -1193,6 +1056,7 @@ export function ForwardsPanel() {
                   : undefined
               }
               readAt={readAt(i.group)}
+              now={now}
               refreshing={refreshing.busy}
             />
           ) : i.kind === 'note' ? (
@@ -1209,8 +1073,8 @@ export function ForwardsPanel() {
           ) : (
             <PortRowContent
               row={i.row}
-              busy={!!busy[i.row.id]}
-              note={notes[i.row.id]}
+              busy={isRowBusy(i.row)}
+              note={rowNote(i.row)}
               renaming={renaming === i.row.id}
               machineReady={machines[i.row.m]?.status === 'ready'}
               place={placeOf(i.row)}
@@ -1222,7 +1086,7 @@ export function ForwardsPanel() {
               onRemove={canRemove(i.row) ? () => void remove([i.row]) : undefined}
               onDismiss={() => {
                 noteFailure(i.row.id, undefined);
-                setNote(i.row.id, undefined);
+                forwardsWork.dismiss(forwardWorkKey(i.row.m, i.row.port));
               }}
             />
           )
@@ -1230,7 +1094,7 @@ export function ForwardsPanel() {
         rowActions={(i, state) => {
           if (i.kind !== 'port' || state.selecting || editing === i.row.id) return null;
           const row = i.row;
-          const rowBusy = !!busy[row.id];
+          const rowBusy = isRowBusy(row);
           const reason: DisabledReason | undefined = rowBusy ? 'running' : undefined;
           const address = localAddress(row);
           const openShown = canPane(row) || canExternal(row);
@@ -1282,6 +1146,7 @@ export function ForwardsPanel() {
           );
         }}
       />
+      <ProxyRules m={machineId} />
     </div>
   );
 }
@@ -1294,6 +1159,7 @@ function GroupHead({
   scope,
   count,
   readAt,
+  now,
   refreshing,
 }: {
   group: PortGroupId;
@@ -1302,6 +1168,7 @@ function GroupHead({
   scope?: ReactNode;
   count?: number;
   readAt?: number;
+  now: number;
   refreshing: boolean;
 }) {
   return (
@@ -1311,7 +1178,7 @@ function GroupHead({
       {count !== undefined && <span className="ports-group-count">{count}</span>}
       {(refreshing || readAt !== undefined) && (
         <span className="ports-group-time" data-group-time="">
-          {refreshing ? t('ui.refreshing') : t('ui.updatedAgo', { when: ago(readAt!) })}
+          {refreshing ? t('ui.refreshing') : t('ui.updatedAgo', { when: ago(readAt!, now) })}
         </span>
       )}
     </span>

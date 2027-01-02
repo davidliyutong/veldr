@@ -62,7 +62,11 @@ export async function revokeDeviceOnSocket(socketPath: string, id: string): Prom
 /** Authenticated Noise IK hublink client speaking HTTP requests and WebSocket
  * channels to a headless Hub over its `client.sock`. */
 export class HublinkClient {
-  private constructor(readonly session: HublinkSession) {}
+  readonly session: HublinkSession;
+
+  private constructor(session: HublinkSession) {
+    this.session = session;
+  }
 
   static async connect(
     socketPath: string,

@@ -6,7 +6,6 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { client, type AnyMessage } from '../../../../../backend/shared/vendor/acp.ts';
 import * as chat from '../../../../../backend/shared/proto/chatproto/index.ts';
-import { AgentProcesses } from '../../agentproc.ts';
 import { acpAdapter } from '../../acp/adapter.ts';
 import type { AcpSession } from '../../acp/session.ts';
 import { Host, fakeParams, logs, msgLine, promptOf, recording, tempDir } from './testing.ts';
@@ -66,9 +65,8 @@ describe('the SDK', () => {
       hi.slice(1),
     );
     const host = new Host(dir);
-    const procs = new AgentProcesses();
     const a = acpAdapter({ itemPrefix: () => 'x' });
-    const s = (await a.start(fakeParams(dir, steps, procs, logs().logger), host, AbortSignal.timeout(10_000))) as AcpSession;
+    const s = (await a.start(fakeParams(dir, steps, logs().logger), host, AbortSignal.timeout(10_000))) as AcpSession;
     await s.prompt({ content: promptOf(hi), message: 'm', clientId: 'c', recorded: true });
     await host.await("the turn's end", (ev) => ev.t === chat.EventType.Turn && ev.state === chat.TurnState.End);
     await s.close(AbortSignal.timeout(10_000));

@@ -13,7 +13,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   CaseSensitive,
-  Check,
+  FilterX,
   ChevronsDownUp,
   ChevronsUpDown,
   Copy,
@@ -47,19 +47,27 @@ import {
   IconButton,
   LoadingState,
   usePanelHeader,
+  usePanelShown,
+  useWhenShown,
   type ActionBarItem,
   type DisabledReason,
 } from '@workspace/ui';
 import { allResultsText, joinPath, matchesOf, resultRows, shortDir, splitPath, stepRow, type Row } from './model';
-import { cancelSearch, dismissResult, openMatch, pushHistory, runSearch, setSearch, useSearch } from './state';
+import { cancelSearch, dismissResult, loadMore, openMatch, pushHistory, runSearch, setSearch, useSearch } from './state';
 import './search.css';
 
 /** How long typing pauses before the search runs. */
 export const DEBOUNCE_MS = 300;
 /** Debounce window before auto-refreshing active search results after external file activity. */
 export const FILE_ACTIVITY_DEBOUNCE_MS = 500;
+/** How many rows ahead of the bottom scroll-loading requests the next page. */
+export const MORE_AHEAD = 30;
+
+const searchStore = useSearch;
+const appStore = useStore;
 
 export function SearchPanel() {
+  const shown = usePanelShown();
   // Warm lazy explorer/decorations services when Search mounts so file context
   // menus and file-activity staleness tracking work before FilesPanel opens.
   useEffect(() => {
@@ -68,10 +76,10 @@ export function SearchPanel() {
   // Target machine and workspace directory from the unified platform scope:
   // tracks the target machine's active workspace directory even when locked
   // to a background machine.
-  const scope = useWorkbenchTarget('search');
-  const s = useSearch();
+  const scope = useWorkbenchTarget('search', { enabled: shown });
+  const s = useWhenShown(searchStore, (st) => st, shown);
   const requested = s.scope?.m;
-  const target = useStore((st) => (requested ? st.machines[requested] : undefined));
+  const target = useWhenShown(appStore, (st) => (requested ? st.machines[requested] : undefined), shown);
   const m = requested ? target?.id : scope.m;
   const home = requested ? target?.info?.home : scope.home;
   const followed = scope.cwd;
@@ -98,35 +106,71 @@ export function SearchPanel() {
         if (useSearch.getState().query) setSearch({ query: '' });
       },
     },
-    !!m,
+    !!m && shown,
   );
 
-  // The query field has the keyboard when the panel shows.
+  // The query field has the keyboard when the panel shows (and when shown again).
   useEffect(() => {
+    if (!shown) return;
     input.current?.focus();
     input.current?.select();
-  }, []);
+  }, [shown]);
 
-  const prevText = useRef({ query: s.query, include: s.include, exclude: s.exclude });
+  const prevText = useRef({
+    query: s.query,
+    include: s.include,
+    exclude: s.exclude,
+  });
   // A search after a pause in typing (or right away when a folder or option toggles).
   useEffect(() => {
     const typing = prevText.current.query !== s.query || prevText.current.include !== s.include || prevText.current.exclude !== s.exclude;
-    prevText.current = { query: s.query, include: s.include, exclude: s.exclude };
-    if (!m || !dir) return;
+    prevText.current = {
+      query: s.query,
+      include: s.include,
+      exclude: s.exclude,
+    };
+    if (!shown || !m || !dir) return;
     const timer = setTimeout(() => void runSearch(m, dir), s.query && typing ? DEBOUNCE_MS : 0);
     return () => clearTimeout(timer);
-  }, [m, dir, s.query, s.regex, s.caseSensitive, s.wholeWord, s.noIgnore, s.include, s.exclude]);
+  }, [shown, m, dir, s.query, s.regex, s.caseSensitive, s.wholeWord, s.noIgnore, s.include, s.exclude]);
 
   // Refresh shown results silently when files inside the searched folder change on disk.
   useEffect(() => {
-    if (!s.stale || s.busy || !s.query || !m || !dir) return;
+    if (!shown || !s.stale || s.busy || s.loadingMore || !s.query || !m || !dir) return;
     const timer = setTimeout(() => void runSearch(m, dir, true), FILE_ACTIVITY_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [s.stale, s.busy, s.query, m, dir]);
+  }, [shown, s.stale, s.busy, s.loadingMore, s.query, m, dir]);
 
-  const result = s.result && s.result.m === m && (s.result.dir ?? s.result.data.dir) === dir ? s.result.data : undefined;
-  const resultNoIgnore = s.result && s.result.m === m ? !!s.result.noIgnore : s.noIgnore;
+  const activeResult = s.result && s.result.m === m && (s.result.dir ?? s.result.data.dir) === dir ? s.result : undefined;
+  const result = activeResult?.data;
+  const resultKey = activeResult?.key ?? '';
+  const hasMore = !!result?.nextCursor;
+  const resultNoIgnore = activeResult ? !!activeResult.noIgnore : s.noIgnore;
   const rows = useMemo(() => resultRows(result, s.collapsed), [result, s.collapsed]);
+
+  // Reset scroll to the top when a new search replaces the displayed results.
+  const prevResultKey = useRef(resultKey);
+  const autoFillRef = useRef<{ key: string; rows: number }>({ key: '', rows: -1 });
+  useLayoutEffect(() => {
+    if (prevResultKey.current !== resultKey) {
+      prevResultKey.current = resultKey;
+      autoFillRef.current = { key: resultKey, rows: -1 };
+      if (list.current) list.current.scrollTop = 0;
+    }
+  }, [resultKey]);
+
+  // Auto-load the next page if the loaded rows do not yet fill the viewport
+  // (e.g. a single wide line filled the first page), stopping if a page added
+  // no visible rows (e.g. all incoming matches belong to a collapsed file).
+  useEffect(() => {
+    if (!shown || !hasMore || s.busy || s.loadingMore || s.loadMoreError) return;
+    const el = list.current;
+    if (!el || !el.clientHeight) return;
+    if (el.scrollTop + el.clientHeight < (rows.length - MORE_AHEAD) * ROW_HEIGHT) return;
+    if (autoFillRef.current.key === resultKey && rows.length <= autoFillRef.current.rows) return;
+    autoFillRef.current = { key: resultKey, rows: rows.length };
+    void loadMore();
+  }, [shown, hasMore, s.busy, s.loadingMore, s.loadMoreError, rows.length, ROW_HEIGHT, resultKey]);
 
   // Keep the cursor's row in view.
   useLayoutEffect(() => {
@@ -149,15 +193,30 @@ export function SearchPanel() {
   const files = result?.files.length ?? 0;
   const allCollapsed = !!files && result!.files.every((f) => s.collapsed[f.path]);
   const expandAll = () => setSearch({ collapsed: {} });
-  const collapseAll = () => setSearch({ collapsed: Object.fromEntries((result?.files ?? []).map((f) => [f.path, true])) });
+  const collapseAll = () =>
+    setSearch({
+      collapsed: Object.fromEntries((result?.files ?? []).map((f) => [f.path, true])),
+    });
   const noQuery: DisabledReason | undefined = s.query ? undefined : { text: t('search.reason.noQuery') };
   const noResults: DisabledReason | undefined = files ? undefined : { text: t('search.reason.noResults') };
 
   // The results' menu (the header's "⋯" and the empty space of the
   // results): their view, copying them, what is searched, the search.
   const menu = (): MenuEntry[] => [
-    { label: t('search.expandAll'), icon: <ChevronsUpDown />, disabled: !!noResults, disabledReason: noResults, run: expandAll },
-    { label: t('search.collapseAll'), icon: <ChevronsDownUp />, disabled: !!noResults, disabledReason: noResults, run: collapseAll },
+    {
+      label: t('search.expandAll'),
+      icon: <ChevronsUpDown />,
+      disabled: !!noResults,
+      disabledReason: noResults,
+      run: expandAll,
+    },
+    {
+      label: t('search.collapseAll'),
+      icon: <ChevronsDownUp />,
+      disabled: !!noResults,
+      disabledReason: noResults,
+      run: collapseAll,
+    },
     {
       label: t('search.menu.copyAll'),
       icon: <Copy />,
@@ -166,14 +225,30 @@ export function SearchPanel() {
       run: () => result && void copyWithFeedback(allResultsText(result)),
     },
     'sep',
-    { label: t('search.noIgnore'), icon: s.noIgnore ? <Check /> : <EyeOff />, run: () => setSearch({ noIgnore: !s.noIgnore }) },
-    'sep',
-    { label: t('search.refresh'), icon: <RefreshCw />, disabled: !!noQuery, disabledReason: noQuery, run: now },
-    { label: t('search.clear'), icon: <Eraser />, disabled: !!noQuery, disabledReason: noQuery, run: clear },
+    {
+      label: t('search.refresh'),
+      icon: <RefreshCw />,
+      disabled: !!noQuery,
+      disabledReason: noQuery,
+      run: now,
+    },
+    {
+      label: t('search.clear'),
+      icon: <Eraser />,
+      disabled: !!noQuery,
+      disabledReason: noQuery,
+      run: clear,
+    },
   ];
   const actions: ActionBarItem[] = [
-    s.busy
-      ? { id: 'search.cancel', label: t('search.cancel'), icon: X, priority: 30, onPress: cancelSearch }
+    s.busy || s.loadingMore
+      ? {
+          id: 'search.cancel',
+          label: t('search.cancel'),
+          icon: X,
+          priority: 30,
+          onPress: cancelSearch,
+        }
       : {
           id: 'search.refresh',
           label: t('search.refresh'),
@@ -202,7 +277,15 @@ export function SearchPanel() {
           inMenu: true,
           onPress: collapseAll,
         },
-    { id: 'search.clear', label: t('search.clear'), icon: Eraser, priority: 10, disabledReason: noQuery, inMenu: true, onPress: clear },
+    {
+      id: 'search.clear',
+      label: t('search.clear'),
+      icon: Eraser,
+      priority: 10,
+      disabledReason: noQuery,
+      inMenu: true,
+      onPress: clear,
+    },
   ];
   usePanelHeader({
     actions: m ? actions : undefined,
@@ -310,14 +393,42 @@ export function SearchPanel() {
     // Code, Copy Relative Path, Download, Reveal…), its Open aside: this
     // one opens at the line.
     const explorer = serviceRegistry.peek(FileExplorerService);
-    const fileItems = explorer?.fileMenuEntries(m, [fullPath], { root: result.dir, omitOpen: true }) ?? [];
+    const fileItems =
+      explorer?.fileMenuEntries(m, [fullPath], {
+        root: result.dir,
+        omitOpen: true,
+      }) ?? [];
     const entries: MenuEntry[] = [
-      { label: t('search.menu.open'), icon: <ExternalLink />, run: () => open(row) },
-      ...(row.kind === 'match' ? [{ label: t('search.menu.copyLine'), icon: <Copy />, run: () => copy(row.match.preview) }] : []),
+      {
+        label: t('search.menu.open'),
+        icon: <ExternalLink />,
+        run: () => open(row),
+      },
+      ...(row.kind === 'match'
+        ? [
+            {
+              label: t('search.menu.copyLine'),
+              icon: <Copy />,
+              run: () => copy(row.match.preview),
+            },
+          ]
+        : []),
       'sep',
-      ...(fileItems.length ? fileItems : [{ label: t('search.menu.copyPath'), icon: <Copy />, run: () => copy(fullPath) }]),
+      ...(fileItems.length
+        ? fileItems
+        : [
+            {
+              label: t('search.menu.copyPath'),
+              icon: <Copy />,
+              run: () => copy(fullPath),
+            },
+          ]),
       'sep',
-      { label: t('search.menu.exclude'), icon: <EyeOff />, run: () => addExclude(row.file.path) },
+      {
+        label: t('search.menu.exclude'),
+        icon: <EyeOff />,
+        run: () => addExclude(row.file.path),
+      },
       {
         label: t('search.menu.dismiss'),
         icon: <X />,
@@ -338,13 +449,21 @@ export function SearchPanel() {
       case 'ArrowUp': {
         handled();
         if (ev.key === 'ArrowUp' && rows[0]?.id === s.cursor) return input.current?.focus();
-        setSearch({ cursor: stepRow(rows, s.cursor, ev.key === 'ArrowDown' ? 1 : -1) });
+        const next = stepRow(rows, s.cursor, ev.key === 'ArrowDown' ? 1 : -1);
+        setSearch({ cursor: next });
+        if (ev.key === 'ArrowDown' && hasMore && !s.busy && !s.loadingMore && next) {
+          const idx = rows.findIndex((r) => r.id === next);
+          if (idx >= rows.length - MORE_AHEAD) void loadMore();
+        }
         return;
       }
       case 'Home':
       case 'End':
         handled();
-        setSearch({ cursor: rows[ev.key === 'Home' ? 0 : rows.length - 1]?.id });
+        setSearch({
+          cursor: rows[ev.key === 'Home' ? 0 : rows.length - 1]?.id,
+        });
+        if (ev.key === 'End' && hasMore && !s.busy && !s.loadingMore) void loadMore();
         return;
       case 'ArrowLeft':
         if (!cur) return;
@@ -375,12 +494,19 @@ export function SearchPanel() {
 
   // The match options: toggles in the query's field, their names in their
   // tooltips.
-  const toggle = (key: 'caseSensitive' | 'wholeWord' | 'regex', label: Parameters<typeof t>[0], Icon: typeof Regex) => (
+  const toggle = (key: 'caseSensitive' | 'wholeWord' | 'regex' | 'noIgnore', label: Parameters<typeof t>[0], Icon: typeof Regex) => (
     <IconButton icon={Icon} label={t(label)} pressed={s[key]} onPress={() => setSearch({ [key]: !s[key] })} />
   );
 
   const matches = result?.matchCount ?? 0;
-  const none = !!result && !s.error && !matches;
+  const none = !!result && !s.error && !matches && !hasMore;
+  const summaryText = hasMore
+    ? files === 1
+      ? t('search.summary.more.oneFile', { matches })
+      : t('search.summary.more', { matches, files })
+    : matches === 1
+      ? t('search.summary.one')
+      : t('search.summary', { matches, files });
   return (
     <div className="search-panel" ref={rootRef}>
       <div className="search-query">
@@ -434,6 +560,7 @@ export function SearchPanel() {
           {toggle('caseSensitive', 'search.matchCase', CaseSensitive)}
           {toggle('wholeWord', 'search.wholeWord', WholeWord)}
           {toggle('regex', 'search.regex', Regex)}
+          {toggle('noIgnore', 'search.noIgnore', FilterX)}
         </div>
         <IconButton
           icon={ListFilter}
@@ -478,11 +605,11 @@ export function SearchPanel() {
           <>
             {matches > 0 && (
               <div className="muted">
-                {matches === 1 ? t('search.summary.one') : t('search.summary', { matches, files })}
-                {s.busy && ` · ${t('search.searching')}`}
+                {summaryText}
+                {(s.busy || s.loadingMore) && ` · ${t('search.searching')}`}
               </div>
             )}
-            {result.truncated && result.reason && result.reason !== 'long_line' && (
+            {result.truncated && result.reason && result.reason !== 'long_line' && !hasMore && (
               <div className="search-warning">{t(truncatedKey(result.reason), { n: matches })}</div>
             )}
             {!!result.skippedLongLines && (
@@ -495,17 +622,7 @@ export function SearchPanel() {
             {result.truncated && result.reason === 'long_line' && !result.skippedLongLines && (
               <div className="search-warning">{t('search.truncated.long_line.one')}</div>
             )}
-            <div className="search-engine muted">
-              {t(
-                result.engine === 'rg'
-                  ? resultNoIgnore
-                    ? 'search.engine.rg.noIgnore'
-                    : 'search.engine.rg'
-                  : resultNoIgnore
-                    ? 'search.engine.builtin.noIgnore'
-                    : 'search.engine.builtin',
-              )}
-            </div>
+            <div className="search-engine muted">{t(resultNoIgnore ? 'search.engine.native.noIgnore' : 'search.engine.native')}</div>
           </>
         ) : null}
       </div>
@@ -519,7 +636,19 @@ export function SearchPanel() {
         tabIndex={0}
         aria-label={t('search.results')}
         onKeyDown={onListKey}
-        onScroll={view.onScroll}
+        onScroll={(e) => {
+          view.onScroll(e);
+          const el = e.currentTarget;
+          if (
+            hasMore &&
+            !s.busy &&
+            !s.loadingMore &&
+            (el.clientHeight > 0 || el.scrollTop > 0) &&
+            el.scrollTop + el.clientHeight >= (rows.length - MORE_AHEAD) * ROW_HEIGHT
+          ) {
+            void loadMore();
+          }
+        }}
         onFocus={() => {
           if (!s.cursor && rows.length) setSearch({ cursor: rows[0].id });
         }}
@@ -532,20 +661,39 @@ export function SearchPanel() {
         {none ? (
           <EmptyState icon={<SearchX />}>{t('search.noResults')}</EmptyState>
         ) : (
-          <div className="search-rows" style={{ height: rows.length * ROW_HEIGHT }}>
-            {rows.slice(first, last).map((r, i) => (
-              <SearchResultRow
-                key={r.id}
-                row={r}
-                index={first + i}
-                rowHeight={ROW_HEIGHT}
-                cursor={r.id === s.cursor}
-                onToggleFile={toggleFile}
-                onOpen={open}
-                onContextMenu={onRowContextMenu}
-              />
-            ))}
-          </div>
+          <>
+            <div className="search-rows" style={{ height: rows.length * ROW_HEIGHT }}>
+              {rows.slice(first, last).map((r, i) => (
+                <SearchResultRow
+                  key={r.id}
+                  row={r}
+                  index={first + i}
+                  rowHeight={ROW_HEIGHT}
+                  cursor={r.id === s.cursor}
+                  onToggleFile={toggleFile}
+                  onOpen={open}
+                  onContextMenu={onRowContextMenu}
+                />
+              ))}
+            </div>
+            {s.loadingMore && (
+              <div className="search-footer">
+                <LoadingState>{t('search.loadingMore')}</LoadingState>
+              </div>
+            )}
+            {s.loadMoreError && (
+              <div className="search-footer">
+                <ErrorState onRetry={() => void loadMore(true)}>{s.loadMoreError}</ErrorState>
+              </div>
+            )}
+            {hasMore && !s.loadingMore && !s.loadMoreError && (
+              <div className="search-footer">
+                <button type="button" className="ghost sm" data-action="load-more" onClick={() => void loadMore(true)}>
+                  {t('search.loadMore')}
+                </button>
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>

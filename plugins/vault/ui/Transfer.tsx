@@ -4,33 +4,29 @@
 // its values, so no value reaches the page; the page holds the file
 // (ciphertext) and the passphrases typed, in memory only.
 import { MAX_EXPORT_FILE, MIN_EXPORT_PASSPHRASE, validName } from '../shared/contract.ts';
-import { useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Download, FileUp } from 'lucide-react';
 import { useStore } from '@host/windowState';
 import { t } from '@host/i18n';
 import {
-  errorText,
   isVaultUnlocked,
   loadVault,
   reloadVault,
   unlockVault,
   useVault,
   vaultApi,
-  VaultError,
   type ImportAction,
   type ImportPreview,
   type ImportVariable,
 } from './api';
 import { StrengthBar, chars, noManager } from './fields';
-import { closeVaultDialog, exportFileName, saveFile, useVaultDialog } from './dialogs';
+import { closeVaultDialog, exportFileName, saveFile, useVaultDialog, type VaultDialog } from './dialogs';
+import { runVaultWork, useVaultWork, vaultErrorText, vaultWork } from './work';
 import { Dialog, FileField, Segmented, Select, StatusBadge } from '@workspace/ui';
 import './vault.css';
 
-/** A failure's message, with the variable it is about. */
-function namedError(e: unknown): string {
-  const text = errorText(e);
-  return e instanceof VaultError && e.variable ? `${e.variable}: ${text}` : text;
-}
+const EXPORT_WORK = 'transfer:export';
+const IMPORT_WORK = 'transfer:import';
 
 /** The open dialog, drawn over the page (overlay of the plugin). Also reloads
  * vault state on hub reconnect so lock state and workspace-linked presets stay
@@ -42,13 +38,25 @@ export function VaultDialogs() {
   }, [connected]);
   const dialog = useVaultDialog((s) => s.dialog);
   if (!dialog) return null;
-  return dialog.kind === 'export' ? <ExportDialog names={dialog.names} /> : <ImportDialog />;
+  return dialog.kind === 'export' ? <ExportDialog owner={dialog} names={dialog.names} /> : <ImportDialog />;
 }
 
 /** A modal of the vault's. */
-function Modal({ title, wide, children, onSubmit }: { title: string; wide?: boolean; children: ReactNode; onSubmit(): void }) {
+function Modal({
+  title,
+  wide,
+  children,
+  onSubmit,
+  onCancel = closeVaultDialog,
+}: {
+  title: string;
+  wide?: boolean;
+  children: ReactNode;
+  onSubmit(): void;
+  onCancel?(): void;
+}) {
   return (
-    <Dialog title={title} className={`vault-transfer${wide ? ' wide' : ''}`} onCancel={closeVaultDialog} onSubmit={onSubmit}>
+    <Dialog title={title} className={`vault-transfer${wide ? ' wide' : ''}`} onCancel={onCancel} onSubmit={onSubmit}>
       {children}
     </Dialog>
   );
@@ -65,7 +73,7 @@ function VaultPassphrase({ value, onChange, label }: { value: string; onChange(v
 }
 
 /** Exporting the variables named (or all) into an encrypted file. */
-function ExportDialog({ names }: { names?: string[] }) {
+function ExportDialog({ owner, names }: { owner: Extract<VaultDialog, { kind: 'export' }>; names?: string[] }) {
   const variables = useVault((s) => s.variables);
   const unlocked = useVault((s) => isVaultUnlocked(s.status));
 
@@ -79,27 +87,43 @@ function ExportDialog({ names }: { names?: string[] }) {
   const [filePass, setFilePass] = useState('');
   const [repeat, setRepeat] = useState('');
   const [err, setErr] = useState('');
-  const [busy, setBusy] = useState(false);
+  const exportState = useVaultWork(EXPORT_WORK);
+  const busy = exportState?.kind === 'running';
+  // Closing or replacing the export dialog cancels any in-flight export so a
+  // cancelled KDF/encryption never downloads a file or closes a newer dialog.
+  useEffect(() => {
+    return () => {
+      vaultWork.cancel(EXPORT_WORK);
+    };
+  }, [owner]);
+  const cancel = () => {
+    vaultWork.cancel(EXPORT_WORK);
+    if (useVaultDialog.getState().dialog === owner) closeVaultDialog();
+  };
   const submit = async () => {
+    if (busy) return;
     setErr('');
     if (filePass !== repeat) return setErr(t('vault.error.mismatch'));
-    setBusy(true);
-    try {
-      if (!isVaultUnlocked(useVault.getState().status)) await unlockVault(pass);
-      const body = { filePassphrase: filePass };
-      const text = await vaultApi.exportFile(scope === 'all' ? { ...body, all: true } : { ...body, names: chosen });
-      saveFile(text, exportFileName());
-      closeVaultDialog();
-      void loadVault();
-    } catch (e) {
-      setErr(namedError(e));
-    } finally {
-      setBusy(false);
-    }
+    if (useVaultDialog.getState().dialog !== owner) return;
+    const settled = await runVaultWork(
+      EXPORT_WORK,
+      async ({ signal }) => {
+        if (!isVaultUnlocked(useVault.getState().status)) await unlockVault(pass);
+        if (signal.aborted || useVaultDialog.getState().dialog !== owner) return;
+        const body = { filePassphrase: filePass };
+        const text = await vaultApi.exportFile(scope === 'all' ? { ...body, all: true } : { ...body, names: chosen });
+        if (signal.aborted || useVaultDialog.getState().dialog !== owner) return;
+        saveFile(text, exportFileName());
+        closeVaultDialog();
+        void loadVault();
+      },
+      { cancellable: true },
+    );
+    if (settled?.kind === 'failed' && useVaultDialog.getState().dialog === owner) setErr(settled.error);
   };
   const ready = chosen.length > 0 && (unlocked || !!pass) && chars(filePass) >= MIN_EXPORT_PASSPHRASE && !!repeat;
   return (
-    <Modal title={t('vault.export.title')} onSubmit={() => void submit()}>
+    <Modal title={t('vault.export.title')} onCancel={cancel} onSubmit={() => void submit()}>
       <div className="dialog-body vault-fields">
         {names?.length ? (
           <Segmented<'selected' | 'all'>
@@ -136,7 +160,7 @@ function ExportDialog({ names }: { names?: string[] }) {
       </div>
       <div className="dialog-actions">
         <span className="spacer" />
-        <button type="button" onClick={closeVaultDialog}>
+        <button type="button" onClick={cancel}>
           {t('dialog.cancel')}
         </button>
         <button className="primary" type="submit" disabled={busy || !ready}>
@@ -182,6 +206,14 @@ function ImportDialog() {
   const [step, setStep] = useState<ImportStep>({ kind: 'choose' });
   const [filePass, setFilePass] = useState('');
   const [pass, setPass] = useState('');
+  const importState = useVaultWork(IMPORT_WORK);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   useLayoutEffect(() => {
     if (step.kind === 'reading') return () => step.read.abort();
   }, [step]);
@@ -205,7 +237,7 @@ function ImportDialog() {
       // The choices refer to positions in these exact encrypted bytes.
       setStep((s) => (s === reading ? { kind: 'review', file, text, phrase: filePass, preview, rows } : s));
     } catch (e) {
-      setStep((s) => (s === reading ? { kind: 'choose', file, error: namedError(e) } : s));
+      setStep((s) => (s === reading ? { kind: 'choose', file, error: vaultErrorText(e) } : s));
     }
   };
 
@@ -250,7 +282,7 @@ function ImportDialog() {
   }
 
   const { file, rows, preview, error: err } = step;
-  const busy = step.kind === 'saving';
+  const busy = step.kind === 'saving' || importState?.kind === 'running';
   const setRows = (change: (rows: Row[]) => Row[]) => setStep((s) => (s.kind === 'review' ? { ...s, rows: change(s.rows) } : s));
   // Where each variable lands, and why a new name cannot be.
   const targets = rows.map((r, i) => (r.action === 'skip' ? '' : r.action === 'rename' ? r.as.trim() : preview.variables[i].name));
@@ -266,15 +298,18 @@ function ImportDialog() {
   const commit = async () => {
     if (busy || !count || !valid) return;
     const owner = useVaultDialog.getState().dialog;
+    const savedText = step.text;
+    const savedPhrase = step.phrase;
+    const choices = rows.map((r, i) => ({ i, action: r.action, ...(r.action === 'rename' ? { as: r.as.trim() } : {}) }));
     setStep({ ...step, kind: 'saving', error: undefined });
-    try {
-      const choices = rows.map((r, i) => ({ i, action: r.action, ...(r.action === 'rename' ? { as: r.as.trim() } : {}) }));
-      await vaultApi.importFile(step.text, step.phrase, choices);
+    const settled = await runVaultWork(IMPORT_WORK, async () => {
+      await vaultApi.importFile(savedText, savedPhrase, choices);
       if (useVaultDialog.getState().dialog === owner) closeVaultDialog();
       await loadVault();
-    } catch (e) {
-      setStep({ ...step, error: namedError(e) });
-    }
+    });
+    if (!mountedRef.current) return;
+    if (settled?.kind === 'failed') setStep((s) => (s.kind === 'saving' ? { ...s, kind: 'review', error: settled.error } : s));
+    else if (!settled || settled.kind !== 'done') setStep((s) => (s.kind === 'saving' ? { ...s, kind: 'review' } : s));
   };
   const setRow = (i: number, r: Partial<Row>) => setRows((rs) => rs.map((x, j) => (j === i ? { ...x, ...r } : x)));
   const anyExists = preview.variables.some((v) => v.exists && !v.invalid);

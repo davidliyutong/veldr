@@ -139,7 +139,6 @@ export function stageCapabilities(kernel: Kernel, hubId: string, owner: Activati
       payloads: host.payloads && {
         encoder: mutable(host.payloads.encoder.bind(host.payloads)),
         embeddedHC: mutable(host.payloads.embeddedHC.bind(host.payloads)),
-        bridgeVSIX: mutable(host.payloads.bridgeVSIX.bind(host.payloads)),
       },
     },
     presence: {

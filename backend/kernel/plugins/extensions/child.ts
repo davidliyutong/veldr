@@ -4,6 +4,7 @@ import { hubWorker } from '#shared/lib/hub-worker.ts';
 import { dirname } from 'node:path';
 import { openPluginStorage } from '#shared/plugins/storage.ts';
 import { importModule } from '#shared/plugins/loader.ts';
+import { createPluginNativeLoader, currentNativePlatform } from '#shared/plugins/native.ts';
 import { packageMetadata } from '../packages/entry.ts';
 import type { Protocol, ParamsOf, ResultOf } from '#shared/proto/protocol.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -67,6 +68,14 @@ async function prepare(peer: Peer, plugin: ExtensionPlugin, input: ToExtension['
     if (!Object.hasOwn(input.settings, key)) throw Error('unknown extension setting: ' + key);
     return input.settings[key]!;
   };
+  const loadNativeAddon = input.manifest
+    ? input.native
+      ? createPluginNativeLoader({ pluginId: id, installed: input.native })
+      : <T = Record<string, unknown>>(): T => {
+          const plat = currentNativePlatform() ?? `${process.platform}-${process.arch}`;
+          throw new Error(`Native addon for plugin "${id}" is not available for platform ${plat}`);
+        }
+    : createPluginNativeLoader({ pluginId: id });
   const ctx: ExtensionContext = {
     worker: hubWorker,
     activation: owner.id,
@@ -76,6 +85,7 @@ async function prepare(peer: Peer, plugin: ExtensionPlugin, input: ToExtension['
     audit: { log: (who, event, fields) => peer.notify({ seq, t: 'audit', who, event, fields }) },
     signal: owner.signal,
     host: { offline: input.offline },
+    loadNativeAddon,
     settings: {
       path: input.path,
       get: (key) => structuredClone(setting(key)),

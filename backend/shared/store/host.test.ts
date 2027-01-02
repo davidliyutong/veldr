@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { hostDir, HOSTS_DIR } from '#shared/host/hostdirs.ts';
 import * as hostid from '#shared/host/hostid.ts';
 import { extended } from '#shared/testdata/extended.ts';
 import {
@@ -116,6 +117,36 @@ describe('a host whose name changed', () => {
     expect(again.prepare('SELECT n FROM t').all()).toEqual([{ n: 42 }]);
     expect(fs.readdirSync(dir).filter((n) => n.endsWith('.db'))).toEqual([basename(old)]);
     expect(hostFileEntry(dir, 'hub.db').others).toEqual([]);
+  });
+
+  test.skipIf(suffix === '')('a hub can reopen while a machine still writes under its earlier host name', () => {
+    const dir = temp();
+    const key = had('before');
+    const host = join(dir, HOSTS_DIR, key);
+    fs.mkdirSync(host, { recursive: true });
+    const path = join(dir, hostFileName(MACHINE_DB, key));
+    const schema = { migrations: ['CREATE TABLE sample (n INTEGER)'] };
+    const machine = open(path, schema);
+    cleanups.push(() => machine.close());
+    machine.exec('INSERT INTO sample VALUES (1)');
+    const hubPath = join(dir, hostFileName('hub.db', hostid.fileKey()));
+    for (const n of [1, 2]) {
+      expect(hostDir(dir)).toBe(host);
+      expect(hostFile(dir, MACHINE_DB)).toBe(path);
+      expect(hostFile(dir, 'hub.db')).toBe(hubPath);
+      const hub = open(hubPath, schema);
+      try {
+        if (n === 1) hub.exec('INSERT INTO sample VALUES (42)');
+        expect(hub.prepare('SELECT n FROM sample').all()).toEqual([{ n: 42 }]);
+        machine.run('UPDATE sample SET n = ?', n);
+      } finally {
+        hub.close();
+      }
+    }
+    const reader = open(path, schema);
+    cleanups.push(() => reader.close());
+    expect(reader.prepare('SELECT n FROM sample').all()).toEqual([{ n: 2 }]);
+    expect(machineFiles(dir, MACHINE_DB)).toEqual([basename(path)]);
   });
 
   test.skipIf(suffix === '')('of two, the one written last; the other stays, also past the retention', () => {

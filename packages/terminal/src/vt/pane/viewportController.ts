@@ -8,7 +8,7 @@ import type { Vt } from '../module';
 import { createRenderer, lookOf, replaceCanvas, type Look, type Renderer } from '../renderer';
 import { slotTrackerFor } from '../slotTracker';
 import type { Terminal } from '../terminal';
-import { RESIZE_SETTLE_MS, type PaneOptions } from './types';
+import { RESIZE_BURST_MS, RESIZE_DEBOUNCE_MS, RESIZE_SETTLE_MS, type PaneOptions } from './types';
 
 export interface PaneViewportHost {
   readonly host: HTMLElement;
@@ -19,8 +19,10 @@ export interface PaneViewportHost {
   isHidden(): boolean;
   getStream(): number | undefined;
   orderedGrid(): boolean;
+  beforeLocalResize?(): void;
   onAttachNeeded(): void;
   configureTerm(term: Terminal): void;
+  resetScrollOffset(): void;
   redrawNow(): void;
   cancelScheduledDraw(): void;
   schedule(): void;
@@ -55,6 +57,12 @@ export class PaneViewportController {
   /** True while the host was shrunk to zero width or height. */
   private collapsed = false;
   private resizeVerifyTimer?: number;
+  private resizeDebounceTimer?: number;
+  private resizeDragEndListening = false;
+  private pendingResizeForce = false;
+  private lastResizeSentAt = -Infinity;
+  private appearanceDirtyWhileHidden = false;
+  private forceMetricsWhileHidden = false;
   private readonly measureCtx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
   /** Rendering with Canvas 2D was asked for (no WebGL2, standalone modal, or unrecoverable context loss). */
   private preferCanvas = false;
@@ -74,31 +82,45 @@ export class PaneViewportController {
   }
 
   start() {
+    this.ensureOwnResizeObserver();
+    this.offWinResize = slotTrackerFor(this.h.host.ownerDocument ?? mainWindow()?.document).onWindowResize(() => this.measureSize());
+  }
+
+  private ensureOwnResizeObserver() {
+    if (this.ro || this.h.isDisposed()) return;
     this.ro = new ResizeObserver((entries) => {
       const entry = entries?.[entries.length - 1];
-      const dpBox = entry?.devicePixelContentBoxSize?.[0];
-      if (dpBox) {
-        const rect = this.h.host.getBoundingClientRect();
-        this.deviceBox = {
-          w: Math.max(0, Math.round(dpBox.inlineSize)),
-          h: Math.max(0, Math.round(dpBox.blockSize)),
-          dpr: windowOf(this.h.host).devicePixelRatio || 1,
-          rectW: rect.width,
-          rectH: rect.height,
-          clientW: this.h.host.clientWidth,
-          clientH: this.h.host.clientHeight,
-        };
-      } else {
-        this.deviceBox = undefined;
-      }
-      this.measureSize();
+      this.onHostResize(entry);
     });
     try {
       this.ro.observe(this.h.host, { box: 'device-pixel-content-box' });
     } catch {
       this.ro.observe(this.h.host);
     }
-    this.offWinResize = slotTrackerFor(this.h.host.ownerDocument ?? mainWindow()?.document).onWindowResize(() => this.measureSize());
+  }
+
+  private disconnectOwnResizeObserver() {
+    this.ro?.disconnect();
+    this.ro = undefined;
+  }
+
+  private onHostResize(entry?: ResizeObserverEntry) {
+    const dpBox = entry?.devicePixelContentBoxSize?.[0];
+    if (dpBox) {
+      const rect = this.h.host.getBoundingClientRect();
+      this.deviceBox = {
+        w: Math.max(0, Math.round(dpBox.inlineSize)),
+        h: Math.max(0, Math.round(dpBox.blockSize)),
+        dpr: windowOf(this.h.host).devicePixelRatio || 1,
+        rectW: rect.width,
+        rectH: rect.height,
+        clientW: this.h.host.clientWidth,
+        clientH: this.h.host.clientHeight,
+      };
+    } else {
+      this.deviceBox = undefined;
+    }
+    this.measureSize();
   }
 
   /** Updates macOS Option-as-Meta key handling without redrawing. */
@@ -109,27 +131,41 @@ export class PaneViewportController {
 
   setAppearance(a: Appearance, opts?: { forceMetrics?: boolean }) {
     const forceMetrics = !!opts?.forceMetrics;
-    if (this.renderer && !forceMetrics && sameAppearanceVisual(this.appearance, a)) {
+    const visualChanged = !sameAppearanceVisual(this.appearance, a);
+    if (
+      this.renderer &&
+      !forceMetrics &&
+      !visualChanged &&
+      !this.appearanceDirtyWhileHidden &&
+      !this.forceMetricsWhileHidden &&
+      !this.h.isHidden()
+    ) {
       this.appearance = a;
       return;
     }
     this.appearance = a;
     this.look = lookOf(a.colors.selection, a.colors.background, a.cursorWidth, a.backgroundAlpha);
     if (!this.h.getVt()) return;
-    // Not shown: the emulator takes the colors; cells are measured and a
-    // renderer made when it is shown again.
+    // Not shown: update emulator colors only when visual appearance changed;
+    // cells and renderer are updated when shown again.
     if (this.h.isHidden()) {
+      if (visualChanged) this.appearanceDirtyWhileHidden = true;
+      if (forceMetrics) this.forceMetricsWhileHidden = true;
       const term = this.h.getTerm();
-      if (term) this.h.configureTerm(term);
+      if (term && visualChanged) this.h.configureTerm(term);
       return;
     }
+    const needForceMetrics = forceMetrics || this.forceMetricsWhileHidden;
+    this.appearanceDirtyWhileHidden = false;
+    this.forceMetricsWhileHidden = false;
+
     const dpr = windowOf(this.h.host).devicePixelRatio || 1;
     if (dpr !== this.dpr || !this.dprQuery) {
       this.dpr = dpr;
       this.watchDpr();
     }
     const nextMetrics = measureCell(this.measureCtx, a, dpr);
-    const metricsChanged = forceMetrics || !sameMetrics(this.metrics, nextMetrics);
+    const metricsChanged = needForceMetrics || !sameMetrics(this.metrics, nextMetrics);
     this.metrics = nextMetrics;
     // Canvas 2D fixes its alpha channel at context creation; shared WebGL2
     // always carries an alpha channel and switches opacity without recreation.
@@ -147,10 +183,17 @@ export class PaneViewportController {
         translucent,
         {
           host: this.h.host,
+          onResize: (entry) => this.onHostResize(entry),
           ensureCanvas: () => this.ensureCanvas(),
         },
       );
-      if (this.renderer.shared) this.removeOwnCanvas();
+      if (this.renderer.shared) {
+        this.removeOwnCanvas();
+        // SlotTracker's shared ResizeObserver now delivers host resize entries.
+        this.disconnectOwnResizeObserver();
+      } else {
+        this.ensureOwnResizeObserver();
+      }
       this.renderer.onContextEvents?.(
         () => this.h.redrawNow(),
         () => this.fallbackToCanvas(),
@@ -159,8 +202,9 @@ export class PaneViewportController {
       created = true;
     }
     if (created || metricsChanged) {
-      if (forceMetrics && !created) this.renderer.invalidateAtlas?.();
+      if (needForceMetrics && !created) this.renderer.invalidateAtlas?.();
       this.renderer.setMetrics(this.metrics);
+      this.h.resetScrollOffset();
       this.h.o.onCell?.(this.metrics.cw / dpr, this.metrics.ch / dpr);
     }
     const term = this.h.getTerm();
@@ -212,25 +256,101 @@ export class PaneViewportController {
     const rows = fixed ? fixed.rows : Math.max(1, Math.floor(h / m.ch));
     const changed = cols !== this.grid.cols || rows !== this.grid.rows;
     this.grid = { cols, rows };
+    const ordered = this.h.orderedGrid();
     // On ordered streams a local estimate must not reflow the emulator
     // ahead of PTY output that still belongs to the previous grid.
-    if (term && this.h.orderedGrid()) term.resize(term.cols, term.rows, m.cw, m.ch);
-    else term?.resize(cols, rows, m.cw, m.ch);
-    if (changed || wasCollapsed) this.renderer.invalidate();
+    if (term && ordered) {
+      term.resize(term.cols, term.rows, m.cw, m.ch);
+    } else {
+      if (term && (changed || cols !== term.cols || rows !== term.rows)) this.h.beforeLocalResize?.();
+      term?.resize(cols, rows, m.cw, m.ch);
+    }
+    const localReflowed = changed && !ordered;
+    if (changed) this.h.resetScrollOffset();
+    if (localReflowed || wasCollapsed) this.renderer.invalidate();
     const stream = this.h.getStream();
     if (stream !== undefined && sizes) {
       if (changed || wasCollapsed || cols !== this.sentGrid.cols || rows !== this.sentGrid.rows) {
-        this.sendResize(stream, cols, rows);
-        this.scheduleResizeVerify();
+        this.requestResize(stream, cols, rows, wasCollapsed);
       }
     }
     if (stream === undefined) this.h.onAttachNeeded();
-    // In shared WebGL2 mode, a sub-cell resize that keeps cols/rows unchanged
-    // already triggered recompositing via renderer.resize() without redrawing glyphs.
-    if (changed || wasCollapsed || force || !this.renderer.shared) this.h.schedule();
+    // In shared WebGL2 mode, a sub-cell resize (or an ordered stream awaiting
+    // remote Grid confirmation) already recomposites smoothly without redrawing glyphs.
+    if (localReflowed || wasCollapsed || force || !this.renderer.shared) this.h.schedule();
+  }
+
+  private isBodyResizing(): boolean {
+    const cl = this.h.host.ownerDocument?.body?.classList;
+    return !!cl && (cl.contains('resizing') || cl.contains('resizing-row'));
+  }
+
+  /** Debounces PTY resize RPCs during live layout drags (body.resizing /
+   * resizing-row) or rapid consecutive resize bursts, while sending discrete
+   * single resizes immediately and flushing as soon as the drag ends. */
+  private requestResize(stream: number, cols: number, rows: number, force: boolean) {
+    const now = performance.now();
+    const dragging = this.isBodyResizing();
+    const inBurst = this.resizeDebounceTimer !== undefined || now - this.lastResizeSentAt < RESIZE_BURST_MS;
+    if (dragging || (inBurst && !force)) {
+      this.pendingResizeForce = this.pendingResizeForce || force;
+      this.scheduleResizeDebounce();
+      return;
+    }
+    this.clearResizeDebounce();
+    this.lastResizeSentAt = now;
+    this.sendResize(stream, cols, rows);
+    this.scheduleResizeVerify();
+  }
+
+  private scheduleResizeDebounce() {
+    const win = windowOf(this.h.host);
+    win.clearTimeout(this.resizeDebounceTimer);
+    if (!this.resizeDragEndListening) {
+      this.resizeDragEndListening = true;
+      win.addEventListener('pointerup', this.onResizeDragEnd);
+      win.addEventListener('mouseup', this.onResizeDragEnd);
+      win.addEventListener('pointercancel', this.onResizeDragEnd);
+    }
+    this.resizeDebounceTimer = win.setTimeout(() => this.flushPendingResize(false), RESIZE_DEBOUNCE_MS);
+  }
+
+  private clearResizeDebounce() {
+    const win = windowOf(this.h.host);
+    win.clearTimeout(this.resizeDebounceTimer);
+    this.resizeDebounceTimer = undefined;
+    this.pendingResizeForce = false;
+    if (this.resizeDragEndListening) {
+      this.resizeDragEndListening = false;
+      win.removeEventListener('pointerup', this.onResizeDragEnd);
+      win.removeEventListener('mouseup', this.onResizeDragEnd);
+      win.removeEventListener('pointercancel', this.onResizeDragEnd);
+    }
+  }
+
+  private onResizeDragEnd = () => {
+    this.flushPendingResize(true);
+  };
+
+  private flushPendingResize(fromDragEnd: boolean) {
+    const force = this.pendingResizeForce;
+    this.clearResizeDebounce();
+    if (this.h.isDisposed() || this.h.isHidden() || this.h.o.sizing?.() === false) return;
+    const stream = this.h.getStream();
+    if (stream === undefined) return;
+    const { cols, rows } = this.grid;
+    if (cols <= 0 || rows <= 0) return;
+    if (force || cols !== this.sentGrid.cols || rows !== this.sentGrid.rows) {
+      this.lastResizeSentAt = fromDragEnd ? -Infinity : performance.now();
+      this.sendResize(stream, cols, rows);
+      this.scheduleResizeVerify();
+    } else if (fromDragEnd) {
+      this.lastResizeSentAt = -Infinity;
+    }
   }
 
   sendResize(stream: number, cols: number, rows: number) {
+    this.clearResizeDebounce();
     this.sentGrid = { cols, rows };
     this.h.o.connection.resize(stream, cols, rows);
   }
@@ -271,20 +391,48 @@ export class PaneViewportController {
     this.deviceBox = undefined;
   }
 
+  /** Re-shows a kept pane: reuses its shared WebGL2 slot renderer via
+   * setVisible(true) without recreating buffers or re-uploading palette bytes,
+   * and schedules a full draw before presenting so there is no blank flash. */
+  restoreOnShow() {
+    this.resetForShow();
+    if (!this.h.getVt()) return;
+    const dprChanged = (windowOf(this.h.host).devicePixelRatio || 1) !== this.dpr;
+    if (
+      this.renderer?.shared &&
+      this.renderer.setVisible &&
+      !this.appearanceDirtyWhileHidden &&
+      !this.forceMetricsWhileHidden &&
+      !dprChanged
+    ) {
+      this.renderer.setVisible(true);
+      this.measureSize(true);
+      this.renderer.invalidate();
+      this.h.schedule();
+      return;
+    }
+    if (this.renderer?.shared && this.renderer.setVisible) {
+      this.renderer.setVisible(true);
+    }
+    this.setAppearance(this.appearance, { forceMetrics: this.forceMetricsWhileHidden || dprChanged });
+  }
+
   releaseOnHide() {
     this.deviceBox = undefined;
+    this.clearResizeDebounce();
     if (!this.renderer) return;
-    const wasShared = !!this.renderer.shared;
+    if (this.renderer.shared && this.renderer.setVisible) {
+      this.renderer.setVisible(false);
+      return;
+    }
     this.renderer.dispose();
     this.renderer = undefined;
-    if (!wasShared) {
-      if (this.ownCanvas) {
-        this.removeOwnCanvas();
-      } else if (this.canvas) {
-        // A caller-owned canvas keeps the context it gave up: replace it for next time.
-        this.canvas = replaceCanvas(this.canvas);
-        this.canvas.width = this.canvas.height = 0;
-      }
+    if (this.ownCanvas) {
+      this.removeOwnCanvas();
+    } else if (this.canvas) {
+      // A caller-owned canvas keeps the context it gave up: replace it for next time.
+      this.canvas = replaceCanvas(this.canvas);
+      this.canvas.width = this.canvas.height = 0;
     }
   }
 
@@ -294,15 +442,17 @@ export class PaneViewportController {
     this.renderer?.dispose();
     this.preferCanvas = true;
     this.renderer = undefined;
+    this.ensureOwnResizeObserver();
     if (!this.ownCanvas && this.canvas) this.canvas = replaceCanvas(this.canvas);
     this.setAppearance(this.appearance, { forceMetrics: true });
   }
 
   dispose() {
     this.offWinResize();
-    this.ro?.disconnect();
+    this.disconnectOwnResizeObserver();
     this.dprQuery?.removeEventListener('change', this.onDprChange);
     this.clearResizeVerify();
+    this.clearResizeDebounce();
     this.renderer?.dispose();
     this.removeOwnCanvas();
   }

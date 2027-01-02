@@ -25,7 +25,7 @@ import {
   type Events,
   type Hello,
   type Notification,
-  type Stream,
+  type ViewerStream as Stream,
   type Subscribed,
 } from '../../../backend/plugin-api/terminal.ts';
 import { pairDuplex } from '../../../backend/plugin-api/streams.ts';
@@ -484,6 +484,11 @@ export class Backend implements AgentHost {
         backoff = t.backoffMinMs;
         continue;
       }
+      if (res === 'retired') {
+        this.setState('starting', '');
+        backoff = t.backoffMinMs;
+        continue;
+      }
       if (res.code === NO_CORE) {
         backoff = t.backoffMinMs;
         // A client that is not passive subscribed meanwhile: its try
@@ -522,8 +527,7 @@ export class Backend implements AgentHost {
 
   /** Connects to the machine's terminal core and passes its events on
    * until the connection ends; returns the code and optional detail of why. */
-  private async serve(signal: AbortSignal): Promise<EnsureResult> {
-    const t = this.d.timing;
+  private async serve(signal: AbortSignal): Promise<EnsureResult | 'retired'> {
     const m = this.d.machines.get(this.id);
     if (!m) return { code: Code.Offline };
     // The hub and passive subscribers alone connect only to a core that
@@ -534,6 +538,15 @@ export class Backend implements AgentHost {
     if (res.code || signal.aborted) return res;
     if (!forClients) this.setState('starting', '');
     this.ensured = forClients;
+    // A hitless handoff leaves SSH open briefly for draining. Retire the
+    // control connection at the handoff so a new viewer cannot join it.
+    const session = m.live();
+    const result = await this.follow(m, AbortSignal.any([signal, session.retired]));
+    return session.retired.aborted ? 'retired' : result;
+  }
+
+  private async follow(m: Machine, signal: AbortSignal): Promise<EnsureResult> {
+    const t = this.d.timing;
     const dial = AbortSignal.any([signal, AbortSignal.timeout(t.dialMs)]);
     let rw: Duplex;
     try {
@@ -731,8 +744,7 @@ export class Backend implements AgentHost {
             delete t.pid;
             delete t.foreground;
           } else if (n.type === 'status') {
-            // A done seen before its report reached the core.
-            this.agents.keepSeen(addr);
+            this.agents.merge(addr);
           }
       }
     }

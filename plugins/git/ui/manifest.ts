@@ -102,13 +102,15 @@ export const gitManifest = {
   icon: GitBranch,
   activationEvents: ['onService:git.repo', 'onView:files', 'onPane:files.editor'],
   settings: { section: 'git' },
-  panels: [{ id: 'git', title: 'git.title', icon: GitBranch, command: 'view.panel.git' }],
+  panels: [{ id: 'git', title: 'git.title', icon: GitBranch, command: 'view.panel.git', keepMounted: true }],
+  overlays: [{ id: 'git.auth' }],
   hasAgentContext: ['gitChange', 'commit'],
   paneViews: {
     graph: {
       icon: GitGraph,
       title: (_m, v) => t('git.graph.title', { repo: baseName(String(v.repo ?? '')) }),
       directory: (_m, v) => (typeof v.repo === 'string' ? v.repo : undefined),
+      keepMounted: () => 'document' as const,
     },
     diff: {
       icon: FileDiff,

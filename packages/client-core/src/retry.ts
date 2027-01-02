@@ -41,12 +41,16 @@ export class SocketCycle<S extends { close(): void }> {
   private phase: Phase<S> = { kind: 'idle' };
   private delay: number;
 
-  constructor(
-    private readonly open: () => S,
-    private readonly bind: (attempt: Attempt<S>) => void,
-    private readonly minimum: number,
-    private readonly maximum = minimum,
-  ) {
+  private readonly open: () => S;
+  private readonly bind: (attempt: Attempt<S>) => void;
+  private readonly minimum: number;
+  private readonly maximum: number;
+
+  constructor(open: () => S, bind: (attempt: Attempt<S>) => void, minimum: number, maximum = minimum) {
+    this.open = open;
+    this.bind = bind;
+    this.minimum = minimum;
+    this.maximum = maximum;
     this.delay = minimum;
   }
 

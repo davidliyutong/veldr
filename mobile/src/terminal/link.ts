@@ -63,6 +63,14 @@ export class PhoneTermLink implements TermLink {
     return this.ops.connected;
   }
 
+  /** Returns the active stream id for (m, terminal), if currently attached. */
+  activeStream(m: string, terminal: string): number | undefined {
+    for (const [s, b] of this.streams) {
+      if (b.m === m && b.terminal === terminal) return s;
+    }
+    return undefined;
+  }
+
   /** Calls fn when the session comes (true) or goes (false), and when
    * machine m's terminal core is ready again; returns the stop. */
   onConnection(m: string, fn: (up: boolean) => void): () => void {
@@ -126,7 +134,7 @@ export class PhoneTermLink implements TermLink {
       const part = data.length > INPUT_CHUNK ? data.slice(i, i + INPUT_CHUNK) : data;
       try {
         void this.ops
-          .call('terminal.input', { machineId: b.m, terminal: b.terminal, ...terminalPayload(part) })
+          .call('terminal.input', { machineId: b.m, terminal: b.terminal, s: stream, ...terminalPayload(part) })
           .promise.then((r) => {
             if (!r.ok) this.onInputError?.(r.error);
           })
@@ -151,7 +159,7 @@ export class PhoneTermLink implements TermLink {
 
   resize(stream: number, cols: number, rows: number): void {
     const b = this.streams.get(stream);
-    if (b) quietly(() => this.ops.call('terminal.resize', { machineId: b.m, terminal: b.terminal, cols, rows }));
+    if (b) quietly(() => this.ops.call('terminal.resize', { machineId: b.m, terminal: b.terminal, s: stream, cols, rows }));
   }
 
   /** The phone's page shown is its focus: the attach tells the Hub so, and
@@ -162,7 +170,7 @@ export class PhoneTermLink implements TermLink {
     const b = this.streams.get(stream);
     if (!b) return;
     this.streams.delete(stream);
-    quietly(() => this.ops.call('terminal.unsubscribe', { machineId: b.m, terminal: b.terminal }));
+    quietly(() => this.ops.call('terminal.unsubscribe', { machineId: b.m, terminal: b.terminal, s: stream }));
   }
 
   /** Stops listening; the streams' views are disposed of by their owner. */

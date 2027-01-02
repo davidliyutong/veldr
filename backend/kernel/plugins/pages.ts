@@ -176,6 +176,13 @@ export class PageBindings {
 
   receive(raw: Page, msg: Inbound) {
     const p = this.#connections.get(raw)?.page;
-    if (p) void this.#owner.run(() => this.#handlers.get(msg.t)!(p, msg)).catch(this.#report);
+    if (p)
+      void this.#owner
+        .run(() => {
+          this.#owner.assertActive();
+          if (this.#connections.get(raw)?.page !== p) return;
+          return this.#handlers.get(msg.t)!(p, msg);
+        })
+        .catch(this.#report);
   }
 }

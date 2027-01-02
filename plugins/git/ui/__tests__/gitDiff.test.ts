@@ -224,6 +224,7 @@ const editor = {
   originalSide: side(),
   diffListener: undefined as (() => void) | undefined,
   opts: {} as Record<string, unknown>,
+  layoutCalls: 0,
   setModel(m: { original: FakeModel; modified: FakeModel }) {
     this.model = m;
   },
@@ -243,6 +244,9 @@ const editor = {
     return this.lineChanges;
   },
   goToDiff() {},
+  layout() {
+    this.layoutCalls++;
+  },
   updateOptions(o: Record<string, unknown>) {
     Object.assign(this.opts, o);
   },
@@ -310,6 +314,8 @@ import { settle } from '@test/hub';
 import { withService } from '@test/plugins';
 import { useDialog } from '@workspace/ui/dialogState';
 import { isItem, type MenuEntry } from '@workspace/ui/contextMenu';
+import { activeFindTarget } from '@host/findTarget';
+import { monacoFindKey } from '@host/editorFind';
 import { gitPlugin } from '../index';
 
 const ROOT = '/r';
@@ -350,14 +356,15 @@ describe('DiffPane', () => {
   const flush = async () => {
     for (let i = 0; i < 4; i++) await act(async () => settle());
   };
-  const render = async (view: Record<string, unknown>) => {
+  const render = async (view: Record<string, unknown>, opts: { shown?: boolean; focused?: boolean } = {}) => {
     await act(async () =>
       root.render(
         createElement(DiffPane, {
           m: 'm',
           pane: 'view:d1',
           view: { id: 'd1', plugin: 'git', kind: 'diff', repo: ROOT, path: 'f.txt', ...view },
-          focused: true,
+          focused: opts.focused ?? true,
+          ...(opts.shown !== undefined ? { shown: opts.shown } : {}),
         }),
       ),
     );
@@ -391,6 +398,7 @@ describe('DiffPane', () => {
     diffScrollStore.clear();
     editor.model = undefined;
     editor.lineChanges = [];
+    editor.layoutCalls = 0;
     editor.modifiedSide = side();
     editor.originalSide = side();
     useGit.setState({ repos: {} });
@@ -466,6 +474,7 @@ describe('DiffPane', () => {
       return new Response(JSON.stringify({ token: 't' }));
     });
     const s = useStore.getState();
+    useStore.setState({ connected: true, toasts: [] });
     s.setMachines([{ id: 'm', label: 'm', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
     host = document.createElement('div');
     document.body.append(host);
@@ -626,11 +635,28 @@ describe('DiffPane', () => {
     expect(sent.body).toBe('mine\n');
     expect(Object.fromEntries(sent.q!)).toEqual({
       path: '/r/f.txt',
+      recreate: '1',
       mtime: '5000',
       size: String(original.worktree.text.length),
       sha256: await sha256Hex(original.worktree.text),
     });
     expect(getCachedFile('m', '/r/f.txt')).toMatchObject({ text: 'mine\n', version: { mtime: 6000, size: 5 } });
+  });
+
+  it('offers Save As without overwrite when the working tree directory has gone', async () => {
+    await render({ mode: 'worktree' });
+    await act(async () => editor.model!.modified.setValue('keep me'));
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', (input: string, init?: RequestInit) =>
+      init?.method === 'POST' && new URL(input, 'http://x').pathname.endsWith('/files/write')
+        ? Promise.resolve(Response.json({ error: 'not_found' }, { status: 404 }))
+        : originalFetch(input, init),
+    );
+    await act(async () => editor.modifiedSide.commands[0]());
+    await flush();
+    expect(button(t('git.diff.saveAs'))).toBeDefined();
+    expect(button(t('git.diff.stagedConflict.overwrite'))).toBeUndefined();
+    expect(editor.model!.modified.getValue()).toBe('keep me');
   });
 
   // Reload never drops unsaved text without asking (doc 28): cancel keeps
@@ -1525,6 +1551,228 @@ describe('DiffPane', () => {
       await flush();
       expect(shared.dirty).toBe(false);
       expect(writes().at(-1)?.body).toBe('a\nB\nc\nD\nshared\n');
+    });
+
+    it('pauses background fetches and find target when shown={false}, then refreshes once and calls layout() on shown={true}', async () => {
+      const k = repoKey('m', ROOT);
+      useGit.setState({
+        repos: {
+          [k]: {
+            version: 1,
+            refs: 1,
+            readAt: 0,
+            status: {
+              branch: 'main',
+              head: 'h1',
+              ahead: 0,
+              behind: 0,
+              files: [{ path: 'f.txt', x: 'M', y: 'M', kind: 'changed', mtime: 5000, size: 8 }],
+            },
+          },
+        },
+      });
+      await render({ mode: 'worktree' }, { shown: true });
+      const diffHost = () => host.querySelector<HTMLElement>('.git-diff-host')!;
+      diffHost().tabIndex = -1;
+      diffHost().focus();
+      expect(activeFindTarget()?.id).toBe(monacoFindKey('m', 'view:d1'));
+      expect(editor.layoutCalls).toBe(0);
+
+      // Hide the kept diff pane: find target deactivates and background st.version bumps fetch nothing.
+      await render({ mode: 'worktree' }, { shown: false });
+      expect(activeFindTarget()).toBeUndefined();
+      const blobReadsWhileVisible = gets.filter((u) => u.includes('/git/blob')).length;
+
+      blobs.worktree = { text: 'a\nB\nc\nD\nv4\n', mtime: 8000 };
+      for (let v = 2; v <= 4; v++) {
+        await act(async () =>
+          useGit.setState((s) => ({
+            repos: {
+              ...s.repos,
+              [k]: {
+                ...s.repos[k],
+                version: v,
+                status: {
+                  ...s.repos[k].status!,
+                  files: [{ path: 'f.txt', x: 'M', y: 'M', kind: 'changed', mtime: 5000 + v * 1000, size: 10 + v }],
+                },
+              },
+            },
+          })),
+        );
+        await flush();
+      }
+      expect(gets.filter((u) => u.includes('/git/blob')).length).toBe(blobReadsWhileVisible);
+      expect(editor.layoutCalls).toBe(0);
+
+      // Returning to the tab triggers a single stale refresh + editor.layout() and re-activates find.
+      await render({ mode: 'worktree' }, { shown: true });
+      diffHost().focus();
+      expect(editor.layoutCalls).toBe(1);
+      expect(activeFindTarget()?.id).toBe(monacoFindKey('m', 'view:d1'));
+      const readsAfterReturn = gets.filter((u) => u.includes('/git/blob')).length;
+      // One pair (index + worktree), not 3x pairs for versions 2, 3, 4.
+      expect(readsAfterReturn - blobReadsWhileVisible).toBeLessThanOrEqual(2);
+      expect(editor.model!.modified.getValue()).toBe('a\nB\nc\nD\nv4\n');
+
+      // Hiding and showing again with no repo version change performs zero blob fetches, still lays out.
+      await render({ mode: 'worktree' }, { shown: false });
+      await render({ mode: 'worktree' }, { shown: true });
+      expect(editor.layoutCalls).toBe(2);
+      expect(gets.filter((u) => u.includes('/git/blob')).length).toBe(readsAfterReturn);
+    });
+
+    it('completes save -> stage and save -> unstage / hunk-unstage across foreground machine switch and DiffPane unmount', async () => {
+      // Seed a second machine so foreground machineId can switch while machine 'm' stays ready.
+      useStore
+        .getState()
+        .setMachines([
+          { id: 'm', label: 'm', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState,
+          { id: 'other', label: 'other', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState,
+        ]);
+      useStore.getState().selectMachine('m');
+
+      // 1. Foreground machine switch during dirty worktree save -> Stage File still runs git stage.
+      let releaseWrite: (() => void) | undefined;
+      const baseFetch = globalThis.fetch;
+      vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+        const url = new URL(input, 'http://x');
+        if (init?.method === 'POST' && url.pathname.endsWith('/files/write')) {
+          await new Promise<void>((resolve) => (releaseWrite = resolve));
+        }
+        return baseFetch(input, init);
+      });
+      await render({ mode: 'worktree' });
+      await act(async () => editor.model!.modified.setValue('a\nB\nc\nD\nfocused-switch\n'));
+      await flush();
+      await act(async () => button(t('git.diff.stageFile'))!.click());
+      await vi.waitFor(() => expect(releaseWrite).toBeTypeOf('function'));
+      // Switch foreground machine while /files/write is in flight.
+      act(() => useStore.getState().selectMachine('other'));
+      await act(async () => releaseWrite!());
+      await flush();
+      expect(writes()).toHaveLength(1);
+      expect(posts.some((p) => p.path.endsWith('/stage'))).toBe(true);
+
+      // 2. Unmount during dirty staged save -> Unstage File still runs git unstage.
+      posts.length = 0;
+      let releaseIndexWrite: ((r: Response) => void) | undefined;
+      writeIndexHandler = () => new Promise<Response>((resolve) => (releaseIndexWrite = resolve));
+      useStore.getState().selectMachine('m');
+      await render({ mode: 'staged' });
+      await act(async () => editor.model!.modified.setValue('a\nb\nc-unmount-file\n'));
+      await flush();
+      await act(async () => button(t('git.diff.unstageFile'))!.click());
+      await vi.waitFor(() => expect(releaseIndexWrite).toBeTypeOf('function'));
+      // Unmount DiffPane while writeIndex is in flight.
+      await act(async () => root.unmount());
+      root = createRoot(host);
+      await act(async () =>
+        releaseIndexWrite!(
+          new Response(
+            JSON.stringify({
+              oid: '5'.repeat(40),
+              mode: '100644',
+              worktreeSync: 'synced_equal',
+              worktreeStat: { size: 19, mtime: 9000 },
+            }),
+          ),
+        ),
+      );
+      await flush();
+      expect(posts.some((p) => p.path.endsWith('/unstage'))).toBe(true);
+
+      // 3. Unmount during dirty staged save -> Hunk Unstage still runs git applyPatch.
+      posts.length = 0;
+      releaseIndexWrite = undefined;
+      await render({ mode: 'staged' });
+      await act(async () => editor.model!.modified.setValue('a\nb\nc-unmount-hunk\n'));
+      await flush();
+      editor.lineChanges = [{ originalStartLineNumber: 2, originalEndLineNumber: 0, modifiedStartLineNumber: 3, modifiedEndLineNumber: 3 }];
+      await act(async () => editor.diffListener!());
+      await select([{ startLineNumber: 3, endLineNumber: 3, endColumn: 1 }]);
+      await act(async () => hunk('unstage')!.click());
+      await vi.waitFor(() => expect(releaseIndexWrite).toBeTypeOf('function'));
+      // Unmount DiffPane while writeIndex is in flight.
+      await act(async () => root.unmount());
+      root = createRoot(host);
+      await act(async () =>
+        releaseIndexWrite!(
+          new Response(
+            JSON.stringify({
+              oid: '6'.repeat(40),
+              mode: '100644',
+              worktreeSync: 'synced_equal',
+              worktreeStat: { size: 19, mtime: 9100 },
+            }),
+          ),
+        ),
+      );
+      await flush();
+      expect(posts.some((p) => p.path.endsWith('/applyPatch'))).toBe(true);
+    });
+
+    it('toasts save errors and conflicts globally when DiffPane is hidden (keepMounted) or unmounted', async () => {
+      // 1. Staged index conflict while keepMounted DiffPane is hidden (shown={false}) -> global error toast.
+      let releaseIndexWrite: ((r: Response) => void) | undefined;
+      writeIndexHandler = () => new Promise<Response>((resolve) => (releaseIndexWrite = resolve));
+      await render({ mode: 'staged' }, { shown: true });
+      await act(async () => editor.model!.modified.setValue('a\nb\nhidden-conflict\n'));
+      await flush();
+      useStore.setState({ toasts: [] });
+      await act(async () => editor.modifiedSide.commands.at(-1)!());
+      await vi.waitFor(() => expect(releaseIndexWrite).toBeTypeOf('function'));
+      await render({ mode: 'staged' }, { shown: false });
+      await act(async () => releaseIndexWrite!(new Response(JSON.stringify({ error: 'index_conflict' }), { status: 409 })));
+      await flush();
+      expect(useStore.getState().toasts.at(-1)).toMatchObject({
+        kind: 'error',
+        msg: t('git.diff.stagedConflict.banner', { name: 'f.txt' }),
+      });
+
+      // 2. Staged save error after DiffPane unmounts -> global saveFailed error toast.
+      useStore.setState({ toasts: [] });
+      releaseIndexWrite = undefined;
+      await render({ mode: 'staged' }, { shown: true });
+      await act(async () => editor.modifiedSide.commands.at(-1)!());
+      await vi.waitFor(() => expect(releaseIndexWrite).toBeTypeOf('function'));
+      await act(async () => root.unmount());
+      root = createRoot(host);
+      await act(async () => releaseIndexWrite!(new Response(JSON.stringify({ error: 'git_failed', message: 'locked' }), { status: 500 })));
+      await flush();
+      expect(useStore.getState().toasts.at(-1)).toMatchObject({
+        kind: 'error',
+        msg: expect.stringContaining(t('git.diff.saveFailed', { error: '' }).slice(0, 6)),
+      });
+
+      // 3. Worktree conflict after DiffPane unmounts -> global conflict error toast.
+      useStore.setState({ toasts: [] });
+      let releaseWtWrite: ((r: Response) => void) | undefined;
+      const baseFetch = globalThis.fetch;
+      vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+        const url = new URL(input, 'http://x');
+        if (init?.method === 'POST' && url.pathname.endsWith('/files/write')) {
+          return new Promise<Response>((resolve) => (releaseWtWrite = resolve));
+        }
+        return baseFetch(input, init);
+      });
+      await render({ mode: 'worktree' }, { shown: true });
+      await act(async () => editor.model!.modified.setValue('a\nB\nc\nD\nwt-unmount\n'));
+      await flush();
+      await act(async () => editor.modifiedSide.commands.at(-1)!());
+      await vi.waitFor(() => expect(releaseWtWrite).toBeTypeOf('function'));
+      await act(async () => root.unmount());
+      root = createRoot(host);
+      await act(async () =>
+        releaseWtWrite!(
+          new Response(JSON.stringify({ error: 'conflict', current: { exists: true, size: 12, mtime: 9999 } }), { status: 409 }),
+        ),
+      );
+      await flush();
+      expect(useStore.getState().toasts.at(-1)).toMatchObject({
+        kind: 'error',
+        msg: t('git.diff.conflict', { name: 'f.txt' }),
+      });
     });
   });
 });

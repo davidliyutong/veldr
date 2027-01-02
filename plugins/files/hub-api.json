@@ -17,6 +17,11 @@
     },
     {
       "method": "GET",
+      "path": "/api/m/:id/p/files/filter",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
       "path": "/api/m/:id/p/files/find",
       "kind": "http"
     },
@@ -130,7 +135,8 @@
     "trash_unavailable"
   ],
   "capabilities": [
-    "save.preconditions"
+    "save.preconditions",
+    "save.recreate"
   ],
   "protocols": {}
 }

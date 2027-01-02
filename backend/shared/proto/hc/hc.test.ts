@@ -17,7 +17,8 @@ import {
   withPath,
   type Hello,
 } from './index.ts';
-import { HEADER_LEN, Kind, MAX_HELLO, MAX_PAYLOAD, MAX_QUEUED, encodeFrame, readFrame, type Frame } from './wire.ts';
+import { Queue } from './conn.ts';
+import { EMPTY_BUF, HEADER_LEN, HcFramer, Kind, MAX_HELLO, MAX_PAYLOAD, MAX_QUEUED, encodeFrame, readFrame, type Frame } from './wire.ts';
 
 const helloOK =
   '{"jsonrpc":"2.0","id":0,"result":{"generation":1,"version":"0.1.22","framed":true,"core":{"id":"c1","name":"box"},"methods":["hello"],"features":["automatic_input"]}}';
@@ -391,4 +392,185 @@ extended('the PATH shell puts the directory first once and execs the program', (
   expect(run('', ['sh', '-c', 'echo "$PATH"'])).toBe('/opt/x bin:/usr/bin:/bin\n');
   // The program gets its arguments as given.
   expect(run(undefined, ['/bin/sh', '-c', 'echo "$0" "$1"', 'a b', 'c'])).toBe('a b c\n');
+});
+
+test('Queue.pop dequeues FIFO with O(1) head pointer and compacts past >64 consumed items', async () => {
+  const q = new Queue();
+  // Push 200 small frames and pop 100 while interleaved with pushes to exercise compaction.
+  for (let i = 0; i < 150; i++) {
+    expect(q.push({ kind: Kind.Data, payload: Buffer.from(String(i)) })).toBe(true);
+  }
+  const got: number[] = [];
+  for (let i = 0; i < 100; i++) {
+    const it = await q.pop();
+    expect(it).not.toBeNull();
+    got.push(Number(it!.payload.toString('utf8')));
+  }
+  expect(got).toEqual(Array.from({ length: 100 }, (_, i) => i));
+  // Compaction should have reclaimed the >64 consumed prefix slots without losing remaining items.
+  const internal = q as unknown as { items: unknown[]; head: number };
+  expect(internal.head).toBeLessThanOrEqual(64);
+  expect(internal.items.length - internal.head).toBe(50);
+
+  for (let i = 150; i < 200; i++) {
+    expect(q.push({ kind: Kind.Data, payload: Buffer.from(String(i)) })).toBe(true);
+  }
+  q.end({ reason: 'exited', exit_code: 0, signal: null }, null);
+  for (let i = 100; i < 200; i++) {
+    const it = await q.pop();
+    expect(Number(it!.payload.toString('utf8'))).toBe(i);
+  }
+  expect(await q.pop()).toBeNull();
+  expect(internal.items.length).toBe(0);
+  expect(internal.head).toBe(0);
+
+  // discard() and end(err) reset head and drop buffered items cleanly.
+  const q2 = new Queue();
+  for (let i = 0; i < 10; i++) q2.push({ kind: Kind.Data, payload: Buffer.from('x') });
+  await q2.pop();
+  q2.discard();
+  expect((q2 as unknown as { head: number; items: unknown[] }).head).toBe(0);
+  q2.end(null, ERR_CLOSED);
+  await expect(q2.pop()).rejects.toBe(ERR_CLOSED);
+});
+
+describe('HcFramer and event-driven Conn framing', () => {
+  test('HcFramer decodes single-frame zero-copy, multi-frame shared, byte-by-byte, empty payload, and errors', () => {
+    // Single large frame occupying whole chunk -> shared === false (zero-copy).
+    const bigPayload = Buffer.alloc(65_527, 0x41);
+    const singleChunk = encodeFrame(3, Kind.Data, bigPayload);
+    expect(singleChunk.length).toBe(65_536);
+    const f1 = new HcFramer();
+    const got1: Array<{ frame: Frame; shared: boolean }> = [];
+    f1.push(singleChunk, (frame, shared) => {
+      got1.push({ frame, shared });
+    });
+    f1.finish();
+    expect(got1).toHaveLength(1);
+    expect(got1[0]!.shared).toBe(false);
+    expect(got1[0]!.frame.channel).toBe(3);
+    expect(got1[0]!.frame.payload.buffer).toBe(singleChunk.buffer);
+
+    // Multi-frame chunk -> shared === true for non-empty payloads, EMPTY_BUF for zero-length.
+    const multi = Buffer.concat([
+      encodeFrame(1, Kind.Data, Buffer.from('abc')),
+      encodeFrame(2, Kind.Close),
+      encodeFrame(3, Kind.Data, Buffer.from('defg')),
+    ]);
+    const f2 = new HcFramer();
+    const got2: Array<{ frame: Frame; shared: boolean }> = [];
+    f2.push(multi, (frame, shared) => {
+      got2.push({ frame, shared });
+    });
+    f2.finish();
+    expect(got2.map((x) => [x.frame.channel, x.frame.kind, x.frame.payload.toString(), x.shared])).toEqual([
+      [1, Kind.Data, 'abc', true],
+      [2, Kind.Close, '', false],
+      [3, Kind.Data, 'defg', true],
+    ]);
+    expect(got2[1]!.frame.payload).toBe(EMPTY_BUF);
+
+    // Byte-by-byte chunking across headers and payloads.
+    const f3 = new HcFramer();
+    const got3: Frame[] = [];
+    for (let i = 0; i < multi.length; i++) {
+      f3.push(multi.subarray(i, i + 1), (frame) => {
+        got3.push(frame);
+      });
+    }
+    f3.finish();
+    expect(got3.map((x) => [x.channel, x.kind, x.payload.toString()])).toEqual([
+      [1, Kind.Data, 'abc'],
+      [2, Kind.Close, ''],
+      [3, Kind.Data, 'defg'],
+    ]);
+
+    // Truncated header and truncated payload throw EOFError(true) on finish().
+    const fTruncHdr = new HcFramer();
+    fTruncHdr.push(multi.subarray(0, 4), () => {});
+    let truncErr: unknown;
+    try {
+      fTruncHdr.finish();
+    } catch (e) {
+      truncErr = e;
+    }
+    expect(truncErr).toBeInstanceOf(EOFError);
+    expect((truncErr as EOFError).unexpected).toBe(true);
+
+    const fTruncBody = new HcFramer();
+    fTruncBody.push(encodeFrame(1, Kind.Data, Buffer.from('hello')).subarray(0, HEADER_LEN + 2), () => {});
+    truncErr = undefined;
+    try {
+      fTruncBody.finish();
+    } catch (e) {
+      truncErr = e;
+    }
+    expect(truncErr).toBeInstanceOf(EOFError);
+    expect((truncErr as EOFError).unexpected).toBe(true);
+
+    // Oversized frame throws before allocating payload.
+    const bad = Buffer.alloc(HEADER_LEN);
+    bad.writeUInt32LE(1, 0);
+    bad[4] = Kind.Data;
+    bad.writeUInt32LE(MAX_PAYLOAD + 1, 5);
+    expect(() => new HcFramer().push(bad, () => {})).toThrow('exceeds');
+
+    // Returning false from onFrame stops parsing immediately.
+    const fStop = new HcFramer();
+    let count = 0;
+    fStop.push(multi, () => {
+      count++;
+      return false;
+    });
+    expect(count).toBe(1);
+  });
+
+  test('Conn copies queued small frames from a large multi-frame chunk so slow viewers never pin 64 KiB slabs', async () => {
+    const { c, f } = await dial(helloOK);
+    try {
+      const p = c.attach({ terminal: 't7', cols: 80, rows: 24 }, { signal: AbortSignal.timeout(5000) });
+      const { id } = await f.request();
+      // Pack channel-0 attach reply + small stream frame + 64 KiB padding frame on another channel in ONE chunk!
+      const combined = Buffer.concat([
+        encodeFrame(0, Kind.Data, Buffer.from(`{"jsonrpc":"2.0","id":${id},"result":{"channel":11,"terminal":{"address":"t7"}}}`)),
+        encodeFrame(11, Kind.Data, Buffer.from('tiny-keystroke')),
+        encodeFrame(99, Kind.Data, Buffer.alloc(64 * 1024, 0x7a)),
+      ]);
+      expect(combined.length).toBeGreaterThan(64 * 1024);
+      f.conn.write(combined);
+
+      const { stream } = await p;
+      const out = await stream.recv();
+      expect(out).toEqual({ data: Buffer.from('tiny-keystroke') });
+      const buf = (out as { data: Buffer }).data;
+      // Queued 14-byte payload must NOT pin the >64 KiB combined backing ArrayBuffer.
+      expect(buf.buffer.byteLength).toBeLessThan(4096);
+    } finally {
+      c.close();
+    }
+  });
+
+  test('Conn handles trailing bytes read ahead with hello and immediate EOF cleanly', async () => {
+    // Clean EOF right after hello in one write+end.
+    const [a1, b1] = duplexPair();
+    const p1 = Conn.dial(a1, AbortSignal.timeout(5000));
+    const r1 = new Reader(b1);
+    await r1.line(1024);
+    b1.end(helloOK + '\n');
+    const { conn: c1 } = await p1;
+    const err1 = await c1.done();
+    expect(err1).toBeInstanceOf(EOFError);
+    expect((err1 as EOFError).unexpected).toBe(false);
+
+    // Truncated trailing frame coalesced right behind hello line -> unexpected EOFError(true).
+    const [a2, b2] = duplexPair();
+    const p2 = Conn.dial(a2, AbortSignal.timeout(5000));
+    const r2 = new Reader(b2);
+    await r2.line(1024);
+    b2.end(Buffer.concat([Buffer.from(helloOK + '\n'), encodeFrame(1, Kind.Data, Buffer.from('abcdef')).subarray(0, 5)]));
+    const { conn: c2 } = await p2;
+    const err2 = await c2.done();
+    expect(err2).toBeInstanceOf(EOFError);
+    expect((err2 as EOFError).unexpected).toBe(true);
+  });
 });

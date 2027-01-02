@@ -7,7 +7,7 @@ Commands, flags, settings, keyboard shortcuts, endpoints, environment variables 
 The hub's executable is also the machine build of its platform ([42](features/42-typescript-backend.md)); a machine runs its own from `~/.veldr/agent/<build>/veldr`. The machine side's commands and `dial`, `pair`, `devices` and `cloud` run on Linux and macOS.
 
 - `veldr [serve] [flags]`: the headless hub ([flags](#serve-flags)).
-- `veldr desktop`: the desktop app's built-in hub, started by the app.
+- `veldr desktop` starts the desktop app's built-in hub on private stdio. Closing stdin ends that hub. For workspace recovery in this mode or in `serve` see [extension host recovery](deployment.md#remote-resources).
 - `veldr dial [--instance NAME]`: connects stdin and stdout to the hub's `client.sock` as a hublink client and nothing more: the forced command of a restricted SSH key ([deployment](deployment.md#remote-mode-hublink)).
 - `veldr pair [--instance NAME] [--pubkey KEY --name NAME [--device-class desktop|mobile]]`: pairs a device's key directly, as the owner of `client.sock`.
 - `veldr cloud login [--url URL] [--instance NAME]` signs the running headless hub into the configured service or a [self-hosted Cloud](deployment.md#remote-mode-hublink). Approve the device code in a browser.
@@ -19,17 +19,20 @@ The hub's executable is also the machine build of its platform ([42](features/42
 - `veldr update [--check] [--version vX.Y.Z] [--restart]`: replaces this executable with the latest release or the named newer one ([58](features/58-updates.md)). `--check` only tells whether there is one; `--restart` also restarts the user's systemd or launchd services that run it.
 - `veldr version`: the version.
 - `veldr node [--instance NAME] [--takeover]`: a machine's node ([39](features/39-nodes.md)), started by the hubs and ending after the last one leaves; `--takeover` replaces the running node.
-- `veldr node dial [--instance NAME] [--client ID]`: what a hub runs over ssh: connects to the node, starting one if none answers.
+- `veldr node dial [--instance NAME] [--client ID]` connects the Hub to a machine over SSH and starts its Node if needed. With `--probe` it only reports the current listener generation. It never starts a Node or a terminal core in this mode.
+- `veldr node restart-host [--instance NAME]` replaces the running Node’s machine extension host. Use it after the automatic restart limit is reached.
 - `veldr node migrate-terminal-core [--instance NAME]` imports a drained legacy service's layout and stops that service. Run locally with all hubs disconnected. See [deployment](deployment.md#switching-an-idle-legacy-terminal-service).
-- `veldr node stop [--instance NAME] [--terminal-core]`: stops the instance's nodes; `--terminal-core` also stops its terminal core, ending its terminals.
-- `veldr open [-g] PATH[:LINE[:COL]]...`, or `veldr PATH...`: in a terminal the product started, shows files in an editor and folders in the file explorer of the window that shows the terminal ([49](features/49-terminal-command.md)).
+- `veldr node stop [--instance NAME] [--terminal-core]` stops the instance's nodes. `--terminal-core` also ends its terminals. Neither stops the [independent chat host](features/37-agent-chats.md#the-chat-host).
+- `veldr open [-g] PATH[:LINE[:COL]]...`, or `veldr PATH...`: in a terminal the product started, shows files in an editor and opens folders as workspaces in the window that shows the terminal ([49](features/49-terminal-command.md)).
 - `veldr mcp [--instance NAME] [--socket PATH]`: the variable vault's MCP server on stdio for coding agents ([30](features/30-variable-vault.md)).
-- `veldr chat-host`, `veldr collab-mcp`, `veldr term-env`, `veldr ssh-askpass`: internal, started by the node, the chat host, the terminal core and ssh.
+- `veldr chat-host [--plugin-version VERSION]`, `veldr collab-mcp`, `veldr term-env`, `veldr ssh-askpass` are internal commands started by the machine service launcher, the chat host, the terminal core and SSH respectively.
 - `veldr-gui gui-wm`, `gui-probe`, `gui-keep`, `gui-wl`: the GUI helper of program windows on Linux machines, started by the node ([14](features/14-gui-windows.md)).
 
 The terminals the product starts find `~/.veldr[-<instance>]/bin` first in `PATH`, with `veldr` and `veldr-mcp`; add that directory to `PATH` to have them in other shells.
 
 ## Plugin packages
+
+The public plugin directory is at [`/plugins`](https://veldr.app/plugins). The short link `/plugin` redirects there and preserves search parameters.
 
 Use the executable or `bun scripts/dev.ts plugin` from a checkout. See the [standalone example](../CONTRIBUTING.md#standalone-packages) and [deployment instructions](deployment.md#installing-plugins).
 
@@ -38,10 +41,10 @@ Use the executable or `bun scripts/dev.ts plugin` from a checkout. See the [stan
 | `bun scripts/dev.ts plugin sdk DIR [--id ID]` | Export a portable TypeScript workspace for one bundled ZIP project or all of them. Run from the checkout. |
 | `veldr plugin init DIR [--id ID]` | Create a standalone TypeScript project in an empty directory. The directory name supplies the ID unless overridden. |
 | `veldr plugin keygen FILE.pem` | Create an Ed25519 private key in a new file and print the SHA-256 fingerprint of its public key. |
-| `veldr plugin pack DIR [--key FILE.pem] [--out FILE.zip]` | Compile and bundle each entry point. Supply a private key to sign the package. The default output is `ID-VERSION.zip` in the working directory. |
+| `veldr plugin pack DIR [--key FILE.pem] [--native DIR] [--out FILE.zip]` | Compile and bundle each entry point (plus verified per-platform native addons when `manifest.json` declares `native`). Supply a private key to sign the package. The default output is `ID-VERSION.zip` in the working directory. |
 | `veldr plugin export ID [--out FILE.zip]` | Copy a bundled ZIP from this build, even if it was replaced or uninstalled. |
 | `veldr plugin inspect FILE.zip` | Validate the archive and any signature. Print its manifest, ZIP SHA-256, signer fingerprint (`null` for an unsigned package), this host’s plugin API version and whether it satisfies `engines.host`. |
-| `veldr plugin sources [--instance NAME]` | Rescan the built-in and additional directories. List the source IDs, ZIPs, versions, signatures and rejected files. |
+| `veldr plugin sources [--instance NAME]` | Refresh the signed online catalog and rescan the built-in and additional directories. List the source IDs, ZIPs, versions, signatures and rejected files. |
 | `veldr plugin source add DIR [--instance NAME]` | Add the directory to this host’s sources. Resolves the path on the CLI host. |
 | `veldr plugin source remove DIR [--instance NAME]` | Forget a directory. A source ID also works if the folder is offline. The built-in source stays registered. |
 | `veldr plugin install PACKAGE [--source SOURCE] [--approve SHA256] [--allow-unsigned SHA256] [--instance NAME]` | Install a trusted package on the hub and synchronize enabled machine entries. Existing and linked IDs are reserved. |
@@ -50,19 +53,22 @@ Use the executable or `bun scripts/dev.ts plugin` from a checkout. See the [stan
 | `veldr plugin list [--instance NAME]` | Read installed distributions, runtime state and pending changes. |
 | `veldr plugin restart [--instance NAME]` | Apply the running hub’s complete pending selection using its [restart transaction](#hub-plugins). |
 
-`PACKAGE` accepts a ZIP path, `ID` or `ID@VERSION`. Use `--source builtin`, a directory path or a source ID to select the requested release from a specific source. Dependencies are resolved across the configured sources. Installed versions stay fixed. Review the list of additional packages and repeat with the printed `--approve SHA256`. The approval binds the root ZIP and the chosen sources and digests of all additions.
+`PACKAGE` accepts a ZIP path, `ID` or `ID@VERSION`. Use `--source registry` to refresh and select from the signed online catalog, `--source builtin`, a directory path or a source ID to select the requested release from a specific source. Dependencies are resolved across the configured sources. Installed versions stay fixed. Review the list of additional packages and repeat with the printed `--approve SHA256`. The approval binds the root ZIP and the chosen sources and digests of all additions.
 
-For an unsigned install or update, pass the reviewed ZIP’s lowercase SHA-256 as `--allow-unsigned`. If additional packages are included, pass the approval hash from the plan instead. A bad signature is always an error. A signed installation or pending update requires the same signing key for later updates. Set `PLUGIN_SIGNING_KEY` to a private key path when running `make build` to sign the bundled ZIPs.
+For an unsigned install or update, pass the reviewed ZIP’s lowercase SHA-256 as `--allow-unsigned`. If additional packages are included, pass the approval hash from the plan instead. A bad signature is always an error. Updates must increase the plugin version and retain the accepted signing key. An authorized successor key is accepted from the official catalog or embedded source. Set `PLUGIN_SIGNING_KEY` to a private key path when running `make build` to sign the bundled ZIPs.
 
-The root `manifest.json` uses the [plugin manifest schema](../backend/shared/plugins/package.ts). Provide a lowercase alphanumeric `id` beginning with a letter, a SemVer `version`, an `engines.host` SemVer range and a map of relative source paths in `entrypoints`. The `1.0.0` plugin API is independent of the hub wire version. The packer writes ZIP format 1 with the manifest, one `dist/<side>.mjs` per entry and its SHA-256 under `integrity`. A signed archive includes the base64 DER SubjectPublicKeyInfo in `signingKey`. The `signature.ed25519` entry contains the 64 raw signature bytes over the ASCII string `plugin-zip-v1`, one zero byte and the exact `manifest.json` bytes. The signer fingerprint is the lowercase SHA-256 of the DER bytes. The ZIP limit is 16 MiB, expanded total 24 MiB, module 8 MiB and manifest 64 KiB.
+The site serves the plugin directory at `/plugins`, details at `/plugins/ID` and a GitHub release redirect at `/plugins/ID/download/VERSION`. The Hub reads the signed root history from `/plugins/roots.json` and the catalog and detached signature from `/plugins/registry.json` and `/plugins/registry.sig`.
 
-The optional `dependencies` map specifies required plugin IDs and SemVer ranges, for example `{"files":"*","pdf":"^1.0.0"}`. Linked services accept `"*"`. `hub.requires` declares an unversioned service requirement. Use one declaration per provider. `uiRequires` orders UI contributions without requesting installation. The repository build reads `defaultInstall: true` from the project manifest only.
+The root `manifest.json` uses the [plugin manifest schema](../backend/shared/plugins/package.ts). Provide a lowercase alphanumeric `id` beginning with a letter, a SemVer `version`, an `engines.host` SemVer range and a map of relative source paths in `entrypoints`. The `1.0.0` plugin API is independent of the hub wire version. The packer writes ZIP format 1 with the manifest, one `dist/<side>.mjs` per entry and its SHA-256 under `integrity` (plus optional `native/<id>-<platform>.node` entries and their digests under `nativeArtifacts` when `native` is declared). A signed archive includes the base64 DER SubjectPublicKeyInfo in `signingKey`. The `signature.ed25519` entry contains the 64 raw signature bytes over the ASCII string `plugin-zip-v1`, one zero byte and the exact `manifest.json` bytes. The signer fingerprint is the lowercase SHA-256 of the DER bytes. The ZIP limit is 32 MiB, expanded total 64 MiB, native addon 16 MiB, module 8 MiB and manifest 64 KiB.
+
+The optional `dependencies` map specifies required plugin IDs and SemVer ranges, for example `{"files":"*","pdf":"^1.0.0"}`. Linked services accept `"*"`. `hub.requires` declares an unversioned service requirement. Use one declaration per provider. `uiRequires` orders UI contributions without requesting installation. The product build selects preinstalled packages in `spec/plugin-distribution.json`. Browse `/plugins` or `/plugins/<id>` on the site. The signed catalog is served at `/plugins/registry.json` with its detached signature at `/plugins/registry.sig`. The route `/plugins/<id>/download/<version>` redirects to the matching GitHub release asset.
 
 | Entry | Exports and execution |
 | --- | --- |
 | `hub` | `activate(ctx)` in the workspace Extension Host. Set `hub.host` to `"extension"`. Declare HTTP routes relative to `/api/p/<id>`, or `/api/m/:id/p/<id>` for `machine: true`. Register matching handlers on `ctx.http.api` or `ctx.http.machine`. |
 | `ui` | `activate(ctx)` in the workbench. Register the declared commands and use `ctx.call` for local extension actions and `ctx.request` for workspace routes. |
 | `extension` | An `actions` object in the local utility process or web worker. Without a UI entry, command IDs directly name actions. |
+| `desktop` | `desktopPlugin` in the local desktop shell, restricted to the IPC contract compiled into the app. |
 | `machine` | An `actions` object on the target machine. Declare the action names in `contributes.actions`. A workspace machine route can invoke them with `ctx.callMachine`. |
 
 Declare `routes`, `settings`, `wsEvents`, `capabilities`, `commands` and `actions` under `contributes`. Prefix setting keys, event names, capabilities and command IDs with the plugin ID and a dot. Use distinct route parameter names. Machine routes already bind `:id`. Settings take a Boolean, number or string as the initial value. Titles use `en` and optional `zh-CN` text. The generated `api.d.ts` describes the [host APIs](../packages/services/src/plugin.ts).
@@ -70,6 +76,8 @@ Declare `routes`, `settings`, `wsEvents`, `capabilities`, `commands` and `action
 A workspace activation has `ctx.state` for JSON values in its own SQLite database, `ctx.storagePath` for retained files and `ctx.cachePath` for disposable files. A machine action gets a separate `ctx.cachePath` for its hub and release. Local actions running in the desktop UtilityProcess have `ctx.storage` with the same state and directory APIs in the window’s private partition. Browser workers have no filesystem.
 
 Packages using `api: "workbench"` use the same ZIP and lifecycle. Their workspace and machine entries export `createPlugin`. A UI module exports `plugin` at startup, `manifest` and `loadPlugin` for lazy activation, `loadPanel` for a simple panel or `install` for a resident contribution. For a simple panel, set `panel` to a Lucide export name. The packer adds the required `panelIcon` export to the compiled UI module. A local Extension Host module can export `connect` for a typed MessagePort protocol. Use `order` for the initial display order. List other installed plugins under `uiRequires` to place their views first. List host-provided lazy library imports in `libraries`. Resolve them through `@host/libraries`. The compiler checks the public workbench exports and available libraries before installation. See [developing a shipped plugin](../CONTRIBUTING.md#developing-a-shipped-plugin).
+
+A workbench package with `service: true` supplies its own declarations and typed service implementation via `createPlugin` in the trusted hub. A machine service receives its worker factory when the node activates the approved module. An optional `desktop` entry accompanies a UI entry and exports `desktopPlugin` for the shell’s registered IPC contract.
 
 ## `serve` flags
 
@@ -88,7 +96,6 @@ A setting's flag (the Flag column of [settings](#settings)) fixes the setting fo
 - `--offline` takes artifacts from `--seed-dir` or the cache. Machine builds use `--agent-dir`, the verified cache or the hub’s own matching executable. This disables release downloads on both hosts, including forwarded manifest lookups. It also disables online metadata checks, subscription polling and public service status requests. Cost reports can still use machine logs.
 - `--npm-registry`: the npm registry or mirror the Agent SDK of Claude Code's chats is downloaded from.
 - `--agent-dir`: a directory of machine builds with the release's `SHA256SUMS`, searched first ([deployment](deployment.md#air-gapped-networks)).
-- `--ext-dir`: a directory with `veldr-bridge.vsix`, used instead of the embedded one.
 - `--parent-stdio`: for launchers and tests: prints a JSON `ready` line on stdout once listening, and exits when stdin closes.
 
 Machines see the download URLs on their command lines, so `--code-server-url` and `--npm-registry` carry no credentials; a mirror that needs them goes through `--seed-dir`.
@@ -253,7 +260,7 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | `collab.managedConfig.default` | `true`, `false` | `false` | – | – | `backend` |
 | `collab.approvalTimeout` | integer, 10–600 | `60` | – | – | `backend` |
 | `collab.waitTimeout` | integer, 1–120 | `30` | – | – | `backend` |
-| `plugins.vscode.enabled` | `true`, `false` | `false` | – | – | `backend` |
+| `plugins.vscode.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.browser.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.files.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.search.enabled` | `true`, `false` | `true` | – | – | `backend` |
@@ -264,10 +271,9 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | `plugins.vault.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.agents.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.chat.enabled` | `true`, `false` | `true` | – | – | `backend` |
-| `plugins.history.enabled` | `true`, `false` | `true` | – | – | `backend` |
-| `plugins.ai.enabled` | `true`, `false` | `false` | – | – | `backend` |
+| `plugins.ai.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.whiteboard.enabled` | `true`, `false` | `true` | – | – | `backend` |
-| `plugins.databases.enabled` | `true`, `false` | `false` | – | – | `backend` |
+| `plugins.databases.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.collab.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.latex.enabled` | `true`, `false` | `true` | – | – | `backend` |
 | `plugins.statistics.enabled` | `true`, `false` | `true` | – | – | `backend` |
@@ -292,8 +298,8 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | `search.respectIgnoreFiles` | `true`, `false` | `true` | – | – | `ui` |
 | `browser.openLinks` | `loopback`, `all`, `external` | `"loopback"` | – | – | `ui` |
 | `browser.forwardIdle` | integer, 0–1440 | `30` | – | – | `backend` |
-| `codeServer.install` | `push`, `download`, `existing` | `"push"` | `--code-server-install` | per machine | `backend` |
-| `codeServer.path` | string | `""` | `--code-server-path` | per machine | `backend` |
+| `codeServer.install` | `push`, `download`, `existing` | `"push"` | – | per machine | `backend` |
+| `codeServer.path` | string | `""` | – | per machine | `backend` |
 | `gui.enabled` | `true`, `false` | `true` | `--gui` | per remote machine | `backend` |
 | `gui.display` | `auto`, `xvfb` | `"auto"` | `--gui-display` | per remote machine | `backend` |
 | `gui.gpu` | `vglrun`, `all` | `"vglrun"` | `--gui-gpu` | per remote machine | `backend` |
@@ -324,6 +330,7 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | `deps.channel` | `pinned`, `stable`, `beta` | `"pinned"` | – | – | `backend` |
 | `deps.manifestUrl` | string | `""` | – | – | `backend` |
 | `deps.autoCheck` | `true`, `false` | `false` | – | – | `backend` |
+| `deps.sdkAutoUpdate` | `true`, `false` | `false` | – | – | `backend` |
 | `machines.download` | `true`, `false` | `true` | `--machine-download` | per machine | `backend` |
 | `machines.transport` | `auto`, `quic`, `yamux` | `"yamux"` | – | per remote machine | `backend` |
 | `machines.terminalCore` | `auto`, `internal` | `"auto"` | – | per machine | `backend` |
@@ -350,6 +357,7 @@ Keys are changed in **Settings → Keyboard Shortcuts** or in `keybindings.json`
 | `app.agentAttention` | `terminal` | `cmd+shift+a` | `ctrl+shift+a` | `ctrl+shift+a` |
 | `app.addMachine` | `terminal` | – | – | – |
 | `app.fullDiskAccess` | `terminal` | – | – | – |
+| `app.accessibility` | `terminal` | – | – | – |
 | `ai.pushToTalk` | `always` | `alt` | `alt` | `alt` |
 | `app.undo` | `editor` | `cmd+z` | `ctrl+z` | `ctrl+z` |
 | `app.undoHistory` | `terminal` | – | – | – |
@@ -559,7 +567,7 @@ Read each owner’s settings when its connection opens. For every settings PUT o
 | `GET /api/v1/term` | [Terminal WebSocket](features/22-terminal-protocol.md) for calls, subscriptions, checkpoint recovery and ordered output. |
 | `GET /api/config`, `GET /api/backend/config`, `GET /api/ui/config` | Application and hub versions, session identity and connection features. |
 | `GET /api/ui/capabilities` | Read-only availability of local services such as dictation. Follow `ui.capabilities` on `/api/ui/ws`. |
-| `PUT /api/backend/settings/unknown` | Remove the unknown entries shown in the Hub settings. Send `entries` with the distinct `token` strings of all unknown problems. Refresh and review again after a conflict. Success includes the backend settings snapshot and `applied.removed`. |
+| `PUT /api/backend/settings/unknown` | Remove the unknown entries shown in the Hub settings. Settings of absent plugins with known declarations are excluded. Send `entries` with the distinct `token` strings of all unknown problems. Refresh and review again after a conflict. Success includes the backend settings snapshot and `applied.removed`. |
 | `PUT /api/backend/settings/global` and `PUT /api/ui/settings/global` | Compare the key’s global `source` and `expected` value with its owner before setting `value`. Null restores the default. A setting with machine scope also requires `overrides`, the full map of machine IDs to explicit values, even when empty. A conflict returns 409. Success includes the owner’s snapshot and `applied` with the key and scope `global`. Never retry against an unconditional endpoint. |
 | `PUT /api/backend/settings/machine` | Conditional machine setting change. Send `key`, `machine`, `expected` and `value`. Null means no stored override. For an edit based on an inherited value, send that value as `inherited` with `expected: null`. When removing an override, `inherited` can also guard the fallback that will take effect. Optional `destination` with `kind` and `target` checks that the machine still points to the same host. A copy includes `from` and requires its current override to equal `value`. For a removed machine, include `orphan: true`. A conflict returns 409. Success includes `applied` with the key and machine and a backend settings snapshot. |
 | `GET /api/backend/settings`, `PUT /api/backend/settings`, `DELETE /api/backend/settings` | Backend definitions and values, including per-machine overrides. To clear an existing override for a removed machine use `DELETE` with `key`, `machine` and `orphan=1`. |
@@ -585,9 +593,9 @@ Read each owner’s settings when its connection opens. For every settings PUT o
 | `GET /api/plugins` | Read plugin state on the selected hub. Follow `plugins` messages on `/ws` and read again on reconnect. Accept only newer revisions for the same hub and boot. |
 | `POST /api/plugins/restart` | Send the confirmed `hubId`, `bootId`, `catalogRevision`, `generation` and `applied`, a map of every reload plugin ID to its confirmed `desired` value. HTTP 202 returns the `restart` ID. Identical requests join the same operation while it is in progress. |
 
-Send the current inventory’s `hubId`, `bootId` and `catalogRevision` together with a `request` to the corresponding sources endpoint. Use `action` of `sources` to rescan, `addSource` with an absolute `directory`, or `removeSource` with a `source` ID. For `plan` include a `spec` with the proposed `id`, `version`, `digest` and `dependencies`. Review the returned additional releases and any disabled dependencies. A plan sends no code and grants no approval.
+Send the current inventory’s `hubId`, `bootId` and `catalogRevision` together with a `request` to the corresponding sources endpoint. Use `action` of `sources` to rescan, `addSource` with an absolute `directory`, or `removeSource` with a `source` ID. For `plan` include a `spec` with the proposed `id`, `version`, `digest` and `dependencies`. To install multiple new packages, include `also` with the exact `source` and ZIP `digest` of each additional selection. Review the returned additional releases and any disabled dependencies. A plan sends no code and grants no approval.
 
-For a package change, send the [`PackageChange`](../packages/hub-contract/src/plugins.ts) JSON as `X-Plugin-Review`. Bind the action and ID to the inventory’s hub, boot, catalog revision, previous ZIP digest and pending selection. Use `null` for absent selections and `"remove"` for a pending removal. Specify the reviewed SHA-256 in `digest`. Supply a ZIP as the raw body or set `source` to a source ID and leave the body empty. Include the plan’s `approval` when dependencies will also be installed. For any unsigned ZIP repeat this approval, or the single digest, in `unsigned` only after the second confirmation. An uninstall sends no body and a null digest. On a conflict or lost reply, read the inventory again before acting.
+For a package change, send the [`PackageChange`](../packages/hub-contract/src/plugins.ts) JSON as `X-Plugin-Review`. Bind the action and ID to the inventory’s hub, boot, catalog revision, previous ZIP digest and pending selection. Use `null` for absent selections and `"remove"` for a pending removal. Specify the reviewed SHA-256 in `digest`. Supply a ZIP as the raw body or set `source` to a source ID and leave the body empty. For a multi-package install repeat `also` with the same ordered selections. Supply the plan’s `approval` for all additional packages, including dependencies. For any unsigned ZIP repeat this approval, or the single digest, in `unsigned` only after the second confirmation. An uninstall sends no body and a null digest. For a batch uninstall, include the reviewed `id`, `previous` and `pending` of every additional package in `also`. All selections must still match the same inventory. On a conflict or lost reply, read the inventory again before acting.
 
 The installation inventory’s `requiredBy` lists consumers that prevent uninstall. The runtime document’s `requiredBy` lists consumers that prevent switching a plugin off. An installed package includes its effective `version` and ZIP `digest`. `catalogRevision` changes with membership and pending updates. A row marked `pending: "remove"` or `pending: "replace"` describes the still-installed version until restart. A removed plugin disappears from the document. `capabilities` reports the live catalog. Each hublink handshake negotiates capabilities for that connection.
 
@@ -648,7 +656,7 @@ If the persistent machine registry is unavailable, removal and replacement retur
 | `GET /api/machines/known-hosts`, `DELETE /api/machines/known-hosts/{id}` | The host keys the hub's ssh trusts; removes one. |
 | `GET /api/m/{id}/auth/secret`, `DELETE /api/m/{id}/auth/secret` | GET returns the vault state and a `secrets` array with the kind and date of each saved sign-in. DELETE forgets all or the one named by `?kind=password\|passphrase`. |
 | `GET /api/m/{id}/hc`, `POST /api/m/{id}/hc/{action}` | The terminal core’s state and its `start`, `stop` and `restart` actions. Request a read-only occupancy snapshot with `GET /api/m/{id}/hc?inventory=1`. Treat missing inventory on an earlier node and offline machines as unknown. |
-| `GET /api/m/{id}/privacy` | macOS Full Disk Access of the node and the terminal core. |
+| `GET /api/m/{id}/privacy` | macOS Full Disk Access and Accessibility of the node and the terminal core. |
 
 ### Files
 
@@ -682,14 +690,15 @@ The standard [plugin](features/27-plugins.md) prefixes are `/api/p/<plugin>/` an
 | --- | --- |
 | `POST /api/m/{id}/p/files/stat` | The state of paths with an optional file stamp for change detection ([28](features/28-file-explorer.md)). |
 | `POST /api/m/{id}/p/files/usage` | What paths hold: counts and sizes. |
-| `GET /api/m/{id}/p/files/find` | Files and folders below a directory, by name. |
+| `GET /api/m/{id}/p/files/find` | The best matching files and folders below a directory, for path completion. |
+| `GET /api/m/{id}/p/files/filter` | Every file and folder below a directory whose name matches `query`, as NDJSON lines `{matches}` while they are found and a last `{end}` (`done`, `timeout`, `memory`, `rules`). `noIgnore=1` bypasses `.gitignore` while retaining hidden-file and exclusion filters. |
 | `POST /api/m/{id}/p/files/{action}` | `mkdir`, `mkdirs`, `create`, `rename`, `move`, `copy`, `trash`, `untrash`, `remove`. |
-| `POST /api/m/{id}/p/files/write` | Saves a file against its size, modification time and optional `sha256` of the loaded bytes. A paired desktop requires `save.preconditions` to send a digest. A node unable to verify a supplied digest returns `outdated` through the hub. |
+| `POST /api/m/{id}/p/files/write` | Specify one mode. `new=1` requires a free name. `force=1` authorizes overwrite. `recreate=1` requires `size` and `mtime`, checks the optional `sha256` of the loaded bytes and creates a missing file exclusively. A paired desktop requires `save.recreate` for recreation and `save.preconditions` for a digest. An unsupported node returns `outdated` through the hub. |
 | `POST /api/m/{id}/p/files/upload` | Uploads a file (optional resumable `uploadId`, `offset`, `totalBytes`, `sourceFingerprint` query params or `X-Upload-*` headers). |
 | `GET /api/m/{id}/p/files/uploads/{uploadId}`, `DELETE /api/m/{id}/p/files/uploads/{uploadId}` | Queries the committed byte offset of a leased explorer upload or aborts it and deletes its staged file. |
 | `POST /api/m/{id}/p/files/copy-from` | Copies a file directly from another machine into a path (optionally replacing it), streaming NDJSON progress. Resume uses the same prefix checks as `/copy-from`. |
 | `GET /api/m/{id}/p/files/reveal`, `POST /api/m/{id}/p/files/reveal` | Whether Reveal in Finder is offered; shows a path in the hub host's file manager. |
-| `POST /api/m/{id}/p/search/search` | Searches the contents of the files below a directory ([41](features/41-project-search.md)). |
+| `POST /api/m/{id}/p/search/search` | Searches the contents of the files below a directory in deterministic paginated pages (`cursor` / `nextCursor`) ([41](features/41-project-search.md)). |
 | `POST /api/m/{id}/p/statistics/scan` | Count saved text files by language under the absolute folder `dir`. See [project statistics](features/54-project-statistics.md) and [diagnostics](features/56-diagnostic-evidence.md). |
 | `GET /api/m/{id}/p/latex/tools` | Check the availability of TeX tools on the selected machine. Optional `graphics: true` advertises support for staging figures. |
 | `POST /api/m/{id}/p/latex/source` | Read a bounded relative TeX input and its available file stamp beneath the project root. |
@@ -699,9 +708,11 @@ The standard [plugin](features/27-plugins.md) prefixes are `/api/p/<plugin>/` an
 | `GET /api/m/{id}/p/git/raw` | A file's bytes in the index, HEAD or a revision. |
 | `POST /api/m/{id}/p/git/summaries` | The status of several repositories. |
 | `POST /api/m/{id}/p/git/{change}` | Git changes: `stage`, `unstage`, `applyPatch`, `discard`, `writeIndex`, `commit`, `checkout`, `branchCreate`, `branchDelete`, `branchRename`, `merge`, `rebase`, `abort`, `continue`, `cherryPick`, `revert`, `reset`, `tagCreate`, `tagDelete`, `stashPush`, `stashApply`, `stashPop`, `stashDrop`, `fetch`, `pull`, `push`. For `writeIndex`, `expectedOid` and `expectedMode` describe the staged baseline. Only send `mode` for an intentional mode change. A paired desktop requires `save.preconditions` for `writeIndex`. A non-forced save with `expectedMode` requires node support or fails with `outdated`. |
+| `POST /api/m/{id}/p/git/remote`, `DELETE /api/m/{id}/p/git/remote/{op}` | Starts an interactive user-initiated remote Git action (`fetch`, `pull`, `push`, or remote `branchDelete`/`tagDelete`) and streams SSH prompts, their dismissal and the final result as NDJSON. A separate POST answers, confirms the exact unseen host key or declines the current prompt. DELETE cancels the operation. |
 | `GET /api/p/browser/forwards` | Port forwards to the hub host ([32](features/32-browser-and-ports.md)). |
 | `POST /api/m/{id}/p/browser/forwards`, `PUT /api/m/{id}/p/browser/forwards/{port}`, `DELETE /api/m/{id}/p/browser/forwards/{port}` | Makes, changes or stops the forward of a machine's port. A `PUT` or `POST` enables a disabled one. |
 | `POST /api/m/{id}/p/browser/forwards/{port}/disable` | Disables the forward of a machine's port: it ends and stays kept. |
+| `GET /api/m/{id}/p/browser/connect` | WebSocket: a connection from the machine to the `host` and `port` of the query, for the desktop's [proxy rules](features/32-browser-and-ports.md#hosts-through-a-node). Refused before the upgrade when the machine cannot connect. Binary messages are the bytes; the text messages `+<n>` and `.` return window and end a direction. |
 | `GET /api/m/{id}/p/browser/listening`, `POST /api/m/{id}/p/browser/listening/{port}/stop` | The ports the user's programs listen on; ends the program on one. |
 | `GET /api/m/{id}/p/monitor/metrics`, `GET /api/m/{id}/p/monitor/processes`, `POST /api/m/{id}/p/monitor/signal` | Live figures, the process table, a signal to a process ([34](features/34-system-monitor.md)). |
 | `GET /api/m/{id}/p/monitor/volumes`, `POST /api/m/{id}/p/monitor/volumes/mount`, `POST /api/m/{id}/p/monitor/volumes/unmount`, `POST /api/m/{id}/p/monitor/volumes/eject` | On-demand removable external storage volumes (`machines` operation category, [34](features/34-system-monitor.md)). |
@@ -712,7 +723,7 @@ The standard [plugin](features/27-plugins.md) prefixes are `/api/p/<plugin>/` an
 | `GET /api/m/{id}/p/agents/resolve` | Whether a session's transcript exists ([33](features/33-workspace-restore.md)). |
 | `GET /api/m/{id}/p/agents/tail` | Pages of sessions' transcripts ([35](features/35-agent-native-view.md)). |
 | `GET /api/m/{id}/p/agents/candidates`, `POST /api/m/{id}/p/agents/choose` | List by `terminal` for a live agent or by `kind` and `cwd` for a restored shell. For a live choice send `terminal`, the returned `generation` and an offered `session` (empty to decline). |
-| `GET /api/m/{id}/p/history`, `GET /api/m/{id}/p/history/read`, `DELETE /api/m/{id}/p/history`, `POST /api/m/{id}/p/history/adopt` | Terminal output snapshots ([36](features/36-terminal-history.md)): list, read, remove, hand to the terminal that replaced theirs. |
+| `GET /api/m/{id}/p/terminals/history`, `GET /api/m/{id}/p/terminals/history/read`, `DELETE /api/m/{id}/p/terminals/history`, `POST /api/m/{id}/p/terminals/history/adopt` | Terminal output snapshots ([36](features/36-terminal-history.md)): list, read, remove, hand to the terminal that replaced theirs. |
 | `GET /api/p/providers`, `POST /api/p/providers`, `PATCH /api/p/providers/{pid}`, `DELETE /api/p/providers/{pid}` | AI provider entries ([44](features/44-ai-providers.md)). For edits, deletion, key changes, model refreshes and endpoint tests, send the entry’s `editRevision` as `expectedRevision` in the query. A missing or stale value returns 409 (`provider_changed`). On API entries `modelRevision` is an independent opaque identifier for invalidating cached model lists within a hub process. |
 | `PUT /api/p/providers/{pid}/key`, `DELETE /api/p/providers/{pid}/key` | An entry's API key. |
 | `GET /api/p/providers/{pid}/models`, `POST /api/p/providers/{pid}/models`, `POST /api/p/providers/{pid}/test` | Read cached models, refresh them or test the endpoint. When returned, `discoveredCount` is the length of the discovered prefix in `models`, before configured additions. A superseded API refresh or test returns 409 with `model_unavailable`. |
@@ -822,6 +833,7 @@ The pinned dependencies and their update channel ([SECURITY.md](../SECURITY.md))
 | --- | --- |
 | `GET /api/p/deps/status`, `GET /api/p/deps/doctor` | Channel, verified manifest, overrides, effective pins and health. The doctor report includes the manual pin revision and any cache issue so the panel can display one consistent snapshot. For the model catalog, `sha256` identifies the selected pin and `contentSha256` identifies the parsed model list. If a selected artifact is unusable, the effective pin is the bundled one and Doctor shows the requested version as degraded. |
 | `POST /api/p/deps/check` | Fetches and verifies the channel's signed manifest. An unreadable or incompatible local cache blocks the check with `manifest_cache_invalid`. |
+| `POST /api/p/deps/sdk/check`, `POST /api/p/deps/sdk/update` | The Agent SDK's newer version in the npm registry, within the series the build is tested with (`version`, or null), and the change to it. An update that is not the published tarball or does not load fails with `invalid_tarball` or `sdk_unusable` and changes nothing. |
 | `PUT /api/p/deps/override`, `DELETE /api/p/deps/override/{id}` | Pins a dependency or removes its pin. Send the doctor's `overrideRevision` as `expectedRevision` in the PUT body or DELETE query. A changed or unreadable file returns HTTP 409. With `toPrevious=1`, a missing predecessor leaves the current pin unchanged. |
 
 ### Model pricing
@@ -841,12 +853,14 @@ The [pricing plugin](features/57-model-pricing.md) supplies rates and context li
 - `KIMI_DISABLE_OAUTH_LOCK=1`: Kimi Code renews its credentials without its lock, so AI usage does not renew them.
 - `DEEPSEEK_API_KEY`: DeepSeek's key for AI usage, after the key file the usage panel writes.
 - `VELDR_AI_RUNTIME_DIR`: a directory with the hub's native AI workers, searched first (in the desktop app, by a development instance only).
-- `VELDR_PTY_HOLDER_BIN`, `VELDR_QUIC_BIN`, `VELDR_RTC_BIN`: a `pty-holder`, QUIC or WebRTC helper instead of the build's.
+- `VELDR_HOLDER_BIN`, `VELDR_TERMCORE_BIN` and `VELDR_NATIVE_ADDON` select development builds of the process holder, terminal core and Rust N-API addon. Packaged extension hosts use their own verified runtime assets.
+- `VELDR_JS_RUNTIME`: explicit absolute path to a `node` (>=22.13) or `bun` (>=1.4) executable for standalone `chat-host.mjs`, probed before `PATH` and common user locations. Bun runs without the `bunfig.toml` and `.env` of the directory it starts in, and `NODE_OPTIONS` applies to the agents, not to the chat host.
+- `VELDR_CHAT_HOST_BUNDLE`: explicit absolute path to a standalone `chat-host.mjs` bundle (for development and testing).
 
 The desktop app in development ([16](features/16-desktop-packaging.md)):
 
 - `VELDR_DESKTOP_DEV`: a development instance, `1` for `dev` or a name (not `desktop`), with its own Electron profile; an unpackaged app is always one.
-- `VELDR_DESKTOP_NO_OPEN`, `VELDR_DESKTOP_DIALOGS=leave`: for tests: Full Disk Access buttons print what they would open; the shell's questions are answered Leave.
+- `VELDR_DESKTOP_NO_OPEN`, `VELDR_DESKTOP_DIALOGS=leave`: for tests: the macOS permission buttons print what they would open; the shell's questions are answered Leave.
 - `VELDR_HUB_BIN`, `VELDR_DESKTOP_PAYLOAD`, `VELDR_UI_DIR`, `VELDR_AGENT_DIR`, `VELDR_SEED_DIR`: the hub executable, payload directory, built UI, machine builds and code-server seed a development instance uses.
 - `--user-data-dir=<dir>`: another Electron profile and single-instance lock.
 
@@ -866,6 +880,7 @@ On the hub host, in `<data>` of the hub's namespace (`--node-instance`):
 - `known_hosts`: the host keys the hub's ssh trusts, apart from the user's ([02](features/02-multi-machine-transport.md)); `ssh_config` beside it on Windows, where there is no control directory.
 - `vault.json`: the variable vault, its values encrypted ([30](features/30-variable-vault.md)).
 - `ai-providers.json`, `ai-credentials.json`: AI provider entries, editable by hand, and their keys ([44](features/44-ai-providers.md)).
+- `browser-proxy.json`: the hosts the desktop app's browser reaches [through a node](features/32-browser-and-ports.md#hosts-through-a-node), which its shell keeps (no hub reads it).
 - `web-apps.json`: the desktop app's [Web Apps](features/45-web-apps.md) and profiles, which its shell keeps (no hub reads it).
 - `databases.json`, `databases-credentials.json`, `databases.key`: the database viewer's connections and their sealed credentials.
 - `hub-identity.json`, `hub-wss.json`, `hub-cloud.json`: the hub's id and key, the WSS endpoint's self-signed certificate, the Cloud's credentials ([46](features/46-remote-mode.md)).
@@ -874,12 +889,14 @@ On the hub host, in `<data>` of the hub's namespace (`--node-instance`):
 - `hub-<host>.db`: the hub's SQLite database ([38](features/38-sqlite-state.md)); `hub-<host>.lock`, held while the namespace's hub runs on the host, so that a second one does not start.
 - `audit.log`: the desktop app's built-in hub's audit log (`serve` writes `--audit-log`).
 
-Elsewhere on the hub host: ssh control sockets and the hub's ssh configuration (`ssh_config`, written at each start, which every ssh of the hub reads with `-F`) in `/tmp/veldr-<uid>/s` (`s-<instance>` for another instance); machine release archives and the Agent SDK tarball for machines in `~/.veldr/cache/`; code-server downloads, local AI models and the downloaded AI runtime in `veldr/` of the user cache directory.
+Elsewhere on the hub host: ssh control sockets and the hub's ssh configuration (`ssh_config`, written at each start, which every ssh of the hub reads with `-F`) in `/tmp/veldr-<uid>/s` (`s-<instance>` for another instance); machine release archives, the Agent SDK tarball and managed `js-runtime` archives for machines in `~/.veldr/cache/`; code-server downloads, local AI models and the downloaded AI runtime in `veldr/` of the user cache directory.
 
 On machines:
 
+- `~/.veldr-runtime/<host>/<platform>/` holds the leased core and extension host copies, [retained by build](deployment.md#on-disk).
 - `~/.veldr/agent/<build>/`, `~/.veldr/code-server/`: machine builds and code-server releases, shared by the instances.
-- `<data>/hosts/<host>/`: a host's own files: the terminal cores' executables, logs, VS Code's state.
+- `<data>/deps/js-runtime/<version>/`: independently installed managed JS runtime for standalone `chat-host.mjs` when no qualifying remote `node`/`bun` is found (`<data>/js-runtime.pin.json` records an overridden pin).
+- `<data>/hosts/<host>/`: a host's own files: the terminal cores' executables, standalone `chat-host.mjs`, logs, VS Code's state.
 - `<run>/`: sockets, locks and the display's files.
 - `<data>/termcore-<host id>.db`, `<data>/machine-<host>.db`, `<data>/chat-<host>.db`: the node's terminal core's, the node's and the chat host's SQLite databases.
 - `<data>/bin/`: `veldr` and `veldr-mcp` for the terminals.

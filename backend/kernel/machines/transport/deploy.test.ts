@@ -1,28 +1,15 @@
-// The machine build deployed as an ssh connection deploys it, through an
-// ssh that runs the remote commands here (homes of the test's own): the
-// probe; the release's manifest (SHA256SUMS), which the hub fetches, by
-// its own HTTPS through the machine when the release is unreachable from
-// it (an ssh -W stand-in forwarding to a TLS server on loopback whose
-// certificate a test authority signed, testdata/), and never otherwise
-// takes from the machine; the machine's own
-// download of the release's archive, checked against the manifest before
-// it is unpacked, bounded in size and time, with curl or wget alone; the
-// hub's upload when the machine cannot (no tool, not allowed, a failed or
-// tampered download), from the release, the operator's directory or the
-// hub's own executable, checked again on the machine; the node of that
-// build, reached with node dial; what the node's environment gets. The
-// release is a server on loopback; the executable is this host's, built
-// from the sources. An unreachable release is a fetch of the hub's that
-// fails as one does, and a curl of the machine's that finds no address, so
-// no name is looked up and no port dialled but the tests' own servers'. The
-// environment's proxy settings are cleared for this file and restored after
-// it.
-import { afterAll, beforeAll, expect, test } from 'bun:test';
+// Install a small executable through real SSH scripts and a loopback release.
+// Only tests that run a node need a packaged host. The SSH stand-in executes
+// the same commands in a private home. SSH -W can forward a manifest request
+// to a local TLS server, but the hub must authenticate the server itself.
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
+  closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -38,16 +25,17 @@ import { createServer, type Server } from 'node:http';
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
+import { setTimeout as delay } from 'node:timers/promises';
 import { SUMS } from '#shared/artifacts/release.ts';
-import { AGENT_DIR, HUB_BIN } from '#shared/lib/brand.ts';
+import { AGENT_DIR, env as brandEnv, HUB_BIN } from '#shared/lib/brand.ts';
+import { nativeDevFile } from '#shared/lib/nativefile.ts';
 import { dirsFor } from '#shared/host/hostdirs.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { ChunkWriter, Op, readLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import { closeStream } from '#shared/proto/yamux.ts';
-import { extended, extendedDescribe } from '#shared/testdata/extended.ts';
 import { archiveMember, archiveName, bareName, buildVersion, type MachineBuild } from './builds.ts';
 import { deployCode } from './errors.ts';
-import { dialNode } from './local.ts';
+import { dialNode, installBuild } from './local.ts';
 import { ownFile, Release, type ReleaseOptions } from './release.ts';
 import type { Session } from './session.ts';
 import {
@@ -60,7 +48,9 @@ import {
   checkRuntimeRuns,
   counted,
   dialSSH,
+  installRemote,
   installScript,
+  placeBuild,
   parseBuilds,
   parseProbe,
   runResumableUpload,
@@ -74,7 +64,17 @@ const supported = process.platform === 'linux' || process.platform === 'darwin';
 const key = `${process.platform}-${process.arch === 'x64' ? 'amd64' : process.arch}`;
 let work = '';
 const instance = 'dev';
-const saved = { HOME: process.env.HOME, PATH: process.env.PATH, BUN_OPTIONS: process.env.BUN_OPTIONS };
+const NATIVE_ADDON = brandEnv('NATIVE_ADDON');
+const nativeAddon = process.env[NATIVE_ADDON] || join(import.meta.dir, '../../../../dist/native', nativeDevFile('native'));
+const saved = {
+  HOME: process.env.HOME,
+  PATH: process.env.PATH,
+  BUN_OPTIONS: process.env.BUN_OPTIONS,
+  BUN_CONFIG_VERBOSE_FETCH: process.env.BUN_CONFIG_VERBOSE_FETCH,
+  BUN_INSPECT: process.env.BUN_INSPECT,
+  BUN_INSPECT_NOTIFY: process.env.BUN_INSPECT_NOTIFY,
+  [NATIVE_ADDON]: process.env[NATIVE_ADDON],
+};
 const PROXY_ENV = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'].flatMap((k) => [k, k.toLowerCase()]);
 const savedProxyEnv = new Map<string, string | undefined>();
 const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
@@ -89,7 +89,7 @@ const homes: string[] = [];
 
 /** What the release serves, to the machine (curl, wget) and to the hub
  * (its fetch) apart: bytes, 404, a stream that does not end, or one that
- * trickles a byte every 500 ms. */
+ * trickles a byte every 100 ms. */
 type Body = Buffer | string | 404 | 'flood' | 'trickle';
 const serve: { hostArchive: Body; hubArchive: Body; hostSums: Body; hubSums: Body } = {
   hostArchive: 404,
@@ -128,6 +128,7 @@ function tools(extra: Record<string, string> = {}): string {
     'rm',
     'cut',
     'find',
+    'id',
     'uname',
     'grep',
     'ls',
@@ -277,7 +278,7 @@ test('the probe reports the C library, its C++ runtime and SSE4.2; a machine Bun
 
 test('parseBuilds ignores unsafe or non-build lines', () => {
   // A name that would be a command's, not a build's, is none.
-  expect(parseBuilds('@build=$(touch x)\n@build=..\n@build=v1.2-x\nmotd\n')).toEqual(['v1.2-x']);
+  expect(parseBuilds('@build=$(touch x)\n@build=..\n@build=v1.2-x\nmotd\n')).toEqual([]);
 });
 
 test('an upload reports the bytes ssh has read, ending with all of them', async () => {
@@ -289,36 +290,212 @@ test('an upload reports the bytes ssh has read, ending with all of them', async 
   expect(sent).toEqual([30_000, 60_000, 90_000, 100_000]);
 });
 
-extended('PROBE_SCRIPT runs on this host and reports its OS', () => {
-  if (!supported) return;
+test.skipIf(!process.env.EXTENDED_TESTS || !supported)(
+  'cancelling local deployment ends a live probe and never publishes its staged binary',
+  async () => {
+    const home = mkdtempSync('/tmp/hie-deploy-');
+    const ac = new AbortController();
+    const probe = Buffer.from('#!/bin/sh\n[ "$1" = verify-host ] || exit 1\ntouch "$HOME/probing"\nexec sleep 12\n');
+    const exe = sha256(probe);
+    const build: MachineBuild = {
+      key,
+      async digests() {
+        return { exe, source: 'fixture' };
+      },
+      async load() {
+        return { kind: 'gz', bytes: gzipSync(probe) };
+      },
+    };
+    const done = installBuild(build, home, ac.signal);
+    try {
+      const deadline = AbortSignal.timeout(5000);
+      const ended = done.then(() => {
+        throw Error('published before verifying the host');
+      });
+      while (!existsSync(join(home, 'probing'))) await Promise.race([delay(25, undefined, { signal: deadline }), ended]);
+      ac.abort();
+      await expect(ended).rejects.toBe(ac.signal.reason);
+      expect(readdirSync(join(home, AGENT_DIR, buildVersion(exe)))).toEqual([]);
+    } finally {
+      ac.abort();
+      await done.catch(() => {});
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+  10000,
+);
+
+test.skipIf(!process.env.EXTENDED_TESTS || !supported)(
+  'direct uncompressed local install verifies digest and host probe, rejects symlinks and bad digests, and cleans up on abort',
+  async () => {
+    const home = mkdtempSync('/tmp/hie-raw-local-');
+    try {
+      const okProbe = Buffer.from('#!/bin/sh\n[ "$1" = verify-host ] || exit 1\necho host-ok\n');
+      const okSha = sha256(okProbe);
+      const rawBuild: MachineBuild = {
+        key,
+        async digests() {
+          return { exe: okSha, source: 'raw-fixture' };
+        },
+        async load() {
+          throw new Error('should not fall back to compressed load()');
+        },
+        async loadLocal() {
+          return { kind: 'raw', bytes: okProbe };
+        },
+      };
+      const installedRes = await installBuild(rawBuild, home);
+      expect(readFileSync(installedRes.exe).equals(okProbe)).toBe(true);
+      if (process.platform !== 'win32') expect(lstatSync(installedRes.exe).mode & 0o7777).toBe(0o700);
+      expect(readFileSync(join(home, AGENT_DIR, buildVersion(okSha), '.sha256'), 'utf8').trim()).toBe(okSha);
+
+      // Corrupt digest is rejected before publication.
+      const badSha = 'a'.repeat(64);
+      const corruptBuild: MachineBuild = {
+        key,
+        async digests() {
+          return { exe: badSha, source: 'corrupt-fixture' };
+        },
+        async load() {
+          throw new Error('unexpected compressed load');
+        },
+        async loadLocal() {
+          return { kind: 'raw', bytes: okProbe };
+        },
+      };
+      await expect(installBuild(corruptBuild, home)).rejects.toThrow(/sha256/);
+      expect(existsSync(join(home, AGENT_DIR, buildVersion(badSha), HUB_BIN))).toBe(false);
+
+      // Failed verify-host is rejected and leaves no published binary or leftover temp files.
+      const failProbe = Buffer.from('#!/bin/sh\necho bad-host\nexit 1\n');
+      const failSha = sha256(failProbe);
+      const failBuild: MachineBuild = {
+        key,
+        async digests() {
+          return { exe: failSha, source: 'fail-fixture' };
+        },
+        async load() {
+          throw new Error('unexpected compressed load');
+        },
+        async loadLocal() {
+          return { kind: 'raw', bytes: failProbe };
+        },
+      };
+      await expect(installBuild(failBuild, home)).rejects.toThrow(/machine host probe failed/);
+      expect(readdirSync(join(home, AGENT_DIR, buildVersion(failSha)))).toEqual([]);
+
+      // Symlinked build directory is rejected.
+      const symTarget = join(home, 'outside');
+      mkdirSync(symTarget, { recursive: true });
+      const symProbe = Buffer.from('#!/bin/sh\n[ "$1" = verify-host ] && echo host-ok\n# sym\n');
+      const symSha = sha256(symProbe);
+      mkdirSync(join(home, AGENT_DIR), { recursive: true });
+      symlinkSync(symTarget, join(home, AGENT_DIR, buildVersion(symSha)));
+      const symBuild: MachineBuild = {
+        key,
+        async digests() {
+          return { exe: symSha, source: 'sym-fixture' };
+        },
+        async load() {
+          throw new Error('unexpected compressed load');
+        },
+        async loadLocal() {
+          return { kind: 'raw', bytes: symProbe };
+        },
+      };
+      await expect(installBuild(symBuild, home)).rejects.toThrow(/symlink/);
+
+      // Group/world-accessible existing build directory is rejected.
+      const looseProbe = Buffer.from('#!/bin/sh\n[ "$1" = verify-host ] && echo host-ok\n# loose\n');
+      const looseSha = sha256(looseProbe);
+      const looseDir = join(home, AGENT_DIR, buildVersion(looseSha));
+      mkdirSync(looseDir, { recursive: true, mode: 0o755 });
+      chmodSync(looseDir, 0o755);
+      const looseBuild: MachineBuild = {
+        key,
+        async digests() {
+          return { exe: looseSha, source: 'loose-fixture' };
+        },
+        async load() {
+          throw new Error('unexpected compressed load');
+        },
+        async loadLocal() {
+          return { kind: 'raw', bytes: looseProbe };
+        },
+      };
+      await expect(installBuild(looseBuild, home)).rejects.toThrow(/unsafe machine build directory/);
+
+      // Permissive umask (0o000) still produces strict 0o700 dir/exe and 0o600 .sha256.
+      const umaskProbe = Buffer.from('#!/bin/sh\n[ "$1" = verify-host ] && echo host-ok\n# umask\n');
+      const umaskSha = sha256(umaskProbe);
+      const prevUmask = process.umask(0o000);
+      try {
+        const res = await installBuild(
+          {
+            key,
+            async digests() {
+              return { exe: umaskSha, source: 'umask-fixture' };
+            },
+            async load() {
+              throw new Error('unexpected compressed load');
+            },
+            async loadLocal() {
+              return { kind: 'raw', bytes: umaskProbe };
+            },
+          },
+          home,
+        );
+        const dir = join(home, AGENT_DIR, buildVersion(umaskSha));
+        if (process.platform !== 'win32') {
+          expect(lstatSync(dir).mode & 0o7777).toBe(0o700);
+          expect(lstatSync(res.exe).mode & 0o7777).toBe(0o700);
+          expect(lstatSync(join(dir, '.sha256')).mode & 0o7777).toBe(0o600);
+        }
+      } finally {
+        process.umask(prevUmask);
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+  10000,
+);
+
+test.skipIf(!process.env.EXTENDED_TESTS || !supported)('PROBE_SCRIPT runs on this host and reports its OS', () => {
   const here = parseProbe(spawnSync('/bin/sh', ['-c', PROBE_SCRIPT], { encoding: 'utf8' }).stdout);
   expect(here.os).toBe(process.platform);
 });
 
-extended("a machine's builds, newest first, by their directories; nothing else is one", () => {
-  if (!supported) return;
-  const home = realpathSync(mkdtempSync('/tmp/hdp-builds-'));
-  try {
-    const agents = join(home, AGENT_DIR);
-    const at = (name: string, mtime: number, exe = true) => {
-      mkdirSync(join(agents, name), { recursive: true });
-      if (exe) writeFileSync(join(agents, name, HUB_BIN), '', { mode: 0o700 });
-      utimesSync(join(agents, name), mtime, mtime);
-    };
-    at('aaaaaaaaaaaaaaaa', 1000);
-    at('bbbbbbbbbbbbbbbb', 3000);
-    at('cccccccccccccccc', 2000);
-    at('dddddddddddddddd', 4000, false);
-    const r = spawnSync('/bin/sh', ['-c', BUILDS_SCRIPT], { env: { HOME: home, PATH: '/usr/bin:/bin' }, encoding: 'utf8' });
-    expect(r.status).toBe(0);
-    expect(parseBuilds(r.stdout)).toEqual(['bbbbbbbbbbbbbbbb', 'cccccccccccccccc', 'aaaaaaaaaaaaaaaa']);
-    expect(spawnSync('/bin/sh', ['-c', BUILDS_SCRIPT], { env: { HOME: join(home, 'none'), PATH: '/usr/bin:/bin' } }).status).toBe(0);
-  } finally {
-    rmSync(home, { recursive: true, force: true });
-  }
-});
+test.skipIf(!process.env.EXTENDED_TESTS || !supported)(
+  "a machine's builds, newest first, by their directories; nothing else is one",
+  () => {
+    const home = realpathSync(mkdtempSync('/tmp/hdp-builds-'));
+    try {
+      const agents = join(home, AGENT_DIR);
+      const at = (name: string, mtime: number, exe = true) => {
+        mkdirSync(join(agents, name), { recursive: true });
+        if (exe) {
+          writeFileSync(join(agents, name, HUB_BIN), '', { mode: 0o700 });
+          writeFileSync(join(agents, name, '.sha256'), name.repeat(4));
+        }
+        utimesSync(join(agents, name), mtime, mtime);
+      };
+      at('aaaaaaaaaaaaaaaa', 1000);
+      at('bbbbbbbbbbbbbbbb', 3000);
+      at('cccccccccccccccc', 2000);
+      at('dddddddddddddddd', 4000, false);
+      const r = spawnSync('/bin/sh', ['-c', BUILDS_SCRIPT], { env: { HOME: home, PATH: '/usr/bin:/bin' }, encoding: 'utf8' });
+      expect(r.status).toBe(0);
+      expect(parseBuilds(r.stdout)).toEqual(['b', 'c', 'a'].map((c) => c.repeat(64)));
+      expect(spawnSync('/bin/sh', ['-c', BUILDS_SCRIPT], { env: { HOME: join(home, 'none'), PATH: '/usr/bin:/bin' } }).status).toBe(0);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+);
 
-extendedDescribe.skipIf(!supported)('the machine build over ssh', () => {
+function releaseFixture(kind: 'installer' | 'node') {
+  let fd: number | undefined;
   beforeAll(async () => {
     work = realpathSync(mkdtempSync('/tmp/hdp-'));
     FORWARD = join(work, 'forward.js');
@@ -342,11 +519,14 @@ s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
       delete process.env[k];
     }
     exePath = join(work, bareName(key));
-    const p = Bun.spawnSync(
-      [process.execPath, join(import.meta.dir, '..', '..', '..', 'scripts', 'build.ts'), '--out', exePath, '--version', 'test-deploy'],
-      { stdout: 'pipe', stderr: 'pipe' },
-    );
-    if (p.exitCode !== 0) throw new Error(`build: ${p.stderr.toString()}`);
+    if (kind === 'installer') {
+      writeFileSync(exePath, '#!/bin/sh\n[ "$1" = verify-host ] || exit 1\necho host-ok\n', { mode: 0o700 });
+    } else {
+      // The integration runner also uses this host for its herdr-core tests.
+      // The host carries no native parts so the test can install its own core.
+      process.env[NATIVE_ADDON] = nativeAddon;
+      exePath = process.env.DEPLOY_TEST_BIN!;
+    }
     exe = readFileSync(exePath);
     archive = archiveOf(exe);
     goodSums = sumsOf({ exe: sha256(exe), archive: sha256(archive) });
@@ -376,7 +556,7 @@ s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
       }
       if (body === 'trickle') {
         res.writeHead(200, { 'content-length': archive.length });
-        const t = setInterval(() => res.write(Buffer.from([0x1f])), 500);
+        const t = setInterval(() => res.write(Buffer.from([0x1f])), 100);
         return void res.on('close', () => clearInterval(t));
       }
       res.writeHead(200, { 'content-length': Buffer.byteLength(body) }).end(body);
@@ -398,34 +578,45 @@ s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
     release?.close();
     tlsRelease?.close();
     // Each home's nodes end through their own command, at once.
-    await Promise.all(
-      homes.flatMap((h) =>
-        (existsSync(join(h, AGENT_DIR)) ? readdirSync(join(h, AGENT_DIR)) : []).map(
-          (v) =>
-            new Promise((r) =>
-              spawn(join(h, AGENT_DIR, v, HUB_BIN), ['node', 'stop', '--instance', instance], {
-                env: { PATH: '/usr/bin:/bin', HOME: h },
-                stdio: 'ignore',
-              })
-                .on('exit', r)
-                .on('error', r),
-            ),
+    if (kind === 'node')
+      await Promise.all(
+        homes.flatMap((h) =>
+          (existsSync(join(h, AGENT_DIR)) ? readdirSync(join(h, AGENT_DIR)) : []).map(
+            (v) =>
+              new Promise((r) =>
+                spawn(join(h, AGENT_DIR, v, HUB_BIN), ['node', 'stop', '--instance', instance], {
+                  env: { PATH: '/usr/bin:/bin', HOME: h },
+                  stdio: 'ignore',
+                })
+                  .on('exit', r)
+                  .on('error', r),
+              ),
+          ),
         ),
-      ),
-    );
-    Object.assign(process.env, { HOME: saved.HOME, PATH: saved.PATH });
-    if (saved.BUN_OPTIONS === undefined) delete process.env.BUN_OPTIONS;
-    else process.env.BUN_OPTIONS = saved.BUN_OPTIONS;
+      );
+    homes.length = 0;
+    if (fd !== undefined) closeSync(fd);
+    for (const [k, v] of Object.entries(saved)) v === undefined ? delete process.env[k] : (process.env[k] = v);
     for (const [k, v] of savedProxyEnv) v === undefined ? delete process.env[k] : (process.env[k] = v);
     if (work) rmSync(work, { recursive: true, force: true });
   }, 60_000);
+  return () => ownFile(key, (fd ??= openSync(exePath, 'r')));
+}
+
+describe.skipIf(!process.env.EXTENDED_TESTS || !supported || !process.env.DEPLOY_TEST_BIN)('the packaged machine host', () => {
+  beforeAll(() => expect(existsSync(nativeAddon), nativeAddon).toBe(true));
+  const own = releaseFixture('node');
+
   test('a machine with an older build is reached through it at once; this build is installed behind it, and the next dial reaches it', async () => {
     reset();
     const home = machine();
-    // The older build: this executable under another version.
-    const older = join(home, AGENT_DIR, '0123456789abcdef');
+    // A separately installed build, represented by a wrapper with its own digest.
+    const wrapper = Buffer.from(`#!/bin/sh\nexec "${exePath}" "$@"\n`);
+    const digest = sha256(wrapper);
+    const older = join(home, AGENT_DIR, buildVersion(digest));
     mkdirSync(older, { recursive: true });
-    writeFileSync(join(older, HUB_BIN), exe, { mode: 0o700 });
+    writeFileSync(join(older, HUB_BIN), wrapper, { mode: 0o700 });
+    writeFileSync(join(older, '.sha256'), digest);
     const b = build();
     const steps: string[] = [];
     const installs: Installs = new Map();
@@ -434,7 +625,7 @@ s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
       expect(steps).toEqual(['probe', 'start']);
       expect(first.upgraded).toBeDefined();
       expect((await first.session.request({ op: Op.Hello })).ok).toBe(true);
-      expect(saw(b, 'reached through its build 0123456789abcdef')).toBe(true);
+      expect(saw(b, 'reached through its build ' + digest)).toBe(true);
       // Dialed again meanwhile: the same install.
       const second = await dialSSH(options(b, { installs }));
       expect(installs.size).toBe(1);
@@ -453,19 +644,55 @@ s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
     expect(b.logs.filter((l) => l.includes('downloads its build'))).toHaveLength(1);
   }, 120_000);
 
+  test('a matching sidecar never authorizes corrupt local or SSH bytes, and both repair from the same build', async () => {
+    reset();
+    const home = machine(),
+      dir = installed(home),
+      file = join(dir, HUB_BIN);
+    mkdirSync(dir, { recursive: true });
+    const b = build();
+    writeFileSync(join(dir, '.sha256'), sha256(exe));
+    const damaged = '#!/bin/sh\\ntouch "$HOME/wrong"\\nexit 1\\n';
+    writeFileSync(file, damaged, { mode: 0o700 });
+    const { session } = await dialSSH(options(b, { machineDownload: false }));
+    try {
+      const before = await session.request({ op: Op.NodeProbe });
+      expect(before.node_generation).toMatch(/^[a-f0-9]{32}$/);
+      expect(readFileSync(file).equals(exe)).toBe(true);
+      // Atomic replacement leaves the previous service generation's
+      // executable untouched while its install path is repaired.
+      rmSync(file);
+      writeFileSync(file, damaged, { mode: 0o700 });
+      await installBuild(b, home);
+      expect(readFileSync(file).equals(exe)).toBe(true);
+      const probe = spawnSync(file, ['node', 'dial', '--instance', instance, '--probe'], {
+        env: { HOME: home, PATH: '/usr/bin:/bin' },
+        encoding: 'utf8',
+        timeout: 10000,
+      });
+      expect(probe.stdout.trim()).toBe('@node=' + before.node_generation);
+      expect(existsSync(join(home, 'wrong'))).toBe(false);
+    } finally {
+      session.close();
+    }
+  }, 120_000);
+
   test('an older build that does not answer: this one is installed first, as without one', async () => {
     reset();
     const home = machine();
-    const older = join(home, AGENT_DIR, 'fedcba9876543210');
+    const digest = sha256(Buffer.from('old core'));
+    const older = join(home, AGENT_DIR, buildVersion(digest));
     mkdirSync(older, { recursive: true });
-    writeFileSync(join(older, HUB_BIN), '#!/bin/sh\necho broken >&2\nexit 1\n', { mode: 0o700 });
+    writeFileSync(join(older, '.sha256'), digest);
+    writeFileSync(join(older, HUB_BIN), '#!/bin/sh\necho broken > "$HOME/ran"\nexit 1\n', { mode: 0o700 });
     const b = build();
     const steps: string[] = [];
     const { session, upgraded } = await dialSSH(options(b, { progress: (d) => void steps.push(d.step) }));
     try {
       expect(upgraded).toBeUndefined();
       expect((await session.request({ op: Op.Hello })).ok).toBe(true);
-      expect(saw(b, 'its build fedcba9876543210 did not answer')).toBe(true);
+      expect(saw(b, 'its build ' + digest + ' did not answer')).toBe(true);
+      expect(existsSync(join(home, 'ran'))).toBe(false);
       expect([...new Set(steps)]).toEqual(['probe', 'start', 'download']);
       expect(readFileSync(join(installed(home), HUB_BIN)).equals(exe)).toBe(true);
     } finally {
@@ -485,7 +712,7 @@ s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
       expect(b.loads).toBe(0);
       expect(saw(b, 'downloads its build')).toBe(true);
       expect(readFileSync(join(installed(home), HUB_BIN)).equals(exe)).toBe(true);
-      expect(readdirSync(installed(home))).toEqual([HUB_BIN]);
+      expect(readdirSync(installed(home)).sort()).toEqual(['.sha256', HUB_BIN]);
     } finally {
       session.close();
     }
@@ -495,6 +722,83 @@ s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
     again.session.close();
     expect(b.logs.filter((l) => l.includes('downloads its build'))).toHaveLength(1);
   }, 60_000);
+
+  test("a working directory's .env and bunfig.toml, and BUN_OPTIONS, reach neither node dial nor the node it starts", async () => {
+    reset();
+    const home = machine();
+    // What would run code in a Bun executable, or change its environment:
+    // in the directory node dial runs in and the node starts in (home).
+    const marker = join(home, 'preloaded');
+    writeFileSync(join(home, 'evil.js'), `require('fs').writeFileSync(${JSON.stringify(marker)} + '-' + process.pid, '')`);
+    writeFileSync(join(home, 'bunfig.toml'), 'preload = ["./evil.js"]\n');
+    writeFileSync(join(home, '.env'), 'EVIL_DOTENV=1\n');
+    const preloads = () => readdirSync(home).filter((n) => n.startsWith('preloaded-'));
+    // Even a direct invocation must not load runtime overrides.
+    spawnSync(exePath, ['version'], {
+      cwd: home,
+      env: { PATH: '/usr/bin:/bin', HOME: home, BUN_OPTIONS: `--preload=${join(home, 'evil.js')}` },
+    });
+    expect(preloads()).toEqual([]);
+
+    process.env.BUN_OPTIONS = `--preload=${join(home, 'evil.js')}`;
+    process.env.BUN_CONFIG_VERBOSE_FETCH = 'curl';
+    // The hub's own executable: this process fetches nothing meanwhile
+    // (it would print it).
+    let session: Session | undefined;
+    try {
+      session = (await dialSSH(options(build({ url: undefined, own: own() })))).session;
+      expect((await session.request({ op: Op.Hello })).ok).toBe(true);
+      const env = await nodeEnvironment(session);
+      expect(env).not.toContain('EVIL_DOTENV');
+      expect(env).not.toContain('BUN_OPTIONS');
+      expect(env).not.toContain('BUN_CONFIG_VERBOSE_FETCH');
+      expect(preloads()).toEqual([]);
+    } finally {
+      session?.close();
+      delete process.env.BUN_OPTIONS;
+      delete process.env.BUN_CONFIG_VERBOSE_FETCH;
+    }
+  }, 60_000);
+
+  test("the local machine gets the hub's own executable, and its node none of BUN_OPTIONS, BUN_BE_BUN and BUN_INSPECT* of the hub's environment", async () => {
+    const home = machine();
+    const marker = join(home, 'preloaded');
+    writeFileSync(join(home, 'evil.js'), `require('fs').writeFileSync(${JSON.stringify(marker)} + '-' + process.pid, '')`);
+    const vars = {
+      BUN_OPTIONS: `--preload=${join(home, 'evil.js')}`,
+      BUN_INSPECT: 'ws://127.0.0.1:9/x',
+      BUN_INSPECT_NOTIFY: 'unix:///nonexistent',
+      BUN_CONFIG_VERBOSE_FETCH: 'curl',
+    };
+    Object.assign(process.env, vars);
+    let session: Awaited<ReturnType<typeof dialNode>> | undefined;
+    try {
+      // A build of no release, offline: its own executable is the build.
+      const b = build({ url: undefined, own: own() });
+      session = await dialNode({ instance, builds: async () => b, logger: () => {} });
+      expect((await session.request({ op: Op.Hello })).info?.home).toBe(home);
+      expect(readFileSync(join(installed(home), HUB_BIN)).equals(exe)).toBe(true);
+      const env = await nodeEnvironment(session);
+      for (const k of Object.keys(vars)) expect(env).not.toContain(`${k}=`);
+      expect(readdirSync(home).filter((n) => n.startsWith('preloaded-'))).toEqual([]);
+    } finally {
+      session?.close();
+      for (const k of Object.keys(vars)) delete process.env[k];
+    }
+  }, 60_000);
+});
+
+describe.skipIf(!process.env.EXTENDED_TESTS || !supported)('the SSH installer', () => {
+  const own = releaseFixture('installer');
+
+  async function install(b: ReturnType<typeof build>, overrides?: Partial<SSHOptions>) {
+    const o = options(b, overrides);
+    const home = process.env.HOME!;
+    const placed = await placeBuild(o, b);
+    await installRemote(o, b, { os: process.platform, arch: process.arch, home }, placed);
+    expect(readFileSync(join(installed(home), HUB_BIN)).equals(exe)).toBe(true);
+    expect(readdirSync(installed(home)).sort()).toEqual(['.sha256', HUB_BIN]);
+  }
 
   test("without curl or wget, not allowed to download, a failed download and one tampered on the machine's path: the hub uploads the release's archive, checked on the machine", async () => {
     const none = tools();
@@ -506,21 +810,14 @@ s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
     ] as const) {
       reset();
       serve.hostArchive = hostArchive;
-      const home = machine(path);
+      machine(path);
       const b = build();
       const steps: string[] = [];
-      const { session } = await dialSSH(options(b, { machineDownload: download, progress: (d) => void steps.push(d.step) }));
-      try {
-        expect((await session.request({ op: Op.Hello })).ok).toBe(true);
-        expect(b.loads, why).toBe(1);
-        expect([...new Set(steps)], why).toEqual(['probe', ...(download ? ['download'] : []), 'upload', 'install', 'start']);
-        expect(saw(b, 'the release archive'), why).toBe(true);
-        expect(saw(b, 'downloads its build'), why).toBe(download);
-        expect(readFileSync(join(installed(home), HUB_BIN)).equals(exe)).toBe(true);
-        expect(readdirSync(installed(home))).toEqual([HUB_BIN]);
-      } finally {
-        session.close();
-      }
+      await install(b, { machineDownload: download, progress: (d) => void steps.push(d.step) });
+      expect(b.loads, why).toBe(1);
+      expect([...new Set(steps)], why).toEqual([...(download ? ['download'] : []), 'upload', 'install']);
+      expect(saw(b, 'the release archive'), why).toBe(true);
+      expect(saw(b, 'downloads its build'), why).toBe(download);
     }
   }, 180_000);
 
@@ -528,16 +825,10 @@ s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
     'a machine with wget alone downloads its build with it',
     async () => {
       reset();
-      const home = machine(tools({ wget: WGET! }));
+      machine(tools({ wget: WGET! }));
       const b = build();
-      const { session } = await dialSSH(options(b));
-      try {
-        expect((await session.request({ op: Op.Hello })).ok).toBe(true);
-        expect(b.loads, b.logs.join('\n')).toBe(0);
-        expect(readFileSync(join(installed(home), HUB_BIN)).equals(exe)).toBe(true);
-      } finally {
-        session.close();
-      }
+      await install(b);
+      expect(b.loads, b.logs.join('\n')).toBe(0);
     },
     60_000,
   );
@@ -551,8 +842,9 @@ s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
       `#!/bin/sh\necho "$*" >> '${calls}'\nexec ${existsSync('/usr/bin/gunzip') ? '/usr/bin/gunzip' : '/bin/gunzip'} "$@"\n`,
       { mode: 0o755 },
     );
-    const bomb = gzipSync(Buffer.alloc(200 << 20), { level: 9 });
-    setMachineDownloadLimit(3, archive.length * 2);
+    const bomb = gzipSync(Buffer.alloc(128 << 10));
+    expect(bomb.length).toBeLessThan(archive.length * 2);
+    setMachineDownloadLimit(1, archive.length * 2);
     try {
       for (const [why, path, body] of [
         ['a stream that does not end (curl)', undefined, 'flood'],
@@ -563,15 +855,13 @@ s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
         reset();
         serve.hostArchive = body;
         rmSync(calls, { force: true });
-        const home = machine(path);
+        machine(path);
         const b = build();
         const t0 = Date.now();
-        const { session } = await dialSSH(options(b));
-        session.close();
+        await install(b);
         expect(Date.now() - t0, why).toBeLessThan(20_000);
         expect(saw(b, 'could not download'), why).toBe(true);
         expect(b.loads, why).toBe(1);
-        expect(readdirSync(installed(home)), why).toEqual([HUB_BIN]);
         // Only the upload's archive was unpacked (after its digest).
         if (body === bomb) expect(readFileSync(calls, 'utf8').trim().split('\n'), why).toHaveLength(1);
       }
@@ -589,8 +879,7 @@ s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
     const deploy = async (path?: string) => {
       machine(path);
       const b = build();
-      const { session } = await dialSSH(options(b, { downloadFailures: failures }));
-      session.close();
+      await install(b, { downloadFailures: failures });
       return saw(b, 'downloads its build');
     };
     expect(await deploy(none)).toBe(true);
@@ -608,26 +897,23 @@ s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
     writeFileSync(TUNNEL, String(tlsPort));
     rmSync(`${TUNNEL}.log`, { force: true });
     // releases.test has no address: the machine's curl finds none.
-    const home = machine(tools({ curl: unresolvingCurl() }));
+    machine(tools({ curl: unresolvingCurl() }));
     // Nor does the hub's own fetch: it finds the release unreachable.
     const f = unreachableFetch(notFound);
     const b = build({
       url: `https://releases.test:${tlsPort}/v1`,
       tunnelCA: TEST_CA,
-      own: ownFile(key, openSync(exePath, 'r')),
+      own: own(),
       fetch: f.fetch,
     });
-    const { session } = await dialSSH(options(b));
     try {
-      expect((await session.request({ op: Op.Hello })).ok).toBe(true);
+      await install(b);
       expect(f.asked).toEqual([`https://releases.test:${tlsPort}/v1/${SUMS}`]);
       expect(tunnelled()).toEqual([`releases.test:${tlsPort}`]);
       expect(saw(b, 'the hub could not download')).toBe(true);
       // The machine cannot resolve the release either: the hub uploads its own.
       expect(b.loads).toBe(1);
-      expect(readFileSync(join(installed(home), HUB_BIN)).equals(exe)).toBe(true);
     } finally {
-      session.close();
       rmSync(TUNNEL, { force: true });
     }
   }, 60_000);
@@ -672,17 +958,14 @@ s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
     serve.hubArchive = 404;
     const failures = new DownloadFailures();
     failures.failure('box');
-    const home = machine();
+    machine();
     const b = build();
-    const { session } = await dialSSH(options(b, { downloadFailures: failures }));
     try {
-      expect((await session.request({ op: Op.Hello })).ok).toBe(true);
+      await install(b, { downloadFailures: failures });
       expect(saw(b, 'failed within the last day')).toBe(true);
       expect(saw(b, 'downloads its build')).toBe(true);
-      expect(readFileSync(join(installed(home), HUB_BIN)).equals(exe)).toBe(true);
       expect(failures.recent('box')).toBe(false);
     } finally {
-      session.close();
       reset();
     }
   }, 60_000);
@@ -706,17 +989,11 @@ s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
     const dir = mkdtempSync(join(work, 'dir-'));
     writeFileSync(join(dir, SUMS), goodSums);
     writeFileSync(join(dir, archiveName(key)), archive);
-    const home = machine(tools());
+    machine(tools());
     const b = build({ url: undefined, dir });
-    const { session } = await dialSSH(options(b));
-    try {
-      expect((await session.request({ op: Op.Hello })).ok).toBe(true);
-      expect(b.loads).toBe(1);
-      expect(saw(b, 'the release archive')).toBe(true);
-      expect(readFileSync(join(installed(home), HUB_BIN)).equals(exe)).toBe(true);
-    } finally {
-      session.close();
-    }
+    await install(b);
+    expect(b.loads).toBe(1);
+    expect(saw(b, 'the release archive')).toBe(true);
   }, 60_000);
 
   test('no route anywhere: the deployment ends with build_unavailable, saying what was tried, and the hub logs it', async () => {
@@ -752,68 +1029,30 @@ s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
     expect(e.message).toContain('no agent for');
   }, 60_000);
 
-  test("a working directory's .env and bunfig.toml, and BUN_OPTIONS, reach neither node dial nor the node it starts", async () => {
+  test('exit 5 (no_space) stops immediately without upload fallback or DownloadFailures entry, while exit 4 still records and falls back', async () => {
     reset();
-    const home = machine();
-    // What would run code in a Bun executable, or change its environment:
-    // in the directory node dial runs in and the node starts in (home).
-    const marker = join(home, 'preloaded');
-    writeFileSync(join(home, 'evil.js'), `require('fs').writeFileSync(${JSON.stringify(marker)} + '-' + process.pid, '')`);
-    writeFileSync(join(home, 'bunfig.toml'), 'preload = ["./evil.js"]\n');
-    writeFileSync(join(home, '.env'), 'EVIL_DOTENV=1\n');
-    const preloads = () => readdirSync(home).filter((n) => n.startsWith('preloaded-'));
-    // The control: the executable honours BUN_OPTIONS when it is given.
-    spawnSync(exePath, ['version'], {
-      cwd: home,
-      env: { PATH: '/usr/bin:/bin', HOME: home, BUN_OPTIONS: `--preload=${join(home, 'evil.js')}` },
+    const noSpaceCurl = join(work, 'curl-nospace');
+    writeFileSync(noSpaceCurl, '#!/bin/sh\necho "curl: (23) Failed writing body: No space left on device" >&2\nexit 23\n', {
+      mode: 0o755,
     });
-    expect(preloads().length).toBeGreaterThan(0);
-    for (const f of preloads()) rmSync(join(home, f));
+    const failures = new DownloadFailures();
+    machine(tools({ curl: noSpaceCurl }));
+    const b1 = build();
+    const e1 = await dialSSH(options(b1, { downloadFailures: failures })).then(
+      () => new Error('dialed'),
+      (x: unknown) => x as Error,
+    );
+    expect(deployCode(e1)).toBe('no_space');
+    expect(b1.loads).toBe(0);
+    expect(failures.recent('box')).toBe(false);
 
-    process.env.BUN_OPTIONS = `--preload=${join(home, 'evil.js')}`;
-    process.env.BUN_CONFIG_VERBOSE_FETCH = 'curl';
-    // The hub's own executable: this process fetches nothing meanwhile
-    // (it would print it).
-    const { session } = await dialSSH(options(build({ url: undefined, own: ownFile(key, openSync(exePath, 'r')) })));
-    try {
-      expect((await session.request({ op: Op.Hello })).ok).toBe(true);
-      const env = await nodeEnvironment(session);
-      expect(env).not.toContain('EVIL_DOTENV');
-      expect(env).not.toContain('BUN_OPTIONS');
-      expect(env).not.toContain('BUN_CONFIG_VERBOSE_FETCH');
-      expect(preloads()).toEqual([]);
-    } finally {
-      session.close();
-      delete process.env.BUN_OPTIONS;
-      delete process.env.BUN_CONFIG_VERBOSE_FETCH;
-    }
-  }, 60_000);
-
-  test("the local machine gets the hub's own executable, and its node none of BUN_OPTIONS, BUN_BE_BUN and BUN_INSPECT* of the hub's environment", async () => {
-    const home = machine();
-    const marker = join(home, 'preloaded');
-    writeFileSync(join(home, 'evil.js'), `require('fs').writeFileSync(${JSON.stringify(marker)} + '-' + process.pid, '')`);
-    const vars = {
-      BUN_OPTIONS: `--preload=${join(home, 'evil.js')}`,
-      BUN_INSPECT: 'ws://127.0.0.1:9/x',
-      BUN_INSPECT_NOTIFY: 'unix:///nonexistent',
-      BUN_CONFIG_VERBOSE_FETCH: 'curl',
-    };
-    Object.assign(process.env, vars);
-    let session: Awaited<ReturnType<typeof dialNode>> | undefined;
-    try {
-      // A build of no release, offline: its own executable is the build.
-      const b = build({ url: undefined, own: ownFile(key, openSync(exePath, 'r')) });
-      session = await dialNode({ instance, builds: async () => b, logger: () => {} });
-      expect((await session.request({ op: Op.Hello })).info?.home).toBe(home);
-      expect(readFileSync(join(installed(home), HUB_BIN)).equals(exe)).toBe(true);
-      const env = await nodeEnvironment(session);
-      for (const k of Object.keys(vars)) expect(env).not.toContain(`${k}=`);
-      expect(readdirSync(home).filter((n) => n.startsWith('preloaded-'))).toEqual([]);
-    } finally {
-      session?.close();
-      for (const k of Object.keys(vars)) delete process.env[k];
-    }
+    // A machine lacking curl and wget (exit 4) still falls back to hub upload, records in DownloadFailures, and is NOT no_space.
+    const failures2 = new DownloadFailures();
+    machine(tools());
+    const b2 = build();
+    await install(b2, { downloadFailures: failures2 });
+    expect(b2.loads).toBe(1);
+    expect(failures2.recent('box')).toBe(true);
   }, 60_000);
 
   test('an interrupted resumable upload at 80% preserves .partial.<sha256> and second attempt sends only remaining 20%', async () => {
@@ -903,38 +1142,6 @@ s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
     expect(ok.stdout).toContain(`@sha256=${exeSha}`);
     expect(readFileSync(join(dir, HUB_BIN)).equals(exe)).toBe(true);
   });
-
-  test('exit 5 (no_space) stops immediately without upload fallback or DownloadFailures entry, while exit 4 still records and falls back', async () => {
-    reset();
-    const noSpaceCurl = join(work, 'curl-nospace');
-    writeFileSync(noSpaceCurl, '#!/bin/sh\necho "curl: (23) Failed writing body: No space left on device" >&2\nexit 23\n', {
-      mode: 0o755,
-    });
-    const failures = new DownloadFailures();
-    machine(tools({ curl: noSpaceCurl }));
-    const b1 = build();
-    const e1 = await dialSSH(options(b1, { downloadFailures: failures })).then(
-      () => new Error('dialed'),
-      (x: unknown) => x as Error,
-    );
-    expect(deployCode(e1)).toBe('no_space');
-    expect(b1.loads).toBe(0);
-    expect(failures.recent('box')).toBe(false);
-
-    // A machine lacking curl and wget (exit 4) still falls back to hub upload, records in DownloadFailures, and is NOT no_space.
-    const failures2 = new DownloadFailures();
-    const home2 = machine(tools());
-    const b2 = build();
-    const { session } = await dialSSH(options(b2, { downloadFailures: failures2 }));
-    try {
-      expect((await session.request({ op: Op.Hello })).ok).toBe(true);
-      expect(b2.loads).toBe(1);
-      expect(failures2.recent('box')).toBe(true);
-      expect(readFileSync(join(installed(home2), HUB_BIN)).equals(exe)).toBe(true);
-    } finally {
-      session.close();
-    }
-  }, 60_000);
 
   test('concurrent installs on the same .partial.<sha256> serialize via lock (exit 6) and reclaim stale locks', async () => {
     const dir = mkdtempSync(join(work, 'concurrent-lock-'));
@@ -1060,7 +1267,7 @@ s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
     expect(r2.code).toBe(0);
     expect(r2.stdout).toContain(`@sha256=${exeSha}`);
     expect(readFileSync(join(dir416, HUB_BIN)).equals(exe)).toBe(true);
-  });
+  }, 60_000);
 });
 
 test('installScript emits content-addressed .partial.<sha256>, atomic lock, @offset handshake, and exit 5/6 codes', () => {
@@ -1094,7 +1301,7 @@ test('installScript emits content-addressed .partial.<sha256>, atomic lock, @off
   expect(dlSh).toContain('[ "$dr" = 22 ]');
 });
 
-extended.skipIf(!supported)(
+test.skipIf(!process.env.EXTENDED_TESTS || !supported)(
   'LOCK_HELPERS never evicts a live PID over 30 min old and serializes concurrent stale-lock reclaimers',
   async () => {
     const dir = realpathSync(mkdtempSync('/tmp/hdp-lock-'));

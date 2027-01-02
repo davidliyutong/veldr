@@ -84,7 +84,8 @@ export function AiRuntimeCard({ runtime }: { runtime: RuntimeInstallStatus }) {
   const working = runtime.state === 'downloading' || runtime.state === 'verifying';
   const total = runtime.total && runtime.total > 0 ? runtime.total : (runtime.sizeBytes ?? 0);
   const received = runtime.received ?? 0;
-  const pct = total > 0 ? Math.min(100, Math.round((received / total) * 100)) : 0;
+  const rawPct = total > 0 ? Math.round((received / total) * 100) : 0;
+  const pct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : 0;
   const meta = [runtime.platform, runtime.version, runtime.sizeBytes ? formatBytes(runtime.sizeBytes) : ''].filter(Boolean).join(' · ');
   const reason: DisabledReason | undefined = busy ? 'running' : undefined;
 
@@ -156,7 +157,7 @@ export function AiRuntimeCard({ runtime }: { runtime: RuntimeInstallStatus }) {
       {working && (
         <div className="ai-model-progress-row">
           <div className="ai-model-progress">
-            <div className="ai-model-progress-bar" style={{ width: `${runtime.state === 'verifying' ? 100 : pct}%` }} />
+            <div className="ai-model-progress-bar" style={{ transform: `scaleX(${(runtime.state === 'verifying' ? 100 : pct) / 100})` }} />
           </div>
           <span className="small muted">
             {runtime.state === 'verifying'
@@ -229,7 +230,8 @@ export function LocalModelsPanel(_props: ProviderPanelProps) {
           .map((m) => {
             const working = m.state === 'downloading' || m.state === 'verifying';
             const total = m.totalBytes && m.totalBytes > 0 ? m.totalBytes : m.sizeBytes;
-            const pct = total > 0 ? Math.min(100, Math.round(((m.receivedBytes ?? 0) / total) * 100)) : 0;
+            const rawPct = total > 0 ? Math.round(((m.receivedBytes ?? 0) / total) * 100) : 0;
+            const pct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : 0;
             const recommended = m.recommendedFor && (m.recommendedFor === 'gpu') === gpu;
             const reason: DisabledReason | undefined = busy === m.id ? 'running' : undefined;
             return (
@@ -280,7 +282,10 @@ export function LocalModelsPanel(_props: ProviderPanelProps) {
                 {working && (
                   <div className="ai-model-progress-row">
                     <div className="ai-model-progress">
-                      <div className="ai-model-progress-bar" style={{ width: `${m.state === 'verifying' ? 100 : pct}%` }} />
+                      <div
+                        className="ai-model-progress-bar"
+                        style={{ transform: `scaleX(${(m.state === 'verifying' ? 100 : pct) / 100})` }}
+                      />
                     </div>
                     <span className="small muted">
                       {m.state === 'verifying' ? t('ai.models.state.verifying') : `${pct}% · ${formatBytes(total)}`}

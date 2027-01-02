@@ -28,5 +28,6 @@ export function operations({ path, readOnly = false }: AiWorkerData) {
     listHabits: (_signal: AbortSignal, user: string, nowMs?: number) => store.listHabits(user, nowMs),
     clearHabits: (_signal: AbortSignal, user: string) => store.clearHabits(user),
     deleteHabit: (_signal: AbortSignal, user: string, id: number) => store.deleteHabit(user, id),
+    dispose: () => store.dispose(),
   };
 }

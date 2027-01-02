@@ -6,7 +6,7 @@
 // that theme, after asking.
 
 import { ChevronDown, ChevronRight, RotateCcw } from 'lucide-react';
-import { hasMessage, t, type MessageKey } from '../../i18n';
+import { t, type MessageKey } from '../../i18n';
 import { usePersistentState } from '@workspace/ui/persistentState';
 import { colors } from '../../core/prefs';
 import { resetSetting, setSetting, useSettings, type SettingDef } from '../../core/settings';
@@ -14,17 +14,15 @@ import { ansiNames, schemeColors } from '../../core/schemes';
 import { confirmDialog } from '@workspace/ui/dialogState';
 import { ColorField, Dropdown, IconButton, type DisabledReason } from '@workspace/ui';
 import { SettingItem } from './SettingItem';
+import { schemeLabel } from './helpers';
+
+export { schemeLabel };
 
 type Theme = 'dark' | 'light';
 const overrides = ['foreground', 'background', 'cursor', 'selection', 'palette'] as const;
 
 /** The keys of a theme's own colors. */
 export const colorKeys = (theme: Theme) => overrides.map((n) => `terminal.colors.${theme}.${n}`);
-
-export function schemeLabel(id: string): string {
-  const k = `settings.terminal.colorScheme.dark.${id}`;
-  return hasMessage(k) ? t(k) : id;
-}
 
 export function ThemeColors({ theme, scheme, onError }: { theme: Theme; scheme: SettingDef; onError(e: string | undefined): void }) {
   const values = useSettings((s) => s.values);

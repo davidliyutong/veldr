@@ -2,7 +2,7 @@ import type { en } from './en';
 
 export const zhCN: Record<keyof typeof en, string> = {
   'settings.plugins.databases.enabled': '数据库查看器',
-  'settings.plugins.databases.enabled.desc': '通过数据库标签页查看 PostgreSQL、MySQL、MongoDB 与节点 SQLite 数据库（默认关闭）。',
+  'settings.plugins.databases.enabled.desc': '通过数据库标签页查看 PostgreSQL、MySQL、MongoDB 与节点 SQLite 数据库。',
   'databases.title': '数据库',
   'databases.description': '查看 PostgreSQL、MySQL、MongoDB 与节点上的 SQLite 数据库，支持结构浏览、分页筛选排序和带冲突检测的单条增删改。',
   'settings.section.databases': '数据库',

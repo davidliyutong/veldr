@@ -58,12 +58,15 @@ export async function open<P extends Protocol, K extends keyof P['actions'] & st
 ): Promise<{ result: ResultOf<P['actions'][K]>; conn: AgentStream }> {
   const def: Action = proto.actions[action];
   const h: Header = { op: Op.Plugin, plugin: proto.id, action };
+  if (def.transfer) h.transfer = def.transfer;
   if (proto.packageDigest) h.digest = proto.packageDigest;
   if (opts.taskTrace) h.task_trace = opts.taskTrace;
   let body: Uint8Array | undefined;
   const encoded = Buffer.from(JSON.stringify(def.params.parse(params)));
   if (encoded.length > MAX_BODY) throw new Fail('too_large', 400, `params of ${encoded.length} bytes`);
-  if (encoded.length > MAX_INLINE) {
+  if (def.transfer === 'service') {
+    h.service_start = JSON.parse(encoded.toString('utf8')).start !== false;
+  } else if (encoded.length > MAX_INLINE) {
     h.params_length = encoded.length;
     body = encoded;
   } else h.params = JSON.parse(encoded.toString('utf8'));
@@ -73,9 +76,11 @@ export async function open<P extends Protocol, K extends keyof P['actions'] & st
   try {
     // Pin package admission and execution to one transport. A transparent
     // reconnect or QUIC handoff must negotiate its own inventory.
-    const session = proto.packageDigest ? m.live() : undefined;
+    const transport = m.live?.();
+    const selected = proto.packageDigest ?? transport?.packages?.serviceDigest?.(proto.id);
+    const session = selected ? transport : undefined;
     if (session) {
-      await session.packages.ready(proto.id, proto.packageDigest!, opts.signal);
+      await session.packages.ready(proto.id, selected!, opts.signal);
       if (session.retired.aborted || m.live() !== session) throw new Fail('offline', 409);
     }
     const r = await (session ?? m).open(h, { signal: opts.signal, timeoutMs: opts.timeoutMs ?? def.timeoutMs, body });

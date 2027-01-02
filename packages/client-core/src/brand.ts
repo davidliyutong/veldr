@@ -8,4 +8,5 @@ export const APP_SLUG = 'veldr';
 /** The product's domain; reversed, it begins the desktop app's id. */
 export const APP_DOMAIN = 'veldr.app';
 
+export const HOLDER_BIN = `${APP_SLUG}-holder`;
 export const storage = preferences(`${APP_SLUG}.`);

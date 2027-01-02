@@ -1,9 +1,6 @@
 #!/bin/sh
-# Runs the TypeScript build's machine side on this machine: the driver (driver.js,
-# built with build.sh) with the executable of this machine's architecture and C
-# library (exe/: musl's on musl, glibc's elsewhere) acting as Bun
-# (BUN_BE_BUN=1), which drives that executable's node as a hub does. The
-# run has a home of its own, removed after. Exit status: 0 if it passed.
+# The test driver and its native addon are separate from the machine
+# executable. Only the fixture may interpret an external script.
 cd "$(dirname "$0")" || exit 2
 # glibc's getconf answers on glibc whatever else is there (a glibc system
 # with musl's package has musl's loader in /lib too).
@@ -17,6 +14,7 @@ esac
 echo "machine ${MACHINE_NAME:-?} arch $arch kernel $(uname -r) libc $libc"
 suffix=
 [ $libc = musl ] && suffix=-musl
+driver=$PWD/exe/driver-$arch$suffix
 own=$(ls exe/*-linux-$arch$suffix 2>/dev/null | head -1)
 [ -x "$own" ] || { echo "FAIL no machine executable for linux-$arch$suffix in exe/ (build.sh)"; exit 1; }
 # What the hub's probe refuses (kernel/machines/transport/ssh.ts
@@ -42,7 +40,7 @@ fi
 home=$(mktemp -d /tmp/hmx-XXXXXX) || exit 2
 trap 'rm -rf "$home"' EXIT
 echo "=== $(basename "$own")"
-HOME=$home MACHINE_EXE=$PWD/$own BUN_BE_BUN=1 "./$own" --no-env-file --no-install --config=/dev/null ./driver.js 2>&1
+env "$(cat exe/addon-var)=$driver.node" HOME="$home" MACHINE_EXE=$PWD/$own BUN_BE_BUN=1 "$driver" --no-env-file --no-install --config=/dev/null ./driver.js 2>&1
 e=$?
 echo "=== exit $e"
 exit $e

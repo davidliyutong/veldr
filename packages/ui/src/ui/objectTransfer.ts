@@ -256,7 +256,11 @@ export function cutRefs(): readonly ObjectRef[] | undefined {
 }
 
 /** Whether an object is among those cut here. */
-export function isCut(ref: ObjectRef): boolean {
+export function isCut(ref: ObjectRef, refs?: readonly ObjectRef[]): boolean {
+  if (refs !== undefined) {
+    const key = refKey(ref);
+    return refs.some((r) => refKey(r) === key);
+  }
   return !!cut?.keys.has(refKey(ref));
 }
 

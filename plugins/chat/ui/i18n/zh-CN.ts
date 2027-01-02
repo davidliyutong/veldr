@@ -150,7 +150,6 @@ export const zhCN: Record<keyof typeof en, string> = {
   'chat.reason.not_implemented': '此版本不支持对话',
   'chat.reason.network': '无法连接到本应用的服务器',
   'chat.reason.not_allowed': '机器不允许完全访问',
-  'chat.reason.no_terminal_core': '机器的终端核心没有运行',
   'chat.reason.upgrading': '在对话空闲之前，机器的对话由另一个版本的应用运行；请稍后重试',
   'chat.reason.not_running': '该机器上的对话宿主未运行',
   'chat.reason.timeout': '机器没有及时响应',

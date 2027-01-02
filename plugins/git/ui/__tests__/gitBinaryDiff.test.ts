@@ -215,6 +215,7 @@ describe('binary diffs', () => {
     });
     stubFetch();
     const s = useStore.getState();
+    useStore.setState({ connected: true });
     s.setMachines([{ id: 'm', label: 'm', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
     host = document.createElement('div');
     document.body.append(host);

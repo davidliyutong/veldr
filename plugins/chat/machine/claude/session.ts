@@ -564,6 +564,7 @@ export class ClaudeSession implements Session {
     let err: unknown = sig.aborted ? gone() : null;
     if (!err)
       try {
+        if (opts.newSessionId) await this.p.procs.bindSession(this.p.kind, opts.newSessionId);
         launched = await this.launch(
           opts.resume,
           opts.allowBypass,

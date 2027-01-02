@@ -421,6 +421,45 @@ describe('Bidirectional Chat <-> Local CLI switching', () => {
     expect(toasts()).toEqual([]);
   });
 
+  it('completes importSession even when TerminalView unmounts after /exit and Enter during waitGone', async () => {
+    const chunks = fakeCli({ exits: false });
+    const posts = chatRoutes();
+    const p = switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, { ...FAST, exitTimeoutMs: 12_000 });
+    // Advance until /exit and \r have been sent and exitAgent is waiting in waitGone.
+    await vi.advanceTimersByTimeAsync(FAST.gapMs * 2 + 5);
+    expect(chunks).toEqual(['\x03', EXIT_COMMAND, '\r']);
+
+    // Simulate TerminalView LRU eviction / unmount while the CLI is still shutting down.
+    unreg?.();
+    unreg = undefined;
+
+    // CLI finishes exiting on the machine -> importSession must still open Chat without orphaning it.
+    hub.event('m', 'agent', 't1', { agent: null, agent_status: null, agent_session: null, agent_session_source: null });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await p).toBe('c0000000000000099');
+    expect(posts).toEqual(IMPORTED);
+    expect(toasts()).toEqual([]);
+  });
+
+  it('still shows the timeout failure toast when TerminalView unmounts after /exit and Enter', async () => {
+    const chunks = fakeCli({ exits: false });
+    const posts = chatRoutes();
+    const p = switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, { ...FAST, exitTimeoutMs: 600 });
+    await vi.advanceTimersByTimeAsync(FAST.gapMs * 2 + 5);
+    expect(chunks).toEqual(['\x03', EXIT_COMMAND, '\r']);
+
+    // Evict TerminalView before exitTimeoutMs expires.
+    unreg?.();
+    unreg = undefined;
+
+    await vi.advanceTimersByTimeAsync(700);
+    expect(await p).toBeUndefined();
+    expect(posts).toEqual([]);
+    expect(toasts().map((x) => x.msg)).toEqual([
+      'Claude Code was sent /exit but had not exited after 1 s. It may be asking something in the terminal: answer it or quit Claude Code there, then click Continue in Chat.',
+    ]);
+  });
+
   it('Chat -> Local CLI renders direct one-click header button when session is resumable', async () => {
     applyStates(
       'm',

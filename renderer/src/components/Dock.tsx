@@ -15,18 +15,33 @@ import { useWindow } from '@workspace/ui/window';
 //
 // With no panel at the bottom there is no dock: the app's grid, its class
 // and its variables are the ones they were before the dock (appGrid).
-import { memo, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { Maximize2, Minimize2, PanelRight } from 'lucide-react';
 import { DOCK_HEIGHT, useStore } from '../state/store';
-import { usePanels } from '../plugin-host/registry';
+import { PanelHeaderSlot, PanelShownContext, PanelTabsRow, type PanelPlaceButton } from '@workspace/ui/PanelHeader';
+import { PanelActionsSlot } from '@workspace/ui/PanelActions';
+import { PluginBoundary } from '../plugin-host/PluginBoundary';
+import { panelPlugin, usePanels } from '../plugin-host/registry';
 import { keyContext } from '../commands/keymap';
 import { t } from '../i18n';
 import type { PanelDef } from '../plugin-host/api';
 import { DragClass } from '../workbench/drag';
-import { PanelTabsRow, type PanelPlaceButton } from '@workspace/ui/PanelHeader';
 import { Tooltip } from '@workspace/ui/Tooltip';
+import { useFloatSurface } from '@workspace/ui/overlay';
 import { useRegion } from '@workspace/ui/useRegion';
-import { dragPanel, narrowQuery, narrowWindow, RightBar, openRailMenu, PanelBody, PanelHead, railGroups, usePanelFrame } from './RightBar';
+import { clearHiddenSubtreeState } from '@workspace/session-views/selectionScope';
+import {
+  dragPanel,
+  narrowQuery,
+  narrowWindow,
+  RightBar,
+  openRailMenu,
+  PanelHead,
+  railGroups,
+  useKeptPanels,
+  usePanelFrame,
+  type PanelFrame,
+} from './RightBar';
 
 /** The least height the panes keep above the dock while it is dragged
  * (dock.css keeps the same room). */
@@ -116,33 +131,112 @@ export function WorkbenchPanels({ focusSource }: { focusSource(): void }) {
   );
 }
 
-/** The dock, while it shows a panel of the plugins that are on. */
+const EMPTY_PANELS: readonly PanelDef[] = [];
+
+/** The dock, while it shows a panel of the plugins that are on (retaining
+ * visited `keepMounted` panels hidden/inert when closed or switched). One
+ * stable `<section>` hosts the dock header (keeping `<DockTabs>` focus across
+ * panel switches) and every kept/active body slot. */
 export const Dock = memo(function Dock({ covered = false }: { covered?: boolean }) {
   const panels = usePanels();
   const id = useStore((s) => s.dock);
   const railOrder = useStore((s) => s.railOrder);
   const hiddenRailPanels = useStore((s) => s.hiddenRailPanels);
   const panelPlaces = useStore((s) => s.panelPlaces);
-  const panel = panels.find((p) => p.id === id);
-  if (!panel) return null;
+  const shown = panels.find((p) => p.id === id);
+  const kept = useKeptPanels('bottom', panels, panelPlaces, shown);
+  if (!shown && !kept.length) return null;
   // Its tabs: the rail's bottom group, and the panel shown if it is hidden
   // from the rail, in the rail's order.
-  const hidden = hiddenRailPanels.filter((x) => x !== panel.id);
-  const tabs = railGroups(panels, { railOrder, hiddenRailPanels: hidden, panelPlaces }).bottom;
-  return <DockPanel panel={panel} tabs={tabs} covered={covered} />;
+  const hidden = shown ? hiddenRailPanels.filter((x) => x !== shown.id) : hiddenRailPanels;
+  const tabs = shown ? railGroups(panels, { railOrder, hiddenRailPanels: hidden, panelPlaces }).bottom : EMPTY_PANELS;
+  return (
+    <>
+      <DockShell shown={shown} kept={kept} tabs={tabs} covered={covered} />
+      {shown && !covered && <DockBackdrop />}
+    </>
+  );
 });
 
-const DockPanel = memo(function DockPanel({ panel, tabs, covered }: { panel: PanelDef; tabs: readonly PanelDef[]; covered: boolean }) {
+const DockBackdrop = memo(function DockBackdrop() {
+  const backdropRef = useFloatSurface<HTMLDivElement>(true);
+  return <div ref={backdropRef} className="dock-backdrop" data-float="" onClick={() => useStore.getState().setDock(undefined)} />;
+});
+
+const DockBody = memo(function DockBody({
+  panel,
+  frame,
+  active,
+  tab,
+}: {
+  panel: PanelDef;
+  frame: PanelFrame;
+  active: boolean;
+  tab?: { id: string; labelledBy: string };
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!active) clearHiddenSubtreeState(ref.current);
+  }, [active]);
+  const Body = panel.component;
+  return (
+    <div
+      ref={ref}
+      className={active ? 'dock-body' : 'panel-kept'}
+      id={active ? tab?.id : undefined}
+      role={active && tab ? 'tabpanel' : undefined}
+      aria-labelledby={active ? tab?.labelledBy : undefined}
+      data-panel-kept={active ? undefined : panel.id}
+      hidden={!active || undefined}
+      inert={!active || undefined}
+      aria-hidden={!active || undefined}
+    >
+      <PanelShownContext.Provider value={active}>
+        <PanelHeaderSlot.Provider value={active ? frame.store : null}>
+          <PanelActionsSlot.Provider value={active ? frame.slot : null}>
+            <PluginBoundary plugin={t(panel.title)} pluginId={panelPlugin(panel)?.id} resetKey={panel.id}>
+              <Body />
+            </PluginBoundary>
+          </PanelActionsSlot.Provider>
+        </PanelHeaderSlot.Provider>
+      </PanelShownContext.Provider>
+    </div>
+  );
+});
+
+const DockShell = memo(function DockShell({
+  shown,
+  kept,
+  tabs,
+  covered,
+}: {
+  shown: PanelDef | undefined;
+  kept: readonly PanelDef[];
+  tabs: readonly PanelDef[];
+  covered: boolean;
+}) {
   const window = useWindow();
   const document = window?.document;
 
   const frame = usePanelFrame();
-  const maximized = useStore((s) => s.dockMaximized);
+  const active = !!shown;
+  const maximized = useStore((s) => (active ? s.dockMaximized : false));
   const ref = useRef<HTMLElement>(null);
-  const title = t(panel.title);
-  const region = useRegion(ref, { label: title, enabled: !covered });
+  const floatRef = useFloatSurface<HTMLElement>(active && maximized);
+  const setSection = useCallback(
+    (el: HTMLElement | null) => {
+      ref.current = el;
+      floatRef(el);
+    },
+    [floatRef],
+  );
+  const title = shown ? t(shown.title) : '';
+  const region = useRegion(ref, { label: title, enabled: active && !covered });
+  useLayoutEffect(() => {
+    if (!active) clearHiddenSubtreeState(ref.current);
+  }, [active]);
   useEffect(() => {
-    if (covered) return;
+    if (!active || covered) return;
     // Escape hides the dock while it lies over the panes, unless an overlay or dialog is open.
     const onKey = (ev: KeyboardEvent) => {
       if (ev.defaultPrevented || ev.key !== 'Escape' || keyContext() === 'dialog') return;
@@ -151,55 +245,60 @@ const DockPanel = memo(function DockPanel({ panel, tabs, covered }: { panel: Pan
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [covered]);
-  const place: PanelPlaceButton[] = [
-    {
-      id: 'maximize',
-      icon: maximized ? Minimize2 : Maximize2,
-      label: t('ui.panel.maximize'),
-      pressed: maximized,
-      onPress: () => useStore.getState().setDockMaximized(!maximized),
-    },
-    {
-      id: 'moveToRight',
-      icon: PanelRight,
-      label: t('ui.panel.moveToRight'),
-      onPress: () => useStore.getState().setPanelPlace(panel.id, 'right'),
-    },
-  ];
-  const tabbed = tabs.length > 1;
+  }, [active, covered]);
+  const place: PanelPlaceButton[] = shown
+    ? [
+        {
+          id: 'maximize',
+          icon: maximized ? Minimize2 : Maximize2,
+          label: t('ui.panel.maximize'),
+          pressed: maximized,
+          onPress: () => useStore.getState().setDockMaximized(!maximized),
+        },
+        {
+          id: 'moveToRight',
+          icon: PanelRight,
+          label: t('ui.panel.moveToRight'),
+          onPress: () => useStore.getState().setPanelPlace(shown.id, 'right'),
+        },
+      ]
+    : [];
+  const tabbed = active && tabs.length > 1;
+  const tabAttrs = (panelId: string) =>
+    tabbed ? { id: `${TAB_IDS}-panel-${panelId}`, labelledBy: `${TAB_IDS}-tab-${panelId}` } : undefined;
   return (
-    <>
-      {/* Maximized it lies over the panes: native views give way (data-float). */}
-      <section
-        inert={covered}
-        ref={ref}
-        className="dock"
-        data-panel={panel.id}
-        data-float={maximized ? '' : undefined}
-        aria-label={title}
-        {...region}
-      >
-        {!maximized && <DockResizer />}
+    /* Maximized it lies over the panes: native views give way (data-float). */
+    <section
+      ref={setSection}
+      hidden={!active || undefined}
+      inert={!active || covered || undefined}
+      aria-hidden={!active || undefined}
+      className={active ? 'dock' : 'panel-kept'}
+      data-panel={shown ? shown.id : undefined}
+      data-float={active && maximized ? '' : undefined}
+      aria-label={active ? title : undefined}
+      {...(active ? region : undefined)}
+    >
+      {active && !maximized ? <DockResizer /> : null}
+      {shown ? (
         <PanelHead
-          panel={panel}
+          panel={shown}
           frame={frame}
           className="dock-head"
           place={place}
           onHide={() => useStore.getState().setDock(undefined)}
           hideCommand="view.toggleDock"
-          heading={tabbed ? <DockTabs panels={tabs} shown={panel.id} /> : undefined}
+          heading={tabbed ? <DockTabs panels={tabs} shown={shown.id} /> : undefined}
         />
-        <PanelBody
-          panel={panel}
-          frame={frame}
-          className="dock-body"
-          tab={tabbed ? { id: `${TAB_IDS}-panel-${panel.id}`, labelledBy: `${TAB_IDS}-tab-${panel.id}` } : undefined}
-        />
-      </section>
-      {/* On a narrow window a press beside it hides it. */}
-      {!covered && <div className="dock-backdrop" data-float="" onClick={() => useStore.getState().setDock(undefined)} />}
-    </>
+      ) : null}
+      {kept.map((p) => {
+        const isActive = p.id === shown?.id;
+        return <DockBody key={p.id} panel={p} frame={frame} active={isActive} tab={isActive ? tabAttrs(p.id) : undefined} />;
+      })}
+      {shown && !kept.some((p) => p.id === shown.id) ? (
+        <DockBody key={shown.id} panel={shown} frame={frame} active tab={tabAttrs(shown.id)} />
+      ) : null}
+    </section>
   );
 });
 
@@ -239,11 +338,15 @@ function DockTabs({ panels, shown }: { panels: readonly PanelDef[]; shown: strin
 const DockResizer = memo(function DockResizer() {
   const window = useWindow();
   const document = window?.document;
+  const cancelActiveRef = useRef<(() => void) | undefined>(undefined);
+  useEffect(() => () => cancelActiveRef.current?.(), []);
 
   const onPointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
     if (ev.button !== 0) return;
     ev.preventDefault();
+    cancelActiveRef.current?.();
     const s = useStore.getState();
+    const pointerId = ev.pointerId;
     const start = ev.clientY;
     const startH = s.dockHeight;
     const dock = s.dock;
@@ -254,23 +357,53 @@ const DockResizer = memo(function DockResizer() {
     const room = appEl && appEl.clientHeight > 0 ? appEl.clientHeight - status - PANES_MIN : DOCK_HEIGHT.max;
     const most = Math.max(DOCK_HEIGHT.min, Math.min(DOCK_HEIGHT.max, room));
     let moved = false;
+    let ended = false;
+    let lastApplied = startH;
+    let pendingH: number | undefined;
+    let raf: number | undefined;
     document.body.classList.add(DragClass.ResizingRow);
     handle.setAttribute('data-dragging', '');
     const rawHeight = (e: PointerEvent) => startH - (e.clientY - start);
     const clamp = (h: number) => Math.round(Math.min(most, Math.max(DOCK_HEIGHT.min, h)));
-    const applyVar = (h: number) => appEl?.style.setProperty('--dock-h', `${h}px`);
-    const move = (e: PointerEvent) => {
-      moved = true;
-      applyVar(clamp(rawHeight(e)));
+    const applyVar = (h: number) => {
+      if (h === lastApplied) return;
+      lastApplied = h;
+      appEl?.style.setProperty('--dock-h', `${h}px`);
     };
-    const finish = (e: PointerEvent, commit: boolean) => {
+    const flush = () => {
+      raf = undefined;
+      if (pendingH !== undefined) {
+        const h = pendingH;
+        pendingH = undefined;
+        applyVar(h);
+      }
+    };
+    const move = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+      moved = true;
+      const h = clamp(rawHeight(e));
+      if (h === lastApplied && pendingH === undefined) return;
+      pendingH = h;
+      if (raf === undefined) raf = window.requestAnimationFrame(flush);
+    };
+    const finish = (e: PointerEvent | undefined, commit: boolean) => {
+      if (ended) return;
+      ended = true;
+      if (cancelActiveRef.current === abortDrag) cancelActiveRef.current = undefined;
+      if (raf !== undefined) {
+        window.cancelAnimationFrame(raf);
+        raf = undefined;
+      }
+      pendingH = undefined;
       document.body.classList.remove(DragClass.ResizingRow);
       handle.removeAttribute('data-dragging');
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', cancel);
+      window.removeEventListener('blur', abortDrag);
+      window.removeEventListener('pagehide', abortDrag);
       if (!moved) return;
-      if (!commit) {
+      if (!commit || !e) {
         applyVar(startH);
         return;
       }
@@ -283,11 +416,21 @@ const DockResizer = memo(function DockResizer() {
       applyVar(nextH);
       if (nextH !== startH) useStore.getState().setDockHeight(nextH);
     };
-    const up = (e: PointerEvent) => finish(e, true);
-    const cancel = (e: PointerEvent) => finish(e, false);
+    const up = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+      finish(e, true);
+    };
+    const cancel = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+      finish(e, false);
+    };
+    const abortDrag = () => finish(undefined, false);
+    cancelActiveRef.current = abortDrag;
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
     window.addEventListener('pointercancel', cancel);
+    window.addEventListener('blur', abortDrag);
+    window.addEventListener('pagehide', abortDrag);
   };
   return (
     <Tooltip content={t('plugins.dockResize')}>

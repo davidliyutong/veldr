@@ -7,7 +7,7 @@
 // closes when the pointer leaves it (the terminal then forgets the
 // formula). Its Escape is its own only while the keyboard is in it, so the
 // terminal keeps its Escape.
-import { useEffect, useRef, useState, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { t } from '@host/i18n';
 import { CopyButton } from '@workspace/ui/CopyButton';
 import { HoverCard, type HoverCardHandle } from '@workspace/ui/HoverCard';
@@ -28,8 +28,9 @@ interface Props {
 /** The formula's rows and columns in the window. */
 function boxOf(math: ShownMath, cw: number, ch: number, host: HTMLElement) {
   const r = host.getBoundingClientRect();
-  const top = Math.min(...math.cells.map((c) => c.y)) * ch;
-  const bottom = (Math.max(...math.cells.map((c) => c.y)) + 1) * ch;
+  const offset = math.scrollOffset ?? 0;
+  const top = Math.min(...math.cells.map((c) => c.y)) * ch - offset;
+  const bottom = (Math.max(...math.cells.map((c) => c.y)) + 1) * ch - offset;
   const left = Math.min(...math.cells.map((c) => c.from)) * cw;
   const right = Math.max(...math.cells.map((c) => c.to)) * cw;
   const x = r.left + host.clientLeft + left;
@@ -49,7 +50,9 @@ export function MathPopover({ math, cw, ch, host, onClosed }: Props) {
   }, [math, cw, ch, host]);
   const box = shown?.box;
   const boxRef = useRef(box);
-  boxRef.current = box;
+  useLayoutEffect(() => {
+    boxRef.current = box;
+  }, [box]);
   const ready = !!shown;
 
   useEffect(() => {

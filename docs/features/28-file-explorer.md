@@ -12,7 +12,7 @@ Refreshing a directory supersedes its previous listing, even at the same root. C
 
 Disk changes invalidate every view of the path. A [watch](06-quick-look-and-files.md#files-that-change) expires when either its subscriber or its provider leaves. Poll where watches are unavailable, including on some network mounts. Keep a shared poll alive until its last path leaves. A push, a newer poll or a disconnect invalidates older observations. A delayed deletion notice from the previous connection cannot prove a file is gone.
 
-Filename filtering follows the visible tree, including files ignored by Git. Settings, the tree and the node must agree on basename patterns and count Unicode code points. The project walker skips metadata only [statistics](54-project-statistics.md) needs. Recursive queries have budgets because a mount can stop responding. Count directory sizes on demand and stay on that file system to avoid a walk on every listing.
+Filename search respects Git ignore rules by default. Including ignored files leaves the tree’s hidden-file and exclusion settings intact. Settings, the tree and the node must agree on basename patterns and count Unicode code points. The project walker skips metadata only [statistics](54-project-statistics.md) needs. The explorer's filter finds every match, told as the walk goes: a cap on results or visited entries hid files that were there. What bounds it is memory, on the node for the folders that wait and in the window for the matches and their rows, and a time only a file system that never answers reaches. The explorer says so when either cut the answer. The node keeps nothing of what it told, and the walk ends with the panel, the query or the connection. Path completion wants a few good names at once and keeps small budgets. Other recursive queries have budgets because a mount can stop responding. Count directory sizes on demand and stay on that file system to avoid a walk on every listing.
 
 ## Moving and copying
 
@@ -28,25 +28,27 @@ Cross-machine transfers always copy, even after Cut. Partial success cannot just
 
 The hub checks both ends and streams between nodes to avoid relaying bytes through the browser. Skip nested symlinks to avoid cycles. Stage incomplete uploads privately. A disconnect can preserve a leased partial transfer for resume, while explicit cancellation discards it.
 
+Use the same validated descriptor for prefix verification and streaming. Keep bytes read before admission with the operation. Native relays must finish the upload body and still receive its receipt. Losing a response after a rename is ambiguous. Reconcile against the upload record before retrying. A copy request carries paths and progress on the control channel while data moves between native endpoints.
+
 Commit a completed upload by rename when the destination can be replaced without changing ownership or breaking hard links. Otherwise update the writable file in place. Serialize that decision with editor saves by file identity because two names can refer to the same file. Recheck the name after waiting. An earlier writer can have replaced the destination.
 
 ## Shared resource working copies
 
 A canonical resource owns its text, undo history, dirty state, disk baseline and pending save across all windows of the app. Split editors and the [Git](31-git.md) working-tree diff share them. Each view owns its cursor and scroll position. Patch existing Monaco models with edits because replacing the entire value drops undo history.
 
-Sharing a registry fixes renames across windows of the same app. It cannot tell whether another device moved a file or deleted it. In either case the draft stays at the old path. When a save finds the file missing, Recreate and Save As both require a new file so a competing creation survives.
+Sharing a registry fixes renames across windows of the same app. It cannot tell whether another device moved a file or deleted it. In either case the draft stays at the old path, and saving writes it back exclusively so a competing creation still conflicts instead of being overwritten.
 
 Reserve the affected paths for a local file operation, including descendants and saves that can also update the working tree. Existing saves finish first. Queued saves recheck the target and revision. Editing remains available. A successful deletion or replacement releases only the draft revision reviewed for that item. An error or lost reply leaves it intact. The existence of a target cannot establish who created it.
 
-On a successful move, retire a clean destination and follow the source model. If a newer draft occupies the destination, keep both drafts at their original paths. A local binding follows only views from the operation's snapshot until the shared layout catches up or repurposes them. This prevents a rejected layout write from sending a later save to the old path. A machine or repository that is no longer available leaves its drafts available to copy or discard.
+On a successful move, retire a clean destination and follow the source model. If a newer draft occupies the destination, keep both drafts at their original paths. The source draft has lost its write target. Offer Save As, even if the old name becomes free. The same recovery is available when a parent directory disappears. A local binding follows only views from the operation's snapshot until the shared layout catches up or repurposes them. This prevents a rejected layout write from sending a later save to the old path. A machine or repository that is no longer available leaves its drafts available to copy or discard.
 
-A reload may replace only the revision the user saw. Dismissing a conflict applies only to that disk revision. Failed reads leave conflict actions available. Concurrent initial reads adopt the first hydrated copy. File comparison is read-only to avoid a second writer with an independent conflict decision.
+A reload may replace only the revision the user saw. Dismissing a conflict applies only to that disk revision. Failed reads leave conflict actions available. Concurrent initial reads and explicit creation of a missing file adopt the first hydrated copy across all panes. File comparison is read-only to avoid a second writer with an independent conflict decision.
 
 Scratchpad panes were removed because drafts lived only in browser-local storage while panes are shared across clients through the hub layout. Converting a scratchpad in place into a file editor on Save As was also a recurring source of data-loss races.
 
 ### Guarded saves
 
-A replacement can preserve length and modification time. Watchers use a file identity stamp, but coarse timestamps can still hide in-place edits. A guarded save checks the original bytes by digest, including the byte order mark, on the same descriptor it writes. A distinct operation prevents older nodes from silently ignoring the digest. Refuse unsupported writes before streaming. A concurrent external writer can still intervene between verification and truncation.
+A replacement can preserve length and modification time. Watchers use a file identity stamp, but coarse timestamps can still hide in-place edits. A guarded save checks the original bytes by digest, including the byte order mark, on the same descriptor it writes. A guarded update must explicitly permit recreation. An older request that requires an existing file cannot grant it. Once the node observes an absent file it may only create it exclusively in the original resolved directory. A matching timestamp or digest cannot authorize replacing a competing creation. Refuse unsupported writes before streaming. A concurrent external writer can still intervene between verification and truncation.
 
 Save in place to preserve hard links, ownership, permissions and extended attributes. Renaming a temporary file over the target breaks those guarantees. On macOS resolving a regular file can substitute another hard link's name, so retain the final filename during path checks. Keep the user's text after a partial write and require a fresh decision if the document, baseline, revision or write authority changes. Invalid UTF-8 must not be saved as replacement characters.
 
@@ -67,6 +69,8 @@ Markdown rendering has its own activation and error boundary. A failure or disab
 ### The editor's header
 
 Preview controls share the [pane header](52-ui-components.md#panes) to avoid stacking toolbars on small screens. Conflict notices describe the disk version without attributing a change to a person.
+
+Unpinned preview editors and Quick Look panes share the window's single pane-history stack so clicking relative links can step back and forward (via header arrows or `pane.back` / `pane.forward`) without duplicating an already-open document or overwriting pinned or dirty buffers; restoring a path with an unsaved draft pins the target pane. A cold 404 load shows an explicit missing-file notice with Go Back, Create File and Try Again rather than hydrating an empty preview, keeping already-open files' external-deletion handling separate.
 
 ### Find and replace
 

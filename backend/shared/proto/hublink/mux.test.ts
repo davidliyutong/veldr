@@ -224,7 +224,6 @@ describe('L1 Multiplexer', () => {
       singlePipe: true,
       highWaterMark: 2048,
       lowWaterMark: 512,
-      manualDelivery: true,
     });
 
     const receivedSizes = new Map<number, number>();
@@ -270,19 +269,10 @@ describe('L1 Multiplexer', () => {
     const ctrlP = ctrlStream.send(Buffer.from('ctrl-1'));
     const pingP = cMux.ping(Buffer.from('hi'));
 
-    // Pump manual delivery + event loop turns until all sends and ping resolve
-    let done = false;
-    const allDone = Promise.all([bulk1P, bulk2P, evP, ctrlP, pingP]).then(() => {
-      done = true;
-    });
-    for (let round = 0; round < 200 && (!done || link.pendingCount() > 0); round++) {
-      while (link.pendingCount() > 0) {
-        link.deliverNext('client', 'control');
-        link.deliverNext('server', 'control');
-      }
-      if (!done) await new Promise((r) => setImmediate(r));
-    }
-    await allDone;
+    // Let the in-memory link drain on every send. A burst continuation can
+    // run after arbitrarily many turns of the caller's event loop.
+    await Promise.all([bulk1P, bulk2P, evP, ctrlP, pingP]);
+    link.flushAll();
 
     const pingIdx = wireFrames.findIndex((f) => f.type === FrameType.PING);
     const ctrlIdx = wireFrames.findIndex((f) => f.streamId === ctrlStream.id);

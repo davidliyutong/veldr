@@ -20,7 +20,7 @@ A machine's state is in the user's home (`~/.veldr[-<instance>]`, [02](02-multi-
 - **This host's**, `<data>/hosts/<host>/`: executables replaced while another host runs them, code-server's state, logs.
 - **Shared**, `<data>/`: what is named per host (databases, [38](38-sqlite-state.md); the hub's lock, so each host runs one hub of the namespace, [39](39-nodes.md#namespaces)) or by content (agent builds), and the hub's files (settings, keybindings, machines, vault), which the namespace's hubs on every host of the home share.
 
-Another host's directory unused for long loses its files except the terminal cores' executables and the QUIC helper, since a process may still run from them and removing one on NFS would end it ([deployment](../deployment.md#remote-resources), `backend/machine/housekeeping.ts`).
+Another host's directory unused for long loses its files except the terminal cores' executables, since a process may still run from them and removing one on NFS would end it ([deployment](../deployment.md#remote-resources), `backend/machine/housekeeping.ts`).
 
 ### The host's name in its files
 
@@ -33,6 +33,6 @@ Releases before the id named per-host files and directories with the host's key,
 
 ## Invariants
 
-- A process keeps the entries it found until it ends.
+- A process keeps the entries it found until it ends. The Rust node (`native/rust/crates/host/src/paths.rs`) is the runtime authority on machines: it passes its resolved directories and `hostId` to child Bun hosts over `CORE_CONTROL_FD` (and `--host` to `chat-host`), while TypeScript (`hostid.ts`, `hostdirs.ts`, `hostentry.ts`, caching `machineID()` per process) derives paths only without a Rust parent and must stay parity-tested with Rust. The node refreshes its own build, host directory and terminal database timestamps even when no machine plugin runs. Other hosts rely on those timestamps during cleanup.
 - The runtime directory is the user's and 0700, created or checked to be so, never a link.
 - Clones with one machine id and name act as one host; a clone needs a new machine id (`systemd-machine-id-setup`).

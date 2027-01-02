@@ -2,7 +2,7 @@
 // chatproto ChatError ({code, message}) and the routes' callers as the
 // same code with an HTTP status: the chat host's codes (chatproto's Code),
 // the machine's (offline, transport, not_running, upgrading,
-// no_terminal_core, start_failed), and the hub's own (wire.ts HubCode).
+// start_failed), and the hub's own (wire.ts HubCode).
 import { Fail } from '../../../backend/plugin-api/errors.ts';
 import { ChatProtoError, Code, type ChatError } from '../../../backend/plugin-api/chatproto.ts';
 import { NOT_RUNNING } from '../protocol.ts';
@@ -70,11 +70,8 @@ export function statusOf(code: string): number {
     case HubCode.Timeout:
       return 504;
     case 'upgrading':
-    case 'no_terminal_core':
     case 'handover_unconfirmed':
     case Code.SdkUnavailable:
-      // The machine's host makes way for another build, its terminal core
-      // does not run, or it has no Agent SDK and could not get it: later.
       return 503;
   }
   // The agent or the machine failed: start_failed, protocol, ended,

@@ -53,6 +53,65 @@ const ev = (agent: string, status: string, session = '', source = ''): DetectEve
   ...(source ? { session_source: source } : {}),
 });
 
+test('OSC activity reaches subscribers during a detection gap and survives a late session update', async () => {
+  const r = await start();
+  const c = await r.client();
+  await c.ready();
+  const agents = r.backend().agents;
+  const core = r.sim.core!;
+  agents.apply(ev('codex', 'idle', S1, SessionFrom.PID));
+  await c.agentData();
+  agents.suspend(true);
+  wantEventSession(await c.agentData(), '', '');
+
+  const report = (state: string) => ({ status: { state, app: 'codex' }, reported: true });
+  core.event('status', 't1', report('working'));
+  const activity = await c.agentData();
+  expect(activity.agent_status).toBe('working');
+  const current = await record(r);
+  expect(current).toMatchObject({ agent: 'codex', agent_status: 'working', agent_status_ms: activity.agent_status_ms });
+  wantSession(current, '', '');
+  expect(agents.isUnconfirmed('t1')).toBe(true);
+
+  agents.resume();
+  agents.applyDetected(ev('codex', 'idle', S2, SessionFrom.PID));
+  const updated = await c.agentData();
+  wantEventSession(updated, S2, SessionFrom.PID);
+  expect(updated).toMatchObject({ agent_status: 'working', agent_status_ms: current.agent_status_ms });
+  agents.applyDetected(ev('codex', 'working', S2, SessionFrom.PID));
+  expect(r.ws).toMatchObject([{ agent_status: 'idle' }, { agent_status: 'working' }]);
+
+  core.event('status', 't1', report('blocked'));
+  expect((await c.agentData()).agent_status).toBe('blocked');
+  core.event('status', 't1', { ...report('done'), turn: 1 });
+  expect((await c.agentData()).agent_status).toBe('done');
+  agents.seen('t1');
+  expect((await c.agentData()).agent_status).toBe('idle');
+  agents.applyDetected(ev('codex', 'done', S2, SessionFrom.PID));
+  expect((await record(r)).agent_status).toBe('idle');
+});
+
+test('a replacement snapshot supplies OSC activity until the program clears its report', async () => {
+  const r = await start();
+  const c = await r.client();
+  await c.ready();
+  await c.until('snapshot');
+  const agents = r.backend().agents;
+  agents.apply(ev('codex', 'idle'));
+  await c.agentData();
+  agents.suspend(true);
+  const terminal = { address: 't1', state: 'live', status: { state: 'working' }, reported: true };
+  r.sim.core!.notify(JSON.stringify({ method: 'missed', params: { seq: 3, terminals: [terminal] } }));
+  expect((await c.until('snapshot')).terminals).toMatchObject([{ agent: 'codex', agent_status: 'working' }]);
+  agents.resume();
+  agents.applyDetected(ev('codex', 'done'));
+  expect((await record(r)).agent_status).toBe('working');
+  r.sim.core!.event('status', 't1', { status: null });
+  expect(await c.until('event')).toMatchObject({ type: 'status', data: { status: null } });
+  agents.applyDetected(ev('codex', 'blocked'));
+  expect((await c.agentData()).agent_status).toBe('blocked');
+});
+
 // A terminal's session reaches its record and the terminal protocol's
 // agent events; a change of the session alone is no news: no /ws message,
 // and the status stays the core's. Sessions that are not session ids with
@@ -308,8 +367,8 @@ async function redetected(r: Rig, streams: number): Promise<void> {
 
 // Through the machine's agent: the detect stream asks for sessions while
 // the agents feature is on; its events reach the record, a session without
-// a /ws message; switching sessions off opens the stream again without
-// them, and the record loses it.
+// a /ws message; switching sessions off closes the stream and
+// drops its session binding.
 test('sessions from the machine', async () => {
   const r = await start({
     sim: (s) =>
@@ -328,15 +387,14 @@ test('sessions from the machine', async () => {
   expect(r.sim.detects.map((x) => x.sessions)).toEqual([true]);
 
   r.tc.setSetting('plugins.agents.enabled', false);
-  // The agent found again without its session: the record loses it, no
-  // /ws message.
+  // The last status remains, without session authority.
   d = await c.agentData();
   expect([d.agent, d.agent_status]).toEqual(['claude', 'idle']);
   wantEventSession(d, '', '');
   wantSession(await record(r), '', '');
   expect(r.ws.length).toBe(1);
-  await waitFor('detection resumed without sessions', () => r.sim.detects[0].closed && r.sim.openDetects().length === 1);
-  expect(r.sim.openDetects().map((x) => x.sessions)).toEqual([false]);
+  await waitFor('detection stopped', () => r.sim.detects[0].closed);
+  expect(r.sim.detects).toHaveLength(1);
 });
 
 // Switching sessions off and on again makes the machine detect the agent
@@ -350,7 +408,8 @@ test('a switch notifies once', async () => {
   expect(await c.agentData()).toMatchObject({ agent: 'claude', agent_status: 'done' });
   for (const [i, on] of [false, true].entries()) {
     r.tc.setSetting('plugins.agents.enabled', on);
-    await redetected(r, i + 2);
+    if (on) await redetected(r, 2);
+    else await waitFor('detection stopped', () => r.sim.detects[0].closed);
     expect((await record(r)).agent_status).toBe('done');
     await new Promise((res) => setTimeout(res, 0));
     expect([i, r.ws]).toEqual([i, [expect.objectContaining({ agent: 'claude', agent_status: 'done' })]]);
@@ -369,8 +428,11 @@ test('changing the plugin interrupts a detect retry delay', async () => {
   await waitFor('the stream ended', () => r.backend().agents.isUnconfirmed('t1'));
   expect(r.sim.detects).toHaveLength(1);
   r.tc.setSetting('plugins.agents.enabled', false);
+  await r.tc.hub.plugins.idle();
+  expect(r.sim.detects).toHaveLength(1);
+  r.tc.setSetting('plugins.agents.enabled', true);
   await redetected(r, 2);
-  expect(r.sim.detects.map((x) => x.sessions)).toEqual([true, false]);
+  expect(r.sim.detects.map((x) => x.sessions)).toEqual([true, true]);
   expect([(await record(r)).agent, r.ws.length]).toEqual(['claude', 1]);
 });
 

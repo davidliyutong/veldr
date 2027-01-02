@@ -9,7 +9,8 @@ import { Ban, CircleAlert, CircleCheck, type LucideIcon } from 'lucide-react';
 import { create } from 'zustand';
 import { t } from '@host/i18n';
 import { confirmDialog } from '@workspace/ui/dialogState';
-import { Truncate, type MenuEntry } from '@workspace/ui';
+import type { MenuEntry } from '@workspace/ui/contextMenu';
+import { Truncate } from '@workspace/ui/Truncate';
 import { when } from '@workspace/ui/time';
 
 /** Whether the popover shows, and since when what finished counts as seen
@@ -39,7 +40,12 @@ export async function confirmCancel(name: string, cancel: () => void): Promise<v
   if (ok) cancel();
 }
 
-const icons: Record<string, LucideIcon> = { done: CircleCheck, failed: CircleAlert, interrupted: CircleAlert, cancelled: Ban };
+const icons: Record<string, LucideIcon> = {
+  done: CircleCheck,
+  failed: CircleAlert,
+  interrupted: CircleAlert,
+  cancelled: Ban,
+};
 
 export interface RowProps {
   status: string;

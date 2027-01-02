@@ -64,7 +64,25 @@ describe('a long task', () => {
     pass(1000);
     act(() => h.update({ done: 1000, detail: 'notes.zip' }));
     expect(bar.getAttribute('aria-valuenow')).toBe('25');
+    expect($('.ui-task-fill')!.style.transform).toBe('scaleX(0.25)');
     expect($('.ui-task-percent')!.textContent).toBe('25%');
+    // Non-finite or negative percent values clamp cleanly to scaleX(0) rather than scaleX(NaN).
+    render(
+      <TaskProgress
+        task={{
+          id: 'nan',
+          title: 'Bad',
+          state: 'running',
+          percent: Number.NaN,
+          unit: 'bytes',
+          background: false,
+          startedAt: 0,
+          registration: 1,
+        }}
+      />,
+    );
+    expect($('.ui-task-fill')!.style.transform).toBe('scaleX(0)');
+    render(<Shown id="up" />);
     // 1000 bytes in a second: 1 KB/s, 3 s left.
     const detail = $('[data-detail]')!.textContent!;
     expect(detail).toContain(t('ui.task.amount', { done: '1000 B', total: '3.9 KB' }));

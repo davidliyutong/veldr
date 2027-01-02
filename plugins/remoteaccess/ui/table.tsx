@@ -1,9 +1,11 @@
 import { confirmDialog } from '@workspace/ui/dialogState';
-import { useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Search } from 'lucide-react';
 import { accessErrorText, type ApiResult } from './accessApi';
 import { t } from '@host/i18n';
+import { confirmWork } from '@host/workOwner';
 import { restoreRecord, usePersistentState } from '@workspace/ui/persistentState';
+import { remoteWork, useRemoteWork } from './work';
 import {
   disabledTriggerProps,
   runBatch,
@@ -22,53 +24,93 @@ export function namesOf(names: readonly string[], shown = 5): string {
   return names.length > shown ? t('access.batch.andMore', { list, n: names.length - shown }) : list;
 }
 
-export function confirmPairing(devices: readonly { device: string; key: string }[]) {
+export function confirmPairing(devices: readonly { device: string; key: string }[], signal?: AbortSignal) {
   const n = devices.length;
   if (n === 1) {
     const device = devices[0]!;
-    return confirmDialog({
-      title: t('access.pairing.approveTitle', device),
-      message: t('access.pairing.approveConfirm', device),
-      confirm: t('remote.pair.approve'),
-    });
+    return confirmDialog(
+      {
+        title: t('access.pairing.approveTitle', device),
+        message: t('access.pairing.approveConfirm', device),
+        confirm: t('remote.pair.approve'),
+      },
+      signal,
+    );
   }
-  return confirmDialog({
-    title: t('remote.pair.approveNTitle', { n }),
-    message: t('remote.pair.approveNMessage', { n, names: namesOf(devices.map((d) => t('remote.pair.deviceFor', d))) }),
-    confirm: t('remote.pair.approveNConfirm', { n }),
-  });
+  return confirmDialog(
+    {
+      title: t('remote.pair.approveNTitle', { n }),
+      message: t('remote.pair.approveNMessage', { n, names: namesOf(devices.map((d) => t('remote.pair.deviceFor', d))) }),
+      confirm: t('remote.pair.approveNConfirm', { n }),
+    },
+    signal,
+  );
 }
 
-/** A row and a selection use the same operation. Reload once, even on partial success. */
-export function useTableChanges(onError: (msg: string | undefined) => void, onChanged: () => void, readOnly: string | false = false) {
-  const [busy, setBusy] = useState(false);
+/** A row and a selection use the same operation. Reload once, even on partial
+ * success; switching sub-tabs or closing Settings never drops errors or skips
+ * the reload. */
+export function useTableChanges(
+  workKey: string,
+  onError: (msg: string | undefined) => void,
+  onChanged: () => void,
+  readOnly: string | false = false,
+) {
+  const workState = useRemoteWork(workKey);
+  const [confirming, setConfirming] = useState(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const busy = confirming || workState?.kind === 'running';
   const reason: DisabledReason | undefined = readOnly ? { text: readOnly } : busy ? 'running' : undefined;
   const run = async (
     items: readonly { id: string }[],
     action: (id: string) => Promise<ApiResult<unknown>>,
-    ask?: () => Promise<boolean>,
+    ask?: (signal: AbortSignal) => Promise<boolean>,
   ) => {
     if (reason || !items.length) return;
-    setBusy(true);
-    try {
-      if (ask && !(await ask())) return;
+    const exec = async () => {
       const { done, failed } = await runBatch(items, async ({ id }) => {
         const res = await action(id);
         if (!res.ok) throw new Error(accessErrorText(res.error));
       });
-      const first = failed[0]?.error;
-      const error = first instanceof Error ? first.message : String(first);
-      onError(
-        !failed.length
-          ? undefined
-          : items.length === 1
-            ? error
-            : t('access.batch.failed', { n: failed.length, total: items.length, error }),
-      );
       if (done.length) onChanged();
-    } finally {
-      setBusy(false);
+      if (failed.length) {
+        const first = failed[0]?.error;
+        const error = first instanceof Error ? first.message : String(first);
+        throw new Error(items.length === 1 ? error : t('access.batch.failed', { n: failed.length, total: items.length, error }));
+      }
+    };
+    let settled;
+    if (ask) {
+      setConfirming(true);
+      try {
+        settled = await confirmWork(
+          remoteWork,
+          workKey,
+          async (signal) => {
+            try {
+              return await ask(signal);
+            } finally {
+              if (mountedRef.current) setConfirming(false);
+            }
+          },
+          exec,
+          { retain: 'none' },
+        );
+      } finally {
+        if (mountedRef.current) setConfirming(false);
+      }
+    } else {
+      settled = await remoteWork.run(workKey, exec, { retain: 'none' });
     }
+    if (!mountedRef.current || !settled) return;
+    if (settled.kind === 'done') onError(undefined);
+    else if (settled.kind === 'failed') onError(settled.error);
   };
   return { reason, run };
 }

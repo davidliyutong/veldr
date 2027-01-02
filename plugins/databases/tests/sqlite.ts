@@ -43,8 +43,9 @@ export function sqliteMachine() {
     environ: () => ({}),
     hcSocket: '',
     coreKind: async () => null,
-    runHidden: async () => {},
-    killHidden: async () => false,
+    launchService: async () => {
+      throw Error('unexpected service launch');
+    },
     sessions: () => [],
     client: 'hub',
     session: {

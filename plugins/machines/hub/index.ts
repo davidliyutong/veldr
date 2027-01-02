@@ -20,7 +20,7 @@ import { authCommand } from '../../../backend/plugin-api/owned/machines.ts';
 import type { HubSSH } from '../../../backend/plugin-api/owned/machines.ts';
 import { knownHosts, readKnownHosts, removeKnownHost } from '../../../backend/plugin-api/owned/machines.ts';
 import type { SpawnPty } from '../../../backend/plugin-api/owned/machines.ts';
-import { sshSecrets } from '../../vault/hub/contract.ts';
+import { sshSecrets } from './contract.ts';
 import { MAX_ANSWER, SSHLogins, type LoginStep, type SSHLoginsOptions } from './sshlogin.ts';
 import { isSecretKind } from '../shared/contract.ts';
 import { read as readSSHConfig, type Host } from './sshconfig.ts';
@@ -102,9 +102,13 @@ export const machinesPlugin = (options: Partial<MachinesOptions> = {}) =>
     // Sign-ins the hub answers ssh's prompts of: a page's, and those with
     // a secret the user saved in the vault (sshlogin.ts). The hosts' dial
     // asks for the latter when ssh could not authenticate without the user.
+    const credentials = ctx.contributions(sshSecrets);
     const logins = new SSHLogins({
       askpass: o.askpass ?? new Askpass({ dir: o.controlDir, hubSSH: o.hubSSH }),
-      secrets: ctx.optional(sshSecrets),
+      secrets: () => {
+        const providers = credentials.current();
+        return providers.length === 1 ? providers[0] : undefined;
+      },
       audit: ctx.audit,
       logger: ctx.logger,
       ...o.loginTiming,

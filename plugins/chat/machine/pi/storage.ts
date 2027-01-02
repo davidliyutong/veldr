@@ -4,7 +4,7 @@
 import { constants, realpathSync } from 'node:fs';
 import { lstat, readdir, rmdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { openNoLinksAsync, tryLock } from '../../../../backend/machine/sys/fs.ts';
+import { openNoLinksAsync, tryLock, unlock } from '../../../../backend/machine/sys/fs.ts';
 import { piHeader } from '../../../../backend/machine/agents/pi.ts';
 import { ensurePrivateDirSync } from '../../../../backend/shared/host/hostdirs.ts';
 import { validSessionId } from '../../../../backend/shared/agents/kinds.ts';
@@ -44,11 +44,19 @@ export class PiStorage {
       // Seed a v3 header with a private mode. This lets Pi open a known file
       // directly, without an ID-prefix search or a fallback to a new session.
       const fh = await openNoLinksAsync(file, flags | (resume ? 0 : constants.O_CREAT | constants.O_EXCL), 0o600);
+      let locked = false;
+      const releaseFd = () => {
+        if (locked) {
+          unlock(fh.fd);
+          locked = false;
+        }
+      };
       try {
         const stat = await fh.stat();
         if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid!() || (stat.mode & 0o077) !== 0)
           throw failure(chat.Code.NotAllowed);
         if (!tryLock(fh.fd)) throw failure(chat.Code.Busy);
+        locked = true;
         const project = realpathSync(cwd);
         if (resume) {
           const header = await piHeader(fh, id);
@@ -61,10 +69,12 @@ export class PiStorage {
           dir,
           file,
           close: async () => {
+            releaseFd();
             await fh.close().finally(release);
           },
         };
       } catch (e) {
+        releaseFd();
         await fh.close();
         throw e;
       }

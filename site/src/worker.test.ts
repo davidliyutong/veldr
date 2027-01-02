@@ -127,6 +127,13 @@ describe(`${DOMAIN} worker routes`, () => {
     expect(renderInstallScript(rawInstall, 'bad/../repo')).toBe(rawInstall);
   });
 
+  test('redirects /plugin to the directory with its search query', async () => {
+    const response = await handleSiteRequest(new Request(`https://${DOMAIN}/plugin?q=chat`), fakeEnv(), rawInstall);
+    expect(response.status).toBe(308);
+    expect(response.headers.get('Location')).toBe(`https://${DOMAIN}/plugins?q=chat`);
+    expectAllSecurityHeaders(response);
+  });
+
   test('redirects www.<domain> on / and /cli/install.sh to apex with security headers', async () => {
     for (const path of ['/', '/cli/install.sh?x=1']) {
       const redir = await handleSiteRequest(new Request(`https://www.${DOMAIN}${path}`), fakeEnv(), rawInstall);
@@ -173,7 +180,7 @@ extendedDescribe('shared CLI install.sh execution', () => {
     async () => {
       const tmp = mkdtempSync(join(tmpdir(), 'cli-install-test-'));
       const platform = 'linux-amd64';
-      const fakeCli = `#!/bin/sh\nif [ "\${1:-}" = "version" ]; then echo "${SLUG} v0.6.0-test"; exit 0; fi\nexit 0\n`;
+      const fakeCli = `#!/bin/sh\nif [ "$1" = verify-host ]; then echo host-ok; exit; fi\nif [ "\${1:-}" = "version" ]; then echo "${SLUG} v0.6.0"; exit 0; fi\nexit 0\n`;
       const member = `${SLUG}-${platform}/${SLUG}`;
       const archiveName = `${SLUG}-${platform}.tar.gz`;
       const aiArchiveName = `${SLUG}-ai-runtime-${platform}.tar.gz`;
@@ -221,7 +228,7 @@ extendedDescribe('shared CLI install.sh execution', () => {
         const installed = join(binDir, SLUG);
         expect(existsSync(installed)).toBe(true);
         expect(statSync(installed).mode & 0o777).toBe(0o755);
-        expect(ok.stdout).toContain(`${SLUG} v0.6.0-test`);
+        expect(ok.stdout).toContain(`${SLUG} v0.6.0`);
         // The one file a release installs.
         expect(readdirSync(binDir)).toEqual([SLUG]);
 
@@ -340,7 +347,7 @@ exit 8
 
         // Case 3: wget follows an allowed redirect and installs safely via mktemp staging.
         const platform = 'linux-amd64';
-        const fakeCli = `#!/bin/sh\nif [ "\${1:-}" = "version" ]; then echo "${SLUG} v0.6.0-wget"; exit 0; fi\nexit 0\n`;
+        const fakeCli = `#!/bin/sh\nif [ "$1" = verify-host ]; then echo host-ok; exit; fi\nif [ "\${1:-}" = "version" ]; then echo "${SLUG} v0.6.0-wget"; exit 0; fi\nexit 0\n`;
         const member = `${SLUG}-${platform}/${SLUG}`;
         const archiveName = `${SLUG}-${platform}.tar.gz`;
         const validArchive = await new Bun.Archive({ [member]: fakeCli }, { compress: 'gzip' }).bytes();

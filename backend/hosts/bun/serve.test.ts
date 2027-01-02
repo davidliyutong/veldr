@@ -273,12 +273,12 @@ describe('serve', () => {
         try {
           expect(session.mode).toBe('normal');
           const host = `${String(r.hubId)}.hub.localhost`;
-          const states = await sendHublinkRequest(session, {
+          const machines = await sendHublinkRequest(session, {
             method: 'GET',
-            url: `https://${host}/api/p/chat/states`,
+            url: `https://${host}/api/machines`,
             headers: { Host: host },
           });
-          expect(states.status).toBe(200);
+          expect(machines.status).toBe(200);
           // No device-class gate: under --machine none, mobile receives the same 404 unknown as desktop.
           const files = await sendHublinkRequest(session, {
             method: 'GET',

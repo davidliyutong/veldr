@@ -16,7 +16,7 @@
 #   8. the pinned terminal module and upstream releases (in
 #      backend/scripts/deps.ts) and the staged vt Wasm match their recorded
 #      SHA-256 digests; the helpers of native/ have well-formed toolchain
-#      pins and license notices for every Go module, and built ones match
+#      pins and license notices for every Rust crate, and built ones match
 #      dist/native/SHA256SUMS (backend/scripts/native.ts)
 #   9. every shared test vector (spec/vectors) is run by the web UI's
 #      tests
@@ -83,8 +83,8 @@
 #      and no plugin imports the old components/Picker (the kit's dropdowns)
 #  24. external reference datasets have a local owner, review and failure policy,
 #      replay tests and no raw snapshot imports outside the declared owner
-#  25. shared renderer reader factories have state declarations at direct
-#      production callers, including renamed imports and re-exports
+#  25. shared renderer reader and work-owner factories have state declarations
+#      at direct production callers, including renamed imports and re-exports
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail=0
@@ -105,11 +105,15 @@ if [[ -n "$hits" ]]; then
   echo "$hits"
   fail=1
 fi
-# The helpers of native/ carry no product name: the hub's build and the
-# desktop packaging name them.
-hits=$(grep -rniE --include='*.go' --include='*.zig' --include='*.c' --include='*.h' --include='*.sh' "\b${slug}\b" native 2>/dev/null || true)
+# The helpers of native/ and plugin native crates carry no product name: the
+# hub's build and the desktop packaging name them.
+native_dirs=(native)
+for d in plugins/*/native; do
+  [[ -d "$d" ]] && native_dirs+=("$d")
+done
+hits=$(grep -rniE --include='*.zig' --include='*.c' --include='*.h' --include='*.sh' --include='*.rs' --include='*.toml' "\b${slug}\b" "${native_dirs[@]}" 2>/dev/null || true)
 if [[ -n "$hits" ]]; then
-  echo "the product name in native/ (helpers carry none):"
+  echo "the product name in native/ or plugins/*/native (helpers carry none):"
   echo "$hits"
   fail=1
 fi
@@ -286,10 +290,6 @@ while IFS= read -r entry; do
     if [[ "$f" =~ ^plugins/([^/]+)/ui/ && "$target" =~ ^plugins/${BASH_REMATCH[1]}/desktop/contract(\.ts)?$ ]]; then
       continue
     fi
-    # The shell shares only the import-free Web App catalog contract.
-    if [[ "$f" == desktop/* && "$target" =~ ^plugins/webapps/shared/contract(\.ts)?$ ]]; then
-      continue
-    fi
     if [[ "$target" =~ ^plugins/[^/]+/ui(/|$) && "$f" != plugins/*/ui/* ]]; then
       echo "$f:$line: only the renderer plugin host and the owning plugin may import '$spec'"
       xref_bad=1
@@ -443,8 +443,11 @@ echo "==> web plugin import and string boundaries"
 bun backend/scripts/plugin-boundaries.ts --check || fail=1
 bun backend/scripts/renderer-layers.ts || fail=1
 
-echo "==> shared renderer reads have state owners"
-bun scripts/dev.ts inventory --readers >/dev/null || fail=1
+echo "==> shared renderer reads and work owners have state declarations"
+readers_json=$(bun scripts/dev.ts inventory --readers) || fail=1
+if [[ -n "${readers_json:-}" ]]; then
+  bun -e 'const r = JSON.parse(process.argv[1]!); if (!r.workOwnerEntry) throw Error("Missing @host/workOwner check in readerInventory");' "$readers_json" || fail=1
+fi
 
 echo "==> backend layer order and hublink transport boundaries"
 bun backend/scripts/layers.ts --check || fail=1

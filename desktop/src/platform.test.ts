@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { DOMAIN, SLUG } from '../../backend/shared/lib/brand';
-import { APP_ID, hubResources, reverseDomain, foldersOf, keyPlatform, quitsWithLastWindow, uiDir } from './platform';
+import { DOMAIN, NAME, SLUG } from '../../backend/shared/lib/brand';
+import { APP_ID, hubResources, installerName, reverseDomain, foldersOf, keyPlatform, quitsWithLastWindow, uiDir } from './platform';
 
 test('the keybindings, the last window and the app id by platform', () => {
   assert.equal(keyPlatform('darwin'), 'mac');
@@ -33,6 +33,11 @@ test("the hub executable and Stage 1 machine archives are in the app's bundle, o
     machines: join('C:\\App\\resources', 'machines'),
     aiRuntime: join('C:\\App\\resources', 'ai-runtime'),
   });
+  assert.deepEqual(hubResources('C:\\App\\resources', 'C:\\repo', 'win32', 'arm64'), {
+    hub: join('C:\\App\\resources', 'bin', `${SLUG}.exe`),
+    machines: join('C:\\App\\resources', 'machines'),
+    aiRuntime: join('C:\\App\\resources', 'ai-runtime'),
+  });
   assert.deepEqual(hubResources(undefined, '/repo', 'darwin', 'arm64'), {
     hub: join('/repo', 'dist', `${SLUG}-darwin-arm64`),
     machines: join('/repo', 'dist', 'release'),
@@ -43,6 +48,13 @@ test("the hub executable and Stage 1 machine archives are in the app's bundle, o
     machines: join('/repo', 'dist', 'release'),
     aiRuntime: join('/repo', 'dist', 'ai-runtime'),
   });
+  assert.deepEqual(hubResources(undefined, '/repo', 'win32', 'arm64'), {
+    hub: join('/repo', 'dist', `${SLUG}-windows-arm64.exe`),
+    machines: join('/repo', 'dist', 'release'),
+    aiRuntime: join('/repo', 'dist', 'ai-runtime'),
+  });
+  assert.equal(installerName('1.2.0', 'win32', 'x64', false), `${NAME}-1.2.0-win-x64.exe`);
+  assert.equal(installerName('1.2.0', 'win32', 'arm64', false), `${NAME}-1.2.0-win-arm64.exe`);
 });
 
 test(

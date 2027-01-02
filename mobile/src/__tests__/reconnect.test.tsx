@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { generateX25519KeyPair } from '../../../backend/shared/proto/hublink/crypto.ts';
 import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION } from '../../../backend/shared/proto/hublink/hello.ts';
 import { openClientSession } from '../../../backend/shared/proto/hublink/session.ts';
+import { requestStreams } from '../../../backend/shared/proto/hublink/bridge/transfer.ts';
 import type { Transport as BackendTransport } from '../../../backend/shared/proto/hublink/transport.ts';
 import type { MobileAppProps } from '../App.tsx';
 import type { ConnectRtc } from '../app/useMobileHub.ts';
@@ -667,10 +668,14 @@ describe('a terminal agent the Hub says is gone', () => {
     const phone = await pairedPhone([['lab', lab]]);
     const { opsClient: ops } = await mount(phone.store, phone.connectWss);
     await until(() => state().connectionStatus === 'connected');
+    await until(() => !state().syncing && state().machines.some((m) => m.id === 'm1'));
     await elapse(1_100);
+    // Preserve the Hub's SSH target. Changing it retires the terminal records
+    // when the next machine update arrives.
+    const ready = { ...state().machines.find((m) => m.id === 'm1')!, status: 'ready' as const };
     act(() =>
       useMobileStore.setState({
-        machines: [{ id: 'm1', label: 'GPU Box', kind: 'ssh', status: 'ready' }],
+        machines: [ready],
         terminalRecords: { m1: { t9: { address: 't9', state: 'live', title: 'refactor', agent: 'claude', agent_status: 'blocked' } } },
       }),
     );
@@ -679,17 +684,17 @@ describe('a terminal agent the Hub says is gone', () => {
       invokes.mock.calls.filter(([op]) => op === 'terminal.layout').map(([, params]) => (params as { machineId?: string })?.machineId);
     const clearReads = () => invokes.mockClear();
     const agent = () => state().terminalRecords.m1?.t9?.agent;
-    return { lab, reads, clearReads, agent };
+    return { lab, ops, ready, reads, clearReads, agent };
   }
 
   it('without agent_left (a Hub of an earlier release, which said so also when it stopped observing) stays, and its machine is read again on coming back', async () => {
-    const { lab, reads, clearReads, agent } = await phoneWithAgent();
+    const { lab, ops, ready, reads, clearReads, agent } = await phoneWithAgent();
     /** Hides the page and shows it again a second later, m1 ready (this
      * Hub never connects it, and tells so once a read follows it). */
     const away = async () => {
       await show('hidden');
       await elapse(1_000);
-      act(() => useMobileStore.setState({ machines: [{ id: 'm1', label: 'GPU Box', kind: 'ssh', status: 'ready' }] }));
+      act(() => useMobileStore.setState({ machines: [ready] }));
       await show('visible');
       await elapse(500);
     };
@@ -700,13 +705,19 @@ describe('a terminal agent the Hub says is gone', () => {
     // Again moments later: read lately, it is not.
     await away();
     expect(reads()).toEqual([]);
+    let delivered = false;
+    cleanups.push(
+      ops.onEvents((ev) => {
+        if (ev.event === 'agent.update' && ev.data.terminal === 't9') delivered = true;
+      }),
+    );
     await act(async () => {
       lab.hub.machines.publishAgent({
         m: 'm1',
         data: { agent: null, agent_status: null, display_agent: null, terminal: 't9', title: '' },
       });
     });
-    await elapse(200);
+    await until(() => delivered);
     expect(agent()).toBe('claude');
     expect(reads()).toEqual([]);
     // Back to the front moments after the last read: this machine is read again.
@@ -729,6 +740,36 @@ describe('a terminal agent the Hub says is gone', () => {
 });
 
 describe('attaching again to what the Hub ended', () => {
+  it('retries a channel refused during a workspace restart on the same authenticated connection', async () => {
+    const lab = hubRig(cleanups);
+    const phone = await pairedPhone([['lab', lab]]);
+    const fetch = lab.hub.fetch.bind(lab.hub);
+    let subscriptions = 0;
+    let restart!: () => void;
+    vi.spyOn(lab.hub, 'fetch').mockImplementation((request, peer) => {
+      if (new URL(request.url).pathname === '/ws') {
+        const stream = requestStreams.get(request)!;
+        restart = () => stream.cancel(undefined, 'workspace_restarting');
+        if (++subscriptions === 2) {
+          restart();
+          return Promise.resolve(new Response(null, { status: 503 }));
+        }
+      }
+      return fetch(request, peer);
+    });
+    await mount(phone.store, phone.connectWss);
+    await until(() => subscriptions === 1 && state().machines.length > 0 && !state().syncing);
+    act(() => restart());
+    await elapse(1_000);
+    await until(() => subscriptions === 2 && !state().syncing);
+    await elapse(1_999);
+    expect(subscriptions).toBe(2);
+    await elapse(1);
+    await until(() => subscriptions === 3 && !state().syncing && !state().syncError);
+    expect(state().connectionStatus).toBe('connected');
+    expect(lab.urls).toHaveLength(1);
+  });
+
   it('a chat the Hub detached is attached again with backoff while it is shown', async () => {
     vi.spyOn(Math, 'random').mockReturnValue(0.5);
     const lab = hubRig(cleanups);

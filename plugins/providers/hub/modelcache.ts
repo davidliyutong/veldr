@@ -5,9 +5,8 @@
 // hub's database (hub-<host>.db, feature "providers") so that the model
 // pickers work after a restart and without the network. One row per entry,
 // replaced by each refresh and deleted with its entry (docs/deployment.md).
-import { hubWorker } from '../../../backend/plugin-api/worker.ts';
+import { hubWorker, StateWorker, type StateWorkerClient, type StateWorkerPool } from '../../../backend/plugin-api/worker.ts';
 import type { Logger } from '../../../backend/plugin-api/log.ts';
-import { StateWorker } from '../../../backend/plugin-api/worker.ts';
 import { NewerError, openShared, type DB } from '../../../backend/plugin-api/store.ts';
 import type { ModelInfo, ModelList } from '../shared/types.ts';
 import type { ProvidersWorkerData, operations } from './state-worker.ts';
@@ -38,6 +37,7 @@ export class ModelCacheStore {
   readonly #file: string;
   readonly #log: (line: string) => void;
   #newerTold = false;
+  #closed = false;
 
   constructor(file: string, log: (line: string) => void) {
     this.#file = file;
@@ -45,6 +45,7 @@ export class ModelCacheStore {
   }
 
   #use<T>(fn: (db: DB, writable: boolean) => T): T | undefined {
+    if (this.#closed) return undefined;
     let db: DB | undefined;
     try {
       db = openShared(this.#file);
@@ -103,6 +104,10 @@ export class ModelCacheStore {
       if (writable) db.run('DELETE FROM ai_provider_models WHERE provider = ?', scoped(provider));
     });
   }
+
+  close(): void {
+    this.#closed = true;
+  }
 }
 
 /** The table in memory (tests, a hub without a settings file). */
@@ -120,16 +125,19 @@ export class MemoryModelCache implements ModelCache {
   }
 }
 
-type Worker = StateWorker<ReturnType<typeof operations>>;
+type Worker = StateWorkerClient<ReturnType<typeof operations>>;
 
 /** The table through the hub's state worker (node:sqlite off the event loop). */
 export class WorkerModelCache implements ModelCache {
   readonly #worker: Worker;
   readonly #log: Logger;
 
-  constructor(file: string, log: Logger) {
+  constructor(file: string, log: Logger, pool?: StateWorkerPool) {
     this.#log = log;
-    this.#worker = new StateWorker(() => hubWorker<ProvidersWorkerData>({ kind: 'providers', path: file }), log);
+    const data: ProvidersWorkerData = { kind: 'providers', path: file };
+    this.#worker = pool?.ownsDomain(file)
+      ? pool.open<ReturnType<typeof operations>>(data, { name: 'providers', onLog: log })
+      : new StateWorker(() => hubWorker<ProvidersWorkerData>(data), log);
   }
 
   async #use<T>(f: (w: Worker, signal: AbortSignal) => Promise<T>, fallback: T): Promise<T> {

@@ -37,6 +37,7 @@ import { hubDBBeside, hubDBName } from '#shared/store/hubdb.ts';
 import { Keybindings } from '#kernel/config/keybindings/index.ts';
 import { hubWorker } from '#shared/lib/hub-worker.ts';
 import { StateWorker } from '#shared/lib/state-worker.ts';
+import { StateWorkerPool } from '#shared/lib/state-worker-pool.ts';
 import type { maintenance } from './hub-state-worker.ts';
 import { lockHub } from '#kernel/config/hublock.ts';
 import { besideSettings, settingsPath } from '#kernel/config/paths.ts';
@@ -53,7 +54,7 @@ import { Machines } from '#kernel/machines/manager.ts';
 import { Registry } from '#kernel/machines/registry.ts';
 import { loadSpecs, validTarget, type Spec } from '#kernel/machines/spec.ts';
 import { dialNode } from '#kernel/machines/transport/local.ts';
-import { resolveHubQuicBinary, resolveQuicHost, tryUpgradeToQuic } from '#kernel/machines/transport/quic.ts';
+import { resolveQuicHost, tryUpgradeToQuic } from '#kernel/machines/transport/quic.ts';
 import { dialWithLogin } from '#kernel/machines/transport/askpass.ts';
 import { DownloadFailures, dialSSH, type Installs } from '#kernel/machines/transport/ssh.ts';
 import { requireSSH, type HubSSH } from '#kernel/machines/transport/hubssh.ts';
@@ -312,6 +313,7 @@ export function selectSpecs(specs: Spec[], localMachineOnly: boolean, extraSSH: 
 }
 
 export interface ComposeOptions {
+  namespaceLock?: ReturnType<typeof lockHub>;
   /** The namespace of the machines' nodes, whose data directory on the
    * hub host holds the hub's files (settingsPath), shared with every hub
    * of the namespace. */
@@ -342,10 +344,6 @@ export interface ComposeOptions {
    * (serve) or the desktop app's built-in hub, and whether a failure of
    * what a flag asks for stops it (serve). Default: built-in, not strict. */
   publish?: { headless: boolean; strictFlags: boolean };
-  /** Optional path to the Go/Pion WebRTC L0 transport helper binary (`<slug>-rtc`). */
-  rtcBin?: string;
-  /** Optional path to the Go/quic-go Hub↔Node QUIC transport helper binary (`<slug>-quic`). */
-  quicBin?: string;
   logger: Logger;
 }
 
@@ -379,9 +377,10 @@ export function composeHub(o: ComposeOptions): Composed {
   } catch (e) {
     logger(`settings are not saved: ${(e as Error).message}`);
   }
-  const lock = settingsFile ? lockHub(settingsFile) : undefined;
+  const lock = o.namespaceLock ?? (settingsFile ? lockHub(settingsFile) : undefined);
   let stopSettingsPush: (() => void) | undefined;
   let stopNotifications: (() => void) | undefined;
+  let ownHubDbPool: StateWorkerPool | undefined;
   try {
     if (settingsFile) {
       reportAdoption(settingsFile, logger);
@@ -462,6 +461,8 @@ export function composeHub(o: ComposeOptions): Composed {
           return dialSSH(
             {
               target: spec.target ?? '',
+              machineKey: spec.id,
+              transport: settings.string(TRANSPORT, spec.id),
               controlDir,
               config: cfg?.args,
               configCwd: cfg?.cwd,
@@ -486,11 +487,9 @@ export function composeHub(o: ComposeOptions): Composed {
       upgradeTransport: async (spec, session, sshConn, signal) => {
         const mode = settings.string(TRANSPORT, spec.id);
         if (mode === 'yamux') return null;
-        const quicBin = resolveHubQuicBinary({ quicBin: o.quicBin });
-        if (!quicBin) return null;
         const host = resolveQuicHost(spec, sshConn);
         if (!host) return null;
-        return tryUpgradeToQuic(session, { host, quicBin, logger, signal });
+        return tryUpgradeToQuic(session, { host, instance: nodeInstance, logger, signal });
       },
     });
 
@@ -500,8 +499,18 @@ export function composeHub(o: ComposeOptions): Composed {
     const { devices } = access;
     const base = settingsFile && dirname(settingsFile);
     const catalog = o.catalog;
-    const packages = base && o.checkModule ? new PluginPackages(base, catalog, o.checkModule, o.distributions) : undefined;
+    const packages =
+      base && o.checkModule ? new PluginPackages(base, catalog, o.checkModule, o.distributions, payloads.offline) : undefined;
     let closePackages: (() => Promise<void>) | undefined;
+    const hubDbPath = settingsFile ? hubDBBeside(settingsFile, 'settings') : '';
+    if (!o.inputs?.stateWorkerPool && hubDbPath) {
+      ownHubDbPool = new StateWorkerPool({
+        domain: hubDbPath,
+        openWorker: () => hubWorker({ kind: 'pool' }),
+        onLog: logger,
+      });
+    }
+    const stateWorkerPool = o.inputs?.stateWorkerPool ?? ownHubDbPool;
     const hub = createHub({
       hubId: identity.hubId,
       guard: o.guard,
@@ -529,7 +538,16 @@ export function composeHub(o: ComposeOptions): Composed {
               report(error);
             }
           },
-      host: { offline: payloads.offline, controlDir, hubSSH: o.hubSSH, payloads, home: () => userHomeDir(), verifyKey: '', ...o.inputs },
+      host: {
+        offline: payloads.offline,
+        controlDir,
+        hubSSH: o.hubSSH,
+        payloads,
+        home: () => userHomeDir(),
+        verifyKey: '',
+        ...o.inputs,
+        stateWorkerPool,
+      },
     });
     const hublink = new HublinkServer({ hub, identity, access, audit: o.audit, logger });
     const publisher = new HubPublisher({
@@ -545,7 +563,6 @@ export function composeHub(o: ComposeOptions): Composed {
         // beside its identity; without a data directory, ephemeral in memory.
         selfSignedFile: settingsFile && besideSettings(settingsFile, 'hub-wss'),
         cloudFile: settingsFile && besideSettings(settingsFile, 'hub-cloud'),
-        rtcBin: o.rtcBin,
         headless: o.publish?.headless ?? false,
         strictFlags: o.publish?.strictFlags ?? false,
         offline: payloads.offline,
@@ -621,6 +638,10 @@ export function composeHub(o: ComposeOptions): Composed {
           // Hand edits of the settings, keybindings and web apps apply without a restart.
           const watching = Promise.all([settings.watch(signal), keybindings.watch(signal)]).catch(() => {});
           const running = hub.run(signal);
+          const trust =
+            packages && !payloads.offline
+              ? hub.ready.then(() => packages.followTrust(signal, (err) => logger('plugin trust: ' + String(err)))).catch(() => {})
+              : undefined;
           await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
           // Restore can still be reading packages when a launch is cancelled.
           if (packages) {
@@ -631,18 +652,23 @@ export function composeHub(o: ComposeOptions): Composed {
           const unpublished = publisher.close();
           let timer: ReturnType<typeof setTimeout> | undefined;
           const late = await Promise.race([
-            running.then(() => false),
+            // Maintenance ends its own thread, which a stalled disk can hold.
+            Promise.all([running, tidying, trust]).then(() => false),
             new Promise<boolean>((r) => {
               timer = setTimeout(() => r(true), 15_000);
             }),
           ]);
           clearTimeout(timer);
-          if (late) logger('machines did not disconnect within 15s');
-          await tidying;
+          if (late) logger('machines or database maintenance did not stop within 15s');
           await watching;
           await unpublished;
           await hublink.close();
         } finally {
+          try {
+            await ownHubDbPool?.close();
+          } catch (e) {
+            logger(`hub state worker pool: ${(e as Error).message}`);
+          }
           try {
             stopNotifications?.();
           } finally {
@@ -660,6 +686,7 @@ export function composeHub(o: ComposeOptions): Composed {
       },
     };
   } catch (e) {
+    void ownHubDbPool?.close().catch(() => {});
     try {
       stopNotifications?.();
     } finally {

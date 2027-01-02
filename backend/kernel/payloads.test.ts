@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { BRIDGE_EXT, HUB_BIN } from '#shared/lib/brand.ts';
+import { HUB_BIN } from '#shared/lib/brand.ts';
 import { dirFiles, layered, payloads, type Files } from './payloads.ts';
 
 const dirs: string[] = [];
@@ -71,12 +71,6 @@ test("the video encoder of musl's machines", async () => {
   expect((await p.encoder('linux', 'arm64', 'musl')).gz.equals(musl)).toBe(true);
   expect((await p.encoder('linux', 'arm64')).gz.equals(glibc)).toBe(true);
   await expect(p.encoder('linux', 'amd64', 'musl')).rejects.toThrow();
-});
-
-test('the bridge extension, when the build has it', async () => {
-  const vsix = Buffer.from('PK vsix');
-  expect(await payloads({ files: mapFiles(new Map([[`ext/${BRIDGE_EXT}.vsix`, vsix]])) }).bridgeVSIX()).toEqual(vsix);
-  expect(await payloads({ files: mapFiles(new Map()) }).bridgeVSIX()).toBeNull();
 });
 
 // Files below a directory never leave it; the first source that has a

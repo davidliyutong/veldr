@@ -2,7 +2,7 @@ import type { ClaimedCode, LiveCode } from '@workspace/hub-contract/pairing';
 import { confirmDialog } from '@workspace/ui/dialogState';
 import type { MenuEntry } from '@workspace/ui/contextMenu';
 import { copyWithFeedback, EmptyState, Switch, Tooltip, type CollectionTargets } from '@workspace/ui';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Plus, RefreshCw, X } from 'lucide-react';
 import { type PairingSnapshot } from './accessApi';
 import { t, type MessageKey } from '@host/i18n';
@@ -12,6 +12,7 @@ import { deviceClassLabel, formatCountdown } from './labels';
 import { PendingRequests } from './PendingRequests';
 import { AccessTable, confirmPairing, useTableChanges, namesOf, TableButton, useTableView } from './table';
 import { useNow } from './ui';
+import { remoteWork, useRemoteWork } from './work';
 import {
   approvePairCode,
   cancelPairCode,
@@ -42,6 +43,28 @@ function ModeSwitch({
   const state = useSettings((s) => s.values[setting]);
   const on = typeof state?.value === 'boolean' ? state.value : fallback;
   const [error, setError] = useState<string>();
+  const workKey = `pairing:setting:${setting}`;
+  const workState = useRemoteWork(workKey);
+  const busy = workState?.kind === 'running';
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const toggle = async (next: boolean) => {
+    setError(undefined);
+    const settled = await remoteWork.run(
+      workKey,
+      async () => {
+        const e = await setSetting(setting, next);
+        if (e) throw new Error(e);
+      },
+      { retain: 'none' },
+    );
+    if (mountedRef.current && settled?.kind === 'failed') setError(settled.error);
+  };
   return (
     <SettingItem
       data-key={setting}
@@ -51,8 +74,10 @@ function ModeSwitch({
         <Switch
           checked={on}
           aria-label={label}
-          disabledReason={state?.locked === true ? { text: t('remote.lockedDesc') } : unavailable ? { text: unavailable } : undefined}
-          onChange={(next) => void setSetting(setting, next).then(setError)}
+          disabledReason={
+            state?.locked === true ? { text: t('remote.lockedDesc') } : unavailable ? { text: unavailable } : busy ? 'running' : undefined
+          }
+          onChange={(next) => void toggle(next)}
         />
       }
     >
@@ -161,7 +186,7 @@ function CodesTable({
   onChanged(): void;
 }) {
   const now = useNow(codes.some((c) => isLiveCode(c.state)));
-  const { reason, run } = useTableChanges(onError, onChanged);
+  const { reason, run } = useTableChanges('pairing:codes', onError, onChanged);
   const view = useTableView(
     'codes',
     codes,
@@ -180,19 +205,27 @@ function CodesTable({
   const openOf = (list: readonly PairCodeView[]) => list.filter((c) => c.state === PairCodeState.Waiting);
 
   const approveMany = (list: readonly ClaimedCode[]) =>
-    run(list, approvePairCode, () => confirmPairing(list.map(({ claim }) => ({ device: claim.deviceName, key: claim.fingerprint }))));
+    run(list, approvePairCode, (signal) =>
+      confirmPairing(
+        list.map(({ claim }) => ({ device: claim.deviceName, key: claim.fingerprint })),
+        signal,
+      ),
+    );
   const endMany = (list: readonly LiveCode[], how: 'reject' | 'withdraw') =>
-    run(list, cancelPairCode, () => {
+    run(list, cancelPairCode, (signal) => {
       const n = list.length;
       const names = namesOf(
         list.map((c) => (c.claim ? c.claim.deviceName : t('remote.pair.codeFor', { cls: deviceClassLabel(c.deviceClass) }))),
       );
-      return confirmDialog({
-        title: t(how === 'reject' ? 'remote.pair.rejectNTitle' : 'remote.code.withdrawNTitle', { n }),
-        message: t(how === 'reject' ? 'remote.pair.rejectNMessage' : 'remote.code.withdrawNMessage', { n, names }),
-        confirm: t(how === 'reject' ? 'remote.pair.rejectNConfirm' : 'remote.code.withdrawNConfirm', { n }),
-        danger: true,
-      });
+      return confirmDialog(
+        {
+          title: t(how === 'reject' ? 'remote.pair.rejectNTitle' : 'remote.code.withdrawNTitle', { n }),
+          message: t(how === 'reject' ? 'remote.pair.rejectNMessage' : 'remote.code.withdrawNMessage', { n, names }),
+          confirm: t(how === 'reject' ? 'remote.pair.rejectNConfirm' : 'remote.code.withdrawNConfirm', { n }),
+          danger: true,
+        },
+        signal,
+      );
     });
   /** Ends one code at once (as its row's button did), several after a question. */
   const end = (list: readonly LiveCode[], how: 'reject' | 'withdraw') =>

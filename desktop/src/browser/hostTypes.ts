@@ -1,4 +1,5 @@
 // Shared types, interfaces, and WebContentsView option builder for BrowserHost.
+import type { BrowserProxy, ProxiedSession } from './proxy';
 import type { WebPreferences, WindowOpenHandlerResponse } from 'electron';
 import type { BrowserNavError, BrowserStopFindAction } from '@workspace/desktop-contract';
 import type { ShellDiagnosticInput } from '../diagnostics';
@@ -54,7 +55,7 @@ export interface BrowserDownloadItemLike {
   once(event: 'done', listener: () => void): void;
 }
 
-export interface BrowserSessionLike {
+export interface BrowserSessionLike extends ProxiedSession {
   getUserAgent(): string;
   setUserAgent(ua: string): void;
   setPermissionRequestHandler(handler: (contents: unknown, permission: string, callback: (granted: boolean) => void) => void): void;
@@ -66,6 +67,10 @@ export interface BrowserSessionLike {
       callback: (res: { responseHeaders?: Record<string, string[]> }) => void,
     ) => void,
   ): void;
+  /** Electron's `webRequest.onSendHeaders`: every request, of a page or a worker. */
+  onSendHeaders?(
+    listener: (details: { url: string; resourceType: string; referrer?: string; webContents?: BrowserWebContentsLike }) => void,
+  ): void;
   onWillDownload(listener: (item: BrowserDownloadItemLike, webContents: BrowserWebContentsLike) => void): void;
   fetch(url: string, init?: RequestInit): Promise<Response>;
   clearStorageData(): Promise<void>;
@@ -75,6 +80,7 @@ export interface BrowserSessionLike {
 interface BrowserEvents {
   'will-navigate': [event: { preventDefault(): void }, url: string];
   'will-redirect': [event: { preventDefault(): void }, url: string];
+  'will-prevent-unload': [event: { preventDefault(): void }];
   'did-start-loading': [];
   'did-stop-loading': [];
   'did-navigate': [event: unknown, url: string];
@@ -96,6 +102,8 @@ interface BrowserEvents {
 
 export interface BrowserWebContentsLike extends LifecycleWebContentsLike {
   loadURL(url: string): Promise<void> | void;
+  /** Keeps WebRTC from connecting around the proxy, or lets it connect freely. */
+  setProxiedOnly?(on: boolean): void;
   getURL(): string;
   getTitle(): string;
   canGoBack(): boolean;
@@ -175,6 +183,8 @@ export interface BrowserHostDeps {
    * app has no detected icon). */
   onAppFavicon?: (app: string, dataUrl: string) => void;
   profiles: ProfileWhitelist;
+  /** The hosts reached through a node. */
+  proxy?: Pick<BrowserProxy, 'active' | 'attach' | 'ready'>;
   favicons: FaviconCache;
   getWindow(windowId: string): BrowserHostWindowLike | undefined;
   getSession(partition: string): BrowserSessionLike;
@@ -203,5 +213,9 @@ export interface BrowserViewEntry extends NativeEntry<BrowserWebContentsViewLike
   canGoBack: boolean;
   canGoForward: boolean;
   error?: BrowserNavError;
+  /** Its session could not be given the proxy routes: `url` was not requested. */
+  unrouted?: boolean;
+  /** Being loaded again because its routes changed: the page may not object. */
+  rerouting?: boolean;
   readonly mayPopup: () => boolean;
 }

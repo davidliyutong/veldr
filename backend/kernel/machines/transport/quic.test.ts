@@ -1,73 +1,56 @@
 // Unit tests for hub/node QUIC transport helpers and real end-to-end Hub <-> Node
-// SSH+Yamux -> QUIC/UDP loopback integration tests using the compiled Go quic-go helper.
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { spawnSync } from 'node:child_process';
+// SSH+Yamux -> in-process Rust QUIC/UDP loopback integration tests.
+import { beforeAll, describe, expect, test } from 'bun:test';
 import { createSocket } from 'node:dgram';
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { PassThrough } from 'node:stream';
-import { dirsOf, makeDirs } from '#shared/host/hostdirs.ts';
-import { DATA_DIR_NAME, env as brandEnv, SLUG } from '#shared/lib/brand.ts';
+import { execFileSync } from 'node:child_process';
+import { extendedDescribe } from '#shared/testdata/extended.ts';
+import { tempDir } from '#shared/testdata/tempdir.ts';
+import { startDial } from '#shared/native/dial.ts';
 import { discard } from '#shared/lib/log.ts';
-import { REPO_ROOT } from '#shared/lib/repo.ts';
+import { resolveNativeAddonSync } from '#shared/native/index.ts';
 import { Op, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
-import { pairDuplex } from '#shared/proto/yamux.ts';
-import { Agent } from '#machine/agent.ts';
-import { resolveNodeQuicBinary } from '#machine/quic.ts';
+import { NativeYamuxMux } from '#shared/proto/yamux.ts';
 import { sshSpec, waitFor, running } from '../../testing.ts';
 import { Machine } from '../machine.ts';
 import { Machines } from '../manager.ts';
 import { Registry } from '../registry.ts';
 import type { State } from '../spec.ts';
-import { formatHostPort, resolveHubQuicBinary, resolveQuicHost, tryUpgradeToQuic } from './quic.ts';
+import { formatHostPort, resolveQuicHost, tryUpgradeToQuic } from './quic.ts';
 import { AgentError, Session } from './session.ts';
 
-function countHelperProcesses(binPath: string): number {
-  const res = spawnSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' });
-  if (res.status !== 0 || !res.stdout) return 0;
-  let count = 0;
-  for (const line of res.stdout.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const sp = trimmed.indexOf(' ');
-    const pid = Number(sp > 0 ? trimmed.slice(0, sp) : trimmed);
-    if (pid === process.pid) continue;
-    if (trimmed.includes(binPath)) count++;
-  }
-  return count;
-}
+const hasNative = Boolean(resolveNativeAddonSync());
 
-/** Ends every running copy of the helper (SIGKILL), as a crash would. */
-function killHelperProcesses(binPath: string): number {
-  const res = spawnSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' });
-  let n = 0;
-  for (const line of (res.stdout ?? '').split('\n')) {
-    const trimmed = line.trim();
-    const pid = Number(trimmed.slice(0, trimmed.indexOf(' ')));
-    if (!pid || pid === process.pid || !trimmed.includes(binPath)) continue;
-    try {
-      process.kill(pid, 'SIGKILL');
-      n++;
-    } catch {
-      // gone already
-    }
-  }
-  return n;
-}
-
-function makeYamuxPair(): { client: ReturnType<typeof pairDuplex>; server: ReturnType<typeof pairDuplex> } {
-  const c2s = new PassThrough();
-  const s2c = new PassThrough();
-  return {
-    client: pairDuplex(s2c, c2s),
-    server: pairDuplex(c2s, s2c),
-  };
-}
-
-function tempHome(): { home: string; remove(): void } {
+let core: string;
+function tempHome() {
   const home = realpathSync(mkdtempSync('/tmp/quic-it-'));
-  return { home, remove: () => rmSync(home, { recursive: true, force: true, maxRetries: 5 }) };
+  const env = { ...process.env, HOME: home, XDG_RUNTIME_DIR: undefined };
+  const sessions: Session[] = [];
+  return {
+    home,
+    session(client: string, ssh?: string) {
+      const child = startDial({
+        onStderr: (line) => console.error(line),
+        executable: core,
+        args: ['node', 'dial', '--instance', 'dev', '--client', client],
+        env: { ...env, SSH_CONNECTION: ssh },
+        cwd: home,
+      });
+      const session = new Session(new NativeYamuxMux(child, true));
+      sessions.push(session);
+      void child.exited().then(() => session.close());
+      return session;
+    },
+    remove() {
+      for (const session of sessions) session.close();
+      try {
+        execFileSync(core, ['node', 'stop', '--instance', 'dev', '--terminal-core'], { env, cwd: home, timeout: 20000 });
+      } finally {
+        rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+      }
+    },
+  };
 }
 
 describe('resolveQuicHost & formatHostPort', () => {
@@ -97,81 +80,26 @@ describe('resolveQuicHost & formatHostPort', () => {
     expect(resolveQuicHost(sshSpec('tunnel', 'user@gpu.example.com'), '127.0.0.1 51000 10.0.0.9 22')).toBeNull();
     expect(resolveQuicHost(sshSpec('unspec', '0.0.0.0'))).toBeNull();
   });
-
-  test('binary resolvers follow documented priority without hardcoded product names', () => {
-    const hubSibling = join('/opt/hub', `${SLUG}-quic`);
-    const devPath = join('/repo/dist/native', 'quic-linux-amd64');
-    const usrSibling = join('/usr/bin', `${SLUG}-quic`);
-    const existing = new Set(['/opt/explicit/quic', '/opt/env/quic', hubSibling, '/host/dir/quic']);
-    const exists = (p: string) => existing.has(p);
-
-    expect(
-      resolveHubQuicBinary({
-        quicBin: '/opt/explicit/quic',
-        env: { [brandEnv('QUIC_BIN')]: '/opt/env/quic' },
-        execPath: '/opt/hub/bin',
-        platform: 'linux',
-        exists,
-      }),
-    ).toBe('/opt/explicit/quic');
-    expect(
-      resolveHubQuicBinary({
-        env: { [brandEnv('QUIC_BIN')]: '/opt/env/quic' },
-        execPath: '/opt/hub/bin',
-        platform: 'linux',
-        exists,
-      }),
-    ).toBe('/opt/env/quic');
-    expect(resolveHubQuicBinary({ env: {}, execPath: '/opt/hub/bin', platform: 'linux', exists })).toBe(hubSibling);
-    // dist/native only from the sources: a compiled hub (devDir null) runs
-    // nothing it finds there, nor under its working directory.
-    const dev = (p: string) => p === devPath;
-    expect(
-      resolveHubQuicBinary({ env: {}, execPath: '/usr/bin/bun', platform: 'linux', arch: 'x64', devDir: '/repo/dist/native', exists: dev }),
-    ).toBe(devPath);
-    expect(
-      resolveHubQuicBinary({ env: {}, execPath: '/usr/bin/veldr', platform: 'linux', arch: 'x64', devDir: null, exists: () => true }),
-    ).toBe(usrSibling);
-    expect(
-      resolveHubQuicBinary({ env: {}, execPath: '/usr/bin/veldr', platform: 'linux', arch: 'x64', devDir: null, exists: dev }),
-    ).toBeUndefined();
-
-    expect(
-      resolveNodeQuicBinary({
-        quicBin: '/opt/explicit/quic',
-        hostDir: '/host/dir',
-        env: { [brandEnv('QUIC_BIN')]: '/opt/env/quic' },
-        exists,
-      }),
-    ).toBe('/opt/explicit/quic');
-    expect(
-      resolveNodeQuicBinary({
-        hostDir: '/host/dir',
-        env: { [brandEnv('QUIC_BIN')]: '/opt/env/quic' },
-        exists,
-      }),
-    ).toBe('/opt/env/quic');
-    // The installed helper, under its name only (no other name is run).
-    expect(resolveNodeQuicBinary({ hostDir: '/host/dir', env: {}, exists })).toBeUndefined();
-    expect(resolveNodeQuicBinary({ hostDir: '/host/dir', env: {}, exists: (p) => p === `/host/dir/${SLUG}-quic` })).toBe(
-      `/host/dir/${SLUG}-quic`,
-    );
-  });
 });
 
-describe.skipIf(process.platform === 'win32')('Agent Op.TransportUpgrade validation without helper', () => {
-  test('returns bad_params or unsupported cleanly when helper is absent or params are invalid', async () => {
+extendedDescribe.skipIf(!hasNative || process.platform === 'win32')('packaged Node SSH and authenticated QUIC', () => {
+  beforeAll(() => {
+    const backend = join(import.meta.dir, '../../..');
+    core = process.env.AGENT_TEST_BIN ?? join(tempDir('quic-'), 'core');
+    if (!process.env.AGENT_TEST_BIN)
+      execFileSync(
+        process.execPath,
+        [join(backend, 'scripts/build.ts'), '--out', core, '--version', 'it', '--native', join(backend, '../dist/native')],
+        { stdio: 'pipe' },
+      );
+  }, 600_000); // Includes the cold Rust release build on clean macOS runners.
+  test('invalid upgrade offers and non-SSH requests cannot publish a listener', async () => {
     const h = tempHome();
-    const dirs = dirsOf(`${h.home}/${DATA_DIR_NAME}`);
-    makeDirs(dirs);
-    const agent = new Agent({ instance: '', dirs, logger: discard, features: [], socketWatchMs: 50 });
-    const pair = makeYamuxPair();
-    const served = agent.serve(pair.server, 'hub-test', '127.0.0.1 50000 127.0.0.1 22');
-    const session = new Session(pair.client, () => pair.client.destroy());
-
-    const refusalCode = async (hdr: Header): Promise<string | undefined> => {
+    const session = h.session('hub-test', '127.0.0.1 50000 127.0.0.1 22');
+    const local = h.session('hub-local');
+    const refusalCode = async (hdr: Header, source = session): Promise<string | undefined> => {
       try {
-        await session.request(hdr);
+        await source.request(hdr);
       } catch (e) {
         if (e instanceof AgentError) return e.reply?.code;
         throw e;
@@ -200,60 +128,24 @@ describe.skipIf(process.platform === 'win32')('Agent Op.TransportUpgrade validat
         }),
       ).toBe('bad_params');
       expect(
-        await refusalCode({
-          op: Op.TransportUpgrade,
-          transport_upgrade: { protocol: 'quic', client_spki_sha256: 'a'.repeat(64), token: 'b'.repeat(64) },
-        }),
+        await refusalCode(
+          {
+            op: Op.TransportUpgrade,
+            transport_upgrade: { protocol: 'quic', client_spki_sha256: 'a'.repeat(64), token: 'b'.repeat(64) },
+          },
+          local,
+        ),
       ).toBe('unsupported');
     } finally {
-      session.close();
-      await agent.close();
-      await served;
       h.remove();
     }
-  });
-});
+  }, 30_000);
 
-// Builds the helper with native/build.sh (fetching the pinned Go when
-// missing): extended, POSIX-only (machine Agent does not run on Windows).
-describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('end-to-end Hub <-> Node SSH+QUIC UDP loopback', () => {
-  let tmpBinDir = '';
-  let quicBin = '';
-
-  beforeAll(() => {
-    tmpBinDir = realpathSync(mkdtempSync(join(tmpdir(), 'quic-helper-build-')));
-    const ext = process.platform === 'win32' ? '.exe' : '';
-    quicBin = join(tmpBinDir, `${SLUG}-quic${ext}`);
-    const res = spawnSync(join(REPO_ROOT, 'native', 'build.sh'), ['host', 'quic', quicBin], { cwd: REPO_ROOT, encoding: 'utf8' });
-    if (res.status !== 0) {
-      throw new Error(`native/build.sh host quic failed (status=${res.status}):\n${res.stdout}\n${res.stderr}`);
-    }
-    expect(existsSync(quicBin)).toBe(true);
-  }, 60_000);
-
-  afterAll(() => {
-    if (tmpBinDir) rmSync(tmpBinDir, { recursive: true, force: true, maxRetries: 5 });
-  });
-
-  test('upgrades real Machine + Agent from Yamux to QUIC over real UDP, runs Op.Hello/Op.FsStat, and cleans up with zero leaked helpers', async () => {
+  test('upgrades real Machine + Agent from Yamux to in-process Rust QUIC over UDP and runs Op.Hello/Op.FsStat', async () => {
     const h = tempHome();
-    const dirs = dirsOf(`${h.home}/${DATA_DIR_NAME}`);
-    makeDirs(dirs);
     writeFileSync(join(h.home, 'hello.txt'), 'hello-quic!');
 
-    const agent = new Agent({
-      instance: '',
-      dirs,
-      logger: discard,
-      features: [],
-      socketWatchMs: 50,
-      quicBin,
-      quicBind: '127.0.0.1:0',
-    });
-
-    const pair = makeYamuxPair();
-    const agentServeDone = agent.serve(pair.server, 'hub-quic-e2e', '127.0.0.1 55000 127.0.0.1 22');
-    const initialYamux = new Session(pair.client, () => pair.client.destroy());
+    const initialYamux = h.session('hub-quic-e2e', '127.0.0.1 55000 127.0.0.1 22');
 
     const states: State[] = [];
     const machine = new Machine(sshSpec('loopback', '127.0.0.1'), {
@@ -269,7 +161,7 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('en
     const runDone = machine.run(ac.signal);
 
     try {
-      await waitFor('machine ready on yamux', () => machine.ready);
+      await waitFor('machine ready on yamux', () => machine.ready, 20_000);
       expect(machine.state().status).toBe('ready');
       expect(machine.state().transport).toBe('yamux');
       expect(machine.sshConnection).toBe('127.0.0.1 55000 127.0.0.1 22');
@@ -280,7 +172,6 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('en
       states.length = 0;
       const quicSession = await tryUpgradeToQuic(machine.live(), {
         host: host!,
-        quicBin,
         connectTimeoutMs: 5_000,
         acceptTimeoutMs: 5_000,
         logger: discard,
@@ -300,9 +191,6 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('en
       expect(states.length).toBeGreaterThanOrEqual(1);
       expect(states.every((s) => s.status === 'ready')).toBe(true);
 
-      // Both Go quic-go helper processes (hub dialer + node listener) are running now.
-      expect(countHelperProcesses(quicBin)).toBeGreaterThanOrEqual(2);
-
       // Real Op.Hello over upgraded QUIC session.
       const helloRep = await machine.request({ op: Op.Hello });
       expect(helloRep.ok).toBe(true);
@@ -316,38 +204,25 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('en
       expect(statRep.stat?.size).toBe(11);
       expect(statRep.stat?.is_dir).toBe(false);
 
-      await waitFor('node quic session registered', () => agent.liveSessions().some((s) => s.mux.kind === 'quic'));
+      // A replacement host must rebind the existing QUIC connection.
+      execFileSync(core, ['node', 'restart-host', '--instance', 'dev'], {
+        env: { ...process.env, HOME: h.home, XDG_RUNTIME_DIR: undefined },
+        cwd: h.home,
+        timeout: 20000,
+      });
+      expect((await machine.request({ op: Op.Hello })).info?.home).toBe(h.home);
+      expect(machine.state().transport).toBe('quic');
     } finally {
       ac.abort();
       await runDone;
-      await agent.close();
-      await agentServeDone;
       h.remove();
     }
-
-    // Graceful cleanup: both Go helper processes must terminate cleanly with zero leaks.
-    await waitFor('zero leaked quic helper processes', () => countHelperProcesses(quicBin) === 0, 5_000);
-    expect(countHelperProcesses(quicBin)).toBe(0);
   }, 30_000);
 
   test('Machines manager asynchronously upgrades SSH machine via upgradeTransport hook without blocking ready', async () => {
     const h = tempHome();
-    const dirs = dirsOf(`${h.home}/${DATA_DIR_NAME}`);
-    makeDirs(dirs);
 
-    const agent = new Agent({
-      instance: '',
-      dirs,
-      logger: discard,
-      features: [],
-      socketWatchMs: 50,
-      quicBin,
-      quicBind: '127.0.0.1:0',
-    });
-
-    const pair = makeYamuxPair();
-    const agentServeDone = agent.serve(pair.server, 'hub-mgr', '127.0.0.1 55100 127.0.0.1 22');
-    const yamuxSession = new Session(pair.client, () => pair.client.destroy());
+    const yamuxSession = h.session('hub-mgr', '127.0.0.1 55100 127.0.0.1 22');
 
     const mg = new Machines({
       specs: [sshSpec('auto-quic', '127.0.0.1')],
@@ -358,46 +233,28 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('en
       upgradeTransport: async (spec, session, sshConn, signal) => {
         const host = resolveQuicHost(spec, sshConn);
         if (!host) return null;
-        return tryUpgradeToQuic(session, { host, quicBin, connectTimeoutMs: 5_000, acceptTimeoutMs: 5_000, logger: discard, signal });
+        return tryUpgradeToQuic(session, { host, connectTimeoutMs: 5_000, acceptTimeoutMs: 5_000, logger: discard, signal });
       },
     });
 
     const stop = running(mg);
     try {
       const m = mg.must('auto-quic');
-      await waitFor('machine upgraded to quic via manager hook', () => m.ready && m.state().transport === 'quic', 10_000);
+      await waitFor('machine upgraded to quic via manager hook', () => m.ready && m.state().transport === 'quic', 20_000);
       const rep = await m.request({ op: Op.Hello });
       expect(rep.ok).toBe(true);
       expect(rep.info?.home).toBe(h.home);
     } finally {
       await stop();
-      await agent.close();
-      await agentServeDone;
       h.remove();
     }
-
-    await waitFor('zero leaked quic helpers after manager stop', () => countHelperProcesses(quicBin) === 0, 5_000);
   }, 30_000);
 
   test('silently falls back to SSH+Yamux when UDP target is unreachable or blackholed with zero disruption', async () => {
     const h = tempHome();
-    const dirs = dirsOf(`${h.home}/${DATA_DIR_NAME}`);
-    makeDirs(dirs);
     writeFileSync(join(h.home, 'stay-yamux.txt'), 'still-alive');
 
-    const agent = new Agent({
-      instance: '',
-      dirs,
-      logger: discard,
-      features: [],
-      socketWatchMs: 50,
-      quicBin,
-      quicBind: '127.0.0.1:0',
-    });
-
-    const pair = makeYamuxPair();
-    const agentServeDone = agent.serve(pair.server, 'hub-fallback', '127.0.0.1 55200 127.0.0.1 22');
-    const yamuxSession = new Session(pair.client, () => pair.client.destroy());
+    const yamuxSession = h.session('hub-fallback', '127.0.0.1 55200 127.0.0.1 22');
 
     const machine = new Machine(sshSpec('blocked', '127.0.0.1'), {
       dial: async () => ({ session: yamuxSession, platform: `${process.platform}/${process.arch}` }),
@@ -415,7 +272,6 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('en
     const ac = new AbortController();
     const runDone = machine.run(ac.signal);
 
-    // Helper proxy session forwarding Op.TransportUpgrade to the real Agent while redirecting udp_port.
     const redirectPort = (real: Session, udpPort: number): Session =>
       ({
         get closed() {
@@ -431,14 +287,13 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('en
       }) as unknown as Session;
 
     try {
-      await waitFor('machine ready on yamux', () => machine.ready);
+      await waitFor('machine ready on yamux', () => machine.ready, 20_000);
       expect(machine.state().transport).toBe('yamux');
 
-      // 1. Silent-drop blackholed UDP port: times out cleanly within ~1.5s and returns null.
+      // 1. Silent-drop blackholed UDP port: times out cleanly and returns null.
       const t0 = performance.now();
       const blackholed = await tryUpgradeToQuic(redirectPort(machine.live(), blackholePort), {
         host: '127.0.0.1',
-        quicBin,
         connectTimeoutMs: 1_200,
         acceptTimeoutMs: 1_000,
         logger: discard,
@@ -448,11 +303,10 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('en
       expect(blackholed).toBeNull();
       expect(elapsedBlackhole).toBeLessThan(3_000);
 
-      // 2. Closed/unreachable port 127.0.0.1:1: fails cleanly within ~1.5s and returns null.
+      // 2. Closed/unreachable port 127.0.0.1:1: fails cleanly and returns null.
       const t1 = performance.now();
       const refused = await tryUpgradeToQuic(redirectPort(machine.live(), 1), {
         host: '127.0.0.1',
-        quicBin,
         connectTimeoutMs: 1_200,
         acceptTimeoutMs: 1_000,
         logger: discard,
@@ -474,22 +328,13 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('en
       blackhole.close();
       ac.abort();
       await runDone;
-      await agent.close();
-      await agentServeDone;
       h.remove();
     }
-
-    await waitFor('zero leaked quic helpers after fallback', () => countHelperProcesses(quicBin) === 0, 5_000);
   }, 30_000);
 
   test('a listener whose certificate is not the one pinned is refused; the machine stays on yamux', async () => {
     const h = tempHome();
-    const dirs = dirsOf(`${h.home}/${DATA_DIR_NAME}`);
-    makeDirs(dirs);
-    const agent = new Agent({ instance: '', dirs, logger: discard, features: [], socketWatchMs: 50, quicBin, quicBind: '127.0.0.1:0' });
-    const pair = makeYamuxPair();
-    const agentServeDone = agent.serve(pair.server, 'hub-pin', '127.0.0.1 55300 127.0.0.1 22');
-    const yamuxSession = new Session(pair.client, () => pair.client.destroy());
+    const yamuxSession = h.session('hub-pin', '127.0.0.1 55300 127.0.0.1 22');
     const machine = new Machine(sshSpec('pinned', '127.0.0.1'), {
       dial: async () => ({ session: yamuxSession, platform: `${process.platform}/${process.arch}` }),
       logger: discard,
@@ -499,8 +344,6 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('en
     });
     const ac = new AbortController();
     const runDone = machine.run(ac.signal);
-    // The node's answer with another listener's digest: the hub's helper
-    // must refuse the real listener's certificate.
     const otherPin = (real: Session): Session =>
       ({
         get closed() {
@@ -514,10 +357,9 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('en
         },
       }) as unknown as Session;
     try {
-      await waitFor('machine ready on yamux', () => machine.ready);
+      await waitFor('machine ready on yamux', () => machine.ready, 20_000);
       const refused = await tryUpgradeToQuic(otherPin(machine.live()), {
         host: '127.0.0.1',
-        quicBin,
         connectTimeoutMs: 2_000,
         acceptTimeoutMs: 1_500,
         logger: discard,
@@ -529,29 +371,18 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('en
     } finally {
       ac.abort();
       await runDone;
-      await agent.close();
-      await agentServeDone;
       h.remove();
     }
-    // The node's listener ends at its accept deadline at the latest.
-    await waitFor('zero leaked quic helpers after a refused pin', () => countHelperProcesses(quicBin) === 0, 5_000);
   }, 30_000);
 
-  test('the QUIC helpers end after the upgrade: the machine connects again over ssh, on yamux', async () => {
+  test('when the QUIC session drops after upgrade, the machine reconnects cleanly over ssh on yamux', async () => {
     const h = tempHome();
-    const dirs = dirsOf(`${h.home}/${DATA_DIR_NAME}`);
-    makeDirs(dirs);
-    const agent = new Agent({ instance: '', dirs, logger: discard, features: [], socketWatchMs: 50, quicBin, quicBind: '127.0.0.1:0' });
-    const serving: Promise<void>[] = [];
     let dials = 0;
-    // Each dial is a new ssh connection to the same node.
     const dial = async () => {
       dials++;
-      const pair = makeYamuxPair();
-      serving.push(agent.serve(pair.server, `hub-crash-${dials}`, '127.0.0.1 55400 127.0.0.1 22'));
-      return { session: new Session(pair.client, () => pair.client.destroy()), platform: `${process.platform}/${process.arch}` };
+      return { session: h.session(`hub-drop-${dials}`, '127.0.0.1 55400 127.0.0.1 22'), platform: `${process.platform}/${process.arch}` };
     };
-    const machine = new Machine(sshSpec('crash', '127.0.0.1'), {
+    const machine = new Machine(sshSpec('drop', '127.0.0.1'), {
       dial,
       logger: discard,
       publish: () => {},
@@ -562,10 +393,9 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('en
     const ac = new AbortController();
     const runDone = machine.run(ac.signal);
     try {
-      await waitFor('machine ready on yamux', () => machine.ready);
+      await waitFor('machine ready on yamux', () => machine.ready, 20_000);
       const quicSession = await tryUpgradeToQuic(machine.live(), {
         host: '127.0.0.1',
-        quicBin,
         connectTimeoutMs: 5_000,
         acceptTimeoutMs: 5_000,
         logger: discard,
@@ -574,16 +404,14 @@ describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('en
       expect(quicSession).not.toBeNull();
       expect(machine.upgradeSession(quicSession!)).toBe(true);
       await waitFor('machine on quic', () => machine.state().transport === 'quic');
-      expect(killHelperProcesses(quicBin)).toBeGreaterThanOrEqual(1);
+      expect((await machine.request({ op: Op.Hello })).ok).toBe(true);
+      quicSession!.close();
       await waitFor('machine back on yamux', () => machine.ready && machine.state().transport === 'yamux' && dials >= 2, 10_000);
       expect((await machine.request({ op: Op.Hello })).ok).toBe(true);
     } finally {
       ac.abort();
       await runDone;
-      await agent.close();
-      await Promise.allSettled(serving);
       h.remove();
     }
-    await waitFor('zero leaked quic helpers after the crash', () => countHelperProcesses(quicBin) === 0, 5_000);
   }, 30_000);
 });

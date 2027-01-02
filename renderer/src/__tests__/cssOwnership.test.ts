@@ -314,6 +314,9 @@ const STYLED_ELSEWHERE_ON_PURPOSE: Record<string, string> = {
   'components/tree/Section.tsx: open': "a section's open state; git.css and databases.css style their own sections only",
   'components/tree/Section.tsx: section-body': "a section's body hook; databases.css styles its own navigator's sections only",
   'plugins/git/ui/History.tsx: all': 'a scope value compared in className, not a class',
+  'packages/session-views/src/markdown/MarkdownBody.tsx: md-file-link-code':
+    'styled in context inside conversation.css (.conv .md-file-link-code) only',
+  'plugins/usage/ui/StatusItem.tsx: ok': "a level-* suffix fallback in className, not remote.css's .ok",
 };
 
 describe('stylesheets', () => {

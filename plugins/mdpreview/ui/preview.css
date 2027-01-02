@@ -1,0 +1,7 @@
+/* Plain fallback shown while the lazy Markdown renderer chunk loads. */
+.markdown-plain {
+  margin: 0;
+  white-space: pre-wrap;
+  font: inherit;
+  color: var(--ds-color-muted);
+}

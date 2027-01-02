@@ -8,7 +8,7 @@ import { MAX_BODY, Op, readBody, readLine, writeLine, type Header, type Reply, t
 import { write } from '#shared/lib/streamio.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { isStreamMux, type MuxStream, type StreamMux, type TransportKind } from '#shared/proto/mux.ts';
-import { Session as Yamux, closeStream } from '#shared/proto/yamux.ts';
+import { createYamux, closeStream } from '#shared/proto/yamux.ts';
 
 /** Names this hub to the nodes it reaches (NodeHello.client): random, the
  * same for all its sessions while the process runs. */
@@ -45,6 +45,9 @@ export class AgentError extends Error {
 export class Session {
   private readonly mux: StreamMux;
   readonly transport: TransportKind;
+  get transportIdentity(): string {
+    return 'identity' in this.mux && typeof this.mux.identity === 'string' ? this.mux.identity : '';
+  }
   private ended = false;
   private readonly retirement = new AbortController();
   /** Operations tied to the current peer must stop on replacement, even
@@ -66,7 +69,7 @@ export class Session {
   constructor(conn: Duplex | StreamMux, closer?: () => void, lost?: () => void | Promise<void>) {
     this.closer = closer;
     this.lost = lost;
-    this.mux = isStreamMux(conn) ? conn : new Yamux(conn, true);
+    this.mux = isStreamMux(conn) ? conn : createYamux(conn, true);
     this.transport = this.mux.kind;
     this.mux.onClose(() => void this.finish(new Error('agent session closed'), this.lostSuppressed ? undefined : lost));
   }
@@ -78,17 +81,28 @@ export class Session {
     this.retirement.abort();
   }
 
+  /** Marks this session as draining in the native host so a workspace crash
+   * during the drain window never re-adopts this superseded transport. */
+  markDraining(): void {
+    if ('markDraining' in this.mux && typeof this.mux.markDraining === 'function') {
+      this.mux.markDraining();
+    }
+  }
+
   /** Ends the session once; before runs only for the call that ends it. */
   async finish(err: Error, before?: () => void | Promise<void>): Promise<void> {
     if (this.ended) return;
     this.ended = true;
     this.reason = err;
     this.retirement.abort();
-    if (before) await before();
     this.mux.close();
-    this.closer?.();
-    for (const w of this.waiters) w();
-    this.waiters = [];
+    try {
+      if (before) await before();
+    } finally {
+      this.closer?.();
+      for (const w of this.waiters) w();
+      this.waiters = [];
+    }
   }
 
   /** Tears the session down. */
@@ -190,9 +204,9 @@ export class Session {
           },
         );
       });
-      const reader = new Reader(opened);
+      const reader = new Reader(opened, !!opened.readControlLine);
       const failed = (e: unknown): never => {
-        reader.release();
+        reader.releaseRaw();
         closeStream(opened);
         if (signal?.aborted) throw signal.reason;
         if (timedOut) throw new AgentError(`agent ${h.op}: no reply in time`);
@@ -202,9 +216,9 @@ export class Session {
       if (timedOut) failed(new Error('timeout'));
       await writeLine(opened, h).catch(failed);
       if (opts.body?.length) await write(opened, opts.body).catch(failed);
-      const rep = await readLine<Reply>(reader).catch(failed);
+      const rep = await readLine<Reply>(opened.readControlLine ? { line: (max) => opened.readControlLine!(max) } : reader).catch(failed);
       if (!rep.ok) {
-        reader.release();
+        reader.releaseRaw();
         closeStream(opened);
         throw new AgentError(`agent ${h.op}: ${rep.error ?? ''}`, rep);
       }
@@ -225,7 +239,7 @@ export class Session {
   /** Opens a stream, returns the reply and closes the stream. */
   async request(h: Header, opts: { signal?: AbortSignal; timeoutMs?: number; body?: Uint8Array } = {}): Promise<Reply> {
     const { conn, reply } = await this.open(h, opts);
-    conn.reader.release();
+    conn.reader.releaseRaw();
     closeStream(conn.stream);
     return reply;
   }

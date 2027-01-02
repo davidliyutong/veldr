@@ -114,6 +114,26 @@ export {
   type UserMessageChunk,
 } from './model/types';
 export { asText, blocksText, configOf, ownMeta, readChat, readUsage, taskMeta, toolItemId } from './model/decode';
-export { withoutLive } from './model/liveOverlay';
+export { indexOf as itemIndex, withoutLive } from './model/liveOverlay';
 export { reduce, reduceAll } from './model/reducer';
-export { blockingWaitingItems, hasClientMessage, itemById, itemSeq, prepend, take, waitingItems } from './model/join';
+export {
+  blockingWaitingItems,
+  blockingWaitingItemSet,
+  hasClientMessage,
+  itemById,
+  itemSeq,
+  prepend,
+  take,
+  waitingItems,
+  waitingItemSet,
+} from './model/join';
+export {
+  conversationUserPrompts,
+  deliveredClientIds,
+  hasAgentReply,
+  inProgressToolItems,
+  itemsChangeIndex,
+  lastUserSeqOf,
+  questionSourceItemsOf,
+  toolsStateToken,
+} from './model/meta';

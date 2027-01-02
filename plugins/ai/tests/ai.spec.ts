@@ -1,5 +1,6 @@
+import { openPluginSettings } from '../../../e2e/harness/plugins';
 import { switchHot } from '../../../e2e/harness/settings.ts';
-// Hub AI Assistant (docs/features/43-ai-assistant.md): default-off plugin
+// Hub AI Assistant (docs/features/43-ai-assistant.md): plugin
 // gating, Settings › Plugins enablement and AI Settings UI, offline API
 // validation and same-origin AudioWorklet CSP, Git panel
 // CommitButton integration, and a diff's hunk review in the real editor
@@ -11,7 +12,7 @@ import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { providerEditPath, type ProviderView } from '../../providers/shared/contract';
 import { expect, test } from '../../../e2e/harness/fixtures';
-import { gitConfig, repo } from '../../../e2e/harness/git';
+import { git, gitConfig, repo } from '../../../e2e/harness/git';
 import { repoRoot } from '../../../e2e/harness/paths';
 import { cdInTerminal, newTerminalTab, showPanel, terminalOfPane } from '../../../e2e/harness/ui';
 
@@ -69,11 +70,8 @@ test('model picker invalidates cached lists on same-hint key rotation and only r
   }
 });
 
-test('AI Assistant is off by default, enables in Settings, validates API inputs, and serves AudioWorklet same-origin', async ({
-  app,
-  instance,
-}) => {
-  // Default-off: every /api/p/ai/* route refuses with 404 plugin_disabled.
+test('AI Assistant switches on in Settings, validates API inputs, and serves AudioWorklet same-origin', async ({ app, instance }) => {
+  await switchHot(instance, 'ai', false);
   for (const [method, path, body] of [
     ['GET', '/api/p/ai/status', undefined],
     ['GET', '/api/p/ai/usage', undefined],
@@ -87,14 +85,8 @@ test('AI Assistant is off by default, enables in Settings, validates API inputs,
   }
 
   // Enable AI Assistant through Settings › Plugins in the UI.
-  await app.locator('.sidebar-head button').last().click();
   const dialog = app.locator('[role=tabpanel] .settings-page');
-  await expect(dialog).toBeVisible();
-  await dialog
-    .locator('.settings-nav button')
-    .filter({ hasText: /^Plugins$/ })
-    .click();
-  const aiRow = dialog.locator('[data-plugins-page] [data-plugin="ai"]');
+  const aiRow = (await openPluginSettings(app)).locator('[data-plugin="ai"]');
   await expect(aiRow).toBeVisible();
   await aiRow.locator('[role=switch]').click();
 
@@ -234,6 +226,59 @@ test("Git Source Control mounts the CommitButton when AI Assistant is enabled, o
   // Turning plugins.ai.enabled back off detaches AI UI hooks cleanly.
   await switchHot(instance, 'ai', false);
   await expect(commitBtn).toHaveCount(0);
+});
+
+test('a commit message goes on while the sidebar is hidden', async ({ app, instance, term }) => {
+  let answer: (() => void) | undefined;
+  let closed = false;
+  const server = createServer((req, res) => {
+    if (!req.url?.endsWith('/chat/completions')) return void res.writeHead(404).end();
+    res.on('close', () => (closed ||= !res.writableEnded));
+    answer = () => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      const message = { role: 'assistant', content: 'feat: written behind the sidebar' };
+      res.end(
+        JSON.stringify({
+          id: 'c1',
+          object: 'chat.completion',
+          model: 'fake-model',
+          choices: [{ index: 0, message, finish_reason: 'stop' }],
+        }),
+      );
+    };
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const provider = await instance.api<ProviderView>('POST', '/api/p/providers', {
+      type: 'openai-compatible',
+      name: 'Commit Test',
+      baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
+      apiKey: 'commit-test-key',
+    });
+    await switchHot(instance, 'ai', true);
+    await instance.api('PUT', '/api/backend/settings', { key: 'purpose.ai.commit', value: `${provider.id}/fake-model` });
+    gitConfig(instance);
+    const dir = join(instance.work, 'behind');
+    repo(instance, dir, { 'a.txt': 'one\n' });
+    writeFileSync(join(dir, 'a.txt'), 'two\n');
+    git(instance, dir, 'add', 'a.txt');
+    await newTerminalTab(app);
+    await cdInTerminal(app, term, await terminalOfPane(term, 1), dir);
+    const panel = await showPanel(app, 'Source Control');
+    const write = panel.locator('.ai-commit-btn');
+    await expect(write).not.toHaveAttribute('aria-disabled', 'true');
+    await write.click();
+    await expect.poll(() => !!answer).toBe(true);
+    await app.getByRole('navigation', { name: 'Panels' }).getByRole('button', { name: 'Source Control', exact: true }).click();
+    await expect(write).toHaveCount(0);
+    answer!();
+    await showPanel(app, 'Source Control');
+    await expect(app.locator('.git-message')).toHaveValue('feat: written behind the sidebar');
+    expect(closed).toBe(false);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
 
 test("a diff's hunk review: each hunk's chip in a row of its own above it, covering no code, and a click explains it", async ({

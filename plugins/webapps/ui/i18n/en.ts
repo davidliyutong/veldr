@@ -1,4 +1,5 @@
 export const en = {
+  'webapps.description': 'Open web apps with separate sign-in profiles and keep each app’s browsing data isolated.',
   'settings.section.webapps': 'Web Apps & Profiles',
   'webapps.settingsTitle': 'Web Apps & Profiles',
   'webapps.page': 'Web page',

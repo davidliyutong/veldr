@@ -16,7 +16,7 @@ import { useStore } from '../../../../renderer/src/state/store';
 import { useDialog } from '@workspace/ui/dialogState';
 import { answerConfirm } from '@test/dialog';
 import { t } from '@host/i18n';
-import { GIT_TAB_KEY, groupFiles, groupRows, rowId } from '../GitPanel';
+import { GIT_TAB_KEY, GitPanel, groupFiles, groupRows, rowId } from '../GitPanel';
 import { readPersistent, writePersistent } from '@workspace/ui/persistentState';
 import { HISTORY_REMOTES_KEY, HISTORY_SCOPE_KEY } from '../History';
 import { useMenu, isItem, type MenuEntry, type MenuItem } from '@workspace/ui/contextMenu';
@@ -35,7 +35,8 @@ import { useTree } from '../../../files/ui/tree';
 import { ago } from '../shared';
 import { kindOfInfo, repoItems } from '../pickers';
 import { remoteWebUrl } from '../Remotes';
-import { dropdownRows, PANEL_VIEWS_KEY } from '@workspace/ui';
+import { dropdownRows, PANEL_VIEWS_KEY, PanelShownContext } from '@workspace/ui';
+import { inPanel } from '@test/panel';
 import { storage } from '@workspace/client-core/brand';
 import { resetOverlays } from '@workspace/ui/overlay';
 import { createTag } from '../ops';
@@ -272,9 +273,15 @@ describe('GitPanel', () => {
   let postImpl: ((action: string, body: Record<string, unknown>) => Promise<Response>) | undefined;
   // One reply at a time, including consecutive optimistic index operations.
   const holdPosts = () => {
-    let release!: (reply: Response) => void;
-    postImpl = () => new Promise((resolve) => (release = resolve));
-    return async (reply = Response.json({})) => {
+    let release!: (reply?: Response) => void;
+    let lastAction = '';
+    postImpl = (action) => {
+      lastAction = action;
+      return new Promise(
+        (resolve) => (release = (reply) => resolve(reply ?? Response.json(lastAction === 'remote' ? { done: true, ok: true } : {}))),
+      );
+    };
+    return async (reply?: Response) => {
       await act(async () => release(reply));
       await flush();
     };
@@ -321,6 +328,7 @@ describe('GitPanel', () => {
         const body = JSON.parse(String(init.body)) as Record<string, unknown>;
         posts.push({ action, body });
         if (postImpl) return postImpl(action, body);
+        if (action === 'remote') return Response.json({ done: true, ok: true });
         return new Response('{}');
       }
       switch (action) {
@@ -580,11 +588,15 @@ describe('GitPanel', () => {
     };
     await type('All');
     const stale = await ask();
-    await mount();
+    // Editing the draft withdraws the stale confirmation (ownsDraft() becomes false).
+    await type('Changed');
     await act(async () => stale.resolve(true));
     await flush();
     expect(posts).toEqual([]);
+    await type('All');
     const req = await ask();
+    // Remounting the panel while confirming does not abort the commit once confirmed.
+    await mount();
     // Not to be asked again: the setting goes off, and the next commit stages at once.
     await act(async () => req.resolve(true, true));
     await flush();
@@ -605,6 +617,79 @@ describe('GitPanel', () => {
     await staged();
     expect(posts.slice(4).map((p) => p.action)).toEqual(['stage']);
     expect(box().value).toBe('While staging');
+  });
+
+  it('still commits after CommitBox unmounts during stage --all or dirty staged index save, and toasts failures when hidden', async () => {
+    // 1. Unmount during `stage --all` -> git commit still runs and clears the draft.
+    status = [{ path: 'x', x: '.', y: 'M', kind: 'changed' }];
+    useSettings.setState((st) => ({ values: { ...st.values, 'git.confirmCommitAll': { value: false, source: 'global' } } }));
+    await act(async () => button(t('git.refresh'))!.click());
+    await flush();
+
+    let releaseStage!: (r: Response) => void;
+    postImpl = (action) => (action === 'stage' ? new Promise((resolve) => (releaseStage = resolve)) : Promise.resolve(Response.json({})));
+    await type('Commit across unmount');
+    await act(async () => button(t('git.commit.button'))!.click());
+    expect(posts.map((p) => p.action)).toEqual(['stage']);
+
+    await unmount();
+    await act(async () => releaseStage(Response.json({})));
+    await flush();
+    expect(posts.map((p) => p.action)).toEqual(['stage', 'commit']);
+    expect(posts[1]?.body).toEqual({ message: 'Commit across unmount', amend: false, repo: ROOT });
+    expect(readPersistent('git.commitDraft', undefined, { scope: repoKey('m', ROOT) })).toBeUndefined();
+
+    // 2. Hidden keepMounted panel: failure thrown inside commit work triggers toastUnhandledErrors.
+    postImpl = undefined;
+    posts.length = 0;
+    status = files.slice(0, 4);
+    const uri = gitIndexCopyUri('m', ROOT, 'src/a.ts');
+    const copy = workingCopies.acquire({ uri, m: 'm', repo: ROOT, path: 'src/a.ts', name: 'a.ts' }, 'view:s1').copy;
+    let ver = 1;
+    let onChange: (() => void) | undefined;
+    copy.attachModel({
+      getValue: () => 'edited\n',
+      getAlternativeVersionId: () => ver,
+      onDidChangeContent: (fn) => {
+        onChange = fn;
+        return { dispose() {} };
+      },
+      dispose() {},
+    });
+    ver = 2;
+    onChange?.();
+    let rejectSave!: (err: Error) => void;
+    const saveSpy = vi.spyOn(copy, 'save').mockImplementation(
+      () =>
+        new Promise<boolean>((_, reject) => {
+          rejectSave = reject;
+        }),
+    );
+
+    const hiddenHost = document.createElement('div');
+    document.body.append(hiddenHost);
+    const hiddenRoot = createRoot(hiddenHost);
+    const renderShown = (shown: boolean) =>
+      act(async () => hiddenRoot.render(createElement(PanelShownContext.Provider, { value: shown }, inPanel(GitPanel))));
+    try {
+      await renderShown(true);
+      await flush();
+      await fillInput(hiddenHost.querySelector<HTMLTextAreaElement>('.git-message')!, 'Save then commit');
+      useStore.setState({ toasts: [] });
+      await act(async () => button(t('git.commit.button'), hiddenHost)!.click());
+      await answer(true);
+      // Hide keepMounted GitPanel before the save rejects.
+      await renderShown(false);
+      await act(async () => rejectSave(new Error('disk full')));
+      await flush();
+      expect(saveSpy).toHaveBeenCalledTimes(1);
+      expect(useStore.getState().toasts.at(-1)).toMatchObject({ kind: 'error', msg: expect.stringContaining('disk full') });
+    } finally {
+      await act(async () => hiddenRoot.unmount());
+      hiddenHost.remove();
+      saveSpy.mockRestore();
+      workingCopies.reset();
+    }
   });
 
   it("shows the history, page after page, and a commit's files", async () => {
@@ -1041,19 +1126,22 @@ describe('GitPanel', () => {
         'upstreamhttps://example.com/upstream.git',
       ]);
       await choose('upstream');
-      expect(posts[0]).toEqual({ action: 'push', body: { remote: 'upstream', branch: 'main', setUpstream: true, repo: ROOT } });
+      expect(posts[0]).toEqual({
+        action: 'remote',
+        body: { action: 'push', remote: 'upstream', branch: 'main', setUpstream: true, repo: ROOT },
+      });
     });
 
     it('fetches from and pulls from a remote chosen', async () => {
       await more(t('git.fetchFrom'));
       await choose('upstream');
-      expect(posts[0]).toEqual({ action: 'fetch', body: { remote: 'upstream', prune: true, repo: ROOT } });
+      expect(posts[0]).toEqual({ action: 'remote', body: { action: 'fetch', remote: 'upstream', prune: true, repo: ROOT } });
       await more(t('git.pullFrom'));
       await choose('origin');
       // The remote's branches, by their names there.
       expect(rows().map((r) => r.textContent?.split(/s|older/)[0])).toEqual(['main', 'feature']);
       await choose('feature');
-      expect(posts[1]).toEqual({ action: 'pull', body: { remote: 'origin', branch: 'feature', repo: ROOT } });
+      expect(posts[1]).toEqual({ action: 'remote', body: { action: 'pull', remote: 'origin', branch: 'feature', repo: ROOT } });
     });
 
     it('lists the remotes with their URLs', async () => {
@@ -1065,7 +1153,7 @@ describe('GitPanel', () => {
       ]);
       await act(async () => button(t('git.graph.fetchRemote', { remote: 'upstream' }), list)!.click());
       await flush();
-      expect(posts[0]).toEqual({ action: 'fetch', body: { remote: 'upstream', prune: true, repo: ROOT } });
+      expect(posts[0]).toEqual({ action: 'remote', body: { action: 'fetch', remote: 'upstream', prune: true, repo: ROOT } });
     });
   });
 
@@ -1076,7 +1164,7 @@ describe('GitPanel', () => {
     await more(t('git.pull'));
     expect((await answer()).message).toBe(t('git.confirm.pull', { target: 'origin/main' }));
     await flush();
-    expect(posts[0]).toEqual({ action: 'pull', body: { repo: ROOT } });
+    expect(posts[0]).toEqual({ action: 'remote', body: { action: 'pull', repo: ROOT } });
     useSettings.setState((st) => ({ values: { ...st.values, 'git.confirmSync': { value: false, source: 'global' } } }));
   });
 
@@ -1090,7 +1178,7 @@ describe('GitPanel', () => {
     await more(t('git.forcePush'));
     await answer();
     await flush();
-    expect(posts[0]).toEqual({ action: 'push', body: { forceWithLease: true, repo: ROOT } });
+    expect(posts[0]).toEqual({ action: 'remote', body: { action: 'push', forceWithLease: true, repo: ROOT } });
   });
 
   it('offers the graph’s commit menu on a commit of the history, and its files’ menu', async () => {
@@ -1136,38 +1224,55 @@ describe('GitPanel', () => {
     expect(posts.find((p) => p.action === 'abort')).toEqual({ action: 'abort', body: { op: 'merge', repo: ROOT } });
   });
 
-  it('fetches every remote now and then when told to, pausing while hidden and resuming when visible', async () => {
+  it('fetches every remote on schedule across panel hide without resetting countdown, and catches up after page hide', async () => {
     await unmount();
-    useSettings.setState((st) => ({ values: { ...st.values, 'git.autoFetch': { value: 1, source: 'global' } } }));
     const setVis = (hidden: boolean) =>
       act(async () => {
         Object.defineProperty(document, 'hidden', { value: hidden, configurable: true });
         Object.defineProperty(document, 'visibilityState', { value: hidden ? 'hidden' : 'visible', configurable: true });
         document.dispatchEvent(new Event('visibilitychange'));
       });
+    const panelHost = document.createElement('div');
+    document.body.append(panelHost);
+    const panelRoot = createRoot(panelHost);
+    const renderPanel = (shown: boolean) =>
+      act(async () => panelRoot.render(createElement(PanelShownContext.Provider, { value: shown }, inPanel(GitPanel))));
     vi.useFakeTimers();
     try {
-      await mount();
+      await renderPanel(true);
       await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+      await act(async () => useSettings.setState((st) => ({ values: { ...st.values, 'git.autoFetch': { value: 1, source: 'global' } } })));
       expect(posts).toEqual([]);
-      await act(async () => void (await vi.advanceTimersByTimeAsync(60_000)));
+
+      // Advance half the interval, hide the keepMounted Git panel, then finish the remaining 30s:
+      // countdown must NOT reset or starve when the panel hides.
+      await act(async () => void (await vi.advanceTimersByTimeAsync(30_000)));
+      expect(posts).toEqual([]);
+      await renderPanel(false);
+      await act(async () => void (await vi.advanceTimersByTimeAsync(30_000)));
       expect(posts).toEqual([{ action: 'fetch', body: { all: true, prune: true, repo: ROOT } }]);
 
-      // Hide page: pauses autoFetch (and watch timers) cleanly -> zero fetches while hidden.
-      await setVis(true);
-      await act(async () => void (await vi.advanceTimersByTimeAsync(5 * 60_000)));
-      // Let jsdom finish the pending render before checking for polling timers.
-      expect(vi.getTimerCount()).toBe(0);
-      expect(posts).toHaveLength(1);
-
-      // Show page: resumes autoFetch cleanly on its 1-minute cadence.
-      await setVis(false);
+      // Unmounting the Git panel completely still continues periodic auto-fetch.
+      await act(async () => panelRoot.unmount());
       await act(async () => void (await vi.advanceTimersByTimeAsync(60_000)));
       expect(posts).toHaveLength(2);
+
+      // Hide the whole page: pauses autoFetch timers cleanly -> zero timers & zero fetches while hidden.
+      await setVis(true);
+      await act(async () => void (await vi.advanceTimersByTimeAsync(5 * 60_000)));
+      expect(vi.getTimerCount()).toBe(0);
+      expect(posts).toHaveLength(2);
+
+      // Show page: because the deadline elapsed while hidden, startPeriodicTask catches up immediately.
+      await setVis(false);
+      await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+      expect(posts).toHaveLength(3);
     } finally {
       await setVis(false);
-      vi.useRealTimers();
+      await act(async () => panelRoot.unmount());
+      panelHost.remove();
       await act(async () => useSettings.setState((st) => ({ values: { ...st.values, 'git.autoFetch': { value: 0, source: 'global' } } })));
+      vi.useRealTimers();
     }
   });
 
@@ -1480,6 +1585,7 @@ describe('GitPanel', () => {
         offsetTop: { configurable: true, get: () => height },
         offsetHeight: { configurable: true, value: 240 },
       });
+      Object.defineProperty(groupsEl, 'clientHeight', { configurable: true, value: 300 });
       groupsEl.scrollTop = 120;
       await act(async () => void groupsEl.dispatchEvent(new Event('scroll')));
       return {
@@ -1782,13 +1888,13 @@ describe('GitPanel', () => {
       const branchRow = host.querySelector<HTMLElement>('.git-branch')!;
       await act(async () => button(t('git.pull'), branchRow)!.click());
       await flush();
-      expect(posts[0]).toEqual({ action: 'pull', body: { repo: ROOT } });
+      expect(posts[0]).toEqual({ action: 'remote', body: { action: 'pull', repo: ROOT } });
       await act(async () => button(t('git.push'), branchRow)!.click());
       await flush();
-      expect(posts[1]).toEqual({ action: 'push', body: { repo: ROOT } });
+      expect(posts[1]).toEqual({ action: 'remote', body: { action: 'push', repo: ROOT } });
       await more(t('git.push'));
       await flush();
-      expect(posts[2]).toEqual({ action: 'push', body: { repo: ROOT } });
+      expect(posts[2]).toEqual({ action: 'remote', body: { action: 'push', repo: ROOT } });
       // The empty space's menu is the panel's.
       await act(async () =>
         host.querySelector<HTMLElement>('.git-groups')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })),

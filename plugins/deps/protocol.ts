@@ -21,4 +21,5 @@ export const ERROR_CODES = [
   'overrides_invalid',
   'overrides_changed',
   'registry_fetch_failed',
+  'sdk_unusable',
 ] as const;

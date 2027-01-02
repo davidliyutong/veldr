@@ -2,11 +2,12 @@
 // group, value), and two small forms anchored where they were asked for: a
 // group's name and moving chosen variables to a group.
 import { MAX_LABEL, validName } from '../shared/contract.ts';
-import { useId, useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Eye, EyeOff, Folder, Trash2 } from 'lucide-react';
 import { confirmDialog } from '@workspace/ui/dialogState';
 import { t } from '@host/i18n';
 import { errorText, loadVault, useVault, vaultApi, type VaultGroup, type VaultVariable } from './api';
+import { confirmVaultWork, runVaultWork, useVaultVisibility, useVaultWork } from './work';
 import { Dialog, Dropdown, IconButton, InlineFormPopover, Popover, type DropdownItem, type PopoverAnchor } from '@workspace/ui';
 
 /** Searchable single-choice selector for a variable's group (or ungrouped). */
@@ -99,6 +100,14 @@ function Names({ names }: { names: string[] }) {
 
 /** Creates a group, or renames one: its name and description, in place. */
 export function GroupFormPopover({ group, anchor, onDone }: { group?: VaultGroup; anchor: PopoverAnchor; onDone(): void }) {
+  useVaultVisibility('vars:group-form');
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   return (
     <InlineFormPopover
       open
@@ -115,14 +124,17 @@ export function GroupFormPopover({ group, anchor, onDone }: { group?: VaultGroup
         },
         { name: 'description', label: t('vault.group.description'), value: group?.description },
       ]}
-      errorText={errorText}
+      errorText={(e) => (e instanceof Error ? e.message : errorText(e))}
       onCancel={onDone}
       onSubmit={async ({ name, description }) => {
         const body = { name: name.trim(), description: (description ?? '').trim() };
-        if (group) await vaultApi.updateGroup(group.id, body);
-        else await vaultApi.createGroup(body);
-        await loadVault();
-        onDone();
+        const settled = await runVaultWork('vars:group-form', async () => {
+          if (group) await vaultApi.updateGroup(group.id, body);
+          else await vaultApi.createGroup(body);
+          await loadVault();
+        });
+        if (settled?.kind === 'failed') throw new Error(settled.error);
+        if (settled?.kind === 'done' && mountedRef.current) onDone();
       }}
     />
   );
@@ -135,24 +147,29 @@ export function MovePopover({ names, anchor, onDone }: { names: string[]; anchor
   const one = names.length === 1 ? variables.find((v) => v.name === names[0]) : undefined;
   const [group, setGroup] = useState(one?.group ?? '');
   const [err, setErr] = useState('');
-  const [busy, setBusy] = useState(false);
+  const moveState = useVaultWork('vars:move');
+  const busy = moveState?.kind === 'running';
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Drop deleted group IDs so the form never submits 404 group_not_found.
   const effectiveGroup = group && groups.some((g) => g.id === group) ? group : '';
 
   const save = async () => {
-    if (!names.length) return;
+    if (!names.length || busy) return;
     setErr('');
-    setBusy(true);
-    try {
+    const settled = await runVaultWork('vars:move', async () => {
       await vaultApi.assignGroup(names, effectiveGroup);
       await loadVault();
-      onDone();
-    } catch (e) {
-      setErr(errorText(e));
-    } finally {
-      setBusy(false);
-    }
+    });
+    if (!mountedRef.current) return;
+    if (settled?.kind === 'done') onDone();
+    else if (settled?.kind === 'failed') setErr(settled.error);
   };
 
   return (
@@ -182,13 +199,22 @@ export function Editor({ variable, defaultGroup, onDone }: { variable?: VaultVar
   const [value, setValue] = useState('');
   const [showValue, setShowValue] = useState(false);
   const [err, setErr] = useState('');
-  const [busy, setBusy] = useState(false);
+  const editorState = useVaultWork('vars:editor');
+  const busy = editorState?.kind === 'running';
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const target = name.trim();
   const nameOk = validName(target);
   // Drop externally deleted group IDs so save never submits 404 group_not_found.
   const effectiveGroup = group && groups.some((g) => g.id === group) ? group : '';
 
   const save = async () => {
+    if (busy) return;
     setErr('');
     const to = variable && target !== variable.name ? { to: target } : {};
     const groupField = variable
@@ -204,37 +230,38 @@ export function Editor({ variable, defaultGroup, onDone }: { variable?: VaultVar
       ...groupField,
       ...(value !== '' || !variable ? { value } : {}),
     };
-    setBusy(true);
-    try {
-      await vaultApi.set(variable ? variable.name : target, body);
+    const keyName = variable ? variable.name : target;
+    const settled = await runVaultWork('vars:editor', async () => {
+      await vaultApi.set(keyName, body);
       await loadVault();
-      onDone();
-    } catch (e) {
-      setErr(errorText(e));
-    } finally {
-      setBusy(false);
-    }
+    });
+    if (!mountedRef.current) return;
+    if (settled?.kind === 'done') onDone();
+    else if (settled?.kind === 'failed') setErr(settled.error);
   };
   const remove = async () => {
     if (!variable || busy) return;
-    const ok = await confirmDialog({
-      title: t('vault.deleteTitle'),
-      message: t('vault.deleteMessage', { name: variable.name }),
-      confirm: t('vault.delete'),
-      danger: true,
-    });
-    if (!ok) return;
     setErr('');
-    setBusy(true);
-    try {
-      await vaultApi.remove(variable.name);
-      await loadVault();
-      onDone();
-    } catch (e) {
-      setErr(errorText(e));
-    } finally {
-      setBusy(false);
-    }
+    const settled = await confirmVaultWork(
+      'vars:editor',
+      (signal) =>
+        confirmDialog(
+          {
+            title: t('vault.deleteTitle'),
+            message: t('vault.deleteMessage', { name: variable.name }),
+            confirm: t('vault.delete'),
+            danger: true,
+          },
+          signal,
+        ),
+      async () => {
+        await vaultApi.remove(variable.name);
+        await loadVault();
+      },
+    );
+    if (!mountedRef.current) return;
+    if (settled?.kind === 'done') onDone();
+    else if (settled?.kind === 'failed') setErr(settled.error);
   };
   return (
     <Dialog

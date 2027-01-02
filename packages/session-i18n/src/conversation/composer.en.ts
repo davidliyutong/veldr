@@ -51,7 +51,6 @@ export const composerEn = {
   'conversation.error.lost': 'The connection to the chat broke: it may have been done. Try again if not.',
   'conversation.error.not_attached': 'The chat is not open in this window.',
   'conversation.error.plugin_disabled': 'Chats are turned off.',
-  'conversation.error.no_terminal_core': 'The machine’s terminal core, which runs its chats, is not running: start it, then try again.',
   'conversation.error.upgrading': 'Another version of the app runs this machine’s chats until their agents are idle: try again later.',
   'conversation.error.not_running': 'No chats run on the machine now, and a view-only window starts none.',
   'conversation.error.timeout': 'The machine did not answer in time.',

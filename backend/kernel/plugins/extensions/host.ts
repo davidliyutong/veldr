@@ -1,4 +1,8 @@
+import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { ensurePrivateDirSync } from '#shared/host/hostdirs.ts';
+import { currentNativePlatform, extractPluginNativeAddon, type VerifiedPluginNative } from '#shared/plugins/native.ts';
+import { pluginPaths } from '#shared/plugins/storage.ts';
 import { RpcPeer } from '../../../../packages/services/src/rpc.ts';
 import { Fail, forbidden } from '../../fail.ts';
 import { readBody } from '../../http/app.ts';
@@ -22,7 +26,7 @@ import {
 } from './contract.ts';
 
 type Peer = RpcPeer<ToExtension, ToCore, ExtensionEvent, CoreEvent>;
-type Lost = (activations: Context['activation'][]) => void;
+type Lost = (activations: Context['activation'][], exited?: Session) => void;
 
 interface Binding {
   ctx: Context;
@@ -100,7 +104,11 @@ class Session {
       // A new activation may already be waiting on stop() after a pipe
       // failure. The previous members still need a loss notification.
       const affected = [...this.bindings.values()].filter((b) => !b.ctx.signal.aborted);
-      if (affected.length) lost(affected.map((b) => b.ctx.activation));
+      if (!this.#stopping)
+        lost(
+          affected.map((b) => b.ctx.activation),
+          this,
+        );
     });
     if (!this.child.pid) return;
     let checking = false;
@@ -195,7 +203,7 @@ class Session {
     this.#stopping = true;
     clearInterval(this.#heartbeat);
     this.peer.close();
-    const timer = setTimeout(() => this.child.kill(), 500);
+    const timer = setTimeout(() => this.child.kill(), 2000);
     try {
       await this.child.exited;
     } finally {
@@ -210,23 +218,39 @@ export class ExtensionHost {
     return this.#session?.child.pid;
   }
 
-  async activate(spawn: SpawnExtensionHost, source: ExtensionSource, { info }: Resolved, ctx: Context, lost: Lost) {
-    if (this.#session?.peer.closed) await this.stop();
-    const session = (this.#session ??= new Session(spawn, ctx.logger, lost));
-    const { peer } = session;
+  owns(session: Session) {
+    return session === this.#session;
+  }
+
+  // The runtime serializes process transitions on its catalog queue.
+  async start(spawn: SpawnExtensionHost, log: (text: string) => void, lost: Lost) {
+    const session = new Session(spawn, log, lost);
+    this.#session = session;
+    try {
+      await session.peer.call('ping', null, { signal: AbortSignal.timeout(10000) });
+    } catch (error) {
+      await this.stop();
+      throw error;
+    }
+  }
+
+  async activate(source: ExtensionSource, { info }: Resolved, ctx: Context) {
+    ctx.signal.throwIfAborted();
+    const session = this.#session;
+    if (!session || session.peer.closed) throw unavailable();
+    const peer = session.peer;
     const { seq } = ctx.activation;
     const pages = new Map<string, Page>();
     const binding = { ctx, info, pages };
-    session.bindings.set(seq, binding);
     let prepared = false,
       committed = false;
     let force: ReturnType<typeof setTimeout> | undefined;
+    const owned = session;
     const abort = () => {
-      force = setTimeout(() => session.child.kill(), ctx.signal.reason === 'shutdown' ? 2000 : 8000);
+      force = setTimeout(() => owned.child.kill(), ctx.signal.reason === 'shutdown' ? 2000 : 8000);
     };
-    ctx.signal.addEventListener('abort', abort, { once: true });
     ctx.dispose(async (reason, deadline) => {
-      const kill = () => session.child.kill();
+      const kill = () => owned.child.kill();
       deadline.addEventListener('abort', kill, { once: true });
       try {
         if (prepared && !peer.closed) {
@@ -237,21 +261,37 @@ export class ExtensionHost {
           }
         }
       } finally {
-        if (peer.closed) await session.child.exited;
+        if (peer.closed) await owned.child.exited;
         deadline.removeEventListener('abort', kill);
         clearTimeout(force);
-        session.bindings.delete(seq);
-        if (!session.bindings.size && session === this.#session) await this.stop();
+        owned.bindings.delete(seq);
       }
     });
+    owned.bindings.set(seq, binding);
+    ctx.signal.addEventListener('abort', abort, { once: true });
     const keys = Object.keys(info.settings?.settings ?? {});
     const snapshot = (selection = keys) => Object.fromEntries(selection.map((key) => [key, ctx.settings.get(key)]));
     const settings = snapshot();
+    let native: VerifiedPluginNative | undefined;
+    if (typeof source !== 'string' && source.manifest.native?.targets.includes('hub') && ctx.settings.path) {
+      const plat = currentNativePlatform();
+      const bin = plat ? source.native?.[plat] : undefined;
+      const spec = plat ? source.manifest.nativeArtifacts?.[plat] : undefined;
+      if (bin && spec) {
+        const paths = pluginPaths(dirname(ctx.settings.path), info.id);
+        if (paths) {
+          if (process.platform !== 'win32') ensurePrivateDirSync(paths.cachePath, 'plugin cache directory');
+          const extracted = extractPluginNativeAddon(bin, join(paths.cachePath, 'native'), info.id, spec.integrity);
+          native = { path: extracted.path, integrity: extracted.integrity, size: extracted.size };
+        }
+      }
+    }
     const { value } = await peer.call(
       'prepare',
       {
         key: typeof source === 'string' ? source : source.digest,
         manifest: typeof source === 'string' ? undefined : source.manifest,
+        ...(native && { native }),
         activation: ctx.activation,
         hubId: ctx.hubId,
         offline: ctx.host.offline,
@@ -314,6 +354,6 @@ export class ExtensionHost {
     const session = this.#session;
     if (!session) return;
     await session.stop();
-    if (this.#session === session) this.#session = undefined;
+    this.#session = undefined;
   }
 }

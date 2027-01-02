@@ -27,13 +27,17 @@ import {
   Tooltip,
   useContextMenuTrigger,
   usePanelHeader,
+  usePanelShown,
+  useWhenShown,
   useWheelStep,
   openMenu,
   type MenuEntry,
 } from '@workspace/ui';
 import { startVisiblePolling, useMinuteClock } from '@workspace/ui/scheduler';
 import { useAccess } from '@host/access';
+import { useWork } from '@host/workOwner';
 import { usageActive, costStale, fetchCost, fetchSnapshot, refreshNow, setView, useUsage, type UsageTab } from './state';
+import { USAGE_REFRESH_KEY, usageVisibility, usageWork } from './work';
 import {
   accountUsedPct,
   duration,
@@ -55,33 +59,45 @@ export { groupWindows } from './views/AccountCard';
 export { Bar, tokensOf } from './views/shared';
 
 /** Seconds since the epoch, every 30 s (shared visibility-aware clock). */
-function useNow(): number {
-  return useMinuteClock(true, 30_000) / 1000;
+function useNow(active: boolean): number {
+  return useMinuteClock(active, 30_000) / 1000;
 }
 
+const usageStore = useUsage;
+const settingsStore = useSettings;
+
 /** A refresh asked for here: whether it runs, says when it is done (the time
- * read changed) and what failed. */
-function useRefresh() {
-  const snapshot = useUsage((s) => s.snapshot);
-  const [error, setError] = useState<string>();
-  const [asked, setAsked] = useState<number>();
-  const refreshed = asked !== undefined && !!snapshot?.updatedAt && snapshot.updatedAt * 1000 >= asked && !snapshot.polling;
+ * read changed) and what failed. Errors settled while the keepMounted panel is
+ * hidden or unmounted surface as a toast via usageWork. */
+function useRefresh(panelShown: boolean) {
+  const snapshot = useWhenShown(usageStore, (s) => s.snapshot, panelShown);
+  const work = useWork(usageWork, USAGE_REFRESH_KEY, { visibility: usageVisibility, shown: panelShown });
+  const [clearedId, setClearedId] = useState<number>();
+  const busy = work?.kind === 'running';
+  const error = work?.kind === 'failed' ? work.error : undefined;
+  const doneAt = work?.kind === 'done' && work.value?.kind === 'refresh' ? work.value.at : undefined;
+  const doneId = work?.kind === 'done' ? work.id : undefined;
+  const refreshed =
+    doneAt !== undefined &&
+    doneId !== clearedId &&
+    !!snapshot?.updatedAt &&
+    snapshot.updatedAt * 1000 >= doneAt &&
+    !snapshot.polling &&
+    !busy;
   useEffect(() => {
-    if (!refreshed) return;
-    const id = setTimeout(() => setAsked(undefined), 4000);
+    if (!refreshed || doneId === undefined) return;
+    const id = setTimeout(() => setClearedId(doneId), 4000);
     return () => clearTimeout(id);
-  }, [refreshed]);
-  const refresh = async () => {
-    setError(undefined);
-    setAsked(Date.now() - 1000);
-    const err = await refreshNow();
-    if (err) {
-      setAsked(undefined);
-      setError(t('usage.refreshFailed', { error: codeText(err) }));
-    }
-    void fetchCost();
-  };
-  return { refresh, refreshed, error, polling: !!snapshot?.polling };
+  }, [refreshed, doneId]);
+  const refresh = () =>
+    usageWork.run(USAGE_REFRESH_KEY, async () => {
+      const startedAt = Date.now() - 1000;
+      const err = await refreshNow();
+      void fetchCost();
+      if (err) throw new Error(t('usage.refreshFailed', { error: codeText(err) }));
+      return { kind: 'refresh' as const, at: startedAt };
+    });
+  return { refresh, refreshed, error, polling: !!snapshot?.polling || busy };
 }
 
 /** What is left of a service's tightest window (or of its accounts
@@ -106,44 +122,54 @@ function tileHint(p: string, entry: UsageAccount | MergedUsageAccount | undefine
 }
 
 export function UsagePanel() {
-  const tab = useUsage((s) => s.tab);
-  const snapshot = useUsage((s) => s.snapshot);
-  const cost = useUsage((s) => s.cost);
+  const panelShown = usePanelShown();
+  const tab = useWhenShown(usageStore, (s) => s.tab, panelShown);
+  const snapshot = useWhenShown(usageStore, (s) => s.snapshot, panelShown);
+  const cost = useWhenShown(usageStore, (s) => s.cost, panelShown);
   const access = useAccess();
   // While the panel is open and the page shown the hub asks at
-  // usage.refreshOpen (adaptive); a hidden page says nothing, so a
-  // forgotten tab does not keep it asking. The cost is read again once it
-  // is older than usage.costRefresh, else on demand.
+  // usage.refreshOpen (adaptive); a hidden page or hidden kept panel says
+  // nothing, so a forgotten tab or closed panel does not keep it asking.
   useEffect(() => {
-    if (!usageActive()) return;
+    if (!panelShown || !usageActive()) return;
     const look = () => {
       void fetchSnapshot(true);
       if (costStale()) void fetchCost();
     };
     return startVisiblePolling(60_000, look, { maxBackoffMs: 60_000, immediate: true, runOnShow: true });
-  }, [access]);
-  // Refresh on rate changes to pick up newly priced records.
+  }, [access, panelShown]);
+  // Refresh on rate changes to pick up newly priced records (deferred while hidden).
   const pricingActivation = usePluginActivation('pricing');
-  const own = useSettings((s) => JSON.stringify(s.values['pricing.prices']?.value));
-  const pricing = useSettings((s) =>
-    JSON.stringify(
-      Object.entries(s.values)
-        .filter(([k]) => k.startsWith('usage.providers.'))
-        .map(([k, v]) => [k, v?.value]),
-    ),
+  const own = useWhenShown(settingsStore, (s) => JSON.stringify(s.values['pricing.prices']?.value), panelShown);
+  const pricing = useWhenShown(
+    settingsStore,
+    (s) =>
+      JSON.stringify(
+        Object.entries(s.values)
+          .filter(([k]) => k.startsWith('usage.providers.'))
+          .map(([k, v]) => [k, v?.value]),
+      ),
+    panelShown,
   );
+  const pricingDirtyRef = useRef(false);
   const pricingSeen = useRef({ pricing, own, pricingActivation });
   useEffect(() => {
     const previous = pricingSeen.current;
-    pricingSeen.current = { pricing, own, pricingActivation };
-    if (
+    const changed =
       previous.pricing !== pricing ||
       previous.pricingActivation !== pricingActivation ||
-      (!snapshot?.priceRevision && previous.own !== own)
-    )
+      (!snapshot?.priceRevision && previous.own !== own);
+    pricingSeen.current = { pricing, own, pricingActivation };
+    if (!panelShown) {
+      if (changed) pricingDirtyRef.current = true;
+      return;
+    }
+    if (changed || pricingDirtyRef.current) {
+      pricingDirtyRef.current = false;
       void fetchCost();
-  }, [pricing, own, pricingActivation, snapshot?.priceRevision]);
-  const now = useNow();
+    }
+  }, [panelShown, pricing, own, pricingActivation, snapshot?.priceRevision]);
+  const now = useNow(panelShown);
   const accounts = useMemo(() => sortAccounts(snapshot?.accounts ?? [], now, cost), [snapshot, now, cost]);
   const providers = useMemo(() => shownProviders(accounts, cost, snapshot), [accounts, cost, snapshot]);
   const byProvider = useMemo(() => {
@@ -152,7 +178,7 @@ export function UsagePanel() {
     return map;
   }, [accounts, now, cost]);
   const shown: UsageTab = tab === 'overview' || providers.includes(tab) ? tab : 'overview';
-  const { refresh, refreshed, error, polling } = useRefresh();
+  const { refresh, refreshed, error, polling } = useRefresh(panelShown);
 
   const refreshReason = snapshot?.offline ? { text: t('usage.hubOffline') } : polling ? ('running' as const) : undefined;
   /** The panel's menu (its "⋯" and its empty space): read now, its settings. */
@@ -321,8 +347,9 @@ function Tiles({
 
 /** When the numbers were read and the used/left switch. */
 function Meta({ now, refreshed }: { now: number; refreshed: boolean }) {
-  const snapshot = useUsage((s) => s.snapshot);
-  const remaining = useUsage((s) => s.remaining);
+  const panelShown = usePanelShown();
+  const snapshot = useWhenShown(usageStore, (s) => s.snapshot, panelShown);
+  const remaining = useWhenShown(usageStore, (s) => s.remaining, panelShown);
   return (
     <div className="usage-meta">
       <span className="ellipsis">

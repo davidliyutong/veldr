@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import { Op, writeLine, type Reply } from '../../../../backend/shared/proto/agentproto/index.ts';
+import { extended } from '../../../../backend/shared/testdata/extended.ts';
 import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
 import { Fail } from '../../../../backend/kernel/fail.ts';
 import { closeStream } from '../../../../backend/kernel/machines/transport/session.ts';
@@ -1354,7 +1355,7 @@ describe('AI feature routes & security guardrails', () => {
     }
   });
 
-  test('serves /models, local FIM /run complete (including 504 timeout), and /speech/ws with usage & metadata-only audit', async () => {
+  extended('serves /models, local FIM /run complete (including 504 timeout), and /speech/ws with usage & metadata-only audit', async () => {
     const dir = tempDir('ai-routes-b3-');
     const fimBytes = Buffer.from('fim-weights');
     const vadBytes = Buffer.from('vad-weights');
@@ -1563,8 +1564,7 @@ describe('AI feature routes & security guardrails', () => {
     }
   });
 
-  test('isolates FIM completion sessions per user and editor sessionId', async () => {
-    // Direct unit checks on fimSessionKey collision freedom.
+  test('FIM session keys distinguish users, clients and editor ids', () => {
     expect(fimSessionKey({ user: 'ann', remote: '10.0.0.1' }, 'browser', 'tab-1')).toBe('u:ann:tab-1');
     expect(fimSessionKey({ user: 'bob', remote: '10.0.0.1' }, 'browser', 'tab-1')).toBe('u:bob:tab-1');
     expect(fimSessionKey({ user: 'ann' }, 'browser', 'tab-1')).not.toBe(fimSessionKey({ user: 'bob' }, 'browser', 'tab-1'));
@@ -1573,7 +1573,9 @@ describe('AI feature routes & security guardrails', () => {
     expect(fimSessionKey({ remote: '127.0.0.1' }, 'browser', 'tab-1')).not.toBe(fimSessionKey({ remote: '10.0.0.2' }, 'browser', 'tab-1'));
     expect(fimSessionKey({ remote: '::1' }, 'browser', 'tab-1')).toBe('c:browser:%3A%3A1:tab-1');
     expect(fimSessionKey({}, 'desktop', 'tab-1')).not.toBe(fimSessionKey({}, 'browser', 'tab-1'));
+  });
 
+  extended('isolates FIM completion sessions per user and editor sessionId', async () => {
     const dir = tempDir('ai-fim-sessions-');
     const fimBytes = Buffer.from('fim-weights');
     const catalog: CatalogModel[] = [fimModel(fimBytes)];
@@ -1710,7 +1712,10 @@ describe('AI feature routes & security guardrails', () => {
     }
   });
 
-  test('supports translate, review, and polish across all configured provider types and strips translation injection echoes', async () => {
+  test('translate, review and polish strip injection echoes for API and subscription providers', () => checkProviders(false));
+  extended('translate, review and polish with a local model worker', () => checkProviders(true));
+
+  async function checkProviders(local: boolean) {
     const dir = tempDir('ai-all-providers-');
     const textBytes = Buffer.from('fake-gguf-text-model');
     const textSha = sha(textBytes);
@@ -1728,10 +1733,12 @@ describe('AI feature routes & security guardrails', () => {
         ],
       },
     ];
-    const llamaScript = llamaFixture(
-      dir,
-      'cpu',
-      `if (m.op === 'generate') {
+    const llamaScript =
+      local &&
+      llamaFixture(
+        dir,
+        'cpu',
+        `if (m.op === 'generate') {
            const user = String(m.user ?? '');
            const pid = /hunkId=(p\\d+_\\w+)/.exec(user)?.[1];
            const text = pid
@@ -1739,7 +1746,7 @@ describe('AI feature routes & security guardrails', () => {
              : 'local text ok';
            process.stdout.write(JSON.stringify({ id: m.id, ok: true, text, inputTokens: 12, outputTokens: 8 }) + '\\n');
          }`,
-    );
+      );
 
     const seenPrompts: Array<{ url: string; system: string; user: string }> = [];
     const providerFetch = async (url: string, init?: RequestInit) => {
@@ -1829,8 +1836,7 @@ describe('AI feature routes & security guardrails', () => {
       ai: {
         modelsDir: join(dir, 'models'),
         modelCatalog: catalog,
-        llamaBin: process.execPath,
-        llamaArgs: ['run', llamaScript],
+        ...(llamaScript && { llamaBin: process.execPath, llamaArgs: ['run', llamaScript] }),
         fetch: providerFetch,
         createRunner: () => subs,
       },
@@ -1846,9 +1852,10 @@ describe('AI feature routes & security guardrails', () => {
     });
 
     try {
-      // Install local text model.
-      expect((await h.request('POST', '/api/p/ai/models/qwen2.5-1.5b-instruct/install')).status).toBe(202);
-      await waitAllModelsInstalled(h);
+      if (local) {
+        expect((await h.request('POST', '/api/p/ai/models/qwen2.5-1.5b-instruct/install')).status).toBe(202);
+        await waitAllModelsInstalled(h);
+      }
 
       const matrix = [
         { label: 'openai', purpose: 'openai/gpt-5-mini' },
@@ -1858,7 +1865,7 @@ describe('AI feature routes & security guardrails', () => {
         { label: 'agent-claude', purpose: 'claude/' },
         { label: 'agent-codex', purpose: 'codex/' },
         { label: 'local', purpose: 'local/qwen2.5-1.5b-instruct' },
-      ];
+      ].filter((entry) => (entry.label === 'local') === local);
 
       for (const entry of matrix) {
         h.settingsStore.set('purpose.ai.translate', '', entry.purpose);
@@ -1905,7 +1912,7 @@ describe('AI feature routes & security guardrails', () => {
 
       // Every API translation prompt carried the strict literal-translator instruction and 32-hex nonce fence.
       const translatePrompts = seenPrompts.filter((p) => p.user.includes('kind="source_text"'));
-      expect(translatePrompts.length).toBe(4);
+      expect(translatePrompts).toHaveLength(local ? 0 : 4);
       for (const p of translatePrompts) {
         expect(p.system).toContain('strict literal translation engine');
         expect(p.user).toMatch(/<untrusted_data_[a-f0-9]{32} kind="source_text">/);
@@ -1913,7 +1920,7 @@ describe('AI feature routes & security guardrails', () => {
     } finally {
       await h.close();
     }
-  });
+  }
 
   test('enables kimi/grok/opted-in agy across all 5 AI tasks, enforces ai.allowOptInSubscriptions opt_in_required, and exposes isolation metadata', async () => {
     const dial = stagedGit('feat/acp');
@@ -2043,7 +2050,7 @@ describe('AI feature routes & security guardrails', () => {
   });
 });
 
-test('onDepsChange syncs installed runtimeDir to stop stale workers, cancels stale downloads, and evicts warm ACP workers on gate changes', async () => {
+extended('onDepsChange stops stale workers, cancels downloads and evicts affected warm ACP workers', async () => {
   const plat = detectHostAiRuntimePlatform();
   if (!plat) return;
   const dir = tempDir('ai-deps-sync-');

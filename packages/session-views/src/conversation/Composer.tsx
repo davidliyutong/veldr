@@ -41,6 +41,7 @@ import type { MessageKey } from '@workspace/session-i18n';
 import { conversationHost } from './host';
 import { AttachmentStrip, FilePickerPopover } from './composer/AttachmentStrip';
 import { CommandPopup } from './composer/CommandPopup';
+import { editField } from './composer/editField';
 import { ComposerBanners, type Failure } from './composer/ComposerBanners';
 import { ComposerInputRow } from './composer/ComposerInputRow';
 import { ComposerMetaBar } from './composer/ComposerMetaBar';
@@ -249,14 +250,17 @@ export const Composer = memo(function Composer({
 
   const composerTargetId = source.id || listId;
   const change = useCallback<ChangeDraftText>(
-    (v, pos, patch) => {
+    (v, pos, patch, inputType) => {
+      // execCommand synchronously echoes the edit through the field's input event.
+      if (inputType !== undefined && draftRef.current.text === v) return;
       setFailed(undefined);
       if (pos !== undefined) setCaretTracked(pos);
       // A list closed stays closed until its word ends.
       if (!menuAt(v, pos ?? v.length)) setDismissed(undefined);
-      updateDraft({ ...patch, text: v });
+      updateDraft({ ...patch, text: v }, inputType);
+      if (inputType === undefined) editField(inputRef.current, v);
     },
-    [setCaretTracked, updateDraft],
+    [setCaretTracked, updateDraft, inputRef, draftRef],
   );
 
   // The side chat's command: the view's where the conversation has side
@@ -563,7 +567,7 @@ export const Composer = memo(function Composer({
           insertDictatedText={insertDictatedText}
           replaceDictatedRange={replaceDictatedRange}
           replaceDictatedDraft={replaceDictatedDraft}
-          onChange={change}
+          onChange={(value, pos, inputType) => change(value, pos, undefined, inputType)}
           onSelect={setCaretTracked}
           onKeyDown={onKeyDown}
           onPaste={attach.onPaste}

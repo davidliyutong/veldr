@@ -13,10 +13,17 @@
     "provides": [
       "control",
       "states"
+    ],
+    "uses": [
+      "terminals"
     ]
   },
   "operation": "chat",
   "machine": true,
+  "machineService": {
+    "socket": "chat.sock",
+    "connect": "open"
+  },
   "machineOrder": 160,
   "shortcuts": [
     {
@@ -31,12 +38,16 @@
       "protocol.ts"
     ]
   },
-  "contracts": {
-    "machine": [
-      "collab"
-    ],
-    "hub": [
-      "collab"
-    ]
-  }
+  "version": "1.0.1",
+  "engines": {
+    "host": "^1.0.0"
+  },
+  "api": "workbench",
+  "category": "ai",
+  "entrypoints": {
+    "hub": "hub/package.ts",
+    "machine": "machine/package.ts",
+    "ui": "ui/package.ts"
+  },
+  "service": true
 }

@@ -7,6 +7,7 @@
 import { afterAll, afterEach, describe, expect, test } from 'bun:test';
 import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync, rmdirSync, statSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
+import { until } from '../../../../backend/machine/testing.ts';
 import { extended } from '../../../../backend/shared/testdata/extended.ts';
 import { FakeAPI, jwt, removeHomes, tempHome, testEnv, testNowSec, write } from '../../tests/fixtures/testdata/machine.ts';
 import type { Account, UsageEnv } from '../env.ts';
@@ -252,18 +253,22 @@ describe('the CLI’s lock', () => {
     e.t = { ...e.t, kimiLockUpdateMs: 50 };
     const target = join(home, 'oauth/kimi-code');
     const l = await lockKimi(e, target);
-    const first = statSync(`${target}.lock`).mtimeMs;
-    await Bun.sleep(1000);
-    expect(statSync(`${target}.lock`).mtimeMs).toBeGreaterThan(first);
-    expect(await l.held()).toBe(true);
-    rmdirSync(`${target}.lock`);
-    mkdirSync(`${target}.lock`);
+    const dir = target + '.lock';
     const theirs = new Date(Date.now() - 1000);
-    utimesSync(`${target}.lock`, theirs, theirs);
-    await Bun.sleep(1000);
-    expect(await l.held()).toBe(false);
-    await l.release();
-    expect(Math.abs(statSync(`${target}.lock`).mtimeMs - theirs.getTime())).toBeLessThan(2);
+    try {
+      const first = statSync(dir).mtimeMs;
+      await until(() => statSync(dir).mtimeMs > first, 'the lock to be refreshed');
+      expect(await l.held()).toBe(true);
+      rmdirSync(dir);
+      mkdirSync(dir);
+      utimesSync(dir, theirs, theirs);
+      // Let the next refresh see the replacement, even on a busy event loop.
+      await Bun.sleep(2 * e.t.kimiLockUpdateMs);
+      expect(await l.held()).toBe(false);
+    } finally {
+      await l.release();
+    }
+    expect(Math.abs(statSync(dir).mtimeMs - theirs.getTime())).toBeLessThan(2);
   });
 });
 

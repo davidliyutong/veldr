@@ -38,7 +38,11 @@ const sample = `{
   "touch": { "root": 16, "size": { "row": 44, "keyCap": 40 } },
   "font": { "root": 13, "portalRoot": 15, "size": { "base": 13, "small": 11 } },
   "layer": { "contentFloat": 40, "tooltip": 100 },
-  "motion": { "enter": 140, "exit": 100 },
+  "motion": {
+    "enter": 140,
+    "exit": 100,
+    "easing": { "enter": "cubic-bezier(0.2, 0, 0, 1)", "exit": "cubic-bezier(0.4, 0, 1, 1)" }
+  },
   "density": { "roomy": { "toolbar": 39 } },
   "contrast": { "high": { "color": { "borderStrong": { "light": "#6b6b6b", "dark": "#8a8a8a" } } } }
 }`;
@@ -53,7 +57,7 @@ test('parse', () => {
   expect(t.materials).toEqual([{ id: 'solid' }, { id: 'frost', mac: 'under-window', windows: 'acrylic', chrome: 0.5 }]);
   expect([t.layer, t.motion, t.density]).toEqual([
     { contentFloat: 40, tooltip: 100 },
-    { enter: 140, exit: 100 },
+    { duration: { enter: 140, exit: 100 }, easing: { enter: 'cubic-bezier(0.2, 0, 0, 1)', exit: 'cubic-bezier(0.4, 0, 1, 1)' } },
     { roomy: { toolbar: 39 } },
   ]);
   expect(t.contrast.high!.color.borderStrong).toEqual({ light: { rgb: 0x6b6b6b, alpha: 1 }, dark: { rgb: 0x8a8a8a, alpha: 1 } });
@@ -108,6 +112,8 @@ test('generate', () => {
     '  --ds-layer-tooltip: 100;\n',
     '  --ds-motion-enter: 140ms;\n',
     '  --ds-motion-exit: 100ms;\n',
+    '  --ds-motion-easing-enter: cubic-bezier(0.2, 0, 0, 1);\n',
+    '  --ds-motion-easing-exit: cubic-bezier(0.4, 0, 1, 1);\n',
   ])
     expect(css.split(s).length - 1).toBe(1);
   expect(css).toContain(":root[data-motion='reduced'] {\n  --ds-motion-enter: 0ms;\n  --ds-motion-exit: 0ms;\n}\n");
@@ -157,8 +163,11 @@ test('refuses', () => {
     'layers on one level': ['"tooltip": 100', '"tooltip": 40'],
     'stacked layer too close below the next': ['"tooltip": 100', '"tooltip": 100, "popover": 199'],
     'negative layer': ['"contentFloat": 40', '"contentFloat": -40'],
-    'no motion': ['"enter": 140, "exit": 100', ''],
+    'no motion': ['"enter": 140,\n    "exit": 100,', ''],
     'zero motion': ['"exit": 100', '"exit": 0'],
+    'no motion easing': ['"easing": { "enter": "cubic-bezier(0.2, 0, 0, 1)", "exit": "cubic-bezier(0.4, 0, 1, 1)" }', '"easing": {}'],
+    'invalid motion easing': ['"cubic-bezier(0.2, 0, 0, 1)"', '"spring(1, 2)"'],
+    'out-of-range bezier x': ['"cubic-bezier(0.2, 0, 0, 1)"', '"cubic-bezier(1.2, 0, 0, 1)"'],
     'density of an unknown size': ['"roomy": { "toolbar": 39 }', '"roomy": { "row": 30 }'],
     'density of an inherited name': ['"roomy": { "toolbar": 39 }', '"roomy": { "toString": 30 }'],
     'density without sizes': ['"roomy": { "toolbar": 39 }', '"roomy": {}'],

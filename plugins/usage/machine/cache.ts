@@ -16,8 +16,9 @@ import { priceWithdrawn } from '../../pricing/shared/index.ts';
 import type { ChargeBatch } from './charges.ts';
 import type { CostQuote } from '../../pricing/shared/index.ts';
 import { createHash } from 'node:crypto';
+import { isMainThread } from 'node:worker_threads';
 import { parsePrefixProof } from '../../../backend/machine/agents/version.ts';
-import { DB, MACHINE_DB, exists, hostFile, openSharedFeature } from '../../../backend/shared/store/index.ts';
+import { DB, MACHINE_DB, configureSharedPoolRetention, exists, hostFile, openSharedFeature } from '../../../backend/shared/store/index.ts';
 import { rec, type Entry, type Rec } from './parsers.ts';
 
 /** The cache's version: a cache of another is not read, and a save
@@ -305,6 +306,7 @@ export interface CacheWorkerData {
 }
 
 export function cacheOperations(base: string) {
+  const retention = isMainThread ? undefined : configureSharedPoolRetention({ idleMs: 30_000 });
   let loading: { id: number; batches: ReturnType<typeof cacheBatches> } | undefined;
   const finishLoad = async (id: number) => {
     if (loading?.id !== id) return;
@@ -342,6 +344,13 @@ export function cacheOperations(base: string) {
     sweep(signal: AbortSignal, cutoffMs: number) {
       signal.throwIfAborted();
       dropStale(base, cutoffMs);
+    },
+    async dispose(_signal: AbortSignal) {
+      try {
+        if (loading) await finishLoad(loading.id);
+      } finally {
+        retention?.release();
+      }
     },
   };
 }

@@ -148,6 +148,8 @@ test('index saves and a worktree rename wait for each other across windows', asy
   await cdInTerminal(app, term, await terminalOfPane(term, 1), dir);
   const tree = await explorer(app);
   await openDocument(app, { plugin: 'git', kind: 'diff', mode: 'staged', repo: dir, path: 'one.txt' });
+  // Initial editor focus dismisses the tab menu if the diff is still loading.
+  await expect(app.locator('.pane:not(.kept) .git-diff .modified .view-lines:not(.line-delete)')).toContainText('staged');
   const child = await tearOff(remoteClient.desktop, app);
   const edited = child.locator('.git-diff .modified .view-lines:not(.line-delete)');
   await expect(edited).toContainText('staged');

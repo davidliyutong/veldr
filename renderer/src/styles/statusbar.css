@@ -9,6 +9,7 @@
   border-top: 1px solid var(--line);
   background: var(--bg-1);
   min-width: 0;
+  contain: layout style;
   -webkit-user-select: none;
   user-select: none;
 }

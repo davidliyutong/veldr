@@ -108,8 +108,9 @@ function labelOf(editor: CodeEditor): string {
 }
 
 /** The status of the editor in ed while active, following it; tick changes
- * when another editor is in ed. */
-export function useCursorLabel(ed: RefObject<{ editor: CodeEditor } | undefined>, active: boolean, tick: number): string {
+ * when another editor is in ed. While `!shown`, Monaco listeners detach while
+ * keeping the last label intact (zero flicker), refreshing once on show. */
+export function useCursorLabel(ed: RefObject<{ editor: CodeEditor } | undefined>, active: boolean, tick: number, shown = true): string {
   const [label, setLabel] = useState('');
   useEffect(() => {
     const editor = active ? ed.current?.editor : undefined;
@@ -117,6 +118,7 @@ export function useCursorLabel(ed: RefObject<{ editor: CodeEditor } | undefined>
       setLabel('');
       return;
     }
+    if (!shown) return;
     let frame = 0;
     const update = () => {
       frame = 0;
@@ -137,14 +139,24 @@ export function useCursorLabel(ed: RefObject<{ editor: CodeEditor } | undefined>
       if (frame) cancelAnimationFrame(frame);
       for (const s of subs) s?.dispose();
     };
-  }, [ed, active, tick]);
+  }, [ed, active, tick, shown]);
   return label;
 }
 
 /** The status row under an editor; while active, also before the editor is
  * there, so the editor keeps its height when it comes. */
-export function CursorStatus({ ed, active, tick }: { ed: RefObject<{ editor: CodeEditor } | undefined>; active: boolean; tick: number }) {
-  const label = useCursorLabel(ed, active, tick);
+export function CursorStatus({
+  ed,
+  active,
+  tick,
+  shown = true,
+}: {
+  ed: RefObject<{ editor: CodeEditor } | undefined>;
+  active: boolean;
+  tick: number;
+  shown?: boolean;
+}) {
+  const label = useCursorLabel(ed, active, tick, shown);
   if (!active) return null;
   return (
     <div className="files-editor-status">

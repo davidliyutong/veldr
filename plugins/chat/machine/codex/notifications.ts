@@ -38,7 +38,7 @@ import {
   type Mapper,
   type Obj,
 } from './mapping.ts';
-import { QUIET, queuedEvent, setBounded, type AppServer, type Child, type CodexTiming, type Message, type OpenItem } from './protocol.ts';
+import { MAX_TRACKED, QUIET, queuedEvent, type AppServer, type Child, type CodexTiming, type Message, type OpenItem } from './protocol.ts';
 
 /** Narrow session surface needed to handle app-server notifications. */
 export interface NotificationHost {
@@ -68,6 +68,7 @@ export interface NotificationHost {
 /** Handles incoming Codex app-server notifications synchronously in wire order. */
 export class NotificationRouter {
   private readonly host: NotificationHost;
+  private readonly maxTracked: number;
   private plan = { id: '', text: '' };
   private usage: Usage = { used: 0, size: 0 };
   private readonly limits = new Map<string, chat.Limit[]>();
@@ -75,8 +76,14 @@ export class NotificationRouter {
   private flushed = 0;
   private lastErr: TurnError | null = null;
 
-  constructor(host: NotificationHost) {
+  constructor(host: NotificationHost, maxTracked = MAX_TRACKED) {
     this.host = host;
+    this.maxTracked = maxTracked;
+  }
+
+  private track<V>(entries: Map<string, V>, id: string, value: V): void {
+    if (!entries.has(id) && entries.size >= this.maxTracked) entries.delete(entries.keys().next().value!);
+    entries.set(id, value);
   }
 
   /** Marks cached token usage stale before a compaction turn starts. */
@@ -96,7 +103,7 @@ export class NotificationRouter {
   notification(srv: AppServer, method: string, params: unknown, at: number): void {
     if (!this.host.current(srv)) return;
     if (!isObj(params)) {
-      srv.conn.passedOver(method);
+      srv.conn.passedOver();
       return;
     }
     const evs: Event[] = [];
@@ -208,7 +215,7 @@ export class NotificationRouter {
         break;
       }
       default:
-        if (!QUIET.has(method)) srv.conn.passedOver(method);
+        if (!QUIET.has(method)) srv.conn.passedOver();
     }
     this.host.emit(...evs);
     for (const fn of afters) fn();
@@ -231,8 +238,7 @@ export class NotificationRouter {
   private itemEvent(srv: AppServer, n: ItemCompletedNotification, completed: boolean, at: number, afters: Array<() => void>): Event[] {
     const it = n.item as ThreadItem | undefined;
     if (!isObj(it) || typeof it.id !== 'string' || it.id === '') {
-      const type = isObj(it) && typeof it.type === 'string' ? it.type : '';
-      srv.conn.passedOver('item ' + cutText(type, 64));
+      srv.conn.passedOver();
       return [];
     }
     const { parent, main } = this.host.parentOf(n.threadId);
@@ -255,7 +261,7 @@ export class NotificationRouter {
           for (const t of Array.isArray(it.receiverThreadIds) ? it.receiverThreadIds : []) {
             if (typeof t === 'string' && t !== '' && !this.host.children.has(t)) {
               const state = it.agentsStates?.[t]?.status;
-              setBounded(this.host.children, t, {
+              this.track(this.host.children, t, {
                 call: it.id,
                 parent,
                 state: collabCall(it),
@@ -307,12 +313,12 @@ export class NotificationRouter {
     }
     const evs = this.host.mapper.itemEvents(it, completed, parent, at);
     if (evs === null) {
-      srv.conn.passedOver('item ' + cutText(String(it.type), 64));
+      srv.conn.passedOver();
       return related;
     }
     if (isTool(it.type) && evs.length === 1) {
       if (completed) this.host.items.delete(it.id);
-      else setBounded(this.host.items, it.id, { type: it.type, item: it, parent, last: evs[0]!.update as Obj, shown: true });
+      else this.track(this.host.items, it.id, { type: it.type, item: it, parent, last: evs[0]!.update as Obj, shown: true });
     }
     return related.length ? related.concat(evs) : evs;
   }
@@ -349,7 +355,7 @@ export class NotificationRouter {
         const u = subAgentCall(it, Tool.InProgress);
         if (it.agentThreadId) {
           const existing = this.host.children.get(it.agentThreadId);
-          setBounded(this.host.children, it.agentThreadId, {
+          this.track(this.host.children, it.agentThreadId, {
             call: it.id,
             parent,
             state: u,

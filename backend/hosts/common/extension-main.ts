@@ -1,10 +1,12 @@
 import 'reflect-metadata';
+import { parentPort, workerData } from 'node:worker_threads';
+import { bindStore } from '#shared/store/service.ts';
 import { serveExtensions } from '#kernel/plugins/extensions/child.ts';
-import { pipePort } from './extension-pipe.ts';
+import { workerPort } from './extension-pipe.ts';
 import { sdk } from './workbench-sdk.ts';
 import { extensions } from './extensions.ts';
 
-// Stdout is the private RPC transport, including in a standalone binary.
+if (!parentPort) throw Error('missing workspace worker port');
+if (workerData?.store) bindStore(workerData.store);
 console.log = console.info = console.debug = console.warn = console.error;
-serveExtensions(pipePort(process.stdin, process.stdout), extensions, () => process.exit(0), sdk);
-process.stdin.resume();
+serveExtensions(workerPort(parentPort), extensions, () => process.exit(0), sdk);

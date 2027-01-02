@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { CHAT_HOST_NAME, HIDDEN_LABEL, hiddenValue } from '../../../../backend/shared/proto/agentproto/index.ts';
+import { CHAT_HOST_NAME, HIDDEN_LABEL, HIDDEN_CHAT_HOST } from '../../../../backend/shared/proto/agentproto/index.ts';
 import { HCError } from '../../../../backend/shared/proto/hc/index.ts';
 import { Fail } from '../../../../backend/kernel/fail.ts';
 import type { Backend } from '../backend.ts';
@@ -76,8 +76,8 @@ describe('TerminalControl', () => {
       hidden: ['t_hidden'],
       records: {
         t_vis: { address: 't_vis', title: 'shell', state: 'live', cols: 80, rows: 24, labels: { workspace: 'ws1', protected: '1' } },
-        t_hidden: { address: 't_hidden', name: CHAT_HOST_NAME, labels: { [HIDDEN_LABEL]: hiddenValue(CHAT_HOST_NAME) } },
-        t_hidden_rec: { address: 't_hidden_rec', name: CHAT_HOST_NAME, labels: { [HIDDEN_LABEL]: hiddenValue(CHAT_HOST_NAME) } },
+        t_hidden: { address: 't_hidden', name: CHAT_HOST_NAME, labels: { [HIDDEN_LABEL]: HIDDEN_CHAT_HOST } },
+        t_hidden_rec: { address: 't_hidden_rec', name: CHAT_HOST_NAME, labels: { [HIDDEN_LABEL]: HIDDEN_CHAT_HOST } },
         'box/t9': { address: 'box/t9', title: 'remote', state: 'live', labels: {} },
         t_other_rec: { address: 'box/t10', title: 'remote-rec', state: 'live', labels: {} },
         t_user: { address: 't_user', name: 'zsh', state: 'live', cwd: '/work', labels: { protected: 'true' } },
@@ -120,7 +120,7 @@ describe('TerminalControl', () => {
       hidden: ['t_hidden'],
       records: {
         t_vis: { address: 't_vis', name: 'bash', labels: {} },
-        t_hidden: { address: 't_hidden', name: CHAT_HOST_NAME, labels: { [HIDDEN_LABEL]: hiddenValue(CHAT_HOST_NAME) } },
+        t_hidden: { address: 't_hidden', name: CHAT_HOST_NAME, labels: { [HIDDEN_LABEL]: HIDDEN_CHAT_HOST } },
         t_other: { address: 'box/t9', name: 'bash', labels: {} },
       },
     });
@@ -160,13 +160,13 @@ describe('TerminalControl', () => {
       missing: ['t_gone'],
       records: {
         t_vis: { address: 't_vis', name: 'bash', cols: 80, rows: 24, labels: {} },
-        t_hidden: { address: 't_hidden', name: CHAT_HOST_NAME, labels: { [HIDDEN_LABEL]: hiddenValue(CHAT_HOST_NAME) } },
-        t_hidden_rec: { address: 't_hidden_rec', name: CHAT_HOST_NAME, labels: { [HIDDEN_LABEL]: hiddenValue(CHAT_HOST_NAME) } },
+        t_hidden: { address: 't_hidden', name: CHAT_HOST_NAME, labels: { [HIDDEN_LABEL]: HIDDEN_CHAT_HOST } },
+        t_hidden_rec: { address: 't_hidden_rec', name: CHAT_HOST_NAME, labels: { [HIDDEN_LABEL]: HIDDEN_CHAT_HOST } },
         t_becomes_hidden: { address: 't_becomes_hidden', name: 'bash', cols: 80, rows: 24, labels: {} },
         t_other: { address: 'box/t9', name: 'bash', labels: {} },
       },
       attachedOverride: {
-        t_becomes_hidden: { address: 't_becomes_hidden', name: CHAT_HOST_NAME, labels: { [HIDDEN_LABEL]: hiddenValue(CHAT_HOST_NAME) } },
+        t_becomes_hidden: { address: 't_becomes_hidden', name: CHAT_HOST_NAME, labels: { [HIDDEN_LABEL]: HIDDEN_CHAT_HOST } },
       },
     });
 

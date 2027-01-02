@@ -60,7 +60,7 @@ class PiSession implements Session {
   readonly rpc: PiRpc;
   private readonly sink: Sink;
   private readonly log: StartParams['logger'];
-  private readonly unknown = new Set<string>();
+  private loggedUnknown = false;
   private readonly bridge?: ReturnType<typeof installBridge>;
   private readonly session = new SessionLifecycle();
   private turn: PiTurn = createPiTurn();
@@ -147,9 +147,9 @@ class PiSession implements Session {
         if (f.willRetry !== true || this.turn.kind === 'cancelling') this.finish();
         return;
       default: {
-        if (typeof f.type === 'string' && /^[a-z_]{1,64}$/.test(f.type) && this.unknown.size < 64 && !this.unknown.has(f.type)) {
-          this.unknown.add(f.type);
-          this.log('Pi: unknown event ' + f.type);
+        if (!this.loggedUnknown) {
+          this.loggedUnknown = true;
+          this.log('Pi: unknown event');
         }
       }
     }
@@ -254,6 +254,7 @@ export function piAdapter(base: string): Adapter {
           {
             cwd: p.cwd,
             env: p.env,
+            signal,
           },
         );
         session = new PiSession(proc, p, sink, release, bridge);

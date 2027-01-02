@@ -93,8 +93,33 @@ test('database grid scrolls vertically and horizontally across a wide SQLite tab
   await expect(pane.locator('.db-obj-row', { hasText: 'events' })).toBeVisible();
 
   const gridWrap = pane.locator('.db-grid-wrap');
-  const rows = pane.locator('.db-grid tbody tr');
-  await expect(rows).toHaveCount(50);
+  const rows = pane.locator('.db-grid tbody tr[aria-selected]');
+  // Virtual pages mount only the visible rows and an overscan region.
+  // Check every code on the page, including after the window moves.
+  const pageRows = async (first: number, last: number) => {
+    const codes = Array.from({ length: last - first + 1 }, (_, i) => 'EVT-' + String(first + i).padStart(4, '0'));
+    await gridWrap.evaluate((el) => {
+      el.scrollTop = 0;
+    });
+    await expect(rows.first()).toContainText(codes[0]!);
+    await expect
+      .poll(() =>
+        gridWrap.evaluate(async (el) => {
+          const found = new Set<string>();
+          if (!el.clientHeight) return [];
+          el.scrollTop = 0;
+          const step = Math.max(1, Math.floor(el.clientHeight * 0.8));
+          for (let top = 0; top < el.scrollHeight; top += step) {
+            el.scrollTop = top;
+            await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+            for (const code of (el.querySelector('tbody')?.textContent ?? '').match(/EVT-\d{4}/g) ?? []) found.add(code);
+          }
+          return [...found].sort();
+        }),
+      )
+      .toEqual(codes);
+  };
+  await expect(rows.first()).toContainText('EVT-0001');
   await expect(pane.locator('.db-status-rows')).toHaveText('1–50 of 180 rows');
   await expect(pane.locator('.db-page')).toHaveText('1 / 4');
   await expect(pane.locator('.ui-error')).toHaveCount(0);
@@ -118,13 +143,13 @@ test('database grid scrolls vertically and horizontally across a wide SQLite tab
   await gridWrap.evaluate((el) => {
     el.scrollTop = el.scrollHeight;
   });
-  const row50 = rows.nth(49);
+  const row50 = rows.last();
   await expect(row50).toContainText('EVT-0050');
   const verticalCheck = await gridWrap.evaluate((el) => {
     const wrapRect = el.getBoundingClientRect();
     // Sticky positioning is applied to the individual th.db-th cells, not thead itself.
     const headCellRect = el.querySelector('thead th.db-th')!.getBoundingClientRect();
-    const lastRowRect = el.querySelectorAll('tbody tr')[49]!.getBoundingClientRect();
+    const lastRowRect = [...el.querySelectorAll('tbody tr[aria-selected]')].at(-1)!.getBoundingClientRect();
     return {
       scrollTop: el.scrollTop,
       headTopOffset: Math.abs(headCellRect.top - wrapRect.top),
@@ -134,6 +159,7 @@ test('database grid scrolls vertically and horizontally across a wide SQLite tab
   expect(verticalCheck.scrollTop).toBeGreaterThan(200);
   expect(verticalCheck.headTopOffset).toBeLessThanOrEqual(2);
   expect(verticalCheck.lastRowVisible).toBe(true);
+  await pageRows(1, 50);
 
   // Real horizontal scroll via mouse wheel reaches the rightmost column while keeping the row gutter sticky.
   await app.mouse.wheel(600, 0);
@@ -175,7 +201,7 @@ test('database grid scrolls vertically and horizontally across a wide SQLite tab
   await nextBtn.click();
   await expect(pane.locator('.db-status-rows')).toHaveText('151–180 of 180 rows');
   await expect(pane.locator('.db-page')).toHaveText('4 / 4');
-  await expect(rows).toHaveCount(30);
+  await pageRows(151, 180);
   await expect(rows.last()).toContainText('EVT-0180');
   await expect(nextBtn).toHaveAttribute('aria-disabled', 'true');
 
@@ -184,12 +210,12 @@ test('database grid scrolls vertically and horizontally across a wide SQLite tab
   await app.getByRole('option', { name: '100', exact: true }).click();
   await expect(pane.locator('.db-status-rows')).toHaveText('1–100 of 180 rows');
   await expect(pane.locator('.db-page')).toHaveText('1 / 2');
-  await expect(rows).toHaveCount(100);
+  await pageRows(1, 100);
 
   await nextBtn.click();
   await expect(pane.locator('.db-status-rows')).toHaveText('101–180 of 180 rows');
   await expect(pane.locator('.db-page')).toHaveText('2 / 2');
-  await expect(rows).toHaveCount(80);
+  await pageRows(101, 180);
 
   await prevBtn.click();
   await expect(pane.locator('.db-status-rows')).toHaveText('1–100 of 180 rows');

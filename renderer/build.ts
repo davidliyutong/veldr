@@ -1,7 +1,6 @@
 // Build-time only. A contribution describes the same files for dev and
 // distribution. Paths are relative to the named installed dependency.
 export interface BuildContribution {
-  readonly compiler?: true;
   readonly dependency?: string;
   readonly assets?: readonly {
     readonly from: string;

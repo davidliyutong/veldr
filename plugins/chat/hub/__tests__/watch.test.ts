@@ -366,4 +366,31 @@ describe('watch', () => {
     await waitFor('unsubscribe re-arms linger deadline', () => r.board.watch.nextDeadline() !== null);
     expect(r.board.watch.nextDeadline()!).toBeGreaterThanOrEqual(d1);
   });
+
+  test('isKnown, stateOf, and statesOf serve O(1) lookups without invoking snapshot()', async () => {
+    const c = { ...chatState(chat.Status.Working, chat.State.Working, 4), workspaceId: 'ws-alpha' };
+    const r = await start({ host: (h) => (h.states = [c]) });
+    expect(r.board.watch.isKnown('gpu')).toBe(false);
+    expect(r.board.watch.stateOf('gpu', c.id)).toBeUndefined();
+    expect(r.board.watch.statesOf('gpu')).toBeUndefined();
+
+    r.start();
+    await waitFor('initial states', () => states(r) === 1);
+
+    const snapSpy = spyOn(r.board.watch, 'snapshot');
+    try {
+      expect(r.board.watch.isKnown('gpu')).toBe(true);
+      expect(r.board.watch.isKnown('box')).toBe(false);
+      expect(r.board.watch.stateOf('gpu', c.id)?.workspaceId).toBe('ws-alpha');
+      expect(r.board.watch.stateOf('gpu', chat.newChatID())).toBeUndefined();
+      expect([...(r.board.watch.statesOf('gpu') ?? [])].map((s) => s.id)).toEqual([c.id]);
+      expect(r.board.workspaceOf('gpu', c.id)).toBe('ws-alpha');
+      expect(r.feature.control.stateOf('gpu', c.id)).toEqual({ state: chat.State.Working, title: 't' });
+      expect(r.feature.control.stateOf('gpu', chat.newChatID())).toEqual({ state: 'gone' });
+      expect(r.feature.control.stateOf('box', c.id)).toBeUndefined();
+      expect(snapSpy).not.toHaveBeenCalled();
+    } finally {
+      snapSpy.mockRestore();
+    }
+  });
 });

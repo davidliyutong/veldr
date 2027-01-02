@@ -8,7 +8,6 @@ export const manifest = {
     machineState: true,
     uiCapabilities: { speech: 'purpose.ai.speech' },
     reload: false,
-    defaultOff: true,
     stateWorker: true,
     requires: ['providers', 'deps'],
     uses: ['pricing'],

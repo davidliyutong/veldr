@@ -1,0 +1,23 @@
+[package]
+name = "package-store"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[target.'cfg(unix)'.dependencies]
+getrandom = "0.4"
+hex = "0.4"
+libc = "0.2"
+machine-io = { path = "../machine-io" }
+machine-sys = { path = "../machine-sys" }
+node-semver = "2"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tokio = { version = "1", features = ["io-util","net","rt","time","sync"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros","rt"] }

@@ -2,7 +2,7 @@ import { test, expect } from 'bun:test';
 import { chmodSync, linkSync, mkdirSync, realpathSync, renameSync, symlinkSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tempDir } from '../../../../../backend/shared/testdata/tempdir.ts';
-import { COLLAB_MCP_SERVER_NAME as name } from '../../../../collab/protocol.ts';
+import { COLLAB_MCP_SERVER_NAME as name } from '../../../../../backend/shared/contracts/managedMcp.ts';
 import { installBridge } from '../../pi/extension.ts';
 
 const server = { name, command: '/test/program', args: ['collab-mcp'], env: {} };

@@ -14,7 +14,7 @@ describe('analyzeTestFile', () => {
       "  const bin = Bun.which('hc');",
       '  await Bun.sleep(10);',
       "  Bun.spawn(['echo', 'hi']);",
-      "  spawnSync('bash', ['native/build.sh', 'release', 'pty-holder']);",
+      "  spawnSync('bash', ['native/build.sh', 'release', 'veldr-holder']);",
       "  execFile('ls', []);",
       "  cp.execSync('pwd');",
       '  await delay(20);',

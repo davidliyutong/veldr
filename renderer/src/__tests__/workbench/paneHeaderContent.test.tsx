@@ -182,6 +182,64 @@ describe('a plugin pane’s header', () => {
     expect(header.querySelector('.custom-title + .note-dirty')).not.toBeNull();
     expect(header.querySelectorAll('.note-dirty')).toHaveLength(1);
   });
+
+  it('updates TerminalHeading cwd live and renders lazy-loaded PluginHeading custom header under React Compiler', async () => {
+    const hub = new FakeHub();
+    const rec = FakeHub.term('t1', { cwd: '/home/u/first' });
+    hub.machine('m', [rec], {
+      version: 2,
+      workspaces: [{ id: 'w1w1w1w1', name: 'one', cwd: '', tabs: [{ root: { terminal: 't1' } }], selected: 0 }],
+      selected: 0,
+    });
+    await hub.mount(readyMachine('m', { kind: 'local', home: '/home/u' }));
+    await ui.render(<PaneHeader m="m" pane="t1" leaf={{ terminal: 't1' }} ws="w1w1w1w1" focused zoomed={false} />);
+    expect(ui.host.querySelector('.pane-cwd')?.textContent).toBe('~/first');
+
+    // Emit foreground shell cwd change event and flush rAF batching: TerminalHeading must update reactively.
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        hub.event('m', 'foreground', 't1', { pid: 100, name: 'zsh', cwd: '/home/u/second' });
+        vi.advanceTimersToNextFrame();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(ui.host.querySelector('.pane-cwd')?.textContent).toBe('~/second');
+
+    // Lazy plugin initially lacks custom header; once loaded, PluginHeading must mount it reactively.
+    const CustomHeader = () => createElement('span', { className: 'pane-title lazy-custom-head' }, 'LoadedHeader');
+    let resolveLoad!: (def: PluginDef) => void;
+    const loaded = new Promise<PluginDef>((r) => {
+      resolveLoad = r;
+    });
+    const lazyNotes = lazyPlugin(
+      {
+        id: 'notes',
+        title: 'plugins.gui.title',
+        icon: Files,
+        paneViews: { note: { icon: Files, title: () => 'Note' } },
+      },
+      () => loaded,
+    );
+    await ui.unmount();
+    definePlugins([lazyNotes]);
+    await ui.render(
+      <div>
+        <PaneHeader m="m" pane="view:n1" leaf={{ view }} ws="w1w1w1w1" focused zoomed={false} />
+        <PluginPane m="m" pane="view:n1" view={view} focused />
+      </div>,
+    );
+    expect(ui.host.querySelector('.lazy-custom-head')).toBeNull();
+
+    await act(async () => {
+      resolveLoad({ ...notes, paneViews: { note: { ...notes.paneViews!.note!, header: CustomHeader } } });
+      await loaded;
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(ui.host.querySelector('.lazy-custom-head')?.textContent).toBe('LoadedHeader');
+  });
 });
 
 describe('the toolbar’s keys and checked options', () => {

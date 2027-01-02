@@ -100,9 +100,9 @@ export function createChatControl(
       };
       const LIVE = new Set<string>([chat.State.Starting, chat.State.Idle, chat.State.Working, chat.State.Waiting]);
       const targets = new Map<string, { workspaceId?: string; managedVersion: string }>();
-      const snap = b.watch.snapshot().machines[opts.machine];
-      if (snap) {
-        for (const st of snap.states) {
+      const states = b.watch.statesOf(opts.machine);
+      if (states) {
+        for (const st of states) {
           if (st.managedVersion && LIVE.has(st.state) && matches(st.workspaceId, st.managedVersion))
             targets.set(st.id, { workspaceId: st.workspaceId, managedVersion: st.managedVersion });
         }
@@ -152,9 +152,9 @@ export function createChatControl(
     },
 
     stateOf(machine, chatId) {
-      const known = getBoard()?.watch.snapshot().machines[machine];
-      if (!known) return undefined;
-      const st = known.states.find((s) => s.id === chatId);
+      const watch = getBoard()?.watch;
+      if (!watch?.isKnown(machine)) return undefined;
+      const st = watch.stateOf(machine, chatId);
       if (!st || st.state === chat.State.Deleted) return { state: 'gone' };
       return { state: st.state, ...(st.title ? { title: st.title } : {}), ...(st.archived ? { archived: true } : {}) };
     },

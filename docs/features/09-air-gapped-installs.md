@@ -10,6 +10,8 @@ Lab and robot machines often have no internet access, and some sites have none a
 
 An unavailable model catalog leaves the operator’s selection intact. The resolver reports the bundled catalog it actually supplies, so a missing or unverifiable disk file cannot appear as a successful update. A broken override cannot activate a different manifest behind the operator’s back. The artifact digest can include serialization details. A separate digest of the parsed models detects changed file pins and metadata under a reused version.
 
+The [outer file](42-typescript-backend.md#one-executable-per-platform) suffices for a machine of its own platform. Never select a host runtime from a project or download one during startup. Validate the archive, the executable and the embedded host in staging before publishing a cross-platform build.
+
 A release build retains its recorded public URL even on an isolated installation. The release resolver withholds that URL in offline mode, so the same decision rules out a direct fetch, forwarding the manifest request through a machine and giving the machine an archive URL. Local lookup and verification still run, including comparison with the hub executable. An empty cache reports the missing build and the operator directory needed to supply it.
 
 The offline decision also precedes [subscription and status polling](29-ai-usage.md). Status checks use only fixed feeds. Separating these from account reads keeps the public transport free of subscription credentials.

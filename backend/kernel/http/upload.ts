@@ -1,5 +1,7 @@
 // Shared upload request and failure mapping for raw and plugin file writes.
-import type { Reply } from '../../shared/proto/agentproto/index.ts';
+import { Op, type Header, type Reply } from '../../shared/proto/agentproto/index.ts';
+import { sendChunks } from './body.ts';
+import type { Machine } from '../machines/machine.ts';
 import { agentFail } from '../agent.ts';
 import { Fail } from '../fail.ts';
 import { AgentError } from '../machines/transport/session.ts';
@@ -59,15 +61,6 @@ export function parseResumableMeta(q: URLSearchParams, headers: Headers): Resuma
   return out;
 }
 
-const UPLOAD_STATUS_BY_CODE: Record<string, number> = {
-  too_large: 413,
-  no_space: 507,
-  offset_mismatch: 409,
-  upload_mismatch: 409,
-  busy: 409,
-  incomplete: 409,
-};
-
 /** Maps a failed upload reply to its HTTP status and error code (507 for no_space,
  * 413 for too_large, 409 for offset_mismatch/upload_mismatch/busy/incomplete). */
 export function uploadFailure(rep: Reply, useAgentFail: boolean): Fail {
@@ -80,6 +73,7 @@ export function uploadFailure(rep: Reply, useAgentFail: boolean): Fail {
       return new Fail('no_space', 507, msg || 'no space left on device', { detail: rep.detail });
     case 'offset_mismatch':
     case 'upload_mismatch':
+    case 'upload_committed':
     case 'busy':
     case 'incomplete':
       return new Fail(code, 409, msg || code, { detail: rep.detail });
@@ -88,21 +82,88 @@ export function uploadFailure(rep: Reply, useAgentFail: boolean): Fail {
   }
 }
 
-/** Remaps pre-reply errors from `open()` so upload-specific failures (e.g.
- * offset_mismatch, upload_mismatch, busy, no_space) carry HTTP 409/413/507
- * instead of agentFail's generic 400. */
-export function remapUploadFail(e: unknown): never {
-  if (e instanceof Fail) {
-    const status = UPLOAD_STATUS_BY_CODE[e.code];
-    if (status !== undefined && e.status !== status) {
-      throw new Fail(e.code, status, e.message, { detail: e.detail });
+type Destination = Pick<Header, 'unique' | 'mkdirs' | 'guarded'> & { path: string };
+
+function transportFailure(e: unknown, guarded: boolean): never {
+  if (e instanceof Fail) throw e;
+  if (e instanceof AgentError && e.reply) throw uploadFailure(e.reply, guarded);
+  throw new Fail('transport', 502, (e as Error).message);
+}
+
+export async function openUpload(
+  machine: Machine,
+  target: Destination,
+  meta: ResumableMeta,
+  options: { signal: AbortSignal; timeoutMs?: number },
+  verifyPrefix = false,
+) {
+  try {
+    const { conn, reply } = await machine.open(
+      {
+        op: Op.FsWrite,
+        ...target,
+        early_reply: true,
+        upload_id: meta.uploadId,
+        offset: meta.offset,
+        total_bytes: meta.totalBytes,
+        source_fingerprint: meta.sourceFingerprint,
+        upload_mode: meta.mode,
+        mtime_ms: meta.mtimeMs,
+        verify_prefix: verifyPrefix || undefined,
+      },
+      options,
+    );
+    if (meta.uploadId && (reply.upload?.upload_id !== meta.uploadId || reply.upload.offset !== (meta.offset ?? 0))) {
+      conn.reader.release();
+      conn.stream.destroy();
+      throw new Fail('upload_mismatch', 409, 'unexpected upload lease');
     }
-    throw e;
+    return { conn, offset: reply.upload?.offset, prefix: reply.prefix_sha256 };
+  } catch (e) {
+    transportFailure(e, !!target.guarded);
   }
-  if (e instanceof AgentError && e.reply) {
-    throw uploadFailure(e.reply, true);
+}
+
+export async function uploadBody(machine: Machine, target: Destination, meta: ResumableMeta, req: Request, limit: number) {
+  const offset = meta.offset ?? 0;
+  const size = contentLength(req);
+  if (offset > limit || (size >= 0 && size > limit - offset) || (meta.totalBytes !== undefined && meta.totalBytes > limit))
+    throw new Fail('too_large', 413, 'file too large');
+  const { conn } = await openUpload(machine, target, meta, { signal: req.signal });
+  try {
+    const rep = await sendChunks(conn, req, limit - offset, { earlyReply: true, leased: !!meta.uploadId, signal: req.signal });
+    if (!rep.ok) throw uploadFailure(rep, !!target.guarded);
+    return rep;
+  } catch (e) {
+    transportFailure(e, !!target.guarded);
   }
-  throw e;
+}
+
+async function lease(machine: Machine, action: 'query' | 'abort', uploadId: string, signal: AbortSignal) {
+  if (!UPLOAD_ID_RE.test(uploadId)) throw new Fail('bad_request', 400, 'invalid uploadId');
+  try {
+    return await machine.request({ op: Op.FsWrite, action, upload_id: uploadId }, { signal, timeoutMs: 20_000 });
+  } catch (e) {
+    if (e instanceof AgentError && e.reply?.code === 'not_found') throw new Fail('not_found', 404, 'upload not found');
+    transportFailure(e, false);
+  }
+}
+
+export async function queryUpload(machine: Machine, uploadId: string, signal: AbortSignal) {
+  const { upload } = await lease(machine, 'query', uploadId, signal);
+  if (!upload) throw new Fail('not_found', 404, 'upload not found');
+  return {
+    uploadId: upload.upload_id,
+    offset: upload.offset,
+    totalBytes: upload.total_bytes,
+    leaseExpiresAt: upload.lease_expires_at,
+    commit: upload.commit,
+  };
+}
+
+export async function abortUpload(machine: Machine, uploadId: string, signal: AbortSignal) {
+  const { removed } = await lease(machine, 'abort', uploadId, signal);
+  return { removed: !!removed };
 }
 
 /** A request's declared length, -1 when not known. */

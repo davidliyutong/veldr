@@ -1,0 +1,5 @@
+napi 3.18.0
+License: MIT
+Authors: Nathan Sobo <nathan@github.com>, Yinan Long <lynweklm@gmail.com>
+Repository: https://github.com/napi-rs/napi-rs
+No license text file was included in the published crate archive; see declared SPDX license above.

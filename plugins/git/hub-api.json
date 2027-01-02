@@ -101,6 +101,16 @@
       "kind": "http"
     },
     {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/remote",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/m/:id/p/git/remote/:op",
+      "kind": "http"
+    },
+    {
       "method": "GET",
       "path": "/api/m/:id/p/git/repo",
       "kind": "http"
@@ -217,10 +227,12 @@
     "failed",
     "git_failed",
     "git_missing",
+    "host_key_mismatch",
     "index_busy",
     "index_conflict",
     "not_a_repo",
     "not_found",
+    "op_gone",
     "outdated",
     "stale",
     "timeout",

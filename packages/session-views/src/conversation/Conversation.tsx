@@ -10,24 +10,32 @@
 // increments at most once a frame; hidden panes pause flushing and catch up in
 // one commit when shown again.
 
-import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from 'react';
+import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from 'react';
 import { t } from '@workspace/session-i18n';
 import type { MarkdownBase } from '../markdown/links';
 import { selectScope } from '../selectionScope';
 import { ContentHints } from '@workspace/ui/ContentHints';
+import { isPageVisible } from '@workspace/ui/scheduler';
+import { showToast } from '@workspace/ui/toast';
+import { addToDraft, appendDraftText, draftOf, keepDraft } from '@workspace/conversation/drafts';
 import { AgentQueue } from './AgentQueue';
 import { activeBackgroundTasks, BackgroundTasksBar } from './BackgroundTasksBar';
 import { Composer, type ComposerHandle } from './Composer';
 import { conversationHost } from './host';
 import { ItemView } from './items';
+import { RewindFeedbackContext, type RewindFeedback } from './UserMessage';
 import { agentKind, chatAdapter } from '@workspace/client-core/agents';
 import { Minimap } from './Minimap';
 import {
-  blockingWaitingItems,
-  hasClientMessage,
+  blockingWaitingItemSet,
+  conversationUserPrompts,
+  deliveredClientIds,
+  hasAgentReply,
   itemById,
+  lastUserSeqOf,
   NO_CAPABILITIES,
-  waitingItems,
+  questionSourceItemsOf,
+  waitingItemSet,
   type QueuedMessage,
 } from '@workspace/conversation/model';
 import { answeredOf, AnsweringContext, TimelineActionsContext, type Answering, type ItemContext, type TimelineActions } from './parts';
@@ -89,10 +97,13 @@ export interface ConversationProps extends ConversationExtras {
    * terminal preview's Send to Terminal bar; the composer gets them
    * itself). */
   onUserPrompts?(prompts: readonly string[]): void;
+  /** Optional sink for rewind/fork errors when the inline message panel is
+   * unmounted or hidden (defaults to showToast). */
+  onRewindError?(error: string): void;
   ref?: Ref<ConversationHandle>;
 }
 
-export function Conversation({
+export const Conversation = memo(function Conversation({
   source,
   kind,
   shown: isShown = true,
@@ -116,6 +127,7 @@ export function Conversation({
   onSideChat,
   findKey,
   onUserPrompts,
+  onRewindError,
   ref,
 }: ConversationProps) {
   const agent = agentKind(kind)?.title ?? t('conversation.agent');
@@ -141,10 +153,20 @@ export function Conversation({
 
   // What the items call: the same functions for the view's life, calling
   // the parent's latest ones.
-  const latest = useRef({ onOpenFile, onOpenChat, onFork, onSideChat, source });
+  const latest = useRef({ onOpenFile, onOpenChat, onFork, onSideChat, onRewindError, source, isShown });
   useLayoutEffect(() => {
-    latest.current = { onOpenFile, onOpenChat, onFork, onSideChat, source };
+    latest.current = { onOpenFile, onOpenChat, onFork, onSideChat, onRewindError, source, isShown };
   });
+  const rewindFeedback = useMemo<RewindFeedback>(
+    () => ({
+      isShown: () => latest.current.isShown && isPageVisible(),
+      reportError: (error) => {
+        if (latest.current.onRewindError) latest.current.onRewindError(error);
+        else showToast(error, 'error');
+      },
+    }),
+    [],
+  );
   const canOpen = !!onOpenFile;
   const canOpenChat = !!onOpenChat;
   const canTrust = !viewOnly && !!source.trust;
@@ -181,11 +203,10 @@ export function Conversation({
   const open = !viewOnly && (state === undefined || state === 'working' || state === 'waiting');
   /** An async question stays answerable across turn end unless closed/failed. */
   const openAsync = !viewOnly && state !== 'closed' && state !== 'failed';
-  // The cards that wait: the same set while they are the same.
-  const waitingKey = useMemo(() => waitingItems(conv).join('\n'), [conv]);
-  const waitingSet = useMemo(() => new Set(waitingKey ? waitingKey.split('\n') : []), [waitingKey]);
-  const blockingKey = useMemo(() => blockingWaitingItems(conv).join('\n'), [conv]);
-  const blockingSet = useMemo(() => new Set(blockingKey ? blockingKey.split('\n') : []), [blockingKey]);
+  // O(1) cached sets from the conversation model: reference-stable across
+  // streaming text/thought ticks so zero full-list scans run per frame.
+  const waitingSet = waitingItemSet(conv);
+  const blockingSet = blockingWaitingItemSet(conv);
   const answering = useMemo<Answering>(
     () => ({
       open,
@@ -214,27 +235,14 @@ export function Conversation({
   const nativePartialFork = !!caps.fork && chatAdapter(kind) !== 'acp';
   const canStopTask = !viewOnly && !!caps.stopTask && !!source.stopTask;
 
-  // The user's prompts, the same array while they are the same (an agent's
-  // streamed text changes the items, not them).
-  const promptsRef = useRef<string[]>([]);
-  const prompts = useMemo(() => {
-    const next = userPrompts(conv.items);
-    const prev = promptsRef.current;
-    if (next.length === prev.length && next.every((p, i) => p === prev[i])) return prev;
-    promptsRef.current = next;
-    return next;
-  }, [conv.items]);
+  // O(1) cached derivations backed by structural model buckets: identical
+  // references across live agent text/thought streaming ticks.
+  const prompts = conversationUserPrompts(conv);
   useEffect(() => {
     onUserPrompts?.(prompts);
   }, [prompts, onUserPrompts]);
 
-  const lastUserSeq = useMemo(() => {
-    for (let i = conv.items.length - 1; i >= 0; i--) {
-      const it = conv.items[i];
-      if (it.kind === 'message' && it.role === 'user' && it.seq !== undefined) return it.seq;
-    }
-    return undefined;
-  }, [conv.items]);
+  const lastUserSeq = lastUserSeqOf(conv);
 
   const tasksByToolCall = useMemo<ReadonlyMap<string, BackgroundTask>>(() => {
     const map = new Map<string, BackgroundTask>();
@@ -244,21 +252,21 @@ export function Conversation({
     return map;
   }, [conv.chat?.tasks]);
 
-  const questionSourceKey = useMemo(() => {
-    const ids: string[] = [];
-    for (const it of conv.items) {
-      if (it.kind === 'question' && it.sourceItem) ids.push(`message:agent:item:${it.sourceItem}`);
-    }
-    return ids.join('\n');
-  }, [conv.items]);
-  const questionSourceItems = useMemo<ReadonlySet<string>>(
-    () => new Set(questionSourceKey ? questionSourceKey.split('\n') : []),
-    [questionSourceKey],
-  );
+  const questionSourceItems = questionSourceItemsOf(conv);
 
   const prefillComposer = useCallback(
     (value: string) => {
-      if (latest.current.source === source) composerRef.current?.append(value);
+      if (!value) return;
+      if (latest.current.source === source && composerRef.current) {
+        composerRef.current.append(value);
+        return;
+      }
+      if (source.id) {
+        addToDraft(source.id, { text: value });
+        return;
+      }
+      const cur = draftOf(source);
+      keepDraft(source, { ...cur, text: appendDraftText(cur.text, value) });
     },
     [source],
   );
@@ -299,17 +307,8 @@ export function Conversation({
   );
 
   const activeTasks = useMemo(() => activeBackgroundTasks(conv, kind), [conv, kind]);
-  const deliveredIdsKey = useMemo(() => {
-    const ids: string[] = [];
-    for (const it of conv.items) if (it.id.startsWith('message:user:c:')) ids.push(it.id);
-    for (const q of conv.queued ?? EMPTY_QUEUED) if (q.clientId) ids.push(`q:${q.clientId}`);
-    return ids.join('\n');
-  }, [conv.items, conv.queued]);
-  const delivered = useCallback(
-    (clientId: string) => hasClientMessage(convRef.current, clientId),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [deliveredIdsKey],
-  );
+  const deliveredIds = deliveredClientIds(conv);
+  const delivered = useCallback((clientId: string) => !!clientId && deliveredIds.has(clientId), [deliveredIds]);
 
   useImperativeHandle(
     ref,
@@ -332,17 +331,17 @@ export function Conversation({
     setRewindTarget({ source, ...rewindRequest });
   }, [rewindRequest, canRewind, conv.items, source, vs.clearRestore, vs.jumpToItem]);
 
-  const waitingSetsRef = useRef({ blockingSet, waitingSet });
-  waitingSetsRef.current = { blockingSet, waitingSet };
-  const jumpToItemRef = useRef(vs.jumpToItem);
-  jumpToItemRef.current = vs.jumpToItem;
+  const waitingNavRef = useRef({ blockingSet, waitingSet, jumpToItem: vs.jumpToItem });
+  useLayoutEffect(() => {
+    waitingNavRef.current = { blockingSet, waitingSet, jumpToItem: vs.jumpToItem };
+  });
 
   /** Shows the card that waits for the user, and gives it the keyboard. */
   const showWaiting = useCallback(() => {
-    const { blockingSet: b, waitingSet: w } = waitingSetsRef.current;
+    const { blockingSet: b, waitingSet: w, jumpToItem } = waitingNavRef.current;
     const id = Array.from(b).at(-1) ?? Array.from(w).at(-1);
     if (id === undefined) return;
-    jumpToItemRef.current(id);
+    jumpToItem(id);
   }, []);
 
   const stopTask = useCallback((taskId: string) => latest.current.source.stopTask!(taskId), []);
@@ -373,7 +372,7 @@ export function Conversation({
 
   // Side chats (`/btw`): a fork through the newest finished reply, also
   // while a later one runs; the agent's own fork of its session or none.
-  const hasReply = useMemo(() => conv.items.some((it) => it.kind === 'message' && it.role === 'agent'), [conv.items]);
+  const hasReply = hasAgentReply(conv);
   const canSide = !!onSideChat && !viewOnly;
   const side = useMemo<SideChat | undefined>(
     () =>
@@ -446,11 +445,13 @@ export function Conversation({
               {topSpacer > 0 && <div className="conv-spacer conv-spacer-top" style={{ height: topSpacer }} aria-hidden="true" />}
               <AnsweringContext.Provider value={answering}>
                 <TimelineActionsContext.Provider key={sourceKey(source)} value={timelineActions}>
-                  <OpenItemsContext.Provider value={openItems}>
-                    {visibleItems.map((it) => (
-                      <ItemView key={it.id} item={it} ctx={ctx} />
-                    ))}
-                  </OpenItemsContext.Provider>
+                  <RewindFeedbackContext.Provider value={rewindFeedback}>
+                    <OpenItemsContext.Provider value={openItems}>
+                      {visibleItems.map((it) => (
+                        <ItemView key={it.id} item={it} ctx={ctx} />
+                      ))}
+                    </OpenItemsContext.Provider>
+                  </RewindFeedbackContext.Provider>
                 </TimelineActionsContext.Provider>
               </AnsweringContext.Provider>
               {bottomSpacer > 0 && <div className="conv-spacer conv-spacer-bottom" style={{ height: bottomSpacer }} aria-hidden="true" />}
@@ -529,4 +530,4 @@ export function Conversation({
       )}
     </div>
   );
-}
+});

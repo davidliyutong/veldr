@@ -57,6 +57,8 @@ import {
   useConversation,
 } from './conversationFixture';
 import { peekSavedScroll } from '@workspace/conversation/scrollState';
+import { clearDrafts, draftOf } from '@workspace/conversation/drafts';
+import { setToastSink } from '@workspace/ui/toast';
 import { APP_SLUG } from '@workspace/client-core/brand';
 import { t } from '@workspace/session-i18n';
 import { loadMarkdownPackages } from '@workspace/session-views/markdown/packages';
@@ -1291,10 +1293,15 @@ describe('the conversation view’s list', () => {
     expect(q('.conv-later')).toBeNull();
     expect(host.textContent).toContain('newer');
 
-    // Scrolling away records scrollState with sessionStorage persistence.
+    // Scrolling away records scrollState with debounced sessionStorage persistence.
     const log = mockLog({ top: 250 });
     await log.scroll();
-    expect(peekSavedScroll('chat-window-1')).toMatchObject({ atEnd: false, scrollTop: 250 });
+    await vi.waitFor(() =>
+      expect(peekSavedScroll('chat-window-1')).toMatchObject({
+        atEnd: false,
+        scrollTop: 250,
+      }),
+    );
 
     // Scrolling upward near top auto-triggers loadEarlier.
     await act(async () => s.setWindow({ hasEarlier: true }));
@@ -1576,6 +1583,98 @@ describe('editing, rewinding and forking a user message', () => {
     await click(forkBtns[0]);
     expect(onKimiFork).toHaveBeenCalledTimes(1);
     expect(q('.conv-user-fork-lossy')).not.toBeNull();
+  });
+
+  it('preserves rewound prompt text in persisted drafts when Conversation unmounts before rewind resolves', async () => {
+    onTestFinished(() => clearDrafts());
+    clearDrafts();
+
+    // 1. Named source: preserves existing draft + appended rewound text across unmount and remount.
+    const namedSrc = new FakeSource('rewind-unmount-chat');
+    const reply = pendingReply();
+    namedSrc.rewind = vi.fn(() => reply.promise);
+    const turn = prompt('recovered prompt text');
+    namedSrc.emit(info({ capabilities: { rewind: true, rewindFiles: false, fork: false } }), turn, say('assistant reply'));
+    await show(namedSrc, { kind: 'claude' });
+
+    const draftInput = q<HTMLTextAreaElement>('textarea.conv-input')!;
+    await type('wip draft', draftInput);
+    await click(rewindButton());
+    await click(q('.conv-edit-actions .primary'));
+
+    // Unmount the pane before rewind completes.
+    await unmount();
+    await act(async () => reply.resolve());
+    await settle();
+
+    expect(draftOf(namedSrc).text).toBe('wip draft\n\nrecovered prompt text');
+
+    // Remounting the conversation restores the preserved rewound draft into the composer.
+    await show(namedSrc, { kind: 'claude' });
+    expect(q<HTMLTextAreaElement>('textarea.conv-input')!.value).toBe('wip draft\n\nrecovered prompt text');
+
+    // 2. Unnamed source: also preserves rewound prompt via WeakMap draft fallback.
+    const anonSrc = new FakeSource();
+    const anonReply = pendingReply();
+    anonSrc.rewind = vi.fn(() => anonReply.promise);
+    anonSrc.emit(info({ capabilities: { rewind: true, rewindFiles: false, fork: false } }), prompt('anon prompt'), say('ok'));
+    await show(anonSrc, { kind: 'claude' });
+    await click(rewindButton());
+    await click(q('.conv-edit-actions .primary'));
+    await unmount();
+    await act(async () => anonReply.resolve());
+    await settle();
+    expect(draftOf(anonSrc).text).toBe('anon prompt');
+  });
+
+  it('surfaces rewind failure via toast/callback when UserMessage scrolls out of viewport or pane hides/unmounts', async () => {
+    const toasts: Array<{ msg: string; kind?: string }> = [];
+    setToastSink((msg, _action, _ttl, kind) => {
+      toasts.push({ msg, kind });
+      return toasts.length;
+    });
+    onTestFinished(() => setToastSink(undefined));
+
+    // 1. Virtualized scroll out of viewport unmounts UserMessage while rewind is pending -> error toast fires.
+    const longSrc = new FakeSource('rewind-virtual-chat');
+    const virtualReply = pendingReply();
+    longSrc.rewind = vi.fn(() => virtualReply.promise);
+    const history: SourceEvent[] = [info({ capabilities: { rewind: true, rewindFiles: false, fork: false } })];
+    for (let i = 0; i < 120; i++) {
+      history.push(prompt(`prompt ${i}`), say(`reply ${i}`));
+    }
+    longSrc.emit(...history);
+    await show(longSrc, { kind: 'claude' });
+
+    // Start rewind on the last visible user message at the bottom of the list.
+    const lastRewindBtn = qa<HTMLButtonElement>(`button[aria-label="${t('conversation.user.rewind')}"]`).at(-1)!;
+    const rewoundItemId = lastRewindBtn.closest<HTMLElement>('.conv-user')!.dataset.item!;
+    await click(lastRewindBtn);
+    await click(q('.conv-edit-actions .primary'));
+
+    // Scroll to the very top so the virtualized list unmounts the rewound UserMessage from viewport.
+    const log = mockLog({ height: 26000 });
+    await log.scroll(0);
+    await settle();
+    expect(q(`[data-item="${CSS.escape(rewoundItemId)}"]`)).toBeNull();
+
+    await act(async () => virtualReply.reject(sourceError('offline')));
+    await settle();
+    expect(toasts).toContainEqual({ msg: t('conversation.error.offline'), kind: 'error' });
+
+    // 2. Hidden keepMounted Conversation (shown={false}) also surfaces rewind rejection via onRewindError.
+    const hiddenErrors: string[] = [];
+    const hiddenSrc = new FakeSource('rewind-hidden-chat');
+    const hiddenReply = pendingReply();
+    hiddenSrc.rewind = vi.fn(() => hiddenReply.promise);
+    hiddenSrc.emit(info({ capabilities: { rewind: true, rewindFiles: false, fork: false } }), prompt('hidden turn'), say('reply'));
+    await show(hiddenSrc, { kind: 'claude', shown: true, onRewindError: (e) => hiddenErrors.push(e) });
+    await click(rewindButton());
+    await click(q('.conv-edit-actions .primary'));
+    await show(hiddenSrc, { kind: 'claude', shown: false, onRewindError: (e) => hiddenErrors.push(e) });
+    await act(async () => hiddenReply.reject(sourceError('offline')));
+    await settle();
+    expect(hiddenErrors).toEqual([t('conversation.error.offline')]);
   });
 });
 

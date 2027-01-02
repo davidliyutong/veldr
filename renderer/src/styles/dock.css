@@ -42,6 +42,7 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
+  contain: layout style;
 }
 /* The kit's states keep off its edges, as in a panel of the sidebar. */
 .dock-body .ui-error {
@@ -68,11 +69,14 @@
   top: 3px;
   height: 2px;
   background: transparent;
-  transition: background 0.12s 0.1s;
+  transition: background 0.12s;
 }
 .dock-resizer:hover::after,
 .dock-resizer[data-dragging]::after {
   background: var(--accent);
+}
+.dock-resizer[data-dragging]::after {
+  transition: none;
 }
 .dock-backdrop {
   display: none;

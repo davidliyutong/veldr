@@ -2,7 +2,7 @@
 // adapter event dispatch for a Chat.
 import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
-import { MANAGED_CONFIG_DIR } from '../../../../collab/protocol.ts';
+import { MANAGED_CONFIG_DIR } from '../../../../../backend/shared/contracts/managedMcp.ts';
 import { requiresFull, type ChatSpec } from '../../../../../backend/shared/agents/kinds.ts';
 import type { Logger } from '../../../../../backend/shared/lib/log.ts';
 import { Notice, noticeMethod } from '../../../../../backend/shared/proto/agentproto/index.ts';
@@ -134,7 +134,7 @@ export async function launchAgent(h: SessionRuntimeHost, st: Start, resume: stri
       delete h.row.chat.appliedReport;
       e ??= perr(chat.Code.StartFailed, 'the adapter made no session');
       st.err = e;
-      h.logf(`did not start: ${chat.errorText(e)}`);
+      h.logf(`did not start: ${e.code}`);
       h.row.chat.error = e;
       if (h.row.chat.state === chat.State.Failed) h.emit({ t: chat.EventType.State, state: chat.State.Failed, error: e });
       h.settle();
@@ -229,6 +229,7 @@ async function startAdapterSession(
       ? { ...(found.spec.newSessionMeta ?? {}), ...(plan.acp?.sessionMeta ?? {}) }
       : undefined;
   const finalEnv = plan.acp?.env ? { ...env, ...plan.acp.env } : env;
+  const sessionId = resume === '' ? randomUUID() : '';
   const p: StartParams = {
     chatId: id,
     kind,
@@ -236,7 +237,7 @@ async function startAdapterSession(
     env: finalEnv,
     cwd,
     resume,
-    sessionId: resume === '' ? randomUUID() : '',
+    sessionId,
     ...(newSessionMeta ? { newSessionMeta } : {}),
     options: opts,
     trusted: await h.trusted(cwd),
@@ -271,7 +272,7 @@ async function startAdapterSession(
     ...(plan.claude ? { claudeHarness: plan.claude } : {}),
     ...(plan.codex ? { codexHarness: { threadConfig: plan.codex.threadConfig } } : {}),
     ...(h.row.chat.sideOf ? { side: true } : {}),
-    procs: h.procs,
+    procs: h.procs.forSession(id, kind, resume || sessionId),
     logger: (l) => h.logger(`chat ${id}: ${l}`),
   };
   // Trust and environment lookup cross asynchronous settings changes.
@@ -285,6 +286,13 @@ async function startAdapterSession(
   try {
     const sess = await found.adapter.start(p, h.sink(st.gen), signal);
     if (!sess) return { err: perr(chat.Code.StartFailed, 'the adapter made no session') };
+    try {
+      await p.procs.bindSession(kind, sess.id);
+      signal.throwIfAborted();
+    } catch (error) {
+      await h.endLate(sess);
+      throw error;
+    }
     return {
       sess,
       ...(plan.managedVersion ? { managedVersion: plan.managedVersion } : {}),
@@ -301,7 +309,7 @@ async function watchSession(h: SessionRuntimeHost, sess: Session, gen: number): 
   if (h.lifecycle.gen !== gen || h.lifecycle.sess !== sess) return;
   const rest = err ? chat.State.Failed : chat.State.Sleeping;
   const e = err ? capStderr(err) : undefined;
-  h.logf(`its agent ended (${e ? chat.errorText(chat.withoutStderr(e)) : 'no error'})`);
+  h.logf(`its agent ended (${e?.code ?? 'no error'})`);
   h.stopAgent(rest, e, perr(chat.Code.Ended, 'the agent ended'));
   h.pokeQuiet();
 }

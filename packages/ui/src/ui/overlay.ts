@@ -91,6 +91,8 @@ interface Entry {
   readonly opts: { current: OverlayOptions };
   readonly returnTo: Element | null;
   element: HTMLElement | null;
+  floatEl?: HTMLElement | null;
+  offFloat?: () => void;
   reason?: CloseReason;
 }
 
@@ -99,6 +101,53 @@ const stacks = windowLocal((window) => {
   let entries: Entry[] = [];
   let nextId = 1;
   const watchers = new Set<() => void>();
+  const floatCounts = new Map<HTMLElement, number>();
+  const floatSet = new Set<HTMLElement>();
+  const floatWatchers = new Set<() => void>();
+
+  function notifyFloats() {
+    for (const fn of [...floatWatchers]) fn();
+  }
+
+  function registerFloat(el: HTMLElement): () => void {
+    if (el.dataset.float === 'hint') return () => {};
+    const prev = floatCounts.get(el) ?? 0;
+    floatCounts.set(el, prev + 1);
+    if (prev === 0) {
+      floatSet.add(el);
+      notifyFloats();
+    }
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      const cur = floatCounts.get(el) ?? 0;
+      if (cur <= 1) {
+        floatCounts.delete(el);
+        if (floatSet.delete(el)) notifyFloats();
+      } else {
+        floatCounts.set(el, cur - 1);
+      }
+    };
+  }
+
+  function watchFloats(fn: () => void): () => void {
+    floatWatchers.add(fn);
+    return () => void floatWatchers.delete(fn);
+  }
+
+  function registeredFloats(): ReadonlySet<HTMLElement> {
+    return floatSet;
+  }
+
+  function syncFloat(e: Entry, el: HTMLElement | null) {
+    const next = el && el.dataset.float !== 'hint' ? el : null;
+    if (e.floatEl === next) return;
+    e.offFloat?.();
+    e.offFloat = undefined;
+    e.floatEl = next;
+    if (next) e.offFloat = registerFloat(next);
+  }
 
   const above = (a: Entry, b: Entry) => RANK[a.drawn] - RANK[b.drawn] || a.order - b.order || a.id - b.id;
   const topDown = () => [...entries].sort((a, b) => above(b, a));
@@ -253,6 +302,7 @@ const stacks = windowLocal((window) => {
     if (!entries.length) listen(true);
     entries.push(e);
     paint(e);
+    syncFloat(e, e.element);
     changed();
   }
 
@@ -260,6 +310,7 @@ const stacks = windowLocal((window) => {
     const i = entries.indexOf(e);
     if (i < 0) return;
     entries.splice(i, 1);
+    syncFloat(e, null);
     if (!entries.length) listen(false);
     changed();
     giveBackFocus(e);
@@ -292,9 +343,17 @@ const stacks = windowLocal((window) => {
   /** Clears the stack (tests). */
   function resetOverlays(): void {
     if (entries.length) listen(false);
+    for (const e of entries) {
+      e.offFloat = undefined;
+      e.floatEl = null;
+    }
     entries = [];
     lastPress = undefined;
+    const hadFloats = floatSet.size > 0;
+    floatCounts.clear();
+    floatSet.clear();
     changed();
+    if (hadFloats) notifyFloats();
   }
 
   return {
@@ -310,6 +369,11 @@ const stacks = windowLocal((window) => {
     unregister,
     paint,
     inFamily,
+    registerFloat,
+    notifyFloats,
+    watchFloats,
+    registeredFloats,
+    syncFloat,
   };
 });
 
@@ -337,6 +401,52 @@ export const escapeTop = () => stacks().escapeTop();
 export const closeTop = (layer: OverlayLayer, reason?: CloseReason) => stacks().closeTop(layer, reason);
 export const dismissedByPress = (target: EventTarget | null) => stacks().dismissedByPress(target);
 export const resetOverlays = () => stacks().resetOverlays();
+
+/** Registers a non-hint floating element with its owning window's float
+ * registry so NativeViewCoordinator tracks occlusion without observing
+ * document.body subtrees. Returns an idempotent disposer. */
+export const registerFloat = (el: HTMLElement): (() => void) => stacks(el.ownerDocument?.defaultView ?? undefined).registerFloat(el);
+
+/** Notifies a window's float watchers (e.g. after toggling visibility on an
+ * already-registered float). */
+export const notifyFloats = (win?: Window): void => stacks(win).notifyFloats();
+
+/** Subscribes to float registry changes for `win`; returns the unsubscribe. */
+export const watchFloats = (win: Window | undefined, fn: () => void): (() => void) => stacks(win).watchFloats(fn);
+
+/** Currently registered non-hint float elements in `win`. */
+export const registeredFloats = (win?: Window): ReadonlySet<HTMLElement> => stacks(win).registeredFloats();
+
+/** Registers a non-overlay `[data-float]` element in its window's float
+ * registry while mounted and `active` (default true). */
+export function useFloatSurface<T extends HTMLElement = HTMLDivElement>(active = true): (el: T | null) => void {
+  const elRef = useRef<T | null>(null);
+  const activeRef = useRef(active);
+  const regRef = useRef<{ el: T; off: () => void } | undefined>(undefined);
+  const sync = useRef(() => {
+    const target = activeRef.current ? elRef.current : null;
+    if (regRef.current?.el === target) return;
+    regRef.current?.off();
+    regRef.current = undefined;
+    if (target) regRef.current = { el: target, off: registerFloat(target) };
+  }).current;
+  useLayoutEffect(() => {
+    activeRef.current = active;
+    sync();
+  }, [active, sync]);
+  useLayoutEffect(
+    () => () => {
+      regRef.current?.off();
+      regRef.current = undefined;
+    },
+    [],
+  );
+  return useRef((el: T | null) => {
+    if (elRef.current === el) return;
+    elRef.current = el;
+    sync();
+  }).current;
+}
 export interface OverlayProps {
   /** Always set; optional to the type so that a root may name it too (a
    * portal's root says data-float itself, theme.test.ts). */
@@ -364,7 +474,7 @@ export interface Overlay<T extends HTMLElement> {
 export function useOverlay<T extends HTMLElement = HTMLDivElement>(options: OverlayOptions): Overlay<T> {
   const target = useWindow();
   const document = target?.document;
-  const { entryFor, register, unregister, paint, inFamily } = stacks(target);
+  const { entryFor, register, unregister, paint, inFamily, syncFloat } = stacks(target);
   const presence = useContext(PresenceContext);
   const open = (options.open ?? true) && presence !== 'closed';
   const opts = useRef(options);
@@ -395,9 +505,10 @@ export function useOverlay<T extends HTMLElement = HTMLDivElement>(options: Over
     // Native views leave a hole for it, whether or not it spread props.
     if (el && !el.hasAttribute('data-float')) el.setAttribute('data-float', opts.current.float ?? '');
     const e = entry.current;
-    if (e && el) {
+    if (e) {
       e.element = el;
-      paint(e);
+      if (el) paint(e);
+      syncFloat(e, el);
     }
   }).current;
   const contains = useRef((node: Node | null | undefined): boolean => {

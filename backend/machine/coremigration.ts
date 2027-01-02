@@ -2,15 +2,16 @@
 // No terminal input, kill, takeover, or automatic retry on a failed stop.
 import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { makeRun, type Dirs } from '#shared/host/hostdirs.ts';
 import { LAYOUT_DOCUMENT } from '#shared/lib/layout.ts';
 import { waitMs } from '#shared/lib/wait.ts';
 import { Conn, coreKindOf, type Terminal } from '#shared/proto/hc/index.ts';
 import { TerminalCore, type TerminalCoreOptions } from './core.ts';
 import { withDrainedNodes } from './corelease.ts';
-import { socketIdentity } from './coretakeover.ts';
+import { socketIdentity } from './legacy-probe.ts';
 import { dialUnix } from './sockets.ts';
-import { peerCred, socketFd, startToken } from './sys/proc.ts';
+import { daemonRunning, peerCred, socketFd, startToken } from './sys/proc.ts';
 import { TermcoreStore, termcoreDbPath } from './termcore/store.ts';
 
 export type MigrateStage = 'locked' | 'before-import' | 'after-import' | 'after-verify' | 'before-stop';
@@ -35,7 +36,7 @@ export interface MigrateResult {
 export interface ConfirmExitDeps {
   wait?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readStartToken?: (pid: number) => string | null;
-  probePid?: (pid: number) => void;
+  probePid?: (pid: number) => boolean | void;
 }
 
 function identity(socket: string) {
@@ -91,15 +92,28 @@ async function snapshot(core: TerminalCore, signal: AbortSignal) {
   }
 }
 
-function requireNoHolders(dir: string) {
-  try {
-    if (readdirSync(dir).some((name) => name.endsWith('.sock'))) throw new Error('existing terminal holders');
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+function requireNoHolders(dirs: readonly string[]) {
+  for (const dir of dirs) {
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw e;
+    }
+    for (const name of names) {
+      if (!name.endsWith('.sock')) continue;
+      try {
+        if (lstatSync(join(dir, name)).isSocket()) throw new Error('existing terminal holders');
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw e;
+      }
+    }
   }
 }
 
-// Failing to read a start token (null) never proves the process exited; only a distinct non-null token or ESRCH does.
+// Failing to read a start token (null) never proves the process exited; require a different start token or proof the process ended.
 export async function confirmExit(
   pid: number,
   token: string | null,
@@ -109,7 +123,7 @@ export async function confirmExit(
 ): Promise<void> {
   const wait = deps.wait ?? waitMs;
   const readToken = deps.readStartToken ?? startToken;
-  const probe = deps.probePid ?? ((p: number) => process.kill(p, 0));
+  const probe = deps.probePid ?? daemonRunning;
   const sig = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
   for (;;) {
     let exited = false;
@@ -121,7 +135,7 @@ export async function confirmExit(
     }
     if (!exited) {
       try {
-        probe(pid);
+        exited = probe(pid) === false;
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== 'ESRCH') throw e;
         exited = true;
@@ -144,7 +158,7 @@ export async function migrateTerminalCore(instance: string, dirs: Dirs, options:
     const signal = AbortSignal.timeout(30_000);
     await hooks?.onStage?.('locked');
     const old = await snapshot(core, signal);
-    requireNoHolders(core.internal.ptyDir);
+    requireNoHolders([core.internal.ptyDir, core.internal.execDir]);
     const carried = await core.herdr.embedded();
     if (!carried || (await core.herdr.digest(true)) !== carried.digest) throw new Error('legacy executable does not match this build');
     const holder = await core.internal.embedded();
@@ -154,6 +168,13 @@ export async function migrateTerminalCore(instance: string, dirs: Dirs, options:
       (await core.internal.holder.digest(true)) !== holder.digest
     )
       throw new Error('missing verified terminal holder');
+    const daemon = await core.internal.embeddedCore();
+    if (
+      !daemon ||
+      (await core.internal.coreBinary()) !== core.internal.core.path ||
+      (await core.internal.core.digest(true)) !== daemon.digest
+    )
+      throw new Error('missing verified terminal core');
     const path = termcoreDbPath(dirs.base);
     await hooks?.onStage?.('before-import');
     const store = TermcoreStore.open(path);
@@ -174,11 +195,15 @@ export async function migrateTerminalCore(instance: string, dirs: Dirs, options:
       check.close();
     }
     await hooks?.onStage?.('after-verify');
-    if ((await core.herdr.digest(true)) !== carried.digest || (await core.internal.holder.digest(true)) !== holder.digest)
+    if (
+      (await core.herdr.digest(true)) !== carried.digest ||
+      (await core.internal.holder.digest(true)) !== holder.digest ||
+      (await core.internal.core.digest(true)) !== daemon.digest
+    )
       throw new Error('terminal executable changed');
     await hooks?.onStage?.('before-stop');
     if ((await snapshot(core, signal)).hash !== old.hash) throw new Error('legacy state changed before stop');
-    requireNoHolders(core.internal.ptyDir);
+    requireNoHolders([core.internal.ptyDir, core.internal.execDir]);
     if (identity(core.socket) !== old.socket) throw new Error('terminal core socket changed');
     signal.throwIfAborted();
     const stopLegacy = hooks?.stopLegacy ?? ((c, sig) => c.herdr.stop(sig));

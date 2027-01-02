@@ -78,7 +78,7 @@ export const en = {
     'This machine is set to start the other terminal service. It applies when the terminal service next starts: stop it in Troubleshooting and start it again (stopping ends its terminals).',
   'core.pendingSetting': 'Show the setting',
   'core.inventory.title': 'Terminal occupancy',
-  'core.inventory.note': 'Check visible terminals and hidden chat hosts without starting or stopping the service.',
+  'core.inventory.note': 'Count active terminals without starting or stopping the service.',
   'core.inventory.offline': 'Occupancy is unknown while the machine is offline.',
   'core.inventory.check': 'Check occupancy',
   'core.inventory.checking': 'Checking…',
@@ -89,10 +89,7 @@ export const en = {
   'core.inventory.legacy-occupied': 'The legacy service has active programs',
   'core.inventory.identity': 'Instance {instance} · Host {host} · Layout revision {version}',
   'core.inventory.default': 'default',
-  'core.inventory.counts': 'Live terminals {live} · Hidden chat hosts {hosts}',
-  'core.inventory.chat.busy': 'Chat busy',
-  'core.inventory.chat.idle': 'Chat idle',
-  'core.inventory.chat.unknown': 'Chat activity unknown',
+  'core.inventory.counts': 'Live terminals {live}',
   'core.inventory.drain':
     'Before migration, let all programs finish and disconnect every hub and direct client. Stopping the service ends running programs.',
   'core.fallbackNote':

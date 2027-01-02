@@ -65,7 +65,7 @@ import { createFakeDesktopHost } from '@test/desktop';
 import { vscodeOn } from '@test/settings';
 import { unloadedPlugin, withPlugins } from '@test/plugins';
 
-// VS Code is a plugin, off by default: these tests have it on.
+// Exercise VS Code with its plugin enabled.
 withPlugins([vscodePlugin]);
 beforeEach(() => vscodeOn());
 

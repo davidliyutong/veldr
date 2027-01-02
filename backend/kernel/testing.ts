@@ -13,7 +13,7 @@ import { Op, readLine, writeLine, type Header, type Info, type Reply } from '#sh
 import type { MuxStream, StreamMux } from '#shared/proto/mux.ts';
 import { Session as Yamux } from '#shared/proto/yamux.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
-import { extensionHost } from '#hosts/common/testdata/sources.ts';
+import { extensions } from '#hosts/common/source-fixtures.ts';
 import type { ExtensionPlugin } from './plugins/extensions/api.ts';
 import { testExtensionHost } from './plugins/extensions/testing.ts';
 import { builtins } from '#hosts/common/source-fixtures.ts';
@@ -272,7 +272,7 @@ export function testHub(o: TestHubOptions): TestHub & {
     host: o.host,
     catalog: features,
     packages: o.packages,
-    extensionHost: o.extensionHost ?? (modules.size ? testExtensionHost(modules) : extensionHost),
+    extensionHost: o.extensionHost ?? testExtensionHost(modules.size ? modules : extensions),
   });
   return {
     hub,

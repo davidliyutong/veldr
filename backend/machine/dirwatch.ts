@@ -1,16 +1,20 @@
-// The agent's watches of directories (inotify on Linux, FSEvents on macOS),
-// shared by what follows paths on the machine (the file explorer's watch
-// streams, git's): a directory's watch is shared by every path and stream
-// of the agent that needs it and closed with the last of them. One whose
-// directory is not there (yet, or any more: removed, or replaced by
-// another) is looked for again every REWATCH_MS while it is needed. No
-// watch is made on a network file system (Linux's statfs types), where what
-// other hosts write raises no event, nor past maxDirs directories: those
-// are refused with a WatchRefused, and the clients poll.
-import { watch as fsWatch, type Stats } from 'node:fs';
-import { stat as statAsync, statfs as statfsAsync } from 'node:fs/promises';
+// The agent's watches of directories (Rust `machine-io` `dirWatch`: inotify on
+// Linux, dynamic FSEvents on macOS with 80 ms settle window), shared by what
+// follows paths on the machine (the file explorer's watch streams, git's): a
+// directory's watch is shared by every path and stream of the agent that needs
+// it and closed with the last of them. One whose directory is not there (yet,
+// or any more: removed, or replaced by another) is looked for again every
+// REWATCH_MS while it is needed. No watch is made on a network/FUSE file
+// system (`machine-sys::is_watchable_fs`), nor past maxDirs directories: those
+// are refused with a WatchRefused, and the clients poll. While a file system
+// does not answer which of the two it is (a hung mount), the subscription is
+// not settled and the clients, not told of a watch yet, poll too.
+import type { Stats } from 'node:fs';
+import { stat as statAsync } from 'node:fs/promises';
 import { errCode } from './guard.ts';
-import { darwinIsWatchableFs } from './sys/fs.ts';
+import { dirWatch } from './io.ts';
+import type { NativeWatchableFs } from '#shared/native/index.ts';
+import { probeWatchableFs } from './sys/fs.ts';
 
 /** Why a directory is not watched (WatchRefused's code): the codes the
  * watch protocols that follow paths send for it (files' WatchError, git's
@@ -24,10 +28,9 @@ export const THROTTLE_MS = 200;
 export const REWATCH_MS = 2000;
 /** Bounds the directories the agent watches at once. */
 export const MAX_WATCHED_DIRS = 1024;
-/** How long a statfs may take (a dead network mount): no watch after it. */
+/** How long one question to a file system may take before it is asked again
+ * (a dead network mount). */
 export const STATFS_MS = 3000;
-/** One-shot post-attach settle window closing macOS async FSEventStreamStart race. */
-const FSEVENTS_SETTLE_MS = 80;
 
 /** Linux statfs types of file systems whose changes made elsewhere raise
  * no event here: network file systems, and FUSE (sshfs, rclone…). */
@@ -66,18 +69,13 @@ export interface DirWatcher {
  * known), onError a failure of the watch. Throws when it cannot watch. */
 export type WatchDir = (dir: string, onEvent: (name: string | null) => void, onError: (e: Error) => void) => DirWatcher;
 
-export const watchDir: WatchDir = (dir, onEvent, onError) => {
-  const w = fsWatch(dir, { persistent: false }, (_ev, name) => onEvent(typeof name === 'string' && name ? name : null));
-  w.on('error', onError);
-  return w;
-};
+export const watchDir: WatchDir = (dir, onEvent, onError) => dirWatch(dir, onEvent, onError, { checkWatchable: false, recursive: false });
 
 export interface DirWatchesOptions {
   watch?: WatchDir;
-  /** A directory's statfs type (Linux). */
-  statfsType?: (dir: string) => Promise<number>;
-  /** Whether a directory's file system supports local OS watch events (macOS). */
-  isWatchableFs?: (dir: string) => Promise<boolean>;
+  /** Whether a directory's file system tells of its changes here; a
+   * directory not there is watchable. */
+  probe?: (dir: string) => Promise<NativeWatchableFs>;
   /** A directory's inode, which tells a directory replaced by another. */
   stat?: (dir: string) => Promise<Stats>;
   platform?: string;
@@ -92,7 +90,6 @@ interface Dir {
   ino?: number;
   retry?: ReturnType<typeof setTimeout>;
   verify?: ReturnType<typeof setTimeout>;
-  settle?: ReturnType<typeof setTimeout>;
   lastVerify: number;
 }
 
@@ -100,28 +97,19 @@ interface Dir {
 export class DirWatches {
   private readonly dirs = new Map<string, Dir>();
   private readonly opening = new Map<string, Promise<Dir>>();
-  private readonly o: Required<Omit<DirWatchesOptions, 'statfsType' | 'isWatchableFs'>> &
-    Pick<DirWatchesOptions, 'statfsType' | 'isWatchableFs'>;
+  /** The directories whose file system has not answered yet. */
+  private probing = 0;
+  private closed = false;
+  private readonly o: Required<DirWatchesOptions>;
 
   constructor(o: DirWatchesOptions = {}) {
     const platform = o.platform ?? process.platform;
-    const defaultDarwinCheck =
-      platform === 'darwin' && !o.watch
-        ? async (d: string) => {
-            try {
-              await statfsAsync(d);
-            } catch (e) {
-              return errCode(e) === 'ENOENT' || errCode(e) === 'ENOTDIR';
-            }
-            return darwinIsWatchableFs(d);
-          }
-        : undefined;
+    const probed = !o.watch && (platform === 'linux' || platform === 'darwin');
     this.o = {
       watch: o.watch ?? watchDir,
-      statfsType: o.statfsType ?? (platform === 'linux' && !o.watch ? async (d) => Number((await statfsAsync(d)).type) : undefined),
-      isWatchableFs: o.isWatchableFs ?? defaultDarwinCheck,
-      stat: o.stat ?? ((d) => statAsync(d)),
+      probe: o.probe ?? (probed ? (d) => probeWatchableFs(d, STATFS_MS) : async () => 'watchable'),
       platform,
+      stat: o.stat ?? ((d) => statAsync(d)),
       maxDirs: o.maxDirs ?? MAX_WATCHED_DIRS,
       rewatchMs: o.rewatchMs ?? REWATCH_MS,
       throttleMs: o.throttleMs ?? THROTTLE_MS,
@@ -134,7 +122,8 @@ export class DirWatches {
   }
 
   /** Calls fn with what changes in dir until the returned function is
-   * called; fails with a WatchError code when dir cannot be watched. */
+   * called; fails with a WatchError code when dir cannot be watched, and does
+   * not settle before its file system told which. */
   async subscribe(dir: string, fn: (name: string | null) => void): Promise<() => void> {
     let d = this.dirs.get(dir);
     if (!d) {
@@ -157,32 +146,31 @@ export class DirWatches {
 
   /** Closes every watch (the agent ends). */
   close(): void {
+    this.closed = true;
     for (const [dir, d] of [...this.dirs]) this.drop(dir, d);
   }
 
-  private async open(dir: string): Promise<Dir> {
-    if (this.dirs.size >= this.o.maxDirs) throw new WatchRefused(DirWatchError.Limit, `more than ${this.o.maxDirs} directories watched`);
-    if (this.o.platform === 'linux' && this.o.statfsType) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const type = await Promise.race([
-        this.o.statfsType(dir).catch((e) => (errCode(e) === 'ENOENT' || errCode(e) === 'ENOTDIR' ? -1 : -2)),
-        new Promise<number>((r) => (timer = setTimeout(() => r(-2), STATFS_MS))),
-      ]);
-      clearTimeout(timer);
-      if (type === -2 || NETWORK_FS_TYPES.has(type))
+  /** Settles once dir's file system said that it can be watched, asking until
+   * it answers: one that hangs says nothing about later. */
+  private async probe(dir: string): Promise<void> {
+    for (;;) {
+      const fs = await this.o.probe(dir);
+      if (fs === 'unsupported' || this.closed)
         throw new WatchRefused(DirWatchError.Unsupported, `${dir}: no file watch on this file system`);
-    } else if (this.o.isWatchableFs) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const ok = await Promise.race([
-        this.o.isWatchableFs(dir).catch((e) => errCode(e) === 'ENOENT' || errCode(e) === 'ENOTDIR'),
-        new Promise<boolean>((r) => (timer = setTimeout(() => r(false), STATFS_MS))),
-      ]);
-      clearTimeout(timer);
-      if (!ok) throw new WatchRefused(DirWatchError.Unsupported, `${dir}: no file watch on this file system`);
+      if (fs === 'watchable') return;
+      await new Promise((r) => setTimeout(r, this.o.rewatchMs).unref());
     }
-    const existing = this.dirs.get(dir);
-    if (existing) return existing;
-    if (this.dirs.size >= this.o.maxDirs) throw new WatchRefused(DirWatchError.Limit, `more than ${this.o.maxDirs} directories watched`);
+  }
+
+  private async open(dir: string): Promise<Dir> {
+    if (this.dirs.size + this.probing >= this.o.maxDirs)
+      throw new WatchRefused(DirWatchError.Limit, `more than ${this.o.maxDirs} directories watched`);
+    this.probing++;
+    try {
+      await this.probe(dir);
+    } finally {
+      this.probing--;
+    }
     const d: Dir = { subs: new Set(), lastVerify: 0 };
     this.dirs.set(dir, d);
     try {
@@ -213,14 +201,6 @@ export class DirWatches {
         () => this.lost(dir, d),
       );
       d.ino = ino;
-      if (this.o.platform === 'darwin' && this.o.watch === watchDir) {
-        clearTimeout(d.settle);
-        d.settle = setTimeout(() => {
-          d.settle = undefined;
-          if (this.dirs.get(dir) === d && d.watcher) for (const fn of d.subs) fn(null);
-        }, FSEVENTS_SETTLE_MS);
-        d.settle.unref?.();
-      }
     } catch (e) {
       const code = errCode(e);
       if (code === 'ENOENT' || code === 'ENOTDIR') return this.later(dir, d);
@@ -244,10 +224,6 @@ export class DirWatches {
 
   private event(dir: string, d: Dir, name: string | null): void {
     if (this.dirs.get(dir) !== d) return;
-    if (d.settle) {
-      clearTimeout(d.settle);
-      d.settle = undefined;
-    }
     for (const fn of d.subs) fn(name);
     // The directory itself may be gone or replaced, which a watch of it
     // does not always say: its inode is checked, at most once per
@@ -267,8 +243,6 @@ export class DirWatches {
   /** The watch of d no longer follows dir: closed, and dir looked for again. */
   private lost(dir: string, d: Dir): void {
     if (this.dirs.get(dir) !== d || !d.watcher) return;
-    clearTimeout(d.settle);
-    d.settle = undefined;
     d.watcher.close();
     d.watcher = undefined;
     d.ino = undefined;
@@ -280,7 +254,6 @@ export class DirWatches {
     this.dirs.delete(dir);
     clearTimeout(d.retry);
     clearTimeout(d.verify);
-    clearTimeout(d.settle);
     d.watcher?.close();
     d.watcher = undefined;
   }

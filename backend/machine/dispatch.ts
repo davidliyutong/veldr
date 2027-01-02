@@ -3,14 +3,14 @@
 // hub reads it (inline, or after the reply line when larger than
 // MAX_INLINE). A handler that throws fails its action with the Fail's code,
 // or failed, instead of ending the agent.
-import type { NodePackages } from './package-sync.ts';
+import type { PackageWorkers } from './package-action.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { write } from '#shared/lib/streamio.ts';
 import { MAX_BODY, MAX_INLINE, readBody, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import type { Action, Protocol } from '#shared/proto/protocol.ts';
 import { closeStream } from '#shared/proto/yamux.ts';
-import type { ActionContext, ActionStream, Served } from './feature.ts';
+import type { ActionContext, ActionStream, Served, ServiceEnv, ServiceGrant } from './feature.ts';
 import type { Conn } from './stream.ts';
 
 /** The refusal of err: a Fail's code, with "code: message" as the error
@@ -60,20 +60,22 @@ export function untilClosed(conn: Conn, signal: AbortSignal): AbortController {
 }
 
 /** A feature's machine side as an agent runs it. */
-export interface Running {
+export interface Running<C = ActionContext> {
   readonly protocol: Protocol;
-  readonly served: Served;
+  readonly served: Served<Protocol, C>;
 }
 
 /** Serves one plugin op on conn and closes its stream. */
-export async function servePlugin(
+export async function servePlugin<C extends ServiceEnv>(
   conn: Conn,
   h: Header,
-  features: ReadonlyMap<string, Running>,
-  ctx: (signal: AbortSignal) => ActionContext,
+  features: ReadonlyMap<string, Running<C>>,
+  ctx: (signal: AbortSignal) => C,
   signal: AbortSignal,
   logger: Logger,
-  packages?: NodePackages,
+  host?:
+    | { programs: PackageWorkers; context: (signal: AbortSignal) => ActionContext }
+    | { grant: (peer: Omit<ServiceGrant, 'result'>) => Promise<void> },
 ): Promise<void> {
   const id = h.plugin ?? '';
   let answered = false;
@@ -83,6 +85,11 @@ export async function servePlugin(
   };
   try {
     let raw: unknown = h.params;
+    if (h.transfer === 'service') {
+      if (h.params !== undefined || h.params_length !== undefined || typeof h.service_start !== 'boolean')
+        throw new Fail('bad_params', 400);
+      raw = { start: h.service_start };
+    }
     if (h.params_length && h.params_length > 0) {
       try {
         raw = await readBody(conn.reader, h.params_length);
@@ -92,10 +99,10 @@ export async function servePlugin(
     }
     const f = features.get(id);
     if (h.digest !== undefined) {
-      if (!packages || f || !h.action || !/^[a-f0-9]{64}$/.test(h.digest)) throw new Fail('bad_params', 400);
+      if (!host || !('programs' in host) || f || !h.action || !/^[a-f0-9]{64}$/.test(h.digest)) throw new Fail('bad_params', 400);
       const ac = untilClosed(conn, signal);
       try {
-        const result = await packages.get(id).call(ctx(ac.signal), h.digest, h.action, raw ?? {});
+        const result = await host.programs.get(id).call(host.context(ac.signal), h.digest, h.action, raw ?? {});
         answered = true;
         await writeResult(conn, result);
       } finally {
@@ -108,8 +115,20 @@ export async function servePlugin(
     const handler = Object.hasOwn(f.served.actions, h.action) ? (f.served.actions as Record<string, unknown>)[h.action] : undefined;
     const def: Action | undefined = Object.hasOwn(f.protocol.actions, h.action) ? f.protocol.actions[h.action] : undefined;
     if (typeof handler !== 'function' || !def) throw new Fail('bad_params', 400, `unknown action ${JSON.stringify(h.action)}`);
+    if (h.transfer !== def.transfer) throw new Fail('bad_params', 400);
     const parsed = def.params.safeParse(raw ?? {});
     if (!parsed.success) throw new Fail('bad_params', 400, `${id}.${h.action}: ${parsed.error.message}`);
+    if (def.transfer === 'service') {
+      if (!host || !('grant' in host)) throw new Fail('bad_params', 400);
+      const { socket, pid, token, cacheable, result } = await (handler as (p: unknown, c: C) => Promise<ServiceGrant>)(
+        parsed.data,
+        ctx(signal),
+      );
+      await host.grant({ socket, pid, token, ...(cacheable !== undefined ? { cacheable } : {}) });
+      answered = true;
+      await writeResult(conn, result);
+      return;
+    }
     if (def.stream) {
       const s: ActionStream = {
         stream: conn.stream,
@@ -119,12 +138,12 @@ export async function servePlugin(
           await writeResult(conn, result);
         },
       };
-      await (handler as (p: unknown, c: ActionContext, s: ActionStream) => Promise<void>)(parsed.data, ctx(signal), s);
+      await (handler as (p: unknown, c: C, s: ActionStream) => Promise<void>)(parsed.data, ctx(signal), s);
       return;
     }
     const ac = untilClosed(conn, signal);
     try {
-      const result = await (handler as (p: unknown, c: ActionContext) => unknown)(parsed.data, ctx(ac.signal));
+      const result = await (handler as (p: unknown, c: C) => unknown)(parsed.data, ctx(ac.signal));
       answered = true;
       await writeResult(conn, result);
     } finally {
@@ -134,6 +153,7 @@ export async function servePlugin(
     if (!(e instanceof Fail)) logger(`plugin ${id}.${h.action ?? ''}: ${(e as Error)?.stack ?? e}`);
     if (!answered) await answer(refusal(e)).catch(() => {});
   } finally {
+    conn.reader.releaseRaw();
     closeStream(conn.stream);
   }
 }

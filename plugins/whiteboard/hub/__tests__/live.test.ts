@@ -563,4 +563,106 @@ describe('the scene a session holds', () => {
       Buffer.byteLength(JSON.stringify(new LiveScene({ elements: [] }, 1 << 20).toData())),
     );
   });
+
+  test('autosaves skip already-persisted file blobs, prune deleted images, and re-persist on undo', async () => {
+    const store = new HeldStore();
+    const h = harness({ store });
+    const b = await h.board();
+    const a = h.page();
+    a.open(b.id);
+    await waitFor('joined', () => !!a.of('joined').length);
+
+    const file = { id: 'img1', mimeType: 'image/png', dataURL: 'data:image/png;base64,' + 'A'.repeat(256), created: 1 };
+    expect((await h.request('PUT', `/api/p/whiteboard/boards/${b.id}/files/img1`, { body: JSON.stringify(file) })).status).toBe(200);
+
+    a.claim(b.id, a.joined().at);
+    // Stroke 1 adds image element: first save persists img1 in data.files (not unchangedFiles).
+    a.stroke(b.id, 1, [el('pic', 1, { type: 'image', fileId: 'img1' })]);
+    await waitFor('first save', () => a.of('saved').at(-1)?.n === 1);
+    expect(store.saves[0]?.data.files).toEqual({ img1: file });
+    expect(store.saves[0]?.unchangedFiles).toBeUndefined();
+
+    // Stroke 2 adds a rectangle: second save omits img1 from data.files and lists it in unchangedFiles!
+    a.stroke(b.id, 2, [el('r1', 1)]);
+    await waitFor('second save', () => a.of('saved').at(-1)?.n === 2);
+    expect(store.saves[1]?.data.files).toEqual({});
+    expect(store.saves[1]?.unchangedFiles).toEqual(['img1']);
+    expect(await store.getFile(b.id, 'img1')).toEqual(file);
+
+    // Stroke 3 deletes the image element: third save omits img1 from both, pruning it from storage.
+    a.stroke(b.id, 3, [el('pic', 2, { isDeleted: true })]);
+    await waitFor('third save', () => a.of('saved').at(-1)?.n === 3);
+    expect(store.saves[2]?.data.files).toEqual({});
+    expect(store.saves[2]?.unchangedFiles).toBeUndefined();
+    expect(await store.getFile(b.id, 'img1')).toBeUndefined();
+
+    // Stroke 4 restores (undoes) the image element: fourth save re-sends img1 in data.files!
+    a.stroke(b.id, 4, [el('pic', 3, { type: 'image', fileId: 'img1' })]);
+    await waitFor('fourth save', () => a.of('saved').at(-1)?.n === 4);
+    expect(store.saves[3]?.data.files).toEqual({ img1: file });
+    expect(store.saves[3]?.unchangedFiles).toBeUndefined();
+    expect(await store.getFile(b.id, 'img1')).toEqual(file);
+  });
+
+  test('keeps non-BoardFile and invalid-fileId entries inline across live autosaves in both SQLite and memory stores', async () => {
+    const validFile = { id: 'img1', mimeType: 'image/png', dataURL: 'data:image/png;base64,AAAA', created: 1 };
+    const nonBoardFile = { custom: true, note: 'arbitrary inline metadata' };
+    const invalidIdFile = { id: 'bad/id', mimeType: 'image/png', dataURL: 'data:image/png;base64,BBBB', created: 2 };
+    const initialData = {
+      elements: [
+        el('pic1', 1, { type: 'image', fileId: 'img1' }),
+        el('pic2', 1, { type: 'image', fileId: 'custom1' }),
+        el('pic3', 1, { type: 'image', fileId: 'bad/id' }),
+      ],
+      appState: {},
+      files: {
+        img1: validFile,
+        custom1: nonBoardFile,
+        'bad/id': invalidIdFile,
+      },
+    };
+
+    // LiveScene only tracks split-eligible BoardFile entries in unchangedFiles/persistedFiles.
+    const scene = new LiveScene(initialData, 1 << 20);
+    const payload = scene.toSavePayload();
+    expect(payload.unchangedFiles).toEqual(['img1']);
+    expect(payload.persistedFiles).toEqual(['img1']);
+    expect(payload.data.files).toEqual({
+      custom1: nonBoardFile,
+      'bad/id': invalidIdFile,
+    });
+
+    // End-to-end live autosaves succeed cleanly against both MemoryWhiteboardStore and SQLite WorkerWhiteboardStore.
+    const sqliteFile = join(tempDir('wb-inline-'), 'hub.db');
+    const sqliteStore = new WorkerWhiteboardStore(sqliteFile, discard);
+    try {
+      for (const store of [new MemoryWhiteboardStore(), sqliteStore]) {
+        const h = harness({ store });
+        await h.hub.ready;
+        const made = await store.create({ title: 'Inline entries', data: structuredClone(initialData) });
+        if (!made.ok) throw Error('create failed');
+
+        const a = h.page();
+        a.open(made.board.id);
+        await waitFor('joined', () => !!a.of('joined').length);
+        a.claim(made.board.id, a.joined().at);
+
+        a.stroke(made.board.id, 1, [el('r1', 1)]);
+        await waitFor('first save', () => a.of('saved').at(-1)?.n === 1);
+        a.stroke(made.board.id, 2, [el('r2', 1)]);
+        await waitFor('second save', () => a.of('saved').at(-1)?.n === 2);
+
+        expect(a.of('unavailable')).toEqual([]);
+        const stored = (await store.get(made.board.id))!;
+        expect(stored.data.files).toEqual({
+          img1: validFile,
+          custom1: nonBoardFile,
+          'bad/id': invalidIdFile,
+        });
+        expect(await store.getFile(made.board.id, 'img1')).toEqual(validFile);
+      }
+    } finally {
+      await sqliteStore.close();
+    }
+  });
 });

@@ -9,6 +9,7 @@ import { forgetProgramClipboard, programClipboard, programClipboardCopied, userI
 import { openVtLink, vtHost } from '../host';
 import { isMac, modsOf, mouseButton, wheelLines } from '../input';
 import type { Frame, Terminal } from '../terminal';
+import { activeRows } from '../terminal/types';
 import type { PaneHoverMathController } from './hoverMath';
 import { cellAtClient, clampCellCoord, overOverlay, type PaneOptions } from './types';
 
@@ -20,6 +21,11 @@ export interface PanePointerHost {
   getFrame(): Frame;
   getMetrics(): Metrics | undefined;
   getDpr(): number;
+  getScrollOffsetPx(): number;
+  setScrollOffsetPx(px: number, deferComposite?: boolean): void;
+  resetScrollOffset(): void;
+  supportsSmoothScroll(): boolean;
+  flushHistory(): void;
   focus(): void;
   send(bytes: Uint8Array, user?: boolean): void;
   paste(text: string, o?: { safeNewlines?: boolean }): void;
@@ -33,8 +39,12 @@ export interface PanePointerHost {
 }
 
 export class PanePointerController {
+  /** Remainder in CSS px for discrete bypass wheelLines(). */
   private wheelAccum = 0;
-  private drag?: { kind: 'mouse'; button: number } | { kind: 'select'; x: number; y: number };
+  /** Remainder in device px for sub-row smooth wheel scrolling. */
+  private smoothWheelAccum = 0;
+  private drag?: { kind: 'mouse'; button: number; lastCol?: number; lastRow?: number } | { kind: 'select'; x: number; y: number };
+  private lastMoveCell?: { col: number; row: number };
   private autoTimer?: number;
 
   constructor(private readonly h: PanePointerHost) {}
@@ -44,7 +54,7 @@ export class PanePointerController {
     host.addEventListener('mousedown', this.onMouseDown, { signal });
     host.addEventListener('wheel', this.onWheel, { passive: false, signal });
     host.addEventListener('contextmenu', this.onContextMenu, { signal });
-    host.addEventListener('mouseleave', this.h.hoverMath.onMouseLeave, { signal });
+    host.addEventListener('mouseleave', this.onHostLeave, { signal });
     host.addEventListener('mousemove', this.onHostMove, { signal });
     windowOf(this.h.host).addEventListener('mousemove', this.onMouseMove, { signal });
     windowOf(this.h.host).addEventListener('mouseup', this.onMouseUp, { signal });
@@ -52,12 +62,44 @@ export class PanePointerController {
     windowOf(this.h.host).addEventListener('keyup', this.h.hoverMath.onModifier, { signal });
   }
 
-  /** Scrolls the view to a row of the scrollback (the scrollbar). */
+  /** Scrolls the view to a (possibly fractional) row of the scrollback (the scrollbar). */
   scrollTo(offset: number) {
+    if (!Number.isFinite(offset)) return;
+    this.h.flushHistory();
+    this.h.hoverMath.hideMath();
     const term = this.h.getTerm();
     if (!term) return;
-    term.scroll(offset - term.scrollbar().offset);
-    this.h.schedule();
+    const bar = term.scrollbar();
+    const maxOffset = Math.max(0, bar.total - bar.len);
+    const clamped = Math.max(0, Math.min(maxOffset, offset));
+    const m = this.h.getMetrics();
+    const reducedMotion = this.h.host.ownerDocument?.documentElement?.dataset?.motion === 'reduced';
+    if (!m || reducedMotion || !this.h.supportsSmoothScroll() || term.altScreen || maxOffset === 0) {
+      const intOffset = Math.round(clamped);
+      this.wheelAccum = 0;
+      this.smoothWheelAccum = 0;
+      this.h.resetScrollOffset();
+      if (intOffset !== bar.offset) {
+        term.scroll(intOffset - bar.offset);
+        this.h.schedule();
+      }
+      return;
+    }
+    const ch = m.ch;
+    const posPx = Math.min(maxOffset * ch, Math.max(0, Math.round(clamped * ch)));
+    const nextOffset = Math.min(maxOffset, Math.floor(posPx / ch));
+    const nextSub = nextOffset >= maxOffset ? 0 : posPx - nextOffset * ch;
+    this.wheelAccum = 0;
+    this.smoothWheelAccum = 0;
+    if (nextOffset !== bar.offset) {
+      this.h.hoverMath.clearHover();
+      this.h.setScrollOffsetPx(nextSub, true);
+      term.scroll(nextOffset - bar.offset);
+      this.h.schedule();
+    } else {
+      if (nextSub !== this.h.getScrollOffsetPx()) this.h.hoverMath.clearHover();
+      this.h.setScrollOffsetPx(nextSub);
+    }
   }
 
   dispose() {
@@ -66,11 +108,11 @@ export class PanePointerController {
   }
 
   private cellAt(clientX: number, clientY: number) {
-    return cellAtClient(this.h.host, this.h.getMetrics(), this.h.getDpr(), clientX, clientY);
+    return cellAtClient(this.h.host, this.h.getMetrics(), this.h.getDpr(), clientX, clientY, this.h.getScrollOffsetPx());
   }
 
   private clampCell(c: { col: number; row: number }) {
-    return clampCellCoord(c, this.h.getTerm());
+    return clampCellCoord(c, this.h.getTerm(), activeRows(this.h.getFrame()));
   }
 
   /** The program gets the mouse (it asked, Shift not held, not read-only). */
@@ -99,14 +141,15 @@ export class PanePointerController {
     if (this.mouseToProgram(ev)) {
       term.clearSelection();
       const button = mouseButton(ev.button);
-      this.drag = { kind: 'mouse', button };
+      this.drag = { kind: 'mouse', button, lastCol: c.col, lastRow: c.row };
       userInput();
-      this.h.send(term.encodeMouse({ action: 'press', button, mods: modsOf(ev), x: c.px, y: c.py }), false);
+      this.h.send(term.encodeMouse({ action: 'press', button, mods: modsOf(ev), x: c.px, y: c.rawPy }), false);
       return;
     }
     if (ev.button !== 0) return;
+    this.h.flushHistory();
     const cell = this.clampCell(c);
-    term.selectPress(cell.col, cell.row, c.px, c.py, ev.timeStamp || performance.now());
+    term.selectPress(cell.col, cell.row, c.px, c.rawPy, ev.timeStamp || performance.now());
     this.drag = { kind: 'select', x: ev.clientX, y: ev.clientY };
     this.h.schedule();
   };
@@ -117,14 +160,19 @@ export class PanePointerController {
     if (!d || !term) return;
     const c = this.cellAt(ev.clientX, ev.clientY);
     if (d.kind === 'mouse') {
-      this.h.send(term.encodeMouse({ action: 'motion', button: d.button, mods: modsOf(ev), x: c.px, y: c.py, held: true }), false);
+      const sameCell = d.lastCol === c.col && d.lastRow === c.row;
+      d.lastCol = c.col;
+      d.lastRow = c.row;
+      if (!sameCell || term.mode(1016)) {
+        this.h.send(term.encodeMouse({ action: 'motion', button: d.button, mods: modsOf(ev), x: c.px, y: c.rawPy, held: true }), false);
+      }
       return;
     }
     if (!(ev.buttons & 1)) return this.onMouseUp(ev);
     d.x = ev.clientX;
     d.y = ev.clientY;
     const cell = this.clampCell(c);
-    term.selectDrag(cell.col, cell.row, c.px, c.py);
+    term.selectDrag(cell.col, cell.row, c.px, c.rawPy);
     this.h.schedule();
     this.autoscroll();
   };
@@ -143,9 +191,10 @@ export class PanePointerController {
       const d = this.drag;
       const curTerm = this.h.getTerm();
       if (d?.kind !== 'select' || !curTerm) return;
+      this.h.resetScrollOffset();
       const c = this.cellAt(d.x, d.y);
       const cell = this.clampCell(c);
-      curTerm.selectAutoscroll(cell.col, cell.row, c.px, c.py);
+      curTerm.selectAutoscroll(cell.col, cell.row, c.px, c.rawPy);
       this.h.schedule();
       this.autoscroll();
     }, 50);
@@ -163,7 +212,7 @@ export class PanePointerController {
       // The program may answer the release with a copy of what was dragged
       // over: the automatic gate counts from here, not from the press.
       userRelease();
-      this.h.send(term.encodeMouse({ action: 'release', button: d.button, mods: modsOf(ev), x: c.px, y: c.py }), false);
+      this.h.send(term.encodeMouse({ action: 'release', button: d.button, mods: modsOf(ev), x: c.px, y: c.rawPy }), false);
       return;
     }
     const cell = this.clampCell(c);
@@ -171,17 +220,32 @@ export class PanePointerController {
     if (this.h.o.copyOnSelect()) this.h.copySelection();
   };
 
+  private onHostLeave = (ev: MouseEvent) => {
+    this.lastMoveCell = undefined;
+    this.h.hoverMath.onMouseLeave(ev);
+  };
+
   /** Moves over the terminal without a button: programs tracking every
    * motion get it; links and formulas follow the pointer. */
   private onHostMove = (ev: MouseEvent) => {
     if (this.drag || overOverlay(ev.target)) return;
+    const term = this.h.getTerm();
+    const sendMouse = !!(term && this.mouseToProgram(ev) && term.mode(1003));
+    const needCell = ev.metaKey || ev.ctrlKey || sendMouse;
+    if (needCell) {
+      const cell = this.cellAt(ev.clientX, ev.clientY);
+      const sameCell = !!this.lastMoveCell && this.lastMoveCell.col === cell.col && this.lastMoveCell.row === cell.row;
+      this.lastMoveCell = { col: cell.col, row: cell.row };
+      this.h.hoverMath.updateHover(ev, cell);
+      this.h.hoverMath.updateMath(ev, cell);
+      if (sendMouse && (!sameCell || term.mode(1016))) {
+        this.h.send(term.encodeMouse({ action: 'motion', button: 0, mods: modsOf(ev), x: cell.px, y: cell.rawPy }), false);
+      }
+      return;
+    }
+    this.lastMoveCell = undefined;
     this.h.hoverMath.updateHover(ev);
     this.h.hoverMath.updateMath(ev);
-    const term = this.h.getTerm();
-    if (term && this.mouseToProgram(ev) && term.mode(1003)) {
-      const c = this.cellAt(ev.clientX, ev.clientY);
-      this.h.send(term.encodeMouse({ action: 'motion', button: 0, mods: modsOf(ev), x: c.px, y: c.py }), false);
-    }
   };
 
   private onWheel = (ev: WheelEvent) => {
@@ -190,9 +254,50 @@ export class PanePointerController {
     if (!term || !m || overOverlay(ev.target)) return;
     ev.preventDefault();
     this.h.hoverMath.hideMath();
-    const step = wheelLines(ev, m.ch / this.h.getDpr(), term.rows, this.wheelAccum);
-    this.wheelAccum = step.accum;
-    this.wheel(step.lines, ev.clientX, ev.clientY, modsOf(ev), ev.shiftKey);
+    const dpr = this.h.getDpr();
+    const lineHeightCss = m.ch / dpr;
+    const reducedMotion = this.h.host.ownerDocument?.documentElement?.dataset?.motion === 'reduced';
+    const bypass =
+      (term.mouseTracking && !ev.shiftKey) || (term.altScreen && !ev.shiftKey) || reducedMotion || !this.h.supportsSmoothScroll();
+    if (bypass) {
+      this.smoothWheelAccum = 0;
+      this.h.resetScrollOffset();
+      const step = wheelLines(ev, lineHeightCss, term.rows, this.wheelAccum);
+      this.wheelAccum = step.accum;
+      this.wheel(step.lines, ev.clientX, ev.clientY, modsOf(ev), ev.shiftKey);
+      return;
+    }
+    this.wheelAccum = 0;
+    this.h.flushHistory();
+    const bar = term.scrollbar();
+    const maxOffset = Math.max(0, bar.total - bar.len);
+    if (maxOffset === 0) {
+      this.smoothWheelAccum = 0;
+      this.h.resetScrollOffset();
+      return;
+    }
+    let deltaCss = ev.deltaY;
+    if (ev.deltaMode === 1) deltaCss *= lineHeightCss;
+    else if (ev.deltaMode === 2) deltaCss *= lineHeightCss * term.rows;
+    const deltaPx = deltaCss * dpr;
+    const ch = m.ch;
+    const curSub = this.h.getScrollOffsetPx();
+    const maxPos = maxOffset * ch;
+    const rawPos = bar.offset * ch + curSub + this.smoothWheelAccum + deltaPx;
+    const clampedPos = Math.max(0, Math.min(maxPos, rawPos));
+    const snappedPos = Math.min(maxPos, Math.max(0, Math.round(clampedPos)));
+    this.smoothWheelAccum = rawPos <= 0 || rawPos >= maxPos ? 0 : clampedPos - snappedPos;
+    const nextOffset = Math.min(maxOffset, Math.floor(snappedPos / ch));
+    const nextSub = nextOffset >= maxOffset ? 0 : snappedPos - nextOffset * ch;
+    if (nextOffset !== bar.offset) {
+      this.h.hoverMath.clearHover();
+      this.h.setScrollOffsetPx(nextSub, true);
+      term.scroll(nextOffset - bar.offset);
+      this.h.schedule();
+    } else if (nextSub !== curSub) {
+      this.h.hoverMath.clearHover();
+      this.h.setScrollOffsetPx(nextSub);
+    }
   };
 
   /** Turns the wheel by whole lines (negative: up) at a client position:
@@ -207,7 +312,7 @@ export class PanePointerController {
     if (!!term.mouseTracking && !shift) {
       const c = this.cellAt(clientX, clientY);
       const button = lines < 0 ? 4 : 5;
-      for (let i = 0; i < n; i++) this.h.send(term.encodeMouse({ action: 'press', button, mods, x: c.px, y: c.py }), false);
+      for (let i = 0; i < n; i++) this.h.send(term.encodeMouse({ action: 'press', button, mods, x: c.px, y: c.rawPy }), false);
       return;
     }
     // On the alternate screen without the mouse (less, man), the wheel is
@@ -218,6 +323,8 @@ export class PanePointerController {
       for (let i = 0; i < n; i++) this.h.send(key, false);
       return;
     }
+    this.h.flushHistory();
+    this.h.resetScrollOffset();
     term.scroll(lines);
     this.h.schedule();
   }
@@ -230,9 +337,10 @@ export class PanePointerController {
     const c = this.cellAt(clientX, clientY);
     const cell = this.clampCell(c);
     if (phase === 'press') {
+      this.h.flushHistory();
       forgetProgramClipboard();
-      term.selectPress(cell.col, cell.row, c.px, c.py, performance.now());
-    } else if (phase === 'drag') term.selectDrag(cell.col, cell.row, c.px, c.py);
+      term.selectPress(cell.col, cell.row, c.px, c.rawPy, performance.now());
+    } else if (phase === 'drag') term.selectDrag(cell.col, cell.row, c.px, c.rawPy);
     else term.selectRelease(cell.col, cell.row);
     this.h.schedule();
   }

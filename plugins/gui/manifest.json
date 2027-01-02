@@ -6,9 +6,6 @@
     "toggle": false,
     "requires": [
       "terminals"
-    ],
-    "uses": [
-      "chat"
     ]
   },
   "operation": "gui",

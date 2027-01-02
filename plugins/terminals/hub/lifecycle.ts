@@ -5,6 +5,7 @@
 // core, the executable this build carries is installed where it differs; the
 // agent hashes it again and runs it only when it is the build's. Nodes of
 // earlier releases report no kind: they run herdr-core.
+import { LAYOUT_DOCUMENT } from '../../../backend/plugin-api/layout.ts';
 import type { Logger } from '../../../backend/plugin-api/log.ts';
 import { defaultRedactor } from '../../../backend/plugin-api/log.ts';
 import { classifyErrnoName, classifySystemError } from '../../../backend/plugin-api/errors.ts';
@@ -42,7 +43,7 @@ export async function hcStatus(
   inventory = false,
 ): Promise<HCStatus> {
   const rep = await m.request(
-    { op: Op.HC, action: 'status', ...(core ? { core } : {}), ...(inventory ? { hc_inventory: true } : {}) },
+    { op: Op.HC, action: 'status', ...(core ? { core } : {}), ...(inventory ? { hc_inventory: LAYOUT_DOCUMENT } : {}) },
     { signal, timeoutMs },
   );
   if (!rep.hc) throw new Error('hc status: no status in the reply');

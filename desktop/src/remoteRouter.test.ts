@@ -10,9 +10,13 @@ import test from 'node:test';
 import {
   HublinkStreamPort,
   MAX_BODY_CHUNK,
+  batchedElectronPort,
   classifyHttpStreamKind,
+  parseChannelHead,
   parseRequestHead,
+  serveHublinkChannel,
   serveHublinkRequest,
+  type ElectronPort,
 } from '../../backend/shared/proto/hublink/bridge';
 import {
   acceptServerSession,
@@ -25,8 +29,8 @@ import {
   type HublinkSession,
   type MuxStream,
 } from '../../backend/shared/proto/hublink/index';
-import { APP_ORIGIN } from './origin';
-import { sendHublinkRequest } from './remoteRouter';
+import { APP_ORIGIN, remoteHubOrigin } from './origin';
+import { RemoteWindowRouter, sendHublinkRequest } from './remoteRouter';
 
 async function openSessionPair(
   onServerStream: (stream: MuxStream) => void,
@@ -62,10 +66,11 @@ test('classifyHttpStreamKind classifies bulk upload, download, code proxy, and c
   const cases: Array<[string, string, 'request' | 'upload' | 'download']> = [
     ['POST', '/api/m/box/upload', 'upload'],
     ['POST', '/api/m/box/upload?name=a.bin&dir=/tmp', 'upload'],
-    ['POST', '/api/m/box/copy-from', 'upload'],
+    // A copy exchanges paths and progress with the desktop. Its body stays between machines.
+    ['POST', '/api/m/box/copy-from', 'request'],
     ['POST', '/api/m/box/p/files/upload', 'upload'],
     ['POST', '/api/m/box/p/files/write', 'upload'],
-    ['POST', '/api/m/box/p/files/copy-from', 'upload'],
+    ['POST', '/api/m/box/p/files/copy-from', 'request'],
     ['GET', '/api/m/box/download', 'download'],
     ['GET', '/api/m/box/download?path=/tmp/a', 'download'],
     ['GET', '/api/m/box/file', 'download'],
@@ -195,8 +200,8 @@ test('early rejection of unread bulk POST body discards and resumes stream clean
 });
 
 test('a paired desktop only sends protected saves over a session that negotiated the preconditions', async () => {
-  const capability = 'save.preconditions';
-  for (const supported of [false, true]) {
+  const caps = ['save.preconditions', 'save.recreate'];
+  for (const offered of [[], caps.slice(0, 1), caps]) {
     const received: string[] = [];
     const { client, server } = await openSessionPair(
       (stream) => {
@@ -207,26 +212,78 @@ test('a paired desktop only sends protected saves over a session that negotiated
           return Response.json({ ok: true });
         });
       },
-      supported ? [capability] : [],
-      [capability],
+      offered,
+      caps,
     );
     try {
       const send = (path: string, body: string) =>
         sendHublinkRequest(client, new Request(APP_ORIGIN + '/api/m/local/p/' + path, { method: 'POST', body }));
       const staged = JSON.stringify({ expectedMode: '100755', text: 'staged edit' });
-      for (const [path, body] of [
-        ['files/write?size=4&mtime=12&sha256=' + 'a'.repeat(64), 'text edit'],
-        ['git/writeIndex', staged],
+      const sent: string[] = [];
+      for (const [path, body, supported] of [
+        ['files/write?recreate=1&size=4&mtime=12&sha256=' + 'a'.repeat(64), 'text edit', offered.includes('save.recreate')],
+        ['git/writeIndex', staged, offered.includes('save.preconditions')],
       ] as const) {
+        if (supported) sent.push(body);
         const response = await send(path, body);
         assert.equal(response.status, supported ? 200 : 400);
         assert.deepEqual(await response.json(), supported ? { ok: true } : { error: 'hub_outdated' });
       }
       assert.equal((await send('files/write?new=1', 'new file')).status, 200);
-      assert.deepEqual(received, supported ? ['text edit', staged, 'new file'] : ['new file']);
+      assert.deepEqual(received, [...sent, 'new file']);
     } finally {
       client.close('done');
       server.close('done');
     }
+  }
+});
+
+test('RemoteWindowRouter pipes batchedElectronPort channels raw over remote hublink without decoding', async () => {
+  const { client, server } = await openSessionPair((stream) => {
+    const env = JSON.parse(Buffer.from(stream.openPayload).toString('utf8')) as { t: string; head: unknown };
+    const head = parseChannelHead(env.head);
+    assert.ok(head);
+    void serveHublinkChannel(new HublinkStreamPort('server', stream), head, async (_req, upgrade) =>
+      upgrade((ch) => {
+        ch.send('远程你好');
+        return { message: (d) => ch.send(d) };
+      }),
+    );
+  });
+
+  try {
+    const hubId = 'remote-raw';
+    const router = new RemoteWindowRouter({
+      hubId,
+      localHub: {
+        request: async () => new Response('ok'),
+        connect: async () => assert.fail('unexpected local connect'),
+      },
+      remote: {
+        snapshot: () => ({ state: 'connected', session: client }),
+      },
+      portOf: () => assert.fail('pre-wrapped batchedElectronPort should not invoke portOf'),
+    });
+
+    const posted: unknown[] = [];
+    const gotFirst = Promise.withResolvers<void>();
+    const fakeEnd: ElectronPort = {
+      on() {},
+      start() {},
+      close() {},
+      postMessage(msg) {
+        posted.push(msg);
+        gotFirst.resolve();
+      },
+    };
+    const origin = remoteHubOrigin(hubId);
+    await router.connectChannel({ url: `${origin}/ws`, headers: [] }, batchedElectronPort(fakeEnd));
+    await gotFirst.promise;
+    const first = posted[0] as { t?: string; b?: Uint8Array };
+    assert.equal(first?.t, 'raw');
+    assert.ok(first.b instanceof Uint8Array);
+  } finally {
+    client.close('done');
+    server.close('done');
   }
 });

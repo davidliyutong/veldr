@@ -28,6 +28,7 @@ import { DEFAULT_LIMITS, DEFAULT_TIMING, type Limits, type Timing } from './timi
 import type { Viewer } from './viewer.ts';
 
 export interface ManagerOptions {
+  offline?: boolean;
   machines: Pick<PluginMachines, 'get' | 'list' | 'subscribe'>;
   settings: Pick<PluginSettings, 'string' | 'bool' | 'onChange'>;
   audit: Audit;
@@ -240,7 +241,7 @@ export class Manager {
     }
     d.status = st;
     const args = this.startArgs(m.id);
-    const { actions, stop } = plan(st, args);
+    const { actions, stop } = plan(this.o.offline ? { ...st, installable: false } : st, args);
     if (stop) return this.setPhase(d, stop as PhaseName);
     if (st.error) return this.fail(d, sess, st.error, st.error_detail);
     for (const a of actions) {

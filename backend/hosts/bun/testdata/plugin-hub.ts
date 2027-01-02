@@ -1,3 +1,4 @@
+import '../bootstrap.ts';
 // A separate executable for testing recovery from activation failure. The shipping
 // command has no flag for changing the catalog or forcing activation faults.
 import 'reflect-metadata';

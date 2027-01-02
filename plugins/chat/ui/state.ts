@@ -614,14 +614,14 @@ export function probeAgents(m: string): Promise<void> {
  * once it said which (follow asks when it is ready); every enabled kind with
  * a chat until then, or when its host could not be started to ask (an agent
  * that is missing then fails its chat with not_found, which asks again). */
-export function offeredKinds(m: string): AgentKind[] {
+export function offeredKinds(m: string, agents?: { list: AgentStatus[]; at: number }): AgentKind[] {
   const values = useSettings.getState().values;
   const enabled = chatKinds().filter((k) => {
     if (!isChatProviderEnabled(values, k.id)) return false;
     const modes = k.chat?.modes;
     return modes?.length !== 1 || modes[0] !== 'full' || permissionMode(values, m, k.id) === 'full';
   });
-  const known = useChats.getState().agents[m];
+  const known = agents ?? useChats.getState().agents[m];
   if (!known) return enabled;
   const ok = new Set(known.list.filter((a) => a.available).map((a) => a.kind));
   return enabled.filter((k) => ok.has(k.id));

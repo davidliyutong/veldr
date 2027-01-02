@@ -17,14 +17,17 @@ import type { ExcalidrawCanvasProps } from '../ExcalidrawCanvas';
 import type { CanvasHandle } from '../board';
 
 const canvasSpy: {
+  renders: number;
   lastProps?: ExcalidrawCanvasProps;
   apply: ReturnType<typeof vi.fn<CanvasHandle['apply']>>;
 } = {
+  renders: 0,
   apply: vi.fn<CanvasHandle['apply']>(),
 };
 
 vi.mock('../ExcalidrawCanvas', () => ({
   ExcalidrawCanvas: (props: ExcalidrawCanvasProps) => {
+    canvasSpy.renders += 1;
     canvasSpy.lastProps = props;
     props.onApiReady?.({
       apply: canvasSpy.apply,
@@ -127,6 +130,7 @@ describe('whiteboard plugin', () => {
   let root: Root;
 
   beforeEach(() => {
+    canvasSpy.renders = 0;
     canvasSpy.lastProps = undefined;
     canvasSpy.apply.mockClear();
     useWhiteboards.setState({
@@ -1119,5 +1123,129 @@ describe('whiteboard plugin', () => {
     expect([...document.querySelectorAll('.picker [role=option]')].map((o) => o.textContent)).toEqual([
       expect.stringContaining('Design Board'),
     ]);
+  });
+
+  it('ignores unrelated machine/terminal updates in WhiteboardPane and computes workspace options lazily on open', async () => {
+    const rec = makeRecord();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url === '/api/p/whiteboard/boards' && method === 'GET') return jsonResponse({ boards: [toSummary(rec)] });
+        if (url === `/api/p/whiteboard/boards/${rec.id}` && method === 'GET') {
+          return jsonResponse({ ...rec, live: { session: 's1', seq: 0 } });
+        }
+        return jsonResponse({ error: 'not_found' }, 404);
+      }),
+    );
+
+    await act(async () => root.render(pane(rec.id)));
+    await settle();
+    expect(host.querySelector('.mock-excalidraw')).not.toBeNull();
+
+    // Unrelated updates to other machines' layouts/terminals or machine metadata
+    // must trigger zero re-renders of WhiteboardPane / ExcalidrawCanvas.
+    const rendersBefore = canvasSpy.renders;
+    await act(async () => {
+      useStore.setState((s) => ({
+        machines: {
+          ...s.machines,
+          gpu: { ...s.machines.gpu, label: 'GPU Cluster Renamed' } as never,
+        },
+      }));
+      useTerms.setState((s) => ({
+        machines: {
+          ...s.machines,
+          gpu: {
+            layout: {
+              version: 2,
+              selected: 0,
+              workspaces: [{ id: 'ml', name: 'Inference', cwd: '/ml', selected: 0, tabs: [] }],
+            },
+          } as never,
+        },
+      }));
+    });
+    expect(canvasSpy.renders).toBe(rendersBefore);
+
+    // Opening the workspaces dropdown lazily reads the latest machine/workspace snapshot.
+    const wsButton = host.querySelector<HTMLButtonElement>('[data-action="whiteboard.workspaces"] .picker-button')!;
+    await act(async () => {
+      wsButton.click();
+    });
+    const labels = [...document.querySelectorAll<HTMLElement>('.picker [role=option] .picker-label')].map((o) => o.textContent);
+    expect(labels).toContain('Inference');
+  });
+
+  it('still binds the empty landing pane when WhiteboardPane unmounts mid-create', async () => {
+    const landingLayout: L.Layout = {
+      version: 2,
+      selected: 0,
+      workspaces: [
+        {
+          id: 'ws-a',
+          name: 'Frontend',
+          cwd: '/repo/a',
+          selected: 0,
+          tabs: [
+            {
+              id: 'landing-1',
+              root: { view: { id: 'landing-1', plugin: 'whiteboard', kind: 'board', boardId: '' } },
+              focused: 'view:landing-1',
+            },
+          ],
+        },
+      ],
+    };
+    useTerms.setState({ machines: { local: { layout: landingLayout } as never } });
+    const created = makeRecord({ id: 'board-new', title: 'Untitled' });
+    let finishCreate!: (res: Response) => void;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url === '/api/p/whiteboard/boards' && method === 'GET') return jsonResponse({ boards: [] });
+        if (url === '/api/p/whiteboard/boards' && method === 'POST') {
+          return new Promise<Response>((resolve) => {
+            finishCreate = resolve;
+          });
+        }
+        return jsonResponse({ error: 'not_found' }, 404);
+      }),
+    );
+
+    let boundLayout: L.Layout = landingLayout;
+    const mutateSpy = vi.spyOn(terms, 'mutate').mockImplementation((_m, fn) => {
+      boundLayout = fn(boundLayout);
+      return true;
+    });
+
+    await act(async () =>
+      root.render(
+        createElement(WhiteboardPane, {
+          m: 'local',
+          pane: 'view:landing-1',
+          view: { id: 'landing-1', plugin: 'whiteboard', kind: 'board', boardId: '' },
+          focused: true,
+        }),
+      ),
+    );
+    await flushMicrotasks();
+
+    // Click New Whiteboard on the landing view, then immediately unmount (switch tab) mid-create.
+    const createBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes(t('whiteboard.newBoard')),
+    )!;
+    await act(async () => createBtn.click());
+    await act(async () => root.render(null));
+
+    // Creation completes after unmount -> pane MUST still be bound to board-new (no orphaned board).
+    await act(async () => finishCreate(jsonResponse(created, 201)));
+    await flushMicrotasks();
+    expect(mutateSpy).toHaveBeenCalledTimes(1);
+    const leaf = L.findLeaf(boundLayout, 'view:landing-1');
+    expect(leaf && L.isPluginLeaf(leaf) ? leaf.view.boardId : undefined).toBe('board-new');
   });
 });

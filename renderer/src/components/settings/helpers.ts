@@ -1,7 +1,7 @@
 // Shared label, matching, formatting, and scoping helpers for the settings tab
 // (SettingsPage.tsx and its settings/* submodules).
 
-import type { DisabledReason } from '@workspace/ui';
+import type { DisabledReason } from '@workspace/ui/disabled';
 import type { KeyboardEvent } from 'react';
 import { hostCaps } from '../../host';
 import { hasMessage, t } from '../../i18n';
@@ -23,8 +23,12 @@ import {
   type SettingValue,
 } from '../../core/settings';
 import { ZOOM_KEY } from '../../core/zoom';
-import { schemeLabel } from './Colors';
 import { KEYS_PAGE, MACHINE_PAGE, sectionOwnerPlugin, type CorePage } from '../../plugin-host/settingsCatalog';
+
+export function schemeLabel(id: string): string {
+  const k = `settings.terminal.colorScheme.dark.${id}`;
+  return hasMessage(k) ? t(k) : id;
+}
 
 /** The name of the member of a family a setting is about ("Kimi Code"). */
 export function entityName(e: SettingEntity): string {
@@ -60,19 +64,28 @@ export function desc(key: string): string | undefined {
 
 /** A setting's value where it applies: the machine's own, else the user's,
  * else the default. */
-export function effectiveValue(key: string, machine?: string): SettingValue | undefined {
-  const v = useSettings.getState().values[key];
+export function effectiveValue(
+  key: string,
+  machine?: string,
+  values: Readonly<Record<string, SettingState | undefined>> = useSettings.getState().values,
+): SettingValue | undefined {
+  const v = values[key];
   return (machine ? v?.machines?.[machine] : undefined) ?? v?.value ?? builtinDefaults[key];
 }
 
 /** An option's words: "Follow default (Ask before changes)" for one that
  * follows another setting (with that setting's value where it applies),
  * else its vocabulary's word, else its own. */
-export function optionLabel(key: string, option: string, machine?: string): string {
+export function optionLabel(
+  key: string,
+  option: string,
+  machine?: string,
+  values: Readonly<Record<string, SettingState | undefined>> = useSettings.getState().values,
+): string {
   const d = defOf(key);
   if (option === 'inherit' && d?.inheritsFrom) {
-    const v = effectiveValue(d.inheritsFrom, machine);
-    return t('settings.followValue', { value: v === undefined ? '' : optionLabel(d.inheritsFrom, String(v), machine) });
+    const v = effectiveValue(d.inheritsFrom, machine, values);
+    return t('settings.followValue', { value: v === undefined ? '' : optionLabel(d.inheritsFrom, String(v), machine, values) });
   }
   if (d?.vocab) {
     const word = maybe(`vocab.${d.vocab}.${option}`);
@@ -102,9 +115,14 @@ export function enumControl(d: Pick<SettingDef, 'control' | 'enum' | 'growing'>)
   return d.control ?? ((d.enum?.length ?? 0) <= 3 ? 'segmented' : 'select');
 }
 
-export function useSettingAvailability(d: SettingDef | undefined, state: SettingState | undefined, machine?: string) {
+export function useSettingAvailability(
+  d: SettingDef | undefined,
+  state: SettingState | undefined,
+  machine?: string,
+  values?: Readonly<Record<string, SettingState | undefined>>,
+) {
   const locked = !!state?.locked;
-  const needs = unmet(d?.requires, machine);
+  const needs = unmet(d?.requires, machine, values);
   const changeReason: DisabledReason | undefined =
     locked && d ? { text: t('settings.lockedByFlag', { flag: `--${d.flag ?? d.key}` }) } : undefined;
   const controlReason = changeReason ?? (needs ? { text: requirementText(needs) } : undefined);
@@ -113,9 +131,13 @@ export function useSettingAvailability(d: SettingDef | undefined, state: Setting
 
 /** The first of requirements that the settings (where they apply on the
  * machine, if one) do not meet. */
-export function unmet(requirements: readonly Requirement[] | undefined, machine?: string): Requirement | undefined {
+export function unmet(
+  requirements: readonly Requirement[] | undefined,
+  machine?: string,
+  values?: Readonly<Record<string, SettingState | undefined>>,
+): Requirement | undefined {
   return requirements?.find((r) => {
-    const v = effectiveValue(r.key, machine);
+    const v = effectiveValue(r.key, machine, values);
     return !r.values.some((x) => JSON.stringify(x) === JSON.stringify(v));
   });
 }
@@ -172,13 +194,18 @@ export function problemText(p: SettingProblem): string {
  * desktop app only (browsers zoom pages themselves), the window's material
  * and opacity where the desktop app can draw a material (materials.ts), and
  * internal keys declared by plugins. */
-export function shownInRows(d: SettingDef): boolean {
+export function shownInRowsFor(d: SettingDef, plugins?: readonly PluginDef[]): boolean {
   if (d.key.startsWith('terminal.colors.')) return false;
-  if (isSettingHiddenByPlugin(d.key)) return false;
+  if (isSettingHiddenByPlugin(d.key, plugins)) return false;
   if (d.key === 'terminal.optionIsMeta' && !isMac) return false;
   if (d.key === ZOOM_KEY && !hostCaps().zoom) return false;
   if ((d.key === 'window.material' || d.key === 'window.opacity') && !materialsAvailable()) return false;
   return true;
+}
+
+/** Unary predicate safe to pass directly to Array.prototype.filter. */
+export function shownInRows(d: SettingDef): boolean {
+  return shownInRowsFor(d);
 }
 
 /** How a number is written: grouped digits, no exponent. */

@@ -25,6 +25,7 @@ import {
   isValidSha256,
   isValidSha512Sri,
   isValidVersionTag,
+  jsRuntimePinSchema,
   modelCatalogPinSchema,
   npmTarballPinSchema,
   subscriptionGatesPinSchema,
@@ -38,7 +39,13 @@ import {
   CLAUDE_SDK,
   CODE_SERVER_DEFAULT_VERSION,
   CODE_SERVER_PINNED,
+  JS_RUNTIME,
+  detectHostJsRuntimePlatform,
+  jsRuntimeDefaultArchiveName,
   type CodeServerPinResolution,
+  type JsRuntimeArtifact,
+  type JsRuntimeRelease,
+  isSdkUpdate,
   type NpmTarball,
 } from './pins/index.ts';
 
@@ -74,6 +81,9 @@ export interface DepOverrideSnapshot {
   readonly pinnedAt: string;
   readonly pinnedBy: string;
   readonly reason?: string;
+  /** An update to a newer version, not a pin: it gives way to a build that
+   * carries that version or a newer one, and to the next update. */
+  readonly update?: true;
 }
 
 export interface DepOverrideRecord extends DepOverrideSnapshot {
@@ -93,6 +103,7 @@ export interface SetOverrideInput {
   readonly artifacts?: Readonly<Record<string, AiRuntimeArtifactPin>>;
   readonly models?: readonly CatalogModel[];
   readonly reason?: string;
+  readonly update?: true;
 }
 
 export interface ManagedDepDoctorItem {
@@ -107,6 +118,7 @@ export interface ManagedDepDoctorItem {
     readonly pinnedAt: string;
     readonly pinnedBy: string;
     readonly reason?: string;
+    readonly update?: true;
     readonly hasPrevious: boolean;
   };
 }
@@ -122,6 +134,11 @@ export interface EffectiveCodeServerPin extends CodeServerPinResolution {
 
 export interface EffectiveAiRuntimePin {
   readonly release: AiRuntimeRelease;
+  readonly source: PinSource;
+}
+
+export interface EffectiveJsRuntimePin {
+  readonly release: JsRuntimeRelease;
   readonly source: PinSource;
 }
 
@@ -153,6 +170,10 @@ export interface EffectiveDepStatusMap {
     readonly version: string;
     readonly source: PinSource;
   };
+  readonly 'js-runtime': {
+    readonly version: string;
+    readonly source: PinSource;
+  };
   readonly 'model-catalog': {
     readonly version: string;
     readonly sha256: string;
@@ -166,6 +187,7 @@ export interface ManagedDepPinMap {
   readonly 'subscription-gates': Readonly<Record<string, SubscriptionGatePin>>;
   readonly 'code-server': EffectiveCodeServerPin;
   readonly 'ai-runtime': AiRuntimeRelease;
+  readonly 'js-runtime': JsRuntimeRelease;
   readonly 'model-catalog': EffectiveModelCatalogPin;
 }
 
@@ -330,7 +352,7 @@ function buildDoctorItem(o: {
   let status: DepHealthStatus = 'ok';
   if (o.degraded) {
     status = 'degraded';
-  } else if (source === 'override') {
+  } else if (source === 'override' && !o.override?.update) {
     status = 'overridden';
   } else if (o.manifestVersion !== null && o.manifestVersion !== effectiveVersion) {
     status = 'update_available';
@@ -350,12 +372,16 @@ function buildDoctorItem(o: {
             pinnedAt: o.override.pinnedAt,
             pinnedBy: o.override.pinnedBy,
             ...(o.override.reason ? { reason: o.override.reason } : {}),
+            ...(o.override.update ? { update: true as const } : {}),
             hasPrevious: Boolean(o.override.previous),
           },
         }
       : {}),
   };
 }
+
+/** The choice, unless it is an update the build has caught up with. */
+const liveUpdate = (o: DepOverrideRecord | undefined) => (o?.update && !isSdkUpdate(o.version, CLAUDE_SDK.version) ? undefined : o);
 
 export const claudeSdkDescriptor: DependencyDescriptor<NpmTarball, 'claude-agent-sdk', EffectiveDepStatusMap['claude-agent-sdk']> = {
   id: 'claude-agent-sdk',
@@ -382,9 +408,11 @@ export const claudeSdkDescriptor: DependencyDescriptor<NpmTarball, 'claude-agent
       integrity: input.integrity,
       entry,
       entrySha256: input.entrySha256,
+      ...(input.update ? { update: true as const } : {}),
     };
   },
-  resolve({ manifest, override }) {
+  resolve({ manifest, override: chosen }) {
+    const override = liveUpdate(chosen);
     if (override && override.integrity && override.entrySha256) {
       const entry = override.entry ?? CLAUDE_SDK.entry;
       return {
@@ -427,7 +455,8 @@ export const claudeSdkDescriptor: DependencyDescriptor<NpmTarball, 'claude-agent
       source,
     };
   },
-  doctor({ manifest, manifestActive, override, machineSdks }) {
+  doctor({ manifest, manifestActive, override: chosen, machineSdks }) {
+    const override = liveUpdate(chosen);
     return buildDoctorItem({
       id: 'claude-agent-sdk',
       compiledVersion: CLAUDE_SDK.version,
@@ -661,6 +690,76 @@ export const aiRuntimeDescriptor: DependencyDescriptor<AiRuntimeRelease, 'ai-run
   keepArtifacts: (pin) => Object.values(pin.artifacts).flatMap((a) => [`ai-runtime/${a.name}`, a.name]),
 };
 
+export const jsRuntimeDescriptor: DependencyDescriptor<JsRuntimeRelease, 'js-runtime', EffectiveDepStatusMap['js-runtime']> = {
+  id: 'js-runtime',
+  bundled: () => JS_RUNTIME,
+  schema: jsRuntimePinSchema,
+  validateCompat(input, meta) {
+    if (!input.version || !isValidSemver(input.version)) {
+      throw bad('js-runtime override requires a valid semver version');
+    }
+    if (input.sha256 !== undefined && !isValidSha256(input.sha256)) {
+      throw bad('js-runtime override sha256 must be a 64-character lowercase hex digest');
+    }
+    const artifacts = input.artifacts ? validateRuntimeArtifacts(input.artifacts) : undefined;
+    return {
+      ...meta,
+      version: input.version,
+      ...(input.sha256 ? { sha256: input.sha256 } : {}),
+      ...(artifacts ? { artifacts } : {}),
+    };
+  },
+  resolve({ manifest, override }) {
+    if (override) {
+      let artifacts: Readonly<Record<string, JsRuntimeArtifact>>;
+      if (override.artifacts) {
+        artifacts = override.artifacts;
+      } else if (override.sha256) {
+        const plat = detectHostJsRuntimePlatform();
+        artifacts = plat ? { [plat]: { name: jsRuntimeDefaultArchiveName(plat), sha256: override.sha256 } } : {};
+      } else if (override.version === JS_RUNTIME.version) {
+        artifacts = JS_RUNTIME.artifacts;
+      } else {
+        // Never pair a new runtime version with compiled digests of another version.
+        artifacts = {};
+      }
+      return {
+        source: 'override',
+        pin: {
+          version: override.version,
+          urlTemplate: JS_RUNTIME.urlTemplate,
+          artifacts,
+        },
+      };
+    }
+    const m = manifest?.artifacts['js-runtime'];
+    if (m) {
+      return {
+        source: 'manifest',
+        pin: {
+          version: m.version,
+          urlTemplate: JS_RUNTIME.urlTemplate,
+          artifacts: m.artifacts,
+        },
+      };
+    }
+    return { source: 'compiled', pin: JS_RUNTIME };
+  },
+  statusView({ pin, source }) {
+    return { version: pin.version, source };
+  },
+  doctor({ manifest, manifestActive, override }) {
+    return buildDoctorItem({
+      id: 'js-runtime',
+      compiledVersion: JS_RUNTIME.version,
+      manifestVersion: manifest?.artifacts['js-runtime']?.version ?? null,
+      override,
+      manifestActive,
+    });
+  },
+  keepArtifacts: (pin) => Object.values(pin.artifacts).flatMap((a) => [`js-runtime/${a.name}`, a.name]),
+};
+
 export const modelCatalogDescriptor: DependencyDescriptor<
   EffectiveModelCatalogPin,
   'model-catalog',
@@ -731,6 +830,7 @@ export const DEPENDENCY_DESCRIPTORS = [
   subscriptionGatesDescriptor,
   codeServerDescriptor,
   aiRuntimeDescriptor,
+  jsRuntimeDescriptor,
   modelCatalogDescriptor,
 ] as const;
 
@@ -742,5 +842,6 @@ export const DEPENDENCY_DESCRIPTOR_MAP: {
   'subscription-gates': subscriptionGatesDescriptor,
   'code-server': codeServerDescriptor,
   'ai-runtime': aiRuntimeDescriptor,
+  'js-runtime': jsRuntimeDescriptor,
   'model-catalog': modelCatalogDescriptor,
 };

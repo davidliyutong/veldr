@@ -1,28 +1,16 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useState } from 'react';
 import { useAccess } from '@host/access';
 import { MachineScope } from '@host/machineScope';
 import { PathInput } from '@host/pathInput';
 import { t } from '@host/i18n';
-import { evidence } from '@host/diagnosticEvidence';
-import { ApiError, answer, errorText, jsonInit, request } from '@host/http';
 import { useWorkbenchTarget } from '@host/panelScope';
+import { useWork } from '@host/workOwner';
 import { EmptyState, ErrorState, LoadingState, usePanelHeader } from '@workspace/ui';
 import { BarChart } from '@workspace/ui/Chart';
+import { cancelScan, scanKey, scanVisibility, scanWork, startScan, type Row, type Summary } from './work';
 import './statistics.css';
 
-interface Row {
-  id: string;
-  files: number;
-  lines: number;
-  code: number;
-  comments: number;
-  blank: number;
-}
-export interface Summary {
-  status: 'complete' | 'partial' | 'timeout' | 'limit';
-  languages: Row[];
-  skipped: Record<'binary' | 'large' | 'ignored' | 'link' | 'generated' | 'vendored' | 'unreadable', number>;
-}
+export type { Summary };
 
 export default function StatisticsPanel() {
   const scope = useWorkbenchTarget('statistics');
@@ -59,66 +47,27 @@ export function Target({ m, initial }: { m: string; initial: string }) {
 }
 
 export function Scan({ m, dir }: { m: string; dir: string }) {
-  const traceOwner = useMemo(() => ({}), [m, dir]);
-  const current = useRef<ReturnType<typeof evidence.task> | undefined>(undefined);
-  const [state, setState] = useState<'idle' | 'scanning' | 'cancelled' | { error: string } | Summary>('idle');
-  useLayoutEffect(() => {
-    setState('idle');
-    return () => current.current?.abort('view-closed');
-  }, [m, dir]);
-  const start = async () => {
-    current.current?.abort('replaced');
-    const ctl = evidence.task('project-scan', traceOwner);
-    current.current = ctl;
-    ctl.stage('request');
-    setState('scanning');
-    try {
-      const response = await request('/api/m/' + encodeURIComponent(m) + '/p/statistics/scan', {
-        ...jsonInit('POST', { dir }, ctl.headers()),
-        signal: ctl.signal,
-      });
-      if (ctl.signal.aborted) {
-        void response.body?.cancel().catch(() => {});
-        return;
-      }
-      ctl.stage('decode');
-      const { execution, ...result } = await answer<Summary & { execution?: unknown }>(response);
-      if (!ctl.signal.aborted) {
-        ctl.commit(execution);
-        setState(result);
-      }
-    } catch (e) {
-      if (!ctl.signal.aborted) {
-        ctl.fail(e instanceof ApiError ? e.code : 'unknown');
-        setState({ error: errorText(e) });
-      }
-    } finally {
-      if (current.current === ctl) current.current = undefined;
-    }
-  };
-  if (state === 'scanning')
+  const state = useWork(scanWork, scanKey(m, dir), {
+    visibility: scanVisibility,
+  });
+  if (state?.kind === 'running') {
     return (
       <>
-        <button
-          type="button"
-          className="btn"
-          onClick={() => {
-            current.current?.abort('user');
-            setState('cancelled');
-          }}
-        >
+        <button type="button" className="btn" onClick={() => cancelScan(m, dir)}>
           {t('statistics.cancel')}
         </button>
         <LoadingState>{t('statistics.scanning')}</LoadingState>
       </>
     );
+  }
   return (
     <>
-      <button type="button" className="btn" onClick={start}>
+      <button type="button" className="btn" onClick={() => void startScan(m, dir)}>
         {t('statistics.scan')}
       </button>
-      {state === 'cancelled' && <div role="status">{t('statistics.cancelled')}</div>}
-      {typeof state === 'object' && ('error' in state ? <ErrorState>{state.error}</ErrorState> : <Results result={state} />)}
+      {state?.kind === 'cancelled' && <div role="status">{t('statistics.cancelled')}</div>}
+      {state?.kind === 'failed' && <ErrorState>{state.error}</ErrorState>}
+      {state?.kind === 'done' && <Results result={state.value} />}
     </>
   );
 }
@@ -127,7 +76,13 @@ function Counts({ row }: { row: Row }) {
   return (
     <>
       <strong>{t('statistics.totals', { files: row.files, lines: row.lines })}</strong>
-      <div className="muted">{t('statistics.breakdown', { code: row.code, comments: row.comments, blank: row.blank })}</div>
+      <div className="muted">
+        {t('statistics.breakdown', {
+          code: row.code,
+          comments: row.comments,
+          blank: row.blank,
+        })}
+      </div>
     </>
   );
 }
@@ -162,7 +117,13 @@ export function Results({ result }: { result: Summary }) {
               select={select}
               max={languages[0].lines}
               labels={languages.map((r) => label(r) + ' · ' + t('statistics.totals', { files: r.files, lines: r.lines }))}
-              layers={[{ key: 'lines', color: 'var(--accent)', values: languages.map((r) => r.lines) }]}
+              layers={[
+                {
+                  key: 'lines',
+                  color: 'var(--accent)',
+                  values: languages.map((r) => r.lines),
+                },
+              ]}
             />
           )}
           <ol className="statistics-rows">

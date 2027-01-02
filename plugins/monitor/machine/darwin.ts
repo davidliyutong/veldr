@@ -172,7 +172,7 @@ export function parseIOAccelerator(raw: string, hostMem: number): GPU[] {
   return out;
 }
 
-/** `ioreg -r -c IOBlockStorageDriver -w 0`'s Statistics: bytes read and
+/** `ioreg -r -d 1 -c IOBlockStorageDriver -w 0`'s Statistics: bytes read and
  * written by all drives. */
 export function parseBlockStorage(raw: string): { read: number; write: number } {
   let read = 0;
@@ -358,11 +358,11 @@ export async function darwinMetrics(s: Sampling): Promise<Metrics> {
     run('vm_stat'),
     s.summary ? skip : run('netstat', '-ibn'),
     run('ioreg', '-r', '-d', '1', '-w', '0', '-c', 'IOAccelerator'),
-    s.summary ? skip : run('ioreg', '-r', '-c', 'IOBlockStorageDriver', '-w', '0'),
+    s.summary ? skip : run('ioreg', '-r', '-d', '1', '-c', 'IOBlockStorageDriver', '-w', '0'),
     s.summary ? skip : run('df', '-kP'),
     // The battery is the only temperature readable without root or the SMC
     // and IOHID interfaces; a desktop Mac has none and shows no sensors.
-    s.summary ? skip : run('ioreg', '-rn', 'AppleSmartBattery', '-w0'),
+    s.summary ? skip : run('ioreg', '-rn', 'AppleSmartBattery', '-d', '1', '-w0'),
     darwinCPU(s, m),
   ]);
   const swap = swapRaw ? parseSwapUsage(swapRaw) : { total: 0, used: 0 };

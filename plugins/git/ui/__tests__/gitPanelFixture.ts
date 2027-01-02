@@ -8,6 +8,7 @@ import { useStore } from '../../../../renderer/src/state/store';
 import { settle } from '@test/hub';
 import { inPanel } from '@test/panel';
 import { GitPanel } from '../GitPanel';
+import { resetGitWork } from '../gitWork';
 import { forgetPanels } from '../memory';
 import { forgetRepos, useGit } from '../state';
 
@@ -23,7 +24,8 @@ export async function flush() {
 export function resetPanel() {
   forgetRepos();
   forgetPanels();
-  useStore.setState({ panelScopes: {}, connected: true });
+  resetGitWork();
+  useStore.setState({ panelScopes: {}, connected: true, toasts: [] });
   useGit.setState({ repos: {} });
 }
 

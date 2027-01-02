@@ -52,29 +52,3 @@ export function cleanEnv(env: NodeJS.ProcessEnv = process.env): Record<string, s
   for (const [k, v] of Object.entries(env)) if (v !== undefined && inheritedVar(k)) out[k] = v;
   return out;
 }
-
-/** What a helper gets on top of the terminal core's environment: of the
- * agent's (cleanEnv's), only what names the user, the user's home, shell,
- * PATH, locale, temporary directory and XDG directories. A helper outlives
- * the ssh session and the terminal the agent may have been started from;
- * nothing else of the agent's environment (its credentials, its session's
- * variables) reaches it. */
-export function hiddenEnv(env: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(env)) if (hiddenVar(k)) out[k] = v;
-  return out;
-}
-
-function hiddenVar(k: string): boolean {
-  switch (k) {
-    case 'HOME':
-    case 'USER':
-    case 'LOGNAME':
-    case 'SHELL':
-    case 'PATH':
-    case 'LANG':
-    case 'TMPDIR':
-      return true;
-  }
-  return k.startsWith('LC_') || k.startsWith('XDG_');
-}

@@ -8,7 +8,7 @@ const UTF8_DECODER = new TextDecoder('utf-8', { ignoreBOM: true });
 
 export const HUBLINK_PROLOGUE = UTF8_ENCODER.encode('hublink/1');
 export const HUBLINK_PROTO_VERSION = 1;
-export const HUBLINK_API_VERSION = 6;
+export const HUBLINK_API_VERSION = 7;
 
 export const FORWARD_CAPABILITY = 'forward.stream';
 export const PAIRING_REQUEST_CAPABILITY = 'pairing.request';
@@ -16,6 +16,8 @@ export const VAULT_PROOF_CAPABILITY = 'vault.proof';
 export const BROWSER_CONTROL_CAPABILITY = 'browser.control';
 /** The hub preserves file digests and staged modes through node dispatch. */
 export const SAVE_PRECONDITIONS_CAPABILITY = 'save.preconditions';
+/** The files plugin accepts explicit conditional updates with exclusive recreation. */
+export const SAVE_RECREATE_CAPABILITY = 'save.recreate';
 
 export const MAX_CAPS = 128;
 export const MAX_BUILD_LEN = 128;

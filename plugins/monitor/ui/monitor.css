@@ -179,9 +179,14 @@
 }
 .monitor-meter > i {
   display: block;
+  width: 100%;
   height: 100%;
   border-radius: inherit;
-  transition: width 0.25s ease;
+  transform-origin: left;
+  transition: transform 0.25s var(--ds-motion-easing-enter);
+}
+:root[data-motion='reduced'] .monitor-meter > i {
+  transition: none;
 }
 .monitor-spark {
   width: 52px;
@@ -758,4 +763,8 @@
   font-size: var(--fs-xs);
   word-break: break-all;
   user-select: text;
+}
+html.select-scoped .monitor-tm-detail-cmd:not([data-select-active], [data-select-active] *) {
+  -webkit-user-select: none;
+  user-select: none;
 }

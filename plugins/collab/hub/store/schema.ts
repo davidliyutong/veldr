@@ -165,6 +165,11 @@ export const MIGRATIONS: readonly string[] = [
    CREATE INDEX collab_sessions_superseded ON collab_sessions (hub_id, superseded_by);
    ALTER TABLE collab_workspaces ADD COLUMN owner_user TEXT NOT NULL DEFAULT '';
    ALTER TABLE collab_messages ADD COLUMN redirected_from TEXT;`,
+  // Partial indexes for queued message lookups, closed-session retention scans,
+  // and session-owned object cleanup.
+  `CREATE INDEX collab_messages_hub_queued ON collab_messages (hub_id, to_session_id) WHERE status = 'queued';
+   CREATE INDEX collab_sessions_closed ON collab_sessions (hub_id, updated_at) WHERE status = 'closed';
+   CREATE INDEX collab_objects_creator ON collab_objects (hub_id, created_by_session) WHERE created_by_session IS NOT NULL;`,
 ];
 
 export function openMemoryDB(): DB {

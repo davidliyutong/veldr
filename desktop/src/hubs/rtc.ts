@@ -1,12 +1,14 @@
-// The main process owns signaling and leases. The native helper owns only L0.
+// Electron Main WebRTC offerer: owns Cloud signaling and session leases while
+// running WebRTC (`str0m`) + Noise IK + 3-lane L1 Mux fused in-process inside
+// the core Rust N-API addon (`native.node`).
 import { randomUUID } from 'node:crypto';
 import { isLoopbackCloudUrl } from '@workspace/hub-contract/remote';
 import {
   isRecord,
   openSignalSocket,
   signalingTicket,
-  type CloudSession,
   type CloudHttpClient,
+  type CloudSession,
   type CloudWebSocketFactory,
   type CloudWebSocketLike,
 } from '../../../backend/shared/cloud/http';
@@ -19,25 +21,37 @@ import {
   type IssuedClientSignalingTicket,
 } from '../../../backend/shared/cloud/lease';
 import { waitForResource } from '../../../backend/shared/lib/wait';
-import { RtcHelperManager, type RtcTransport } from '../../../backend/shared/proto/hublink-transports/rtc';
-import type { RtcIceCandidate } from '../../../backend/shared/proto/hublink-transports/rtcProto';
+import { resolveNativeAddonSync, type LoadNativeAddonOptions } from '../../../backend/shared/native/index';
+import {
+  HublinkHandshakeError,
+  startFusedRtcClient,
+  type FusedRtcClient,
+  type FusedRtcClientOptions,
+  type HublinkSession,
+} from '../../../backend/shared/proto/hublink/index';
+import type { RtcIceCandidate } from '../../../backend/shared/proto/hublink-transports/rtc';
 
 export class DesktopRtc {
-  private readonly helper?: RtcHelperManager;
-  constructor(binaryPath?: string) {
-    if (binaryPath) this.helper = new RtcHelperManager({ enabled: true, binaryPath });
+  private readonly addonOpts?: LoadNativeAddonOptions;
+  private readonly active = new Set<FusedRtcClient>();
+
+  constructor(addonOpts?: LoadNativeAddonOptions) {
+    this.addonOpts = addonOpts;
   }
 
-  async dial(
+  async dialSession(
     http: CloudHttpClient,
     createWs: CloudWebSocketFactory,
     session: CloudSession,
     hubId: string,
     deviceId: string,
+    clientOpts: FusedRtcClientOptions,
     signal: AbortSignal,
-  ) {
-    const helper = this.helper;
-    if (!helper) throw new CloudApiError(503, 'cloud_rtc_unavailable');
+    onHandle?: (handle: FusedRtcClient) => void,
+  ): Promise<HublinkSession> {
+    if (!resolveNativeAddonSync(this.addonOpts)) {
+      throw new CloudApiError(503, 'cloud_rtc_unavailable');
+    }
     signal.throwIfAborted();
     const res = await signalingTicket(http, session, hubId, signal, deviceId);
     const ticket = res as unknown as IssuedClientSignalingTicket;
@@ -61,13 +75,16 @@ export class DesktopRtc {
     )
       throw new CloudApiError(502, 'cloud_unreachable');
 
-    let peer: RtcTransport | undefined;
+    let peer: FusedRtcClient | undefined;
+    let liveSession: HublinkSession | undefined;
     let ws: CloudWebSocketLike | undefined;
+    let openTimer: ReturnType<typeof setTimeout> | undefined;
     let closed = false;
     let failure: CloudApiError | undefined;
+
     const lease = manageLease(grant, {
       close: (reason, revoked) => fail(revoked ? 'device_revoked' : reason),
-      renewSessionLease: async (id, token, ttlMs, signal) => {
+      renewSessionLease: async (id, token, ttlMs, s) => {
         const result = await http.clientJson<{ lease: CloudSessionLease; ttlMs: number }>(
           session.url,
           '/v1/leases/' + encodeURIComponent(id) + '/renew',
@@ -75,7 +92,7 @@ export class DesktopRtc {
             method: 'POST',
             token,
             body: { ttlMs },
-            signal,
+            signal: s,
           },
         );
         const next = result.lease;
@@ -95,46 +112,90 @@ export class DesktopRtc {
         await http.clientJson(session.url, '/v1/leases/' + encodeURIComponent(id) + '/revoke', { method: 'POST', token: session.token });
       },
     });
+
+    function clearOpenTimer() {
+      if (openTimer !== undefined) {
+        clearTimeout(openTimer);
+        openTimer = undefined;
+      }
+    }
+
     function end() {
       if (closed) return;
       closed = true;
+      clearOpenTimer();
       signal.removeEventListener('abort', cancel);
+      if (peer) active.delete(peer);
       lease.stop();
       ws?.close();
     }
+
     function fail(code: string) {
       if (closed) return;
       failure = new CloudApiError(503, code);
+      liveSession?.close(code);
       peer?.close(code);
       end();
     }
+
+    const active = this.active;
     const cancel = () => fail('cancelled');
+
     try {
       const turn = parseTurnCredentials(ticket.turn, Date.now);
       peer = await waitForResource(
         () =>
-          helper.openSession({
-            role: 'offerer',
-            includeLoopback: isLoopbackCloudUrl(session.url),
-            iceServers: turn ? buildIceServers(undefined, turn) : [],
-          }),
+          startFusedRtcClient(
+            {
+              includeLoopback: isLoopbackCloudUrl(session.url),
+              iceServers: turn ? buildIceServers(undefined, turn) : [],
+            },
+            clientOpts,
+            this.addonOpts,
+          ),
         signal,
         (value) => value.close('cancelled'),
       );
+      active.add(peer);
+      onHandle?.(peer);
       peer.onClose(end);
+      peer.onError((err) => console.warn(`cloud rtc (${hubId}, ${err.code}): ${err.message}`));
       signal.addEventListener('abort', cancel, { once: true });
       signal.throwIfAborted();
+
+      openTimer = setTimeout(() => {
+        openTimer = undefined;
+        if (peer && !peer.isOpen) fail('rtc_connect_failed');
+      }, 30_000);
+      (openTimer as { unref?: () => void }).unref?.();
+      peer.onOpen(() => clearOpenTimer());
+
       ws = openSignalSocket(createWs, session.url, hubId, ticket.ticket);
       negotiate(peer, ws, hubId, deviceId, fail);
-      await peer.waitForOpen(30_000);
+
+      const userOnClose = clientOpts.mux?.onClose;
+      const hublinkSession = await peer.waitSession({
+        ...clientOpts.mux,
+        onClose: (reason) => {
+          end();
+          userOnClose?.(reason);
+        },
+      });
+      liveSession = hublinkSession;
+      clearOpenTimer();
       signal.throwIfAborted();
-      if (closed || bound.expiresAt <= Date.now()) throw new CloudApiError(503, 'lease_expired');
+      if (closed || bound.expiresAt <= Date.now()) {
+        hublinkSession.close('lease_expired');
+        throw new CloudApiError(503, 'lease_expired');
+      }
       lease.start();
-      return peer;
+      return hublinkSession;
     } catch (error) {
+      liveSession?.close('dial_failed');
       peer?.close('dial_failed');
       end();
       if (signal.aborted) signal.throwIfAborted();
+      if (error instanceof HublinkHandshakeError) throw error;
       throw (
         failure ?? (error instanceof CloudApiError ? error : new CloudApiError(503, peer ? 'rtc_connect_failed' : 'cloud_rtc_unavailable'))
       );
@@ -142,11 +203,12 @@ export class DesktopRtc {
   }
 
   async shutdown() {
-    await this.helper?.shutdown('app_quit');
+    for (const peer of [...this.active]) peer.close('app_quit');
+    this.active.clear();
   }
 }
 
-function negotiate(peer: RtcTransport, ws: CloudWebSocketLike, hubId: string, deviceId: string, fail: (code: string) => void) {
+function negotiate(peer: FusedRtcClient, ws: CloudWebSocketLike, hubId: string, deviceId: string, fail: (code: string) => void) {
   const sessionId = randomUUID();
   const outgoing: RtcIceCandidate[] = [];
   const incoming: RtcIceCandidate[] = [];

@@ -11,8 +11,9 @@ import { useStore } from '@host/windowState';
 import { actions } from '@host/workspace';
 import { t } from '@host/i18n';
 import type { MenuEntry } from '@workspace/ui/contextMenu';
-import { FileOpenerService, serviceRegistry } from '@host/services';
-import { copyWithFeedback, IconButton } from '@workspace/ui';
+import { FileOpenerService, serviceRegistry, useService } from '@host/services';
+import { IconButton } from '@workspace/ui/IconButton';
+import { copyWithFeedback } from '@workspace/ui/toast';
 import { formatSize } from '@host/files';
 import { shortPath } from '@host/machine';
 import { useFileGeneration } from '@host/mediaCache';
@@ -134,10 +135,10 @@ function Row({ x }: { x: Transfer }) {
 function Actions({ x }: { x: Transfer }) {
   const known = useStore((s) => !!s.machines[x.m]);
   // Re-evaluate resumability if the target machine was removed or replaced.
-  useFileGeneration(x.m);
+  const fileGen = useFileGeneration(x.m);
   const path = x.status === 'done' ? x.path : undefined;
-  const resumable = x.status === 'failed' && canResumeUpload(x.id);
-  const explorer = !!serviceRegistry.peek(FileOpenerService);
+  const resumable = x.status === 'failed' && canResumeUpload(x.id, fileGen);
+  const explorer = !!useService(FileOpenerService);
   return (
     <>
       {resumable && (

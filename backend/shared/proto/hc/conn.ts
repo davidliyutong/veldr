@@ -14,7 +14,7 @@ import {
   type SubscribeParams,
   type Subscribed,
 } from './types.ts';
-import { GENERATION, Kind, MAX_HELLO, MAX_PAYLOAD, MAX_QUEUED, encodeFrame, readFrame, u32le } from './wire.ts';
+import { GENERATION, HcFramer, Kind, MAX_HELLO, MAX_PAYLOAD, MAX_QUEUED, encodeFrame, readFrame, u32le, type Frame } from './wire.ts';
 
 const MAX_PENDING_CALLS = 1024;
 
@@ -45,9 +45,13 @@ function aborted(signal?: AbortSignal): Error {
   return (signal?.reason as Error) ?? new DOMException('This operation was aborted', 'AbortError');
 }
 
+function helloRequest(framed: boolean) {
+  return JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'hello', params: { framed, generation: GENERATION } }) + '\n';
+}
+
 /** Says hello on rw. framed: the core switches to framed mode. */
 async function handshake(rw: Duplex, framed: boolean): Promise<{ hello: Hello; reader: Reader }> {
-  rw.write(JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'hello', params: { framed, generation: GENERATION } }) + '\n');
+  rw.write(helloRequest(framed));
   const reader = new Reader(rw);
   let line: string;
   try {
@@ -57,6 +61,10 @@ async function handshake(rw: Duplex, framed: boolean): Promise<{ hello: Hello; r
     if (e instanceof EOFError) throw new Error('hc: hello: unexpected EOF');
     throw new Error(`hc: hello: ${(e as Error).message}`);
   }
+  return { hello: decodeHello(line, framed), reader };
+}
+
+function decodeHello(line: string, framed: boolean): Hello {
   let m: RPCMessage;
   try {
     m = JSON.parse(line);
@@ -68,7 +76,38 @@ async function handshake(rw: Duplex, framed: boolean): Promise<{ hello: Hello; r
   if (!h || typeof h !== 'object') throw new Error('hc: hello: no result');
   if (h.generation !== GENERATION) throw new Error(`hc: core speaks protocol generation ${h.generation}, not ${GENERATION}`);
   if (framed && !h.framed) throw new Error('hc: core did not switch to framed mode');
-  return { hello: h, reader };
+  return h;
+}
+
+/** Negotiate a single viewer, reading exactly the reply. Its first paint
+ * stays with the same buffered receiver throughout the handoff. */
+export async function openViewer(
+  wire: Pick<Reader, 'readHeader' | 'exactly' | 'line'> & { send(data: Buffer): Promise<void> },
+  params: AttachParams,
+): Promise<Attached> {
+  await wire.send(Buffer.from(helloRequest(true)));
+  decodeHello(await wire.line(MAX_HELLO), true);
+  await wire.send(encodeFrame(0, Kind.Data, Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'terminal.attach', params }))));
+  const frame = await readFrame(wire);
+  if (frame?.channel !== 0 || frame.kind !== Kind.Data) throw Error('hc: unexpected frame');
+  const m: RPCMessage = JSON.parse(frame.payload.toString('utf8'));
+  if (m.method || m.id !== 1) throw Error('hc: unexpected reply');
+  if (m.error) throw rpcError(m.error);
+  return attachedResult(m.result);
+}
+
+function attachedResult(value: unknown): Attached {
+  const result = value as Attached;
+  if (!result?.channel) throw Error('hc: terminal.attach: reply without a channel');
+  return result;
+}
+
+export function decodeExit(payload: string | null): Exit | null {
+  try {
+    return payload ? JSON.parse(payload) : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Runs f, destroying rw when signal aborts first. */
@@ -107,14 +146,51 @@ export class Conn {
   private doneWaiters: Array<(err: Error) => void> = [];
   private readonly rw: Duplex;
   readonly snapshots: boolean;
-  private readonly reader: Reader;
+  private readonly framer = new HcFramer();
+  private readonly onData = (chunk: Buffer | Uint8Array | string) => {
+    if (this.failure) return;
+    const buf = Buffer.isBuffer(chunk)
+      ? chunk
+      : typeof chunk === 'string'
+        ? Buffer.from(chunk)
+        : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    if (buf.length === 0) return;
+    try {
+      this.framer.push(buf, this.onFrame);
+    } catch (e) {
+      this.fail(e as Error);
+    }
+  };
+  private readonly onEnd = () => {
+    if (this.failure) return;
+    try {
+      this.framer.finish();
+      this.fail(new EOFError());
+    } catch (e) {
+      this.fail(e as Error);
+    }
+  };
 
   private constructor(rw: Duplex, reader: Reader, hello: Hello) {
     this.snapshots = !!hello.features?.includes('vt_snapshot');
     this.rw = rw;
-    this.reader = reader;
+    const initial = reader.releaseRaw();
+    const readerErr = reader.lastError;
+    const readerEnded = reader.isEnded;
     rw.on('error', (e) => this.fail(e));
-    void this.readLoop();
+    if (initial.length > 0) this.onData(initial);
+    if (!this.failure) {
+      if (readerErr) {
+        this.fail(readerErr);
+      } else if (readerEnded || rw.readableEnded || rw.destroyed) {
+        this.onEnd();
+      } else {
+        rw.once('end', this.onEnd);
+        rw.once('close', this.onEnd);
+        rw.on('data', this.onData);
+        rw.resume();
+      }
+    }
   }
 
   /** Says hello on rw, switches it to framed mode and takes rw over: close
@@ -128,6 +204,12 @@ export class Conn {
       throw e;
     }
     return { conn: new Conn(rw, hs.reader, hs.hello), hello: hs.hello };
+  }
+
+  /** A sibling viewer can join only the machine connection that provided
+   * this terminal directory. Its handle expires with the connection. */
+  get serviceChannel() {
+    return (this.rw as Duplex & { serviceChannel?: { id: number; machine: number } }).serviceChannel;
   }
 
   /** Why the connection ended; null while it is open. */
@@ -153,6 +235,7 @@ export class Conn {
     const calls = this.calls!;
     const chans = this.chans!;
     this.calls = this.chans = null;
+    this.rw.off('data', this.onData).off('end', this.onEnd).off('close', this.onEnd);
     this.rw.destroy();
     for (const k of calls.values()) k.reject(err);
     for (const q of chans.values()) q.end(null, err);
@@ -167,38 +250,27 @@ export class Conn {
     this.rw.write(encodeFrame(channel, kind, payload));
   }
 
-  private async readLoop(): Promise<void> {
-    try {
-      for (;;) {
-        const f = await readFrame(this.reader);
-        if (f === null) throw new EOFError();
-        if (this.failure) return;
-        if (f.channel === 0) {
-          if (f.kind === Kind.Data) this.reply(f.payload);
-          continue;
-        }
-        const q = this.chans!.get(f.channel);
-        if (!q) continue; // a stream closed here; the core had more on the way
-        if (f.kind === Kind.Close) this.chans!.delete(f.channel);
-        if (f.kind === Kind.Data || f.kind === Kind.Resize || (this.snapshots && isSyncKind(f.kind))) {
-          if (!q.push({ kind: f.kind, payload: f.payload })) {
-            this.fail(new Error(`hc: channel ${f.channel}: the core sent more than its credit`));
-            return;
-          }
-        } else if (f.kind === Kind.Close) {
-          let exit: Exit | null = null;
-          try {
-            if (f.payload.length) exit = JSON.parse(f.payload.toString('utf8'));
-          } catch {
-            // empty when it answers our close
-          }
-          q.end(exit, null);
-        }
-      }
-    } catch (e) {
-      this.fail(e as Error);
+  private readonly onFrame = (f: Frame, shared: boolean): boolean => {
+    if (this.failure) return false;
+    if (f.channel === 0) {
+      if (f.kind === Kind.Data) this.reply(f.payload);
+      return !this.failure;
     }
-  }
+    const q = this.chans!.get(f.channel);
+    if (!q) return true; // a stream closed here; the core had more on the way
+    if (f.kind === Kind.Close) this.chans!.delete(f.channel);
+    if (f.kind === Kind.Data || f.kind === Kind.Resize || (this.snapshots && isSyncKind(f.kind))) {
+      const payload = shared && f.payload.length > 0 ? Buffer.from(f.payload) : f.payload;
+      if (!q.push({ kind: f.kind, payload })) {
+        this.fail(new Error(`hc: channel ${f.channel}: the core sent more than its credit`));
+        return false;
+      }
+    } else if (f.kind === Kind.Close) {
+      const exit = decodeExit(f.payload.toString('utf8'));
+      q.end(exit, null);
+    }
+    return !this.failure;
+  };
 
   /** Completes the call a message on channel 0 answers. Requests and
    * notifications from the core (it sends none to a client that did not
@@ -307,8 +379,7 @@ export class Conn {
   /** Opens a stream to a live terminal. */
   async attach(p: AttachParams, opts: { signal?: AbortSignal } = {}): Promise<{ stream: Stream; attached: Attached }> {
     const q = new Queue();
-    const res = (await this.callWith('terminal.attach', p, opts.signal, this.channelOf(q))) as Attached;
-    if (!res?.channel) throw new Error('hc: terminal.attach: reply without a channel');
+    const res = attachedResult(await this.callWith('terminal.attach', p, opts.signal, this.channelOf(q)));
     return { stream: new Stream(this, res.channel, q, !!res.automatic_input), attached: res };
   }
 
@@ -331,6 +402,7 @@ interface Item {
 /** The frames of one channel until they are received. */
 export class Queue {
   private items: Item[] = [];
+  private head = 0;
   private bytes = 0;
   private discarding = false;
   exit: Exit | null = null;
@@ -360,6 +432,7 @@ export class Queue {
   discard(): void {
     this.discarding = true;
     this.items = [];
+    this.head = 0;
   }
 
   /** Marks the channel over. What is queued is still received first when
@@ -370,6 +443,7 @@ export class Queue {
     this.ended = { err };
     if (err) {
       this.items = [];
+      this.head = 0;
       this.bytes = 0;
     }
     this.wake();
@@ -379,8 +453,17 @@ export class Queue {
    * error it ended with otherwise. */
   async pop(signal?: AbortSignal): Promise<Item | null> {
     for (;;) {
-      const it = this.items.shift();
-      if (it) {
+      if (this.head < this.items.length) {
+        const it = this.items[this.head]!;
+        this.items[this.head] = undefined as unknown as Item;
+        this.head++;
+        if (this.head === this.items.length) {
+          this.items.length = 0;
+          this.head = 0;
+        } else if (this.head > 64 && this.head * 2 >= this.items.length) {
+          this.items = this.items.slice(this.head);
+          this.head = 0;
+        }
         this.bytes -= it.payload.length;
         return it;
       }

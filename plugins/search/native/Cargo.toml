@@ -1,0 +1,34 @@
+[package]
+name = "search-native"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.101.0"
+license = "MIT"
+publish = false
+
+[lib]
+name = "search_native"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+grep-matcher = "0.1"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+ignore = "0.4"
+napi = { version = "3.18.0", default-features = false, features = ["napi4", "dyn-symbols"] }
+napi-derive = "3.9.0"
+regex = "1"
+regex-syntax = "0.8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[build-dependencies]
+napi-build = "2.8.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

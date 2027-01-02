@@ -12,7 +12,9 @@ import { execa } from 'execa';
 import { AGENT_DIR, HUB_BIN, NAME } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { UNSET_FOREIGN_RUNTIME_VARS } from '#shared/lib/bunenv.ts';
-import { pairDuplex } from '#shared/proto/yamux.ts';
+import { ServiceMachine } from '#shared/host/machine-network.ts';
+import { network } from '#shared/host/network.ts';
+import { dialMachine } from './dial.ts';
 import { Op } from '#shared/proto/agentproto/index.ts';
 import {
   archiveMember,
@@ -48,6 +50,8 @@ export class SSHTimeoutError extends Error {
 }
 
 export interface SSHOptions {
+  machineKey?: string;
+  transport?: string;
   target: string;
   controlDir: string;
   /** The options every ssh of the hub takes first: its own configuration
@@ -331,33 +335,6 @@ export function stopMasterIfStuck(exited: Promise<void>, graceMs: number, stop: 
   };
 }
 
-/** Forwards ssh's and the agent's standard error to the log and keeps its tail. */
-class LineLogger {
-  private buf = '';
-  private last: string[] = [];
-  private readonly logger: Logger;
-  private readonly prefix: string;
-
-  constructor(logger: Logger, prefix: string) {
-    this.logger = logger;
-    this.prefix = prefix;
-  }
-  write(chunk: string): void {
-    this.buf += chunk;
-    for (let i = this.buf.indexOf('\n'); i >= 0; i = this.buf.indexOf('\n')) {
-      const line = this.buf.slice(0, i).replace(/\r+$/, '');
-      this.buf = this.buf.slice(i + 1);
-      if (line === '') continue;
-      this.logger(this.prefix + line);
-      this.last.push(line);
-      if (this.last.length > 20) this.last = this.last.slice(-20);
-    }
-  }
-  tail(): string {
-    return [...this.last, this.buf].join('\n');
-  }
-}
-
 /** How long a machine's own download may take in all, in seconds, and how
  * many bytes of the archive it writes at most. */
 export let machineDownloadLimitS = 300;
@@ -467,20 +444,21 @@ export const LOCK_HELPERS = [
 const cleanup = (files: string, extra = '') =>
   `trap 'rm -f ${files}; [ -z "$w" ] || kill $w 2>/dev/null; release_lock${extra}' EXIT; trap 'exit 1' HUP INT TERM PIPE`;
 
-/** Runs a pipeline in the background bounded by limitS seconds, capturing
- * stderr in "$t.err" so disk-full / write errors map cleanly to exit 5. */
-const bounded = (pipeline: string, limitS: number, what: string, checkSpace = true): string[] => [
-  `: > "$t.err"`,
-  `{ ${pipeline}; } 2>"$t.err" & bp=$!`,
-  `( i=0; while [ $i -lt ${limitS} ]; do sleep 1; kill -0 $bp 2>/dev/null || exit 0; i=$((i+1)); done; echo "${what} took more than ${limitS} s" >&2; kill $bp 2>/dev/null ) & w=$!`,
+/** Wait for the child in $bp. The watchdog and its sleep child must not keep SSH pipes open after cleanup. */
+const waitBounded = (limitS: number, what: string): string[] => [
+  `( i=0; while [ $i -lt ${limitS} ]; do sleep 1 2>/dev/null || break; kill -0 $bp 2>/dev/null || exit 0; i=$((i+1)); done; echo "${what} took more than ${limitS} s" >&2; kill $bp 2>/dev/null ) >/dev/null 3>&- & w=$!`,
   `wait $bp; br=$?; kill $w 2>/dev/null; w=`,
-  ...(checkSpace
-    ? [`if [ -s "$t.err" ]; then berr=$(cat "$t.err"); echo "$berr" >&2; ${CHECK_ERR_NO_SPACE('$berr')}; fi`]
-    : [`if [ -s "$t.err" ]; then berr=$(cat "$t.err"); echo "$berr" >&2; fi`]),
 ];
 
-/** Downloads url into "$p" (.partial.<sha256>) with curl (-C offset) or wget
- * (-c), bounded to cap bytes and limitS seconds, without reading user configs.
+/** Bounds extraction, capturing stderr so disk-full / write errors map to exit 5. */
+const bounded = (pipeline: string, limitS: number, what: string): string[] => [
+  `{ ${pipeline}; } 2>"$t.err" & bp=$!`,
+  ...waitBounded(limitS, what),
+  `if [ -s "$t.err" ]; then berr=$(cat "$t.err"); echo "$berr" >&2; ${CHECK_ERR_NO_SPACE('$berr')}; fi`,
+];
+
+/** Downloads url into "$p" (.partial.<sha256>) with curl (-C offset) or wget,
+ * bounded to cap bytes and limitS seconds, without reading user configs.
  * Distinguishes disk-full (exit 5), missing curl/wget (exit 4), oversized
  * response (deletes "$p" and exits 3), and partial/failed download (preserves
  * valid partial bytes when possible and exits 3). */
@@ -493,50 +471,36 @@ function fetchInto(url: string, cap: number, limitS: number): string[] {
     `case "$off" in ''|*[!0-9]*) off=0 ;; esac`,
     `if [ "$off" -gt ${cap} ]; then rm -f "$p"; off=0; fi`,
     `rem=$((${cap} - off + 1))`,
-    `: > "$t.rc"; : > "$t.st"`,
-    `if command -v curl >/dev/null 2>&1; then`,
-    `  run_curl() {`,
-    `    : > "$t.st"`,
-    `    if [ "$off" -gt 0 ]; then`,
-    `      set -- curl -q -fsSL -C "$off" --proto =${scheme} --proto-redir =${scheme} --max-filesize ${cap} --max-redirs 5 --connect-timeout 10 --max-time ${limitS}`,
-    `      { "$@" ${shQuote(url)}; echo $? > "$t.st"; } | head -c "$rem" >> "$p"`,
-    `    else`,
-    `      set -- curl -q -fsSL --proto =${scheme} --proto-redir =${scheme} --max-filesize ${cap} --max-redirs 5 --connect-timeout 10 --max-time ${limitS}`,
-    `      { "$@" ${shQuote(url)}; echo $? > "$t.st"; } | head -c "$rem" > "$p"`,
-    `    fi`,
-    `  }`,
-    ...bounded(`run_curl`, limitS, 'the download', false),
+    // Watch the downloader itself. Killing an enclosing shell leaves a writer
+    // running after cleanup. FD 3 returns its status separately from head's.
+    `download() {`,
+    `  "$@" ${shQuote(url)} 3>&- & bp=$!`,
+    ...waitBounded(limitS, 'the download'),
+    `  echo "$br" >&3`,
+    `}`,
+    `fetch() {`,
+    `  if [ "$off" -eq 0 ]; then : > "$p" || exit ${INSTALL_EXIT_NO_SPACE}; fi`,
+    `  dr=$({ download "$@" | head -c "$rem" >> "$p"; } 3>&1 2>"$t.err"); br=$?`,
     `  n=$(wc -c < "$p" 2>/dev/null | tr -d ' '); case "$n" in ''|*[!0-9]*) n=0 ;; esac`,
     `  if [ "$n" -gt ${cap} ]; then rm -f "$p"; echo "the download is larger than ${cap} bytes" >&2; exit 3; fi`,
-    `  if [ -s "$t.err" ]; then ${CHECK_ERR_NO_SPACE('$berr')}; fi`,
-    `  dr=$(cat "$t.st" 2>/dev/null | tr -dc '0-9'); [ -n "$dr" ] || dr=$br`,
-    // curl 33 (server rejected byte range) or curl 22 (HTTP 4xx such as 416
-    // when partial >= remote size): reset partial and retry once from 0.
+    `  if [ -s "$t.err" ]; then berr=$(cat "$t.err"); echo "$berr" >&2; ${CHECK_ERR_NO_SPACE('$berr')}; fi`,
+    `  [ -n "$dr" ] && [ "$br" -eq 0 ] || exit 3`,
+    `}`,
+    `if command -v curl >/dev/null 2>&1; then`,
+    `  set -- curl -q -fsSL --proto =${scheme} --proto-redir =${scheme} --max-filesize ${cap} --max-redirs 5 --connect-timeout 10 --max-time ${limitS}`,
+    `  if [ "$off" -gt 0 ]; then fetch "$@" -C "$off"; else fetch "$@"; fi`,
+    // A rejected range or HTTP 416 can mean the saved prefix is unusable.
     `  if [ "$off" -gt 0 ] && { [ "$dr" = 33 ] || [ "$dr" = 22 ]; }; then`,
-    `    rm -f "$p"; off=0; rem=$((${cap} + 1))`,
-    ...bounded(`run_curl`, limitS, 'the download', false),
-    `    n=$(wc -c < "$p" 2>/dev/null | tr -d ' '); case "$n" in ''|*[!0-9]*) n=0 ;; esac`,
-    `    if [ "$n" -gt ${cap} ]; then rm -f "$p"; echo "the download is larger than ${cap} bytes" >&2; exit 3; fi`,
-    `    if [ -s "$t.err" ]; then ${CHECK_ERR_NO_SPACE('$berr')}; fi`,
-    `    dr=$(cat "$t.st" 2>/dev/null | tr -dc '0-9'); [ -n "$dr" ] || dr=$br`,
+    `    off=0; rem=$((${cap} + 1)); fetch "$@"`,
     `  fi`,
-    `  if [ "$br" -ne 0 ] && [ "$n" -le ${cap} ] && [ "$dr" != 33 ]; then`,
-    `    ${CHECK_ERR_NO_SPACE('$berr')}`,
-    `  fi`,
-    `  if [ "$dr" = 23 ] && [ "$n" -le ${cap} ]; then exit ${INSTALL_EXIT_NO_SPACE}; fi`,
-    `  if [ "$dr" -ne 0 ]; then [ "$n" -gt 0 ] || rm -f "$p"; exit 3; fi`,
+    `  if [ "$dr" = 23 ]; then exit ${INSTALL_EXIT_NO_SPACE}; fi`,
     `elif command -v wget >/dev/null 2>&1; then`,
     `  set -- wget -q -T 10; if wget --version 2>/dev/null | grep -q 'GNU Wget'; then set -- "$@" -t 1 --max-redirect=5; LC_ALL=C wget --help 2>&1 | grep -q -- --no-config && set -- "$@" --no-config; fi`,
-    // Always bound wget output through head -c so an oversized response can never fill disk past cap.
-    `  rm -f "$p"; off=0; rem=$((${cap} + 1))`,
-    ...bounded(`{ WGETRC="$t.rc" "$@" -O - ${shQuote(url)}; echo $? > "$t.st"; } | head -c "$rem" > "$p"`, limitS, 'the download', false),
-    `  n=$(wc -c < "$p" 2>/dev/null | tr -d ' '); case "$n" in ''|*[!0-9]*) n=0 ;; esac`,
-    `  if [ "$n" -gt ${cap} ]; then rm -f "$p"; echo "the download is larger than ${cap} bytes" >&2; exit 3; fi`,
-    `  if [ -s "$t.err" ]; then ${CHECK_ERR_NO_SPACE('$berr')}; fi`,
-    `  dr=$(cat "$t.st" 2>/dev/null | tr -dc '0-9'); [ -n "$dr" ] || dr=$br`,
+    `  : > "$t.rc"; off=0; rem=$((${cap} + 1))`,
+    `  WGETRC="$t.rc" fetch "$@" -O -`,
     `  if [ "$dr" = 3 ]; then exit ${INSTALL_EXIT_NO_SPACE}; fi`,
-    `  if [ "$dr" -ne 0 ]; then [ "$n" -gt 0 ] || rm -f "$p"; exit 3; fi`,
     `else echo "no curl or wget" >&2; exit 4; fi`,
+    `if [ "$dr" -ne 0 ]; then [ "$n" -gt 0 ] || rm -f "$p"; exit 3; fi`,
   ];
 }
 
@@ -546,7 +510,7 @@ const prelude = (dir: string, withTempIn: boolean) =>
   [
     `umask 077; d="${dir}"; t="$d/.upload.$$"; w=`,
     LOCK_HELPERS,
-    cleanup(withTempIn ? '"$t" "$t.in" "$t.rc" "$t.err" "$t.st"' : '"$t" "$t.rc" "$t.err" "$t.st"'),
+    cleanup(withTempIn ? '"$t.sum" "$t" "$t.in" "$t.rc" "$t.err"' : '"$t.sum" "$t" "$t.rc" "$t.err"'),
     SUM,
     `[ ! -L "$d" ] || { echo "build dir is a symlink" >&2; exit 3; }`,
     `merr=$(mkdir -p "$d" 2>&1) || { echo "$merr" >&2; ${CHECK_ERR_NO_SPACE('$merr')}; exit 3; }`,
@@ -585,7 +549,13 @@ export function installScript(o: {
 }): string {
   const resumableSha = o.resume?.sha256 ?? (o.url ? o.archive?.digest : undefined);
   if (resumableSha && !SHA256_RE.test(resumableSha)) throw new Error(`invalid payload sha256: ${resumableSha}`);
-  const lines = [prelude(o.dir, !resumableSha)];
+  const lines = [
+    prelude(o.dir, !resumableSha),
+    `for dst in "$d/${o.name}" "$d/.sha256"; do
+  [ ! -L "$dst" ] && { [ ! -e "$dst" ] || { [ -f "$dst" ] && [ "$(find "$dst" -prune -user "$(id -u)" -links 1 -print)" = "$dst" ]; }; } ||
+    { echo 'unsafe machine build destination' >&2; exit 3; }
+done`,
+  ];
   if (o.url) {
     if (resumableSha) {
       lines.push(
@@ -659,7 +629,9 @@ export function installScript(o: {
     lines.push(...bounded(`gunzip -c "$p" | head -c ${MAX_EXECUTABLE + 1} > "$t"`, UNPACK_LIMIT_S, 'unpacking'));
   }
   lines.push(
-    `s=$(sum "$t") && echo "@sha256=$s" && [ "$s" = "${o.exe}" ] && chmod 700 "$t" && mv -f "$t" "$d/${o.name}" && rm -f "$p" || { rm -f "$p"; echo "sha256 \${s:-unknown}, expected ${o.exe}" >&2; exit 3; }`,
+    `s=$(sum "$t"); [ "$s" = "${o.exe}" ] || { rm -f "$p"; echo "sha256 \${s:-unknown}, expected ${o.exe}" >&2; exit 3; }`,
+    `chmod 700 "$t" && [ "$("$t" verify-host </dev/null)" = host-ok ] || { echo 'machine host probe failed' >&2; exit 3; }`,
+    `[ ! -d "$d/${o.name}" ] && [ ! -d "$d/.sha256" ] && echo "$s" > "$t.sum" && mv -f "$t" "$d/${o.name}" && mv -f "$t.sum" "$d/.sha256" && rm -f "$p" && echo "@sha256=$s" || exit 3`,
   );
   return lines.join('\n');
 }
@@ -872,15 +844,25 @@ const PRUNE = `find "$HOME/${AGENT_DIR}" -mindepth 1 -maxdepth 1 -type d -mtime 
 /** The builds a machine has, newest first by the time their directory last
  * changed (an install, a running node's housekeeping): the names of the
  * directories of AGENT_DIR with an executable. */
-export const BUILDS_SCRIPT = `cd "$HOME/${AGENT_DIR}" 2>/dev/null && ls -t | while IFS= read -r v; do [ -x "$v/${HUB_BIN}" ] && echo "@build=$v"; done; true`;
+export const BUILDS_SCRIPT = `cd "$HOME/${AGENT_DIR}" 2>/dev/null && ls -t | while IFS= read -r v; do
+  [ ! -L "$v" ] && [ ! -L "$v/${HUB_BIN}" ] && [ -f "$v/${HUB_BIN}" ] && [ -x "$v/${HUB_BIN}" ] || continue
+  [ ! -L "$v/.sha256" ] && [ -f "$v/.sha256" ] || continue
+  s=$(head -c 64 "$v/.sha256") || continue
+  if [ "$s" = "$wanted" ]; then
+    [ "$(sum "$v/${HUB_BIN}")" = "$wanted" ] || continue
+  fi
+  echo "@build=$v $s"
+done; true`;
 
-/** BUILDS_SCRIPT's answer; a name that is not a build's is left out, since
- * it goes into the commands that follow. */
+/** The installation receipt binds the short directory name to the verified
+ * digest. At launch the machine hashes the file again before running it. */
 export function parseBuilds(out: string): string[] {
-  return out
-    .split('\n')
-    .map((l) => /^@build=([A-Za-z0-9._-]{1,64})$/.exec(l.trim())?.[1])
-    .filter((v): v is string => !!v && v !== '.' && v !== '..');
+  const builds: string[] = [];
+  for (const line of out.split('\n')) {
+    const m = /^@build=([a-f0-9]{16}) ([a-f0-9]{64})$/.exec(line.trim());
+    if (m && buildVersion(m[2]) === m[1]) builds.push(m[2]);
+  }
+  return builds;
 }
 
 /** Where a machine build stands on a machine: its digests (which the
@@ -896,13 +878,14 @@ interface Placement {
 /** The path of a build's executable on a machine. */
 const buildExe = (version: string) => `$HOME/${AGENT_DIR}/${version}/${HUB_BIN}`;
 
-async function placeBuild(o: SSHOptions, b: MachineBuild, signal?: AbortSignal): Promise<Placement> {
+export async function placeBuild(o: SSHOptions, b: MachineBuild, signal?: AbortSignal): Promise<Placement> {
   const allowed = o.machineDownload !== false;
   const d = await b.digests({ ...(signal ? { signal } : {}), ...(allowed ? { tunnel: sshTunnel(o) } : {}) });
   const version = buildVersion(d.exe);
-  const builds = parseBuilds(await run(o, BUILDS_SCRIPT, { timeoutMs: 30_000, signal }));
-  const older = builds.find((v) => v !== version);
-  return { d, version, there: builds.includes(version), ...(older ? { older } : {}) };
+  if (!SHA256_RE.test(d.exe)) throw Error('invalid machine build digest');
+  const builds = parseBuilds(await run(o, `${SUM}\nwanted=${d.exe}\n${BUILDS_SCRIPT}`, { timeoutMs: 30_000, signal }));
+  const older = builds.find((digest) => buildVersion(digest) !== version);
+  return { d, version, there: builds.includes(d.exe), ...(older ? { older } : {}) };
 }
 
 /** What a machine build's install does when the machine lacks it: the
@@ -915,7 +898,13 @@ async function placeBuild(o: SSHOptions, b: MachineBuild, signal?: AbortSignal):
  * the upload first, and is asked to download again only when the hub has
  * nothing to upload. Each is checked on the machine before it is put in
  * place (installScript). */
-async function installRemote(o: SSHOptions, b: MachineBuild, platform: Platform, placed: Placement, signal?: AbortSignal): Promise<string> {
+export async function installRemote(
+  o: SSHOptions,
+  b: MachineBuild,
+  platform: Platform,
+  placed: Placement,
+  signal?: AbortSignal,
+): Promise<string> {
   const { d, version } = placed;
   const allowed = o.machineDownload !== false;
   const dir = `$HOME/${AGENT_DIR}/${version}`;
@@ -1036,29 +1025,67 @@ async function installRemote(o: SSHOptions, b: MachineBuild, platform: Platform,
 
 /** The machine's node through the executable at remotePath, over ssh
  * stdio (`node dial`). */
-function nodeDial(o: SSHOptions, remotePath: string): Session {
-  const p = execa(
-    'ssh',
-    runArgs(o, `${UNSET_FOREIGN_RUNTIME_VARS}; exec "${remotePath}" node dial --instance '${o.instance}' --client ${CLIENT_ID}`),
-    {
-      ...SSH_OPTIONS,
-      ...(o.configCwd ? { cwd: o.configCwd } : {}),
-      buffer: false,
-      encoding: 'buffer',
-      // Closing asks ssh to end (SIGINT); a stuck one is killed 3 s later.
-      killSignal: 'SIGINT',
-      forceKillAfterDelay: 3000,
-    },
-  );
-  const stderr = new LineLogger(o.logger, `ssh ${o.target}: `);
-  p.stderr.setEncoding('utf8').on('data', (c: string) => stderr.write(c));
-  const exited = p.then((r) => r.exitCode ?? null);
-  // Wait for the pipe's write callback before releasing borrowed frame bytes.
-  const conn = pairDuplex(p.stdout, p.stdin);
+async function nodeDial(o: SSHOptions, remotePath: string, digest: string, signal?: AbortSignal): Promise<Session> {
+  if (!SHA256_RE.test(digest)) throw new Error('invalid machine build digest');
+  const identity = JSON.stringify(['ssh', o.machineKey, o.target, o.instance, o.transport, o.config, o.configCwd, digest]);
+  const command = `${UNSET_FOREIGN_RUNTIME_VARS}
+${SUM}
+f="${remotePath}"
+[ ! -L "\${f%/*}" ] && [ ! -L "$f" ] && [ -f "$f" ] && [ -x "$f" ] &&
+  [ "$(find "$f" -prune -user "$(id -u)" -perm 0700 -print)" = "$f" ] && [ "$(sum "$f")" = "${digest}" ] ||
+  { echo 'invalid machine build' >&2; exit 3; }
+exec "$f" node dial --instance '${o.instance}'`;
+  const adopted = network ? await network.tryAdopt(identity).catch(() => ({ status: 'none' as const })) : { status: 'none' as const };
+  if (adopted.status === 'adopted') {
+    const candidate = adoptNode(o, network!, { ...adopted, identity });
+    if (signal?.aborted) {
+      candidate.close();
+      signal.throwIfAborted();
+    }
+    try {
+      // Alias, configuration path and even home can stay the same when a
+      // target moves. Compare a fresh authenticated probe with the listener
+      // behind the surviving connection before any business request.
+      const [output, reply] = await Promise.all([
+        run(o, command + ' --probe', { signal, timeoutMs: 10_000 }),
+        candidate.request({ op: Op.NodeProbe }, { signal, timeoutMs: 10_000 }),
+      ]);
+      const matches = [...output.matchAll(/^@node=([0-9a-f]{32})$/gm)];
+      if (matches.length === 1 && matches[0]![1] === reply.node_generation) return candidate;
+    } catch {
+      // Missing proof requires normal SSH admission, including host checks.
+    }
+    candidate.close();
+    signal?.throwIfAborted();
+  }
+  return openNode(o, identity, command);
+}
+
+function adoptNode(
+  o: SSHOptions,
+  host: NonNullable<typeof network>,
+  adopted: { machine: number; kind: 'yamux' | 'quic'; identity: string },
+): Session {
+  if (adopted.kind === 'quic') {
+    // An adopted QUIC transport has no SSH child process or ControlMaster.
+    const transport = ServiceMachine.adopted(host, adopted);
+    return new Session(transport, () => transport.close());
+  }
+  const transport = ServiceMachine.adopted(host, {
+    ...adopted,
+    onStderr: (line) => o.logger(`ssh ${o.target}: ${line}`),
+  });
+  return wrapSSHNode(o, transport, transport);
+}
+
+function wrapSSHNode(
+  o: SSHOptions,
+  p: { exited(): Promise<number>; stderrTail(): string },
+  conn: import('#shared/proto/mux.ts').StreamMux,
+): Session {
+  const exited = p.exited();
   let session!: Session;
   const closer = () => {
-    p.stdin.end();
-    p.kill();
     // When Op.Hello times out over SSH, the control master may be dead; stop it
     // so the next attempt starts fresh instead of hanging on the same master.
     if (session?.err instanceof SSHTimeoutError) void stopMaster(o);
@@ -1072,8 +1099,19 @@ function nodeDial(o: SSHOptions, remotePath: string): Session {
     },
   );
   session = new Session(conn, closer, lost);
-  void exited.then((code) => session.finish(classifySSHError(stderr.tail(), new Error(`exit status ${code}`))));
+  void exited.then((code) => session.finish(classifySSHError(p.stderrTail(), new Error(`exit status ${code}`))));
   return session;
+}
+
+function openNode(o: SSHOptions, identity: string, command: string): Session {
+  const { process: p, mux: conn } = dialMachine({
+    identity,
+    executable: 'ssh',
+    args: runArgs(o, `${command} --client ${CLIENT_ID}`),
+    cwd: o.configCwd,
+    onStderr: (line) => o.logger(`ssh ${o.target}: ${line}`),
+  });
+  return wrapSSHNode(o, p, conn);
 }
 
 /** How long the node an older build reaches may take to answer. */
@@ -1112,7 +1150,7 @@ export async function dialSSH(
   const key = `${o.target}\n${placed.version}`;
   if (!placed.there && placed.older) {
     o.progress?.({ step: 'start' });
-    const session = nodeDial(o, buildExe(placed.older));
+    const session = await nodeDial(o, buildExe(buildVersion(placed.older)), placed.older, signal);
     try {
       await session.request({ op: Op.Hello }, { ...(signal ? { signal } : {}), timeoutMs: OLDER_HELLO_MS });
       return { session, platform, upgraded: upgrade(o, build, platform, placed, key, signal) };
@@ -1126,7 +1164,7 @@ export async function dialSSH(
     ? buildExe(placed.version)
     : await (o.installs?.get(key) ?? installRemote(o, build, platform, placed, signal));
   o.progress?.({ step: 'start' });
-  return { session: nodeDial(o, remotePath), platform };
+  return { session: await nodeDial(o, remotePath, placed.d.exe, signal), platform };
 }
 
 /** Installs a build behind the session of the older one a machine has, once

@@ -14,6 +14,7 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
@@ -37,7 +38,7 @@ import { ERROR_CODE_HEADER, offline } from '../../../../backend/kernel/fail.ts';
 import { filesPlugin } from '../../../files/hub/index.ts';
 import { transfersPlugin } from '../index.ts';
 import { serveFile, TransferFail } from '../serve.ts';
-import { fsAgent } from '../../../files/tests/fixtures/testdata/agent.ts';
+import { fsAgent, statOf } from '../../../files/tests/fixtures/testdata/agent.ts';
 import { filesHub, testPage, type FilesHub } from '../../../files/tests/fixtures/testdata/hub.ts';
 
 // Machines speak POSIX paths even when the hub runs on Windows; fsAgent maps
@@ -833,11 +834,14 @@ describe('downloads panel', () => {
     s2.destroy();
     const del = await fetch(`${fc.url}/api/m/local/uploads/${abortId}`, { method: 'DELETE' });
     expect(del.status).toBe(200);
+    expect(await del.json()).toEqual({ removed: true });
+    const repeated = await fetch(`${fc.url}/api/m/local/uploads/${abortId}`, { method: 'DELETE' });
+    expect(await repeated.json()).toEqual({ removed: true });
     expect((await fetch(`${fc.url}/api/m/local/uploads/${abortId}`)).status).toBe(404);
     expect(existsSync(join(into, 'aborted.bin'))).toBe(false);
   });
 
-  test('GET /uploads/:uploadId maps transport/timeout and non-not_found AgentErrors to 502 while preserving 404 for missing or legacy nodes', async () => {
+  test('GET /uploads/:uploadId maps transport/timeout and non-not_found AgentErrors to 502 while preserving 404 only for a missing lease', async () => {
     const dial = agentDialer({
       serve: async (h, conn) => {
         const st = conn.stream;
@@ -846,11 +850,11 @@ describe('downloads panel', () => {
             case 'missing-lease-01':
               await writeLine(st, { ok: false, code: 'not_found', error: 'upload not found' });
               break;
-            case 'legacy-nocode-01':
-              await writeLine(st, { ok: false, error: 'path required' });
+            case 'malformed-answer':
+              await writeLine(st, { ok: false, error: 'missing code' });
               break;
-            case 'legacy-badprm-01':
-              await writeLine(st, { ok: false, code: 'bad_params', error: 'unknown action "query"' });
+            case 'rejected-query':
+              await writeLine(st, { ok: false, code: 'bad_params' });
               break;
             case 'agent-denied-001':
               await writeLine(st, { ok: false, code: 'denied', error: 'permission denied' });
@@ -878,12 +882,12 @@ describe('downloads panel', () => {
     try {
       await waitFor('local ready', () => machines.get('local')!.ready);
 
-      // Missing lease and pre-Plan-05 node rejections -> 404 not_found.
-      for (const id of ['missing-lease-01', 'legacy-nocode-01', 'legacy-badprm-01']) {
+      const missing = await tc.request('GET', '/api/m/local/uploads/missing-lease-01');
+      expect([missing.status, ((await missing.json()) as { error: string }).error]).toEqual([404, 'not_found']);
+      for (const id of ['malformed-answer', 'rejected-query']) {
         const res = await tc.request('GET', `/api/m/local/uploads/${id}`);
-        expect([id, res.status, ((await res.json()) as { error: string }).error]).toEqual([id, 404, 'not_found']);
+        expect(res.status).toBe(502);
       }
-
       // Other AgentError codes -> 502 (never misclassified as 404).
       const deniedRes = await tc.request('GET', '/api/m/local/uploads/agent-denied-001');
       expect([deniedRes.status, ((await deniedRes.json()) as { error: string }).error]).toEqual([502, 'denied']);
@@ -925,51 +929,32 @@ describe('downloads panel', () => {
       utimesSync(srcFile, t0, t0);
 
       let cutNextReadAt = -1;
+      let cutStageCount = 0;
       let legacyRead = false;
-      const seenPluginFps: string[] = [];
-      const baseServe = fsAgent(
-        async (action, params, conn) => {
-          if (action === 'upload') {
-            if (typeof params.sourceFingerprint === 'string') seenPluginFps.push(params.sourceFingerprint);
-            if (seenPluginFps.length >= 2 && seenPluginFps[0] !== seenPluginFps[1]) {
-              await writeLine(conn.stream, { ok: false, code: 'upload_mismatch', error: 'upload source file changed' });
-              conn.reader.release();
-              closeStream(conn.stream);
-              return;
-            }
-            await writeLine(conn.stream, { ok: true, plugin: { upload: { uploadId: params.uploadId, offset: 0 } } });
-            conn.reader.release();
-            conn.stream.destroy();
-          }
-        },
-        { posix: REMOTE, local: tmp },
-      );
-
+      const baseServe = fsAgent(undefined, { posix: REMOTE, local: tmp });
       const dial = agentDialer({
         info: { ...TEST_INFO, upload_dir: `${REMOTE}/uploads` },
         serve: async (h, conn) => {
           if (h.op === Op.FsRead && cutNextReadAt >= 0) {
             const cut = cutNextReadAt;
             cutNextReadAt = -1;
-            const buf = readFileSync(srcFile);
-            const fi = (await import('node:fs')).statSync(srcFile);
-            await writeLine(conn.stream, {
-              ok: true,
-              stat: {
-                name: 'same-size.bin',
-                path: `${REMOTE}/src/same-size.bin`,
-                size: buf.length,
-                mode: fi.mode & 0o777,
-                mtime: Math.floor(fi.mtimeMs),
-                ino: fi.ino,
-                is_dir: false,
-              },
-            });
-            await write(conn.stream, buf.subarray(0, cut));
-            await waitFor('dst staged cut bytes', () =>
-              readdirSync(join(tmp, 'dst')).some(
-                (n) => n.startsWith(`.${SLUG}-upload-`) && readFileSync(join(tmp, 'dst', n)).length >= cut,
-              ),
+            const targetStages = ++cutStageCount;
+            // Interrupt the bytes only. The resumed read must see the same
+            // file identity even when the inode exceeds JS integer precision.
+            const file = await open(srcFile);
+            try {
+              const fi = await file.stat();
+              await writeLine(conn.stream, { ok: true, stat: statOf(h.path!, fi) });
+              await write(conn.stream, (await file.readFile()).subarray(0, cut));
+            } finally {
+              await file.close();
+            }
+            await waitFor(
+              'dst staged cut bytes',
+              () =>
+                readdirSync(join(tmp, 'dst')).filter(
+                  (n) => n.startsWith(`.${SLUG}-upload-`) && readFileSync(join(tmp, 'dst', n)).length >= cut,
+                ).length >= targetStages,
             );
             conn.reader.release();
             closeStream(conn.stream);
@@ -1054,7 +1039,8 @@ describe('downloads panel', () => {
         writeFileSync(srcFile, 'AAAAABBBBB');
         utimesSync(srcFile, t0, t0);
         const pUid = 'copy-ver-plug-001';
-        await postJson('/api/m/far/p/files/copy-from', {
+        cutNextReadAt = 5;
+        const interrupted = await postJson('/api/m/far/p/files/copy-from', {
           from: 'local',
           fromPath: `${REMOTE}/src/same-size.bin`,
           path: `${REMOTE}/dst/p.bin`,
@@ -1062,6 +1048,9 @@ describe('downloads panel', () => {
           offset: 0,
           sourceFingerprint: clientFp,
         });
+        await interrupted.text();
+        const staged = await tc.request('GET', `/api/m/far/p/files/uploads/${pUid}`);
+        expect(await staged.json()).toMatchObject({ offset: 5 });
         writeFileSync(srcFile, 'ZZZZZZZZZZ');
         utimesSync(srcFile, t1, t1);
         const pResumed = await postJson('/api/m/far/p/files/copy-from', {
@@ -1074,8 +1063,7 @@ describe('downloads panel', () => {
         });
         expect(pResumed.status).toBe(409);
         expect(((await pResumed.json()) as { error: string }).error).toBe('upload_mismatch');
-        expect(seenPluginFps).toHaveLength(2);
-        expect(seenPluginFps[0]).not.toBe(seenPluginFps[1]);
+        expect(existsSync(join(tmp, 'dst', 'p.bin'))).toBe(false);
 
         // 4. Unmodified source file resumes cleanly to exact bytes.
         const okUid = 'copy-ver-ok-00001';

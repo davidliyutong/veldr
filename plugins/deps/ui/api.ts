@@ -6,7 +6,7 @@ import { onReconnect } from '@host/reconnect';
 
 export type DepsChannel = 'pinned' | 'stable' | 'beta';
 export type ManifestChannel = 'stable' | 'beta';
-export type ManagedDepId = 'claude-agent-sdk' | 'subscription-gates' | 'code-server' | 'ai-runtime' | 'model-catalog';
+export type ManagedDepId = 'claude-agent-sdk' | 'subscription-gates' | 'code-server' | 'ai-runtime' | 'js-runtime' | 'model-catalog';
 export type PinSource = 'compiled' | 'manifest' | 'override';
 export type DepHealthStatus = 'ok' | 'update_available' | 'overridden' | 'degraded';
 
@@ -54,7 +54,13 @@ export interface DepsStatusResponse {
     };
     'code-server': { version: string; source: PinSource };
     'ai-runtime': { version: string; source: PinSource };
-    'model-catalog': { version: string; sha256: string; contentSha256?: string; source: PinSource };
+    'js-runtime': { version: string; source: PinSource };
+    'model-catalog': {
+      version: string;
+      sha256: string;
+      contentSha256?: string;
+      source: PinSource;
+    };
   };
 }
 
@@ -118,6 +124,7 @@ export interface ManagedDepDoctorItem {
     pinnedAt: string;
     pinnedBy: string;
     reason?: string;
+    update?: true;
     hasPrevious: boolean;
   };
 }
@@ -185,16 +192,37 @@ export async function setDepOverride(body: DepsOverrideRequest, signal?: AbortSi
   return answer<DepsOverrideResponse>(await request('/api/p/deps/override', { ...jsonInit('PUT', body), signal }));
 }
 
+/** The newer version of the Agent SDK to update to, or null. */
+export async function checkSdkUpdate(signal?: AbortSignal): Promise<string | null> {
+  return (await answer<{ version: string | null }>(await request('/api/p/deps/sdk/check', { method: 'POST', signal }))).version;
+}
+
+export async function updateSdk(version: string, expectedRevision: string | undefined, signal?: AbortSignal): Promise<void> {
+  await answer(
+    await request('/api/p/deps/sdk/update', {
+      ...jsonInit('POST', { version, expectedRevision }),
+      signal,
+    }),
+  );
+}
+
 export async function rollbackDepOverride(
   id: ManagedDepId,
-  opts: { toPrevious?: boolean; expectedRevision?: string; signal?: AbortSignal } = {},
+  opts: {
+    toPrevious?: boolean;
+    expectedRevision?: string;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<DepsRollbackResponse> {
   const params = new URLSearchParams();
   if (opts.toPrevious) params.set('toPrevious', '1');
   if (opts.expectedRevision !== undefined) params.set('expectedRevision', opts.expectedRevision);
   const qs = params.size ? '?' + params.toString() : '';
   return answer<DepsRollbackResponse>(
-    await request(`/api/p/deps/override/${encodeURIComponent(id)}${qs}`, { method: 'DELETE', signal: opts.signal }),
+    await request(`/api/p/deps/override/${encodeURIComponent(id)}${qs}`, {
+      method: 'DELETE',
+      signal: opts.signal,
+    }),
   );
 }
 

@@ -97,7 +97,7 @@ export function ComposerInputRow({
   insertDictatedText: ComposerSpeechProps['insertText'];
   replaceDictatedRange: ComposerSpeechProps['replaceRange'];
   replaceDictatedDraft: ComposerSpeechProps['setDraft'];
-  onChange: (value: string, pos: number) => void;
+  onChange: (value: string, pos: number, inputType: string) => void;
   onSelect: (pos: number) => void;
   onKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>) => void;
   onPaste: (e: ClipboardEvent<HTMLTextAreaElement>) => void;
@@ -168,7 +168,7 @@ export function ComposerInputRow({
           spellCheck
           onChange={(e) => {
             hasUserCaretRef.current = true;
-            onChange(e.target.value, e.target.selectionStart);
+            onChange(e.target.value, e.target.selectionStart, (e.nativeEvent as InputEvent).inputType ?? '');
           }}
           onSelect={(e) => {
             hasUserCaretRef.current = true;

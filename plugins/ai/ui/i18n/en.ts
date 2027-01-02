@@ -2,7 +2,7 @@
 
 export const en = {
   'settings.plugins.ai.enabled': 'AI Assistant',
-  'settings.plugins.ai.enabled.desc': 'Enable the AI Assistant for tasks such as translation and code completion. Off by default.',
+  'settings.plugins.ai.enabled.desc': 'Enable the AI Assistant for tasks such as translation and code completion.',
   'ai.title': 'AI Assistant',
   'ai.description':
     'Commit messages, diff reviews, explanations and translations, inline completion and voice dictation, with the models you choose in Settings › AI Providers.',

@@ -12,7 +12,6 @@ import type { CoreKind, Header, NodeInfo, Reply } from '#shared/proto/agentproto
 import type { Action, Protocol } from '#shared/proto/protocol.ts';
 import type { MuxStream } from '#shared/proto/mux.ts';
 import type { Conn } from './stream.ts';
-import type { LeasedUploadStore } from './uploads.ts';
 
 /** One hub's session of the agent, as the machine sides of features see
  * it. */
@@ -46,10 +45,6 @@ export interface MachineEnv {
   readonly run: string;
   /** Private per Hub, plugin and version for distributed machine code. */
   readonly cachePath?: string;
-  /** This build's compiled executable when running compiled; undefined when
-   * running from sources. Features that install stable commands in
-   * `<base>/bin` link them to this path. */
-  readonly exe?: string;
   readonly logger: Logger;
   /** p with "~" resolved and made absolute relative to the home directory;
    * throws Fail bad_params for an empty path. */
@@ -61,18 +56,15 @@ export interface MachineEnv {
   /** The kind of the terminal core that answers on hcSocket, null when
    * none does (core.ts). */
   coreKind(signal?: AbortSignal): Promise<CoreKind | null>;
-  /** Runs argv as a terminal of the instance's terminal core that no
-   * client shows (hidden.ts); fails with code no_terminal_core when none
-   * answers. */
-  runHidden(name: string, argv: string[], signal?: AbortSignal): Promise<void>;
-  /** Ends a helper's terminal that holds name (hidden.ts killHidden). */
-  killHidden(name: string, argv: string[], kill: boolean, signal?: AbortSignal): Promise<boolean>;
+  /** Starts a detached machine service with private stdio. */
+  launchService(argv: string[], signal: AbortSignal): Promise<import('node:child_process').ChildProcess>;
   /** The agent's live sessions, oldest first. */
   sessions(): MachineSession[];
   /** Ends with the agent. */
   readonly signal: AbortSignal;
-  /** Shared leased upload store for resumable uploads on this node. */
-  readonly uploads?: LeasedUploadStore;
+  /** Loads this plugin's SHA-256 verified native N-API addon for the current
+   * machine platform (same loader for built-in and packaged plugins). */
+  loadNativeAddon?<T = Record<string, unknown>>(): T;
 }
 
 /** What one action gets besides its params. */
@@ -101,14 +93,25 @@ export interface ActionStream {
 type Params<A extends Action> = z.output<A['params']>;
 type Result<A extends Action> = z.input<A['result']>;
 
+/** A verified socket target for the native node. Only result goes to the caller. */
+export interface ServiceGrant<T = unknown> {
+  socket: string;
+  pid: number;
+  token: string;
+  cacheable?: boolean;
+  result: T;
+}
+
 /** A handler of one action: the result (what goes on the wire, as the
  * hub's schema reads it), or for a streaming action whatever it writes
  * after its reply. A Fail it throws is the refusal's code. */
-export type Handler<A extends Action> = A extends { stream: true }
-  ? (params: Params<A>, ctx: ActionContext, s: ActionStream) => Promise<void>
-  : (params: Params<A>, ctx: ActionContext) => Promise<Result<A>> | Result<A>;
+export type Handler<A extends Action, C = ActionContext> = A extends { transfer: 'service' }
+  ? (params: Params<A>, ctx: C) => Promise<ServiceGrant<Result<A>>>
+  : A extends { stream: true }
+    ? (params: Params<A>, ctx: C, s: ActionStream) => Promise<void>
+    : (params: Params<A>, ctx: C) => Promise<Result<A>> | Result<A>;
 
-export type Handlers<P extends Protocol> = { [K in keyof P['actions']]: Handler<P['actions'][K]> };
+export type Handlers<P extends Protocol, C = ActionContext> = { [K in keyof P['actions']]: Handler<P['actions'][K], C> };
 
 /** An op of the agent protocol a feature serves besides its actions (the
  * agents feature's detect, which the hub opens as an op of its own): it
@@ -117,8 +120,10 @@ export type Handlers<P extends Protocol> = { [K in keyof P['actions']]: Handler<
 export type OpHandler = (conn: Conn, h: Header, ctx: ActionContext) => Promise<void>;
 
 /** What a feature's machine side runs for an agent. */
-export interface Served<P extends Protocol = Protocol> {
-  readonly actions: Handlers<P>;
+export interface Served<P extends Protocol = Protocol, C = ActionContext> {
+  readonly actions: Handlers<P, C>;
+  /** A resource that must outlive an individual operation prevents idle exit. */
+  canSuspend?(): boolean | Promise<boolean>;
   /** Its ops, by name (agentproto's Op). */
   readonly ops?: Readonly<Record<string, OpHandler>>;
   /** Its own retention rules, run with the agent's housekeeping. */
@@ -135,6 +140,22 @@ export interface Served<P extends Protocol = Protocol> {
   close?(): void | Promise<void>;
 }
 
+/** A standalone service can launch programs and see its own namespace.
+ * It has no extension session, terminal core or shared plugin state. */
+export type ServiceEnv = Pick<
+  MachineEnv,
+  'instance' | 'home' | 'host' | 'run' | 'base' | 'logger' | 'signal' | 'environ' | 'launchService' | 'loadNativeAddon'
+> & { packageVersion?: string };
+
+export interface ServiceSide<P extends Protocol = Protocol> {
+  readonly protocol: P;
+  start(env: ServiceEnv): Pick<Served<P, ServiceEnv>, 'actions' | 'housekeep' | 'canSuspend' | 'close'>;
+}
+
+export function defineService<P extends Protocol>(protocol: P, start: ServiceSide<P>['start']): ServiceSide<P> {
+  return { protocol, start };
+}
+
 export interface MachineSide<P extends Protocol = Protocol> {
   readonly protocol: P;
   start(env: MachineEnv): Served<P>;
@@ -142,4 +163,37 @@ export interface MachineSide<P extends Protocol = Protocol> {
 
 export function defineMachine<P extends Protocol>(protocol: P, start: (env: MachineEnv) => Served<P>): MachineSide<P> {
   return { protocol, start };
+}
+
+/** Only action handlers may be deferred. Background work and dedicated
+ * protocol ops belong to startup contributions. Dispatch validates the action
+ * and its parameters against the shared protocol before invoking a loader. */
+export function onDemand<P extends Protocol>(protocol: P, load: () => Promise<MachineSide<P>>): MachineSide<P> {
+  return defineMachine(protocol, (env) => {
+    let active: Promise<Served<P>> | undefined;
+    const activate = async () => {
+      const side = await load();
+      env.signal.throwIfAborted();
+      if (side.protocol !== protocol) throw Error('machine protocol mismatch: ' + protocol.id);
+      return side.start(env);
+    };
+    const actions = Object.fromEntries(
+      Object.keys(protocol.actions).map((name) => [
+        name,
+        async (params: unknown, ctx: ActionContext, stream?: ActionStream) => {
+          ctx.signal.throwIfAborted();
+          const instance = await (active ??= activate());
+          ctx.signal.throwIfAborted();
+          const handler = instance.actions[name] as (params: unknown, ctx: ActionContext, stream?: ActionStream) => unknown;
+          return handler(params, ctx, stream);
+        },
+      ]),
+    ) as Handlers<P>;
+    return {
+      actions,
+      async close() {
+        await (await active)?.close?.();
+      },
+    };
+  });
 }

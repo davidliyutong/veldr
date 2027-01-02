@@ -19,6 +19,7 @@ export { readDesktopShell } from './bridge';
 
 const noop = () => {};
 const EMPTY_MATERIALS: readonly string[] = Object.freeze([]);
+const UNAVAILABLE_PROXY = { ok: false, error: 'unavailable' } as const;
 const UNAVAILABLE_BROWSER: BrowserViewResult = { ok: false, error: 'unavailable' };
 const EMPTY_HUBS: HubListSnapshot = { activeHubId: 'local', devicePubkey: '', hubs: [] };
 const UNAVAILABLE_PAIR: PairSshResult = { ok: false, error: 'unavailable' };
@@ -34,7 +35,7 @@ const UNAVAILABLE_FORWARD_LIST: RemoteForwardListResult = {
 
 /** Adapts an Electron preload DesktopShell bridge into domain-split HostPorts.
  * In `remote` mode, local-machine-only ports (fileDrop, folderQueue,
- * fullDiskAccess) report unavailable while speech, native browser views,
+ * privacy) report unavailable while speech, native browser views,
  * identity profiles, and isolated VS Code views continue delegating cleanly. */
 export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts {
   const modeOf = (): HostMode => (shell.mode === 'remote' ? 'remote' : 'local');
@@ -113,6 +114,9 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
       isOverMain(screenX, screenY) {
         return shell.windows ? shell.windows.isOverMain(screenX, screenY) : Promise.resolve(false);
       },
+      signalReady() {
+        shell.windows?.ready?.();
+      },
       metrics() {
         return typeof shell.metrics === 'function' ? shell.metrics() : Promise.resolve(undefined);
       },
@@ -181,15 +185,12 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
       },
     },
 
-    fullDiskAccess: {
+    privacy: {
       get available() {
         return isLocal() && Boolean(shell.privacy);
       },
-      openFullDiskAccess() {
-        if (isLocal()) shell.privacy?.openFullDiskAccess();
-      },
-      revealTerminalCore(kind) {
-        if (isLocal()) shell.privacy?.revealTerminalCore(kind);
+      grant(request) {
+        if (isLocal()) shell.privacy?.grant(request);
       },
       relaunch() {
         if (isLocal()) shell.privacy?.relaunch();
@@ -290,6 +291,21 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
       },
       onFoundInPage(fn) {
         return shell.browser?.onFoundInPage ? shell.browser.onFoundInPage(fn) : noop;
+      },
+      proxyRules() {
+        return shell.browser?.proxyRules ? shell.browser.proxyRules() : Promise.resolve({ ok: false, rules: [] });
+      },
+      setProxyRule(rule) {
+        return shell.browser?.setProxyRule ? shell.browser.setProxyRule(rule) : Promise.resolve(UNAVAILABLE_PROXY);
+      },
+      enableProxyRule(pattern, enabled) {
+        return shell.browser?.enableProxyRule ? shell.browser.enableProxyRule({ pattern, enabled }) : Promise.resolve(UNAVAILABLE_PROXY);
+      },
+      removeProxyRule(pattern) {
+        return shell.browser?.removeProxyRule ? shell.browser.removeProxyRule(pattern) : Promise.resolve(UNAVAILABLE_PROXY);
+      },
+      onProxyRulesChanged(fn) {
+        return shell.browser?.onProxyRulesChanged ? shell.browser.onProxyRulesChanged(fn) : noop;
       },
     },
 

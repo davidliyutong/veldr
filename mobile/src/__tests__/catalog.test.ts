@@ -5,7 +5,9 @@ import { cloudAccountErrorsEn, cloudAccountErrorsZhCN, type CloudAccountErrorCod
 import { kitEn } from '@workspace/ui/kit.en';
 import { kitZhCN } from '@workspace/ui/kit.zh-CN';
 import { en } from '../i18n/en.ts';
+import * as syncI18n from '../i18n/index.ts';
 import { translate } from '../i18n/index.ts';
+import * as rendererI18n from '../i18n/renderer.ts';
 import { zhCN } from '../i18n/zh-CN.ts';
 
 const vars = (s: string) =>
@@ -46,4 +48,23 @@ test('mobile i18n keeps en and zh-CN parity and delegates shared kit keys', () =
     expect(translate('en', key)).toBe(cloudAccountErrorsEn[code]);
     expect(translate('zh-CN', key)).toBe(cloudAccountErrorsZhCN[code]);
   }
+});
+
+test('mobile dynamic locale exports match synchronous entry and load only the active locale', async () => {
+  const missing = Object.keys(syncI18n).filter((k) => !(k in rendererI18n));
+  expect(missing).toEqual([]);
+
+  rendererI18n.resetMobileI18nForTests();
+  expect(rendererI18n.loadedLocales()).toEqual([]);
+
+  await rendererI18n.loadLocale('zh-CN');
+  expect(rendererI18n.loadedLocales()).toEqual(['zh-CN']);
+  expect(rendererI18n.getLocale()).toBe('zh-CN');
+  expect(rendererI18n.t('status.revoked')).toBe(zhCN['status.revoked']);
+
+  rendererI18n.resetMobileI18nForTests();
+  await rendererI18n.loadLocale('en');
+  expect(rendererI18n.loadedLocales()).toEqual(['en']);
+  expect(rendererI18n.getLocale()).toBe('en');
+  expect(rendererI18n.t('status.revoked')).toBe(en['status.revoked']);
 });

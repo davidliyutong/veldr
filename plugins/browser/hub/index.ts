@@ -23,6 +23,11 @@
 //   - POST   /api/m/:id/p/browser/forwards/:port/disable: ends it and
 //     keeps it disabled until a PUT or POST enables it, audited as
 //     browser.forward_disable, and broadcasts {t:'forwards', rev, stopped};
+//   - GET    /api/m/:id/p/browser/connect?host=&port= (WebSocket): a
+//     connection to a host the machine reaches, for the desktop's proxy
+//     rules (ChannelStream); refused before the upgrade when the machine
+//     cannot connect; audited as browser.proxy without the host, which
+//     would record what the user visits;
 //   - GET    /api/m/:id/p/browser/listening[?probe=1]: the TCP ports the
 //     user's programs listen on, on the machine's loopback or every
 //     address ({ports}); with probe=1, includes detected protocol cached
@@ -38,6 +43,8 @@
 //
 // A forwarded service is another site than the UI: it gets a port of its
 // own, hence an origin of its own, which the hub's Origin guard refuses.
+import type { PassThrough, Readable } from 'node:stream';
+import { localForwarder } from '../../../backend/plugin-api/loopback.ts';
 import { manifest } from '../manifest.gen.ts';
 import { declarations } from './declarations.ts';
 import { z } from '../../../backend/shared/vendor/zod.ts';
@@ -49,6 +56,7 @@ import { Fail, offline } from '../../../backend/plugin-api/errors.ts';
 import { readBody } from '../../../backend/plugin-api/http.ts';
 import type { Ctx } from '../../../backend/plugin-api/http.ts';
 import { closeStream } from '../../../backend/plugin-api/machines.ts';
+import { ChannelStream, pipeSocket } from '../../../backend/plugin-api/streams.ts';
 import { Forwards, type ForwardChangeOptions, type ForwardsOptions } from './forwards.ts';
 import { browserProtocol, MAX_PROBE_PORTS, type PortProtocol } from '../protocol.ts';
 import { forwardsDBFile, SavedForwards } from './saved.ts';
@@ -56,6 +64,9 @@ import { DEFAULT_IDLE } from './settings.ts';
 
 /** Bounds a forward's JSON. */
 const MAX_BODY = 4 << 10;
+
+/** Proxied connections at once, of every desktop and machine. */
+export const MAX_PROXIED = 512;
 
 /** How long a machine's listening ports are cached on the hub, in ms. */
 export const LISTENING_CACHE_TTL_MS = 3_000;
@@ -121,7 +132,11 @@ function parsePortParam(raw: string): number {
 }
 
 function changeOptsOf(
-  body: { local?: number | null; label?: string | null; mode?: 'auto' | 'manual' | null } | null,
+  body: {
+    local?: number | null;
+    label?: string | null;
+    mode?: 'auto' | 'manual' | null;
+  } | null,
 ): ForwardChangeOptions {
   const opts: ForwardChangeOptions = {};
   if (!body) return opts;
@@ -149,13 +164,58 @@ const dial =
   (open: Context['open']): ForwardDialer =>
   async (mc, port, signal) => {
     const { conn } = await open(mc, browserProtocol, 'dial', { port }, { signal });
-    const readable = conn.reader.release();
+    let released: Readable | undefined;
+    const ensureReadable = (): Readable => (released ??= conn.reader.release());
     return {
-      readable,
+      get readable() {
+        return ensureReadable();
+      },
       writable: conn.stream,
+      ...(conn.stream.takeNativeSpliceHandle
+        ? {
+            takeNativeSplice: async () => {
+              // Detach without piping into a PassThrough when `readable` has not
+              // been accessed yet (avoids Readable.read() double-delivering chunks
+              // into a piped PassThrough while taking the native splice handle).
+              const preRead = released ? Buffer.alloc(0) : conn.reader.releaseRaw();
+              if (released && released !== conn.stream) {
+                conn.stream.unpipe(released as PassThrough);
+              }
+              const handoff = await conn.stream.takeNativeSpliceHandle!();
+              if (!handoff) {
+                // Restore cleanly for TS relay fallback.
+                if (released && released !== conn.stream) {
+                  if (conn.stream.readableEnded) (released as PassThrough).end();
+                  else conn.stream.pipe(released as PassThrough);
+                } else {
+                  if (preRead.length > 0) conn.reader.unread(preRead);
+                  ensureReadable();
+                }
+                return null;
+              }
+              const prefix: Buffer[] = [];
+              if (preRead.length > 0) prefix.push(preRead);
+              if (released && released !== conn.stream) {
+                for (;;) {
+                  const c = released.read() as Buffer | null;
+                  if (!c) break;
+                  prefix.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+                }
+                released.destroy();
+              }
+              if (handoff.initialReadBytes?.length) prefix.push(handoff.initialReadBytes);
+              return {
+                owner: handoff.owner,
+                handle: handoff.handle,
+                ...(prefix.length > 0 ? { initialReadBytes: Buffer.concat(prefix) } : {}),
+                abort: handoff.abort,
+              };
+            },
+          }
+        : {}),
       close: () => {
         closeStream(conn.stream);
-        if (readable !== conn.stream) readable.destroy();
+        if (released && released !== conn.stream) released.destroy();
       },
     };
   };
@@ -176,6 +236,7 @@ export function browserPlugin(o: BrowserOptions = {}): BrowserPlugin {
     const store = o.store ?? (ctx.settings.path ? new SavedForwards(forwardsDBFile(ctx.settings.path), ctx.logger) : undefined);
     const fw = new Forwards({
       ...o,
+      bindLocal: localForwarder(ctx.activation),
       store,
       // A kept forward is for the ssh machine of its id with the target
       // it had: the local machine's ports need no forward.
@@ -190,7 +251,12 @@ export function browserPlugin(o: BrowserOptions = {}): BrowserPlugin {
         const ok = keys.filter((k): k is string => typeof k === 'string' && /^SHA256:[A-Za-z0-9+/]{43}$/.test(k)).slice(0, 8);
         return ok.length ? ok : undefined;
       },
-      onRestored: (f) => ctx.audit.log(null, 'browser.forward_restore', { m: f.m, port: f.port, local: f.local }),
+      onRestored: (f) =>
+        ctx.audit.log(null, 'browser.forward_restore', {
+          m: f.m,
+          port: f.port,
+          local: f.local,
+        }),
       logger: ctx.logger,
       onChange: (rev, stopped) => {
         ctx.broadcast(stopped?.length ? { t: 'forwards', rev, stopped } : { t: 'forwards', rev });
@@ -266,7 +332,13 @@ export function browserPlugin(o: BrowserOptions = {}): BrowserPlugin {
     });
 
     ctx.http.api.get('/forwards', (c) =>
-      json(c, { forwards: fw.list(), unrestored: fw.unrestored(), disabled: fw.disabled(), available: c.var.sameHost, rev: fw.rev }),
+      json(c, {
+        forwards: fw.list(),
+        unrestored: fw.unrestored(),
+        disabled: fw.disabled(),
+        available: c.var.sameHost,
+        rev: fw.rev,
+      }),
     );
 
     ctx.http.machine.post('/forwards', async (c) => {
@@ -320,6 +392,32 @@ export function browserPlugin(o: BrowserOptions = {}): BrowserPlugin {
       return json(c, { ok: true });
     });
 
+    let proxied = 0;
+    ctx.http.machine.get('/connect', async (c) => {
+      const upgrade = c.env.upgrade;
+      if (!upgrade) throw new Fail('upgrade_required', 426);
+      const port = parsePortParam(c.req.query('port') ?? '');
+      const params = browserProtocol.actions.connect.params.safeParse({ host: c.req.query('host'), port });
+      if (!params.success) throw new Fail('bad_request', 400, 'host and port are required');
+      if (proxied >= MAX_PROXIED) throw new Fail('too_many', 429);
+      proxied++;
+      const m = c.var.machine;
+      const { conn } = await ctx.open(m, browserProtocol, 'connect', params.data, { signal: c.req.raw.signal }).catch((e: unknown) => {
+        proxied--;
+        throw e;
+      });
+      // A client gone before the upgrade never opens the channel: its signal
+      // ends the machine's stream, which alone counts.
+      conn.stream.once('close', () => proxied--);
+      ctx.audit.log(c.var.who, 'browser.proxy', { machine: m.id, port });
+      return upgrade((ch) => {
+        const stream = new ChannelStream({ send: (d) => ch.send(d), close: () => ch.close() });
+        stream.on('error', () => {});
+        void pipeSocket(stream, conn.reader.release(), conn.stream).then(() => closeStream(conn.stream));
+        return { message: (d) => stream.receive(d), close: () => stream.channelClosed() };
+      });
+    });
+
     ctx.http.machine.get('/listening', async (c) => {
       const m = c.var.machine;
       const ports = await listeningCache.get(m.id, { signal: c.req.raw.signal }, async (signal) => {
@@ -344,7 +442,10 @@ export function browserPlugin(o: BrowserOptions = {}): BrowserPlugin {
         }
       });
       return json(c, {
-        ports: ports.map((p) => ({ ...p, protocol: protocols.get(p.port) ?? 'unknown' })),
+        ports: ports.map((p) => ({
+          ...p,
+          protocol: protocols.get(p.port) ?? 'unknown',
+        })),
       });
     });
 
@@ -363,7 +464,11 @@ export function browserPlugin(o: BrowserOptions = {}): BrowserPlugin {
       const r = await ctx.call(m, browserProtocol, 'stop', { port, pid: body.pid }, { signal: c.req.raw.signal });
       listeningCache.invalidate(m.id);
       ctx.broadcast({ t: 'changed', kind: 'listening', port }, m.id);
-      return json(c, { ok: true, pid: r.pid, ...(r.process ? { process: r.process } : {}) });
+      return json(c, {
+        ok: true,
+        pid: r.pid,
+        ...(r.process ? { process: r.process } : {}),
+      });
     });
   });
   return Object.assign(def, {

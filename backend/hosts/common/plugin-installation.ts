@@ -1,4 +1,5 @@
 import semver from 'semver';
+import type { Trust } from '#shared/plugins/trust.ts';
 import { digest, type Distribution } from '#shared/plugins/archive.ts';
 import { dependencyProblem, requirements } from '#shared/plugins/dependencies.ts';
 import type { PackageWrite, Installed } from '#shared/plugins/installed.ts';
@@ -6,7 +7,8 @@ import { Keybindings } from '#kernel/config/keybindings/index.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
 import { PageRoutes } from '#kernel/pages.ts';
 import { catalogOf, planChange, prepareCatalog, type CatalogEntry } from '#kernel/plugins/catalog.ts';
-import { packageEntry } from '#kernel/plugins/packages/entry.ts';
+import { sdk } from './workbench-sdk.ts';
+import { prepareService, packageEntry } from '#kernel/plugins/packages/entry.ts';
 import { PackageFailure, describePackage } from '#kernel/plugins/packages/management.ts';
 import type { DependencyProblem, PackageSpec, PluginRequirement, PackagePlan } from '../../../packages/hub-contract/src/plugins.ts';
 import { extensionHost } from './extension-process.ts';
@@ -20,9 +22,24 @@ export function graph(builtins: readonly CatalogEntry[], releases: ReadonlyMap<s
   return result;
 }
 
-export function updateIssue(candidate: { version: string; signer?: string | null }, current?: { version: string; signer?: string | null }) {
+// A new publisher is authorized only through a verified official source.
+// A ZIP or user directory can never assert its own key transition.
+function signerAllowed(trust: Trust, previous: string | null | undefined, candidate: { signer?: string | null; source?: string }) {
+  return (
+    !previous ||
+    candidate.signer === previous ||
+    (trust.publishers.has(previous) &&
+      candidate.signer === trust.signer &&
+      (candidate.source === 'builtin' || candidate.source === 'registry'))
+  );
+}
+export function updateIssue(
+  trust: Trust,
+  candidate: { version: string; signer?: string | null; source?: string },
+  current?: { version: string; signer?: string | null },
+) {
   if (!current) return;
-  if (current.signer && candidate.signer !== current.signer) return 'signer_changed' as const;
+  if (!signerAllowed(trust, current.signer, candidate)) return 'signer_changed' as const;
   if (!semver.gt(candidate.version, current.version)) return 'version' as const;
 }
 
@@ -113,6 +130,7 @@ export function preflight(builtins: readonly CatalogEntry[], releases: ReadonlyM
 // Only application-owned releases can follow a changed default. Resolve the
 // whole proposed catalog first, so two defaults may advance in lockstep.
 export async function selectDefaults(
+  trust: Trust,
   defaults: readonly Candidate[],
   installed: readonly Installed[],
   reserved: ReadonlySet<string>,
@@ -122,7 +140,7 @@ export async function selectDefaults(
 ) {
   const proposed = new Map<string, Release>();
   for (const candidate of defaults) {
-    const { id, version, digest, signer } = candidate;
+    const { id, version, digest } = candidate;
     if (reserved.has(id)) continue;
     const prior = installed.find((p) => p.id === id);
     if (
@@ -130,10 +148,17 @@ export async function selectDefaults(
       (prior.source !== 'builtin' ||
         prior.digest === digest ||
         semver.lt(version, prior.version) ||
-        (prior.signer && prior.signer !== signer))
+        (prior.signer && !semver.gt(version, prior.version)) ||
+        !signerAllowed(trust, prior.signer, candidate))
     )
       continue;
-    proposed.set(id, await candidate.open());
+    const release = await candidate.open();
+    try {
+      await prepareService(release.dist, sdk);
+      proposed.set(id, release);
+    } catch (error) {
+      report(error);
+    }
   }
   const selected = new Map(current);
   for (const [id, release] of proposed) selected.set(id, release.dist);

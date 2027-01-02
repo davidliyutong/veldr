@@ -10,4 +10,10 @@ export const manifest = {
   machine: true,
   machineOrder: 150,
   shortcuts: [{ id: 'view.panel.usage', section: 'view', order: 20 }],
+  version: '1.0.1',
+  engines: { host: '^1.0.0' },
+  api: 'workbench',
+  category: 'ai',
+  entrypoints: { hub: 'hub/package.ts', machine: 'machine/package.ts', ui: 'ui/package.ts' },
+  service: true,
 } as const;

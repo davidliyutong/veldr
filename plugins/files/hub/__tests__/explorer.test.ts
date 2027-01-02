@@ -173,24 +173,33 @@ test('usage params', async () => {
 
 test('write params', () => {
   const q = (s: string) => new URLSearchParams(s);
-  expect(writeParams(q('path=/a&mtime=12&size=3'))).toEqual({ path: '/a', expect: { path: '/a', exists: true, size: 3, mtime: 12 } });
-  // A file changed before 1970: the time its stat said, below 0.
-  expect(writeParams(q('path=/a&mtime=-14182940000&size=3'))).toEqual({
+  expect(writeParams(q('path=/a&recreate=1&mtime=12&size=3'))).toEqual({
     path: '/a',
-    expect: { path: '/a', exists: true, size: 3, mtime: -14182940000 },
+    mode: 'updateOrCreate',
+    expect: { size: 3, mtime: 12 },
   });
-  expect(writeParams(q('path=/a&new=1'))).toEqual({ path: '/a' });
-  expect(writeParams(q('path=/a&force=1'))).toEqual({ path: '/a', force: true });
+  // A file changed before 1970: the time its stat said, below 0.
+  expect(writeParams(q('path=/a&recreate=1&mtime=-14182940000&size=3'))).toEqual({
+    path: '/a',
+    mode: 'updateOrCreate',
+    expect: { size: 3, mtime: -14182940000 },
+  });
+  expect(writeParams(q('path=/a&new=1'))).toEqual({ path: '/a', mode: 'create' });
+  expect(writeParams(q('path=/a&force=1'))).toEqual({ path: '/a', mode: 'overwrite' });
   for (const bad of [
-    'mtime=1&size=1',
+    'recreate=1&mtime=1&size=1',
+    'path=/a&mtime=1&size=1',
+    'path=/a&force=1&new=1',
+    'path=/a&force=1&recreate=1&mtime=1&size=1',
+    'path=/a&new=1&sha256=' + 'a'.repeat(64),
     'path=/a',
-    'path=/a&mtime=x&size=1',
-    'path=/a&mtime=1',
-    'path=/a&mtime=1&size=-1',
-    'path=/a&mtime=1.5&size=1',
-    'path=/a&mtime=--1&size=1',
-    'path=/a&mtime=-&size=1',
-    'path=/a&mtime=99999999999999999999&size=1',
+    'path=/a&recreate=1&mtime=x&size=1',
+    'path=/a&recreate=1&mtime=1',
+    'path=/a&recreate=1&mtime=1&size=-1',
+    'path=/a&recreate=1&mtime=1.5&size=1',
+    'path=/a&recreate=1&mtime=--1&size=1',
+    'path=/a&recreate=1&mtime=-&size=1',
+    'path=/a&recreate=1&mtime=99999999999999999999&size=1',
   ])
     expect(() => writeParams(q(bad))).toThrow(expect.objectContaining({ code: 'bad_request', status: 400 }));
 });
@@ -236,14 +245,13 @@ describe('through the machine', () => {
     calls.push(call);
     const reply = (r: Reply) => writeLine(conn.stream, r);
     const path = String(params.path ?? '');
-    if (action === 'writeChecked' && path === '/old')
-      return reply({ ok: false, code: 'bad_params', error: 'unknown action "writeChecked"' });
-    if (action === 'write' || action === 'writeChecked' || action === 'upload') {
+    if (action === 'save' && path === '/old') return reply({ ok: false, code: 'bad_params', error: 'unknown action "save"' });
+    if (action === 'save' || action === 'fs.write') {
       if (path === '/conflict')
         return reply({ ok: false, code: 'conflict', error: `conflict: ${JSON.stringify({ path, exists: true, size: 3, mtime: 7 })}` });
-      if (action === 'upload' && path === '/in/offset-err')
+      if (action === 'fs.write' && path === '/in/offset-err')
         return reply({ ok: false, code: 'offset_mismatch', error: 'upload offset mismatch: staged 0, requested 99', detail: '0' });
-      if (action === 'upload' && path === '/in/nospace-pre')
+      if (action === 'fs.write' && path === '/in/nospace-pre')
         return reply({ ok: false, code: 'no_space', error: 'no space left on device' });
       await reply({ ok: true });
       const parts: Buffer[] = [];
@@ -255,6 +263,8 @@ describe('through the machine', () => {
         return;
       }
       call.body = Buffer.concat(parts).toString();
+      if (action === 'fs.write')
+        return reply({ ok: true, stat: { name: 'f', path, size: call.body.length, mode: 0o644, mtime: 1, is_dir: false } });
       if (path === '/full') return reply({ ok: false, code: 'partial_write', error: 'partial_write: no_space' });
       return reply({ ok: true, plugin: { paths: [path], entry: { path, exists: true, size: call.body.length, mtime: 1 } } });
     }
@@ -266,8 +276,16 @@ describe('through the machine', () => {
       if (ps[0] === '/old') return reply({ ok: false, code: 'bad_params', error: 'bad_params: unknown action "usage"' });
       return reply({ ok: true, plugin: { ...USAGE, items: ps.map((p) => ({ path: p, exists: true, is_dir: true, size: 64, mtime: 1 })) } });
     }
+    if (action === 'filter') {
+      if (params.query === '[bad') return reply({ ok: false, code: 'bad_regex', error: 'Invalid regular expression' });
+      await writeLine(conn.stream, { ok: true } satisfies Reply);
+      await writeLine(conn.stream, { matches: [{ path: `${params.dir}/src/Button.tsx` }] });
+      if (params.query === 'cut') return void conn.stream.destroy();
+      await writeLine(conn.stream, { matches: [{ path: `${params.dir}/lib`, is_dir: true }] });
+      await writeLine(conn.stream, { end: 'done' });
+      return;
+    }
     if (action === 'find') {
-      if (params.regex && params.query === '[bad') return reply({ ok: false, code: 'bad_regex', error: 'Invalid regular expression' });
       return reply({
         ok: true,
         plugin: {
@@ -355,31 +373,34 @@ describe('through the machine', () => {
   test('an older node cannot silently drop the content precondition', async () => {
     const hash = 'a'.repeat(64);
     const before = calls.length;
-    const save = (path: string) => post('write', 'edit', `?path=/${path}&mtime=12&size=3&sha256=${hash}`);
+    const save = (path: string) => post('write', 'edit', `?path=/${path}&recreate=1&mtime=12&size=3&sha256=${hash}`);
+    const legacy = await post('write', 'edit', `?path=/old&mtime=12&size=3&sha256=${hash}`);
+    expect(legacy.status).toBe(400);
+    expect(calls).toHaveLength(before);
     const old = await save('old');
     expect([old.status, await old.json()]).toEqual([400, expect.objectContaining({ error: 'outdated' })]);
-    expect(calls.slice(before)).toEqual([expect.objectContaining({ action: 'writeChecked' })]);
+    expect(calls.slice(before)).toEqual([expect.objectContaining({ action: 'save' })]);
     expect(calls.at(-1)?.body).toBeUndefined();
     expect((await save('new-node')).status).toBe(200);
-    expect(calls.at(-1)).toMatchObject({ action: 'writeChecked', body: 'edit', params: { expect: { sha256: hash } } });
+    expect(calls.at(-1)).toMatchObject({ action: 'save', body: 'edit', params: { expect: { sha256: hash } } });
   });
 
   test('write', async () => {
-    let res = await post('write', 'héllo', '?path=/f.txt&mtime=12&size=3');
+    let res = await post('write', 'héllo', '?path=/f.txt&recreate=1&mtime=12&size=3');
     expect([res.status, await res.json()]).toEqual([
       200,
       { paths: ['/f.txt'], entry: { path: '/f.txt', exists: true, size: 5, mtime: 1 } },
     ]);
     expect(calls.at(-1)).toEqual({
-      action: 'write',
-      params: { path: '/f.txt', expect: { path: '/f.txt', exists: true, size: 3, mtime: 12 } },
+      action: 'save',
+      params: { path: '/f.txt', mode: 'updateOrCreate', expect: { size: 3, mtime: 12 } },
       body: 'héllo',
     });
-    res = await post('write', 'x', '?path=/f.txt&mtime=-14182940000&size=3');
+    res = await post('write', 'x', '?path=/f.txt&recreate=1&mtime=-14182940000&size=3');
     expect(res.status).toBe(200);
-    expect(calls.at(-1)!.params).toEqual({ path: '/f.txt', expect: { path: '/f.txt', exists: true, size: 3, mtime: -14182940000 } });
+    expect(calls.at(-1)!.params).toEqual({ path: '/f.txt', mode: 'updateOrCreate', expect: { size: 3, mtime: -14182940000 } });
     res = await post('write', 'x', '?path=/f.txt&force=1');
-    expect(calls.at(-1)!.params).toEqual({ path: '/f.txt', force: true });
+    expect(calls.at(-1)!.params).toEqual({ path: '/f.txt', mode: 'overwrite' });
     expect(lastAudit()).toMatchObject({ event: 'files.write', path: '/f.txt', force: true, status: 200 });
 
     // A file changed since the editor loaded it: its state now.
@@ -437,8 +458,8 @@ describe('through the machine', () => {
     let res = await post('upload', 'file bytes', '?path=/in/f.bin&replace=1');
     expect([res.status, ((await res.json()) as { paths: string[] }).paths]).toEqual([200, ['/in/f.bin']]);
     expect(calls.at(-1)).toEqual({
-      action: 'upload',
-      params: { path: '/in/f.bin', replace: true, earlyReply: true },
+      action: 'fs.write',
+      params: { op: 'fs.write', path: '/in/f.bin', guarded: true, upload_mode: 'overwrite', early_reply: true },
       body: 'file bytes',
     });
     expect(lastAudit()).toMatchObject({ event: 'files.upload', path: '/in/f.bin', replace: true, size: 10, status: 200 });
@@ -527,10 +548,6 @@ describe('through the machine', () => {
     expect(res.status).toBe(400);
     res = await fetch(`${fc.url}/api/m/local/p/files/find?dir=/repo&limit=501`);
     expect(res.status).toBe(400);
-    res = await fetch(`${fc.url}/api/m/local/p/files/find?dir=/repo&match=bogus`);
-    expect(res.status).toBe(400);
-    res = await fetch(`${fc.url}/api/m/local/p/files/find?dir=/repo&regex=maybe`);
-    expect(res.status).toBe(400);
     res = await fetch(`${fc.url}/api/m/local/p/files/find?dir=/repo&exclude=bad/path`);
     expect(res.status).toBe(400);
     res = await fetch(`${fc.url}/api/m/local/p/files/find?dir=/repo&query=Button&limit=25`);
@@ -539,40 +556,48 @@ describe('through the machine', () => {
       matches: [{ path: '/repo/src/Button.tsx', rel: 'src/Button.tsx', name: 'Button.tsx' }],
     });
     expect(calls.at(-1)).toEqual({ action: 'find', params: { dir: '/repo', query: 'Button', limit: 25 } });
+  }, 15_000);
 
-    res = await fetch(
-      `${fc.url}/api/m/local/p/files/find?dir=/repo&query=%5EButton%5C.tsx%24&match=name&regex=1&hidden=1&exclude=.git&exclude=*.tmp&limit=500`,
-    );
-    expect(res.status).toBe(200);
+  test("filter validates its params and passes on the machine's lines as they come", async () => {
+    const filter = (q: string) => fetch(`${fc.url}/api/m/local/p/files/filter?${q}`);
+    for (const q of ['dir=/repo', 'query=a', 'dir=/repo&query=a&regex=maybe', 'dir=/repo&query=a&exclude=bad/path'])
+      expect([q, (await filter(q)).status]).toEqual([q, 400]);
+
+    let res = await filter('dir=/repo&query=%5EButton%5C.tsx%24&regex=1&hidden=1&exclude=.git&exclude=*.tmp');
+    expect([res.status, res.headers.get('Content-Type')]).toEqual([200, 'application/x-ndjson; charset=utf-8']);
+    expect(
+      (await res.text())
+        .split('\n')
+        .filter(Boolean)
+        .map((l) => JSON.parse(l)),
+    ).toEqual([{ matches: [{ path: '/repo/src/Button.tsx' }] }, { matches: [{ path: '/repo/lib', is_dir: true }] }, { end: 'done' }]);
     expect(calls.at(-1)).toEqual({
-      action: 'find',
-      params: {
-        dir: '/repo',
-        query: '^Button\\.tsx$',
-        match: 'name',
-        regex: true,
-        hidden: true,
-        exclude: ['.git', '*.tmp'],
-        limit: 500,
-      },
+      action: 'filter',
+      params: { dir: '/repo', query: '^Button\\.tsx$', regex: true, hidden: true, exclude: ['.git', '*.tmp'] },
     });
 
-    res = await fetch(`${fc.url}/api/m/local/p/files/find?dir=/repo&query=%5Bbad&match=name&regex=1`);
+    // Refused by the machine: an answer of its own, before any line.
+    res = await filter('dir=/repo&query=%5Bbad&regex=1');
     expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([400, 'bad_regex']);
+    // Cut without its end: the client is told that the answer is not whole.
+    await expect(filter('dir=/repo&query=cut').then((r) => r.text())).rejects.toThrow();
   }, 15_000);
 
   test('copy-from pipes directly between two machines on the hub with auth, size cap and audit', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'files-copy-from-'));
     const received: Array<{ path: string; replace?: boolean; body: string }> = [];
     const twoPlugin: PluginHandler = async (action, params, conn) => {
-      if (action === 'upload') {
-        const p = params as { path: string; replace?: boolean };
+      if (action === 'fs.write') {
+        const p = params as { path: string; upload_mode: string };
         await writeLine(conn.stream, { ok: true } satisfies Reply);
         const chunks: Buffer[] = [];
         const cr = new ChunkReader(conn.reader);
         for (let b = await cr.read(); b !== null; b = await cr.read()) chunks.push(b);
-        received.push({ path: p.path, replace: p.replace, body: Buffer.concat(chunks).toString('utf8') });
-        await writeLine(conn.stream, { ok: true, plugin: { paths: [p.path] } } satisfies Reply);
+        received.push({ path: p.path, replace: p.upload_mode === 'overwrite', body: Buffer.concat(chunks).toString('utf8') });
+        await writeLine(conn.stream, {
+          ok: true,
+          stat: { path: p.path, name: 'src.txt', size: 21, mode: 0o644, mtime: 1, is_dir: false },
+        } satisfies Reply);
         return;
       }
       await writeLine(conn.stream, { ok: true, plugin: { paths: [] } } satisfies Reply);
@@ -599,7 +624,7 @@ describe('through the machine', () => {
           .split('\n')
           .map((l) => JSON.parse(l) as Record<string, unknown>);
         expect(lines.some((l) => l.t === 'sent' && l.sent === 21)).toBe(true);
-        expect(lines.at(-1)).toEqual({ t: 'done', result: { paths: ['/dst/src.txt'] } });
+        expect(lines.at(-1)).toMatchObject({ t: 'done', result: { paths: ['/dst/src.txt'], entry: { size: 21 } } });
         expect(received).toEqual([{ path: '/dst/src.txt', replace: true, body: 'hello across machines' }]);
         const audit = two.tc.audit.records().findLast((e) => e.event === 'files.copy_from');
         expect(audit).toMatchObject({

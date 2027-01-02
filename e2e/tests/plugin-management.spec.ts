@@ -50,11 +50,18 @@ test.describe('package management', () => {
     const manifest = join(src, 'manifest.json');
     writeFileSync(manifest, JSON.stringify({ ...JSON.parse(readFileSync(manifest, 'utf8')), dependencies: { sourcehelper: '^1' } }));
     cli('pack', src, '--out', join(dir, 'app.zip'), '--key', key);
+    const other = join(home.work, 'sourceother');
+    cli('init', other);
+    const companion = cli('pack', other, '--out', join(dir, 'other.zip'), '--key', key);
+    const extra = join(home.work, 'moretools');
+    cli('init', extra);
+    cli('pack', extra, '--out', join(dir, 'more.zip'), '--key', key);
     const dependency = cli('pack', helper, '--out', join(deps, 'helper.zip'));
     const { row, details, review, approve } = manager(win);
     const list = await openPluginSettings(win);
     await expect((await details('pdf')).locator('[data-package-uninstall]')).toBeDisabled();
     const sources = list.locator('[data-plugin-sources]');
+    const manage = win.locator('.settings-nav button[data-page="plugins"]');
     await sources.click();
     await expect(list.locator('[data-package-source="builtin"] [data-source-package="latex"]')).toContainText('Preinstalled');
     const add = async (directory: string, id: string) => {
@@ -68,11 +75,40 @@ test.describe('package management', () => {
     await expect(win.locator('[data-package-error="dependency"]')).toContainText('sourcehelper');
     await win.keyboard.press('Escape');
     await add(deps, 'sourcehelper');
-    await install.click();
+    const search = list.getByRole('textbox', { name: 'Filter plugins' });
+    const status = (name: string) => list.getByRole('radio', { name, exact: true }).click();
+    await status('Not installed');
+    await expect(list.locator('[data-source-package="latex"]')).toHaveCount(0);
+    await search.fill('source');
+    await list.locator('[data-select-all]').check();
+    await list.locator('[data-source-package="sourcehelper"] input[type=checkbox]').uncheck();
+    await list.locator('[data-install-selected]').click();
+    await expect(review('install').locator('[data-package-dependency=sourceother]')).toContainText(companion.sha256);
     await expect(review('install').locator('[data-package-dependency=sourcehelper]')).toContainText(dependency.sha256);
     await approve('install');
     await expect(review('unsigned')).toContainText('credentials');
     await approve('unsigned');
+    await expect(list.locator('[data-source-package="sourceclient"]')).toHaveCount(0);
+    await status('Installed');
+    for (const id of ['sourceclient', 'sourcehelper', 'sourceother'])
+      await expect(list.locator(`[data-source-package="${id}"]`)).toContainText('Installed');
+    await expect(search).toHaveValue('source');
+    const uninstallSelected = list.locator('[data-uninstall-selected]');
+    await list.locator('[data-source-package="sourcehelper"] input[type=checkbox]').check();
+    await expect(uninstallSelected).toBeDisabled();
+    await list.locator('[data-source-package="sourceclient"] input[type=checkbox]').check();
+    await uninstallSelected.click();
+    await expect(review('uninstall').locator('[data-remove-package]')).toHaveCount(2);
+    await win.keyboard.press('Escape');
+    await status('All');
+    await search.fill('moretools');
+    const next = list.locator('[data-source-package="moretools"]');
+    await next.locator('[data-source-install]').click();
+    await approve('install');
+    await expect(next).toContainText('Installed');
+    await expect(search).toHaveValue('moretools');
+    await search.fill('source');
+    await manage.click();
     await expect(row('sourceclient')).toBeVisible();
     const installed = await details('sourcehelper');
     await expect(installed).toContainText('sourceclient');
@@ -85,21 +121,30 @@ test.describe('package management', () => {
     await list.locator('[data-source-package="sourcehelper"] [data-source-install]').click();
     await expect(review('update')).toContainText('1.1.0');
     await approve('update');
-    await expect(row('sourcehelper')).toContainText('1.1.0');
-    await sources.click();
+    await expect(list.locator('[data-source-package="sourcehelper"]')).toContainText('Installed');
+    await expect(search).toHaveValue('source');
     await list
       .locator('[data-package-source]')
       .filter({ has: win.locator('[data-source-package="sourcehelper"]') })
       .locator('[data-source-remove]')
       .click();
     await expect(list.locator('[data-source-package="sourcehelper"]')).toHaveCount(0);
-    await sources.click();
-    await expect(row('sourcehelper')).toBeVisible();
+    await manage.click();
+    await expect(row('sourcehelper')).toContainText('1.1.0');
     await (await details('sourceclient')).locator('[data-package-uninstall]').click();
     await approve('uninstall');
     await expect(row('sourceclient')).toHaveCount(0);
     await expect(row('sourcehelper').getByRole('switch')).toBeEnabled();
     await expect((await details('sourcehelper')).locator('[data-package-uninstall]')).toBeEnabled();
+    await search.fill('source');
+    for (const id of ['sourcehelper', 'sourceother']) await row(id).locator('input[type=checkbox]').first().check();
+    await uninstallSelected.click();
+    await expect(review('uninstall').locator('[data-remove-package="sourcehelper"]')).toContainText('1.1.0');
+    await approve('uninstall');
+    await expect(row('sourcehelper')).toHaveCount(0);
+    await expect(row('sourceother')).toHaveCount(0);
+    await search.clear();
+    await expect(row('moretools')).toBeVisible();
   });
 
   test('reviews an unsigned ZIP twice, verifies signed updates and reports the live processes and Node receipt', async ({ desktop }) => {

@@ -4,15 +4,18 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { loadNativeAddonSync, resolveNativeAddonSync } from '../../native/index';
 import { generateX25519KeyPair } from './crypto';
 import { ENCRYPTED_OVERHEAD, FrameType, MAX_WIRE_FRAME, fragmentMessage } from './frame';
 import { byteStreamTransport, encodeLengthPrefixed } from './framing';
 import { HUBLINK_PROLOGUE, HublinkHandshakeError, encodeHelloReply, type Hello } from './hello';
 import { createMemoryTransportPair } from './memory';
+import { NativeHublinkMuxAdapter } from './nativeSession';
 import { NoiseIKResponder, derivePerLaneCiphers } from './noise';
 import { acceptServerSession, openClientSession } from './session';
 import { connectSocket, listenSocket } from './socket';
 import { stdioTransport } from './stdio';
+import { MIN_MAX_MESSAGE, firstControl, type Lane, type Transport } from './transport';
 import { deriveSessionVerifyKey } from './verify';
 
 const toHex = (b: Uint8Array) => Buffer.from(b).toString('hex');
@@ -312,12 +315,19 @@ describe('L2 Session: Noise IK + Hello + Full Stack on memory', () => {
     });
 
     const received: Uint8Array[] = [];
+    const gotMessage = Promise.withResolvers<Uint8Array>();
     const session = await openClientSession(transport, {
       hello: baseHello(),
       staticKeyPair: clientKeys,
       serverStaticPubKey: serverKeys.publicKey,
-      mux: { onSessionMessage: (m) => received.push(m) },
+      mux: {
+        onSessionMessage: (m) => {
+          received.push(m);
+          gotMessage.resolve(m);
+        },
+      },
     });
+    await gotMessage.promise;
     session.close();
     serverPeer.close();
     expect(received).toHaveLength(1);
@@ -500,6 +510,596 @@ describe('L2 Session: Noise IK + Hello + Full Stack on memory', () => {
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe.skipIf(!resolveNativeAddonSync())('Wave 4D: Native Rust HublinkSession bridges (Mode A & Mode B)', () => {
+  test.skipIf(process.platform === 'win32')(
+    'client.sock uses NativeHublinkByteStreamBridge (relayed) and NativeHublinkMessageBridge (after peekFirstMessage), exposing takeNativeSpliceHandle',
+    async () => {
+      loadNativeAddonSync();
+      const dir = mkdtempSync(join(tmpdir(), 'hl-native-sock-'));
+      const sockPath = join(dir, 'h.sock');
+      const clientKeys = generateX25519KeyPair();
+      const serverKeys = generateX25519KeyPair();
+
+      try {
+        let serverSessP!: Promise<Awaited<ReturnType<typeof acceptServerSession>>>;
+        let lastRelayed = false;
+        const srv = await listenSocket(
+          sockPath,
+          (t, info) => {
+            lastRelayed = info.relayed;
+            if (!info.relayed) {
+              // Simulate direct client.sock peekFirstMessage() wrapping via firstControl(peek: true)
+              serverSessP = firstControl(t, {
+                timeoutMs: 5_000,
+                timeoutReason: 'peek timeout',
+                error: (r) => new Error(r ?? 'peek'),
+                peek: true,
+              }).then((peeked) => {
+                peeked.resume();
+                return acceptServerSession(peeked.transport, {
+                  hello: baseHello(),
+                  staticKeyPair: serverKeys,
+                  lookupDevice: () => ({ status: 'ok', deviceId: 'direct-dev' }),
+                  mux: {
+                    onStream(st) {
+                      st.onMessage((m) => void st.send(m, { fin: true }));
+                    },
+                  },
+                });
+              });
+            } else {
+              serverSessP = acceptServerSession(t, {
+                hello: baseHello(),
+                staticKeyPair: serverKeys,
+                lookupDevice: () => ({ status: 'ok', deviceId: 'relayed-dev' }),
+                mux: {
+                  onStream(st) {
+                    st.onMessage((m) => void st.send(m, { fin: true }));
+                  },
+                },
+              });
+            }
+          },
+          { detectRelay: true },
+        );
+
+        try {
+          for (const relayed of [true, false]) {
+            const clientT = await connectSocket(sockPath, { relayed });
+            const cSess = await openClientSession(clientT, {
+              hello: baseHello(),
+              staticKeyPair: clientKeys,
+              serverStaticPubKey: serverKeys.publicKey,
+            });
+            const sSess = await serverSessP;
+            expect(lastRelayed).toBe(relayed);
+            expect(cSess.mux).toBeInstanceOf(NativeHublinkMuxAdapter);
+            expect(sSess.mux).toBeInstanceOf(NativeHublinkMuxAdapter);
+            expect(cSess.verifyKey).toBe(sSess.verifyKey);
+
+            const st = cSess.openStream({ kind: 'forward', payload: Buffer.from('f') });
+            expect(typeof st.takeNativeSpliceHandle).toBe('function');
+            const payload = Buffer.alloc(128 * 1024, relayed ? 0x33 : 0x44);
+            const got = new Promise<Uint8Array>((r) => st.onMessage((m) => r(m)));
+            await st.send(payload, { fin: true });
+            expect(Buffer.from(await got).equals(payload)).toBe(true);
+
+            cSess.close('done');
+            sSess.close('done');
+          }
+        } finally {
+          await srv.close();
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test('Mode A & Mode B preserve rejectCloseDelayMs encrypted HelloReject, lookupDevice errors, and lane backpressure', async () => {
+    loadNativeAddonSync();
+    const clientKeys = generateX25519KeyPair();
+    const serverKeys = generateX25519KeyPair();
+
+    // 1. Mode B (byteStreamTransport): server reject flushes HelloReject across rejectCloseDelayMs
+    {
+      const c2s = new PassThrough();
+      const s2c = new PassThrough();
+      const ct = byteStreamTransport(s2c, c2s, { kind: 'ssh', endWritableOnClose: true });
+      const st = byteStreamTransport(c2s, s2c, { kind: 'ssh', endWritableOnClose: true });
+      const [ce, se] = await Promise.all([
+        openClientSession(ct, {
+          hello: baseHello({ proto: { min: 1, max: 1 } }),
+          staticKeyPair: clientKeys,
+          serverStaticPubKey: serverKeys.publicKey,
+        }).catch((e) => e),
+        acceptServerSession(st, {
+          hello: baseHello({ proto: { min: 2, max: 3 }, build: 'hub-native-v2' }),
+          staticKeyPair: serverKeys,
+          rejectCloseDelayMs: 250,
+          lookupDevice: () => ({ status: 'ok', deviceId: 'd1' }),
+        }).catch((e) => e),
+      ]);
+      expect(ce).toBeInstanceOf(HublinkHandshakeError);
+      expect(ce.code).toBe('proto_mismatch');
+      expect(ce.peerProto).toEqual({ min: 2, max: 3 });
+      expect(ce.peerBuild).toBe('hub-native-v2');
+      expect(se).toBeInstanceOf(HublinkHandshakeError);
+      expect(se.code).toBe('proto_mismatch');
+      expect(s2c.listenerCount('data')).toBe(0);
+    }
+
+    // 2. Mode B: lookupDevice throwing preserves original error on server
+    {
+      const c2s = new PassThrough();
+      const s2c = new PassThrough();
+      const ct = byteStreamTransport(s2c, c2s, { kind: 'socket', endWritableOnClose: true });
+      const st = byteStreamTransport(c2s, s2c, { kind: 'socket', endWritableOnClose: true });
+      const customErr = new Error('native-lookup-boom');
+      const [ce, se] = await Promise.all([
+        openClientSession(ct, {
+          hello: baseHello({ proto: { min: 1, max: 1 } }),
+          staticKeyPair: clientKeys,
+          serverStaticPubKey: serverKeys.publicKey,
+        }).catch((e) => e),
+        acceptServerSession(st, {
+          hello: baseHello(),
+          staticKeyPair: serverKeys,
+          lookupDevice: () => {
+            throw customErr;
+          },
+        }).catch((e) => e),
+      ]);
+      expect(se).toBe(customErr);
+      expect(ce).toBeInstanceOf(HublinkHandshakeError);
+      expect(ce.code).toBe('handshake_failed');
+      expect(s2c.listenerCount('data')).toBe(0);
+    }
+
+    // 3. Mode A (single-pipe WSS-like message Transport): backpressure via lane.send() -> false + onDrain()
+    {
+      let drainCount = 0;
+      let backpressuredCount = 0;
+      type MockEnd = {
+        readonly transport: Transport;
+        setPeer(p: MockEnd): void;
+        deliver(msg: Uint8Array): void;
+        close(reason: string): void;
+      };
+      const makeSinglePipePair = () => {
+        const makeEnd = (): MockEnd => {
+          let onMsg: ((m: Uint8Array) => void) | undefined;
+          const drains = new Set<() => void>();
+          const closes = new Set<(r: string) => void>();
+          let closed = false;
+          let peer!: MockEnd;
+          let gate = false;
+          const lane: Lane = {
+            send(msg) {
+              if (closed) return false;
+              queueMicrotask(() => peer.deliver(msg));
+              // Apply backpressure every 2nd message > 8 KiB and release via onDrain on next tick.
+              if (msg.byteLength > 8192 && !gate) {
+                gate = true;
+                backpressuredCount++;
+                setTimeout(() => {
+                  gate = false;
+                  drainCount++;
+                  for (const fn of [...drains]) fn();
+                }, 0);
+                return false;
+              }
+              return !gate;
+            },
+            onDrain(fn) {
+              drains.add(fn);
+            },
+            onMessage(fn) {
+              onMsg = fn;
+            },
+          };
+          const transport: Transport = {
+            kind: 'wss',
+            maxMessage: MIN_MAX_MESSAGE,
+            lanes: { control: lane, events: lane, bulk: lane },
+            close(reason = 'closed') {
+              if (closed) return;
+              closed = true;
+              for (const fn of [...closes]) fn(reason);
+              closes.clear();
+              queueMicrotask(() => peer.close(reason));
+            },
+            onClose(fn) {
+              if (closed) queueMicrotask(() => fn('closed'));
+              else closes.add(fn);
+            },
+          };
+          return {
+            transport,
+            setPeer(p: ReturnType<typeof makeEnd>) {
+              peer = p;
+            },
+            deliver(msg: Uint8Array) {
+              if (!closed) onMsg?.(msg);
+            },
+            close(reason: string) {
+              transport.close(reason);
+            },
+          };
+        };
+        const a = makeEnd();
+        const b = makeEnd();
+        a.setPeer(b);
+        b.setPeer(a);
+        return { client: a.transport, server: b.transport };
+      };
+
+      const { client, server } = makeSinglePipePair();
+      const recvDone = Promise.withResolvers<Uint8Array>();
+      const [cSess, sSess] = await Promise.all([
+        openClientSession(client, {
+          hello: baseHello(),
+          staticKeyPair: clientKeys,
+          serverStaticPubKey: serverKeys.publicKey,
+        }),
+        acceptServerSession(server, {
+          hello: baseHello(),
+          staticKeyPair: serverKeys,
+          lookupDevice: () => ({ status: 'ok', deviceId: 'wss-bp' }),
+          mux: {
+            onStream(st) {
+              const parts: Buffer[] = [];
+              st.onMessage((m) => parts.push(Buffer.from(m)));
+              st.onEnd(() => recvDone.resolve(Buffer.concat(parts)));
+            },
+          },
+        }),
+      ]);
+      expect(cSess.mux).toBeInstanceOf(NativeHublinkMuxAdapter);
+      expect(sSess.mux).toBeInstanceOf(NativeHublinkMuxAdapter);
+
+      const big = Buffer.alloc(256 * 1024, 0x5c);
+      const st = cSess.openStream({ kind: 'upload' });
+      await st.send(big, { fin: true });
+      const got = await recvDone.promise;
+      expect(Buffer.from(got).equals(big)).toBe(true);
+      expect(backpressuredCount).toBeGreaterThan(0);
+      expect(drainCount).toBeGreaterThan(0);
+
+      cSess.close('done');
+      sSess.close('done');
+    }
+
+    // 5. Stalled-peer `session.close('device_revoked')` closes transport promptly in BOTH Mode A (WSS) & Mode B (byte-stream).
+    {
+      // 5a. Mode A (WSS): server `lane.send()` stalls (`return false`, never emits drain).
+      const makeStallableWssPair = () => {
+        let serverStalled = false;
+        let serverTransportClosed = false;
+        const stalledP = Promise.withResolvers<void>();
+        const serverClosedP = Promise.withResolvers<string>();
+        interface StallEnd {
+          transport: Transport;
+          setPeer(p: StallEnd): void;
+          deliver(msg: Uint8Array): void;
+          close(reason: string): void;
+        }
+        const makeEnd = (isServer: boolean): StallEnd => {
+          let onMsg: ((msg: Uint8Array) => void) | undefined;
+          const drains = new Set<() => void>();
+          const closes = new Set<(r: string) => void>();
+          let closed = false;
+          let peer!: StallEnd;
+          const lane: Lane = {
+            send(msg) {
+              if (closed) return false;
+              if (isServer && serverStalled) {
+                stalledP.resolve();
+                return false;
+              }
+              queueMicrotask(() => peer.deliver(msg));
+              return true;
+            },
+            onDrain(fn) {
+              drains.add(fn);
+            },
+            onMessage(fn) {
+              onMsg = fn;
+            },
+          };
+          const transport: Transport = {
+            kind: 'wss',
+            maxMessage: MIN_MAX_MESSAGE,
+            lanes: { control: lane, events: lane, bulk: lane },
+            close(reason = 'closed') {
+              if (closed) return;
+              closed = true;
+              if (isServer) {
+                serverTransportClosed = true;
+                serverClosedP.resolve(reason);
+              }
+              for (const fn of [...closes]) fn(reason);
+              closes.clear();
+              queueMicrotask(() => peer.close(reason));
+            },
+            onClose(fn) {
+              if (closed) queueMicrotask(() => fn('closed'));
+              else closes.add(fn);
+            },
+          };
+          return {
+            transport,
+            setPeer(p: StallEnd) {
+              peer = p;
+            },
+            deliver(msg: Uint8Array) {
+              if (!closed) onMsg?.(msg);
+            },
+            close(reason: string) {
+              transport.close(reason);
+            },
+          };
+        };
+        const a = makeEnd(false);
+        const b = makeEnd(true);
+        a.setPeer(b);
+        b.setPeer(a);
+        return {
+          client: a.transport,
+          server: b.transport,
+          stallServer() {
+            serverStalled = true;
+          },
+          stalledP: stalledP.promise,
+          get serverTransportClosed() {
+            return serverTransportClosed;
+          },
+          serverClosedP: serverClosedP.promise,
+        };
+      };
+
+      const pairA = makeStallableWssPair();
+      const [cA, sA] = await Promise.all([
+        openClientSession(pairA.client, {
+          hello: baseHello(),
+          staticKeyPair: clientKeys,
+          serverStaticPubKey: serverKeys.publicKey,
+        }),
+        acceptServerSession(pairA.server, {
+          hello: baseHello(),
+          staticKeyPair: serverKeys,
+          lookupDevice: () => ({ status: 'ok', deviceId: 'revoked-wss' }),
+        }),
+      ]);
+      pairA.stallServer();
+      const floodA = sA.openStream({ kind: 'download' });
+      floodA.trySend(Buffer.alloc(128 * 1024, 0x11));
+      await pairA.stalledP;
+      await Promise.resolve();
+      sA.close('device_revoked');
+      const reasonA = await pairA.serverClosedP;
+      expect(pairA.serverTransportClosed).toBe(true);
+      expect(reasonA).toBe('device_revoked');
+      cA.close('done');
+
+      // 5b. Mode B (byte-stream): server `writable.write()` stalls (`return false`, never emits drain).
+      const c2s = new PassThrough();
+      const s2c = new PassThrough();
+      let stallBs = false;
+      const stalledB = Promise.withResolvers<void>();
+      const origS2cWrite = s2c.write.bind(s2c);
+      s2c.write = ((chunk: unknown, ...rest: unknown[]) => {
+        if (stallBs) {
+          stalledB.resolve();
+          return false;
+        }
+        return (origS2cWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
+      }) as typeof s2c.write;
+      const bsClient = byteStreamTransport(s2c, c2s, { kind: 'socket' });
+      const bsServer = byteStreamTransport(c2s, s2c, { kind: 'socket' });
+      const bsClosedP = Promise.withResolvers<string>();
+      bsServer.onClose((r) => bsClosedP.resolve(r));
+
+      const [cB, sB] = await Promise.all([
+        openClientSession(bsClient, {
+          hello: baseHello(),
+          staticKeyPair: clientKeys,
+          serverStaticPubKey: serverKeys.publicKey,
+        }),
+        acceptServerSession(bsServer, {
+          hello: baseHello(),
+          staticKeyPair: serverKeys,
+          lookupDevice: () => ({ status: 'ok', deviceId: 'revoked-bs' }),
+        }),
+      ]);
+      stallBs = true;
+      const floodB = sB.openStream({ kind: 'download' });
+      // Fill past ChannelIo high-water (> 2 MiB) so Rust writer task also blocks on ChannelIo::poll_write.
+      for (let i = 0; i < 48; i++) {
+        if (!floodB.trySend(Buffer.alloc(64 * 1024, 0x22))) break;
+      }
+      await stalledB.promise;
+      await Promise.resolve();
+      sB.close('device_revoked');
+      const reasonB = await bsClosedP.promise;
+      expect(reasonB).toBe('device_revoked');
+      cB.close('done');
+
+      // 5c. Mode B (byte-stream): stalled `writable.write()` + peer half-close `c2s.end()`
+      //     (closes raw ByteStreamSender from reader task directly) must also wake drainWaiter and close transport.
+      const c2sEof = new PassThrough();
+      const s2cEof = new PassThrough();
+      let stallBsEof = false;
+      const stalledBEof = Promise.withResolvers<void>();
+      const origS2cEofWrite = s2cEof.write.bind(s2cEof);
+      s2cEof.write = ((chunk: unknown, ...rest: unknown[]) => {
+        if (stallBsEof) {
+          stalledBEof.resolve();
+          return false;
+        }
+        return (origS2cEofWrite as (...a: unknown[]) => boolean)(chunk, ...rest);
+      }) as typeof s2cEof.write;
+      const bsClientEof = byteStreamTransport(s2cEof, c2sEof, { kind: 'socket' });
+      const bsServerEof = byteStreamTransport(c2sEof, s2cEof, { kind: 'socket' });
+      const bsEofClosedP = Promise.withResolvers<string>();
+      bsServerEof.onClose((r) => bsEofClosedP.resolve(r));
+
+      const [cBEof, sBEof] = await Promise.all([
+        openClientSession(bsClientEof, {
+          hello: baseHello(),
+          staticKeyPair: clientKeys,
+          serverStaticPubKey: serverKeys.publicKey,
+        }),
+        acceptServerSession(bsServerEof, {
+          hello: baseHello(),
+          staticKeyPair: serverKeys,
+          lookupDevice: () => ({ status: 'ok', deviceId: 'eof-bs' }),
+        }),
+      ]);
+      stallBsEof = true;
+      const floodBEof = sBEof.openStream({ kind: 'download' });
+      for (let i = 0; i < 48; i++) {
+        if (!floodBEof.trySend(Buffer.alloc(64 * 1024, 0x33))) break;
+      }
+      await stalledBEof.promise;
+      await Promise.resolve();
+      c2sEof.end();
+      const reasonBEof = await bsEofClosedP.promise;
+      expect(reasonBEof).toBe('eof');
+      cBEof.close('done');
+    }
+
+    // 6. Mode A (WSS) inbound backpressure invokes pauseInbound while server awaits slow lookupDevice.
+    {
+      let pauses = 0;
+      let resumes = 0;
+      const pausedOnce = Promise.withResolvers<void>();
+      const lookupStarted = Promise.withResolvers<void>();
+      const lookupGate = Promise.withResolvers<void>();
+
+      let serverOnMsg: ((m: Uint8Array) => void) | undefined;
+      let clientOnMsg: ((m: Uint8Array) => void) | undefined;
+      let pairClosed = false;
+      const sCloses = new Set<(r: string) => void>();
+      const cCloses = new Set<(r: string) => void>();
+      const closeBoth = (reason = 'closed') => {
+        if (pairClosed) return;
+        pairClosed = true;
+        for (const fn of [...sCloses]) fn(reason);
+        for (const fn of [...cCloses]) fn(reason);
+      };
+      const cLane: Lane = {
+        send(m) {
+          if (pairClosed) return false;
+          queueMicrotask(() => {
+            if (!pairClosed) serverOnMsg?.(m);
+          });
+          return true;
+        },
+        onDrain() {},
+        onMessage(fn) {
+          clientOnMsg = fn;
+        },
+      };
+      const sLane: Lane = {
+        send(m) {
+          if (pairClosed) return false;
+          queueMicrotask(() => {
+            if (!pairClosed) clientOnMsg?.(m);
+          });
+          return true;
+        },
+        onDrain() {},
+        onMessage(fn) {
+          serverOnMsg = fn;
+        },
+      };
+      const wssClient: Transport = {
+        kind: 'wss',
+        maxMessage: MIN_MAX_MESSAGE,
+        lanes: { control: cLane, events: cLane, bulk: cLane },
+        close: closeBoth,
+        onClose: (fn) => void cCloses.add(fn),
+      };
+      const wssServer: Transport = {
+        kind: 'wss',
+        maxMessage: MIN_MAX_MESSAGE,
+        lanes: { control: sLane, events: sLane, bulk: sLane },
+        close: closeBoth,
+        onClose: (fn) => void sCloses.add(fn),
+        pauseInbound() {
+          pauses++;
+          pausedOnce.resolve();
+        },
+        resumeInbound() {
+          resumes++;
+        },
+      };
+
+      const clientP = openClientSession(wssClient, {
+        hello: baseHello(),
+        staticKeyPair: clientKeys,
+        serverStaticPubKey: serverKeys.publicKey,
+      });
+      const serverP = acceptServerSession(wssServer, {
+        hello: baseHello(),
+        staticKeyPair: serverKeys,
+        rejectCloseDelayMs: 10,
+        lookupDevice: async () => {
+          lookupStarted.resolve();
+          await lookupGate.promise;
+          return { status: 'revoked' };
+        },
+      });
+      clientP.catch(() => {});
+      serverP.catch(() => {});
+
+      await lookupStarted.promise;
+      // Flood > 2 MiB of inbound frames behind msg1 while accept_server_session is parked in lookupDevice.
+      const floodMsg = Buffer.alloc(64 * 1024, 0x33);
+      for (let i = 0; i < 40 && pauses === 0; i++) {
+        serverOnMsg!(floodMsg);
+      }
+      await pausedOnce.promise;
+      expect(pauses).toBeGreaterThanOrEqual(1);
+
+      lookupGate.resolve();
+      await expect(serverP).rejects.toBeInstanceOf(HublinkHandshakeError);
+      await expect(clientP).rejects.toBeInstanceOf(HublinkHandshakeError);
+      expect(resumes).toBe(0);
+    }
+
+    // 7. Synchronous throw in hublinkAcceptServerOnBridge closes transport immediately (no leaked socket/tasks).
+    {
+      let transportClosed = false;
+      const closes = new Set<(r: string) => void>();
+      const lane: Lane = { send: () => true, onDrain: () => {}, onMessage: () => {} };
+      const badTransport: Transport = {
+        kind: 'wss',
+        maxMessage: MIN_MAX_MESSAGE,
+        lanes: { control: lane, events: lane, bulk: lane },
+        close(reason = 'closed') {
+          if (transportClosed) return;
+          transportClosed = true;
+          for (const fn of [...closes]) fn(reason);
+        },
+        onClose(fn) {
+          closes.add(fn);
+        },
+      };
+      const mismatchedKeys = { privateKey: serverKeys.privateKey, publicKey: clientKeys.publicKey };
+      await expect(
+        acceptServerSession(badTransport, {
+          hello: baseHello(),
+          staticKeyPair: mismatchedKeys,
+          lookupDevice: () => ({ status: 'ok', deviceId: 'never' }),
+        }),
+      ).rejects.toThrow(/invalid_config/);
+      expect(transportClosed).toBe(true);
     }
   });
 });

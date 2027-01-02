@@ -1,0 +1,58 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/host",
+    "crates/hub-network",
+    "crates/net-machine",
+    "crates/terminal-service",
+    "crates/device-registry",
+    "crates/host-rpc",
+    "crates/native-addon",
+    "crates/net-hublink",
+    "crates/net-rtc",
+    "crates/net-process",
+    "crates/net-quic",
+    "crates/net-wss",
+    "crates/net-yamux",
+    "crates/net-splice",
+    "crates/machine-sys",
+    "crates/machine-io",
+    "crates/machine-services",
+    "crates/package-store",
+]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.101.0"
+license = "MIT"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.release.package.chacha20]
+opt-level = 3
+
+[profile.release.package.poly1305]
+opt-level = 3
+
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+
+[profile.release.package.aes]
+opt-level = 3
+
+[profile.release.package.aes-gcm]
+opt-level = 3
+
+[profile.release.package.ghash]
+opt-level = 3
+
+[profile.release.package.blake2]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3

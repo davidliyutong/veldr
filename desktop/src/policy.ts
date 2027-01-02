@@ -4,7 +4,7 @@ import {
   WEB_APP_USER_AGENTS as BROWSER_USER_AGENT_MODES,
   DEFAULT_WEB_APP_USER_AGENT as DEFAULT_BROWSER_USER_AGENT_MODE,
   type WebAppUserAgent as BrowserUserAgentMode,
-} from '../../plugins/webapps/shared/contract';
+} from '@workspace/desktop-contract/contract/webApps';
 import { APP_HOST, DNS_LABEL_RE, HUB_PARTITION_PREFIX } from './origin';
 
 // Only the owned hub may be shown in native windows. External HTTP(S) links
@@ -153,8 +153,18 @@ export function appWindowPreferences(preload: string, partition: string = APP_PA
 // The main window may play notification sounds before the first click
 // (after a restart, for example); other windows keep the default policy.
 // Native WebContentsView replaces <webview>, so webviewTag stays disabled.
+// Keep backgroundThrottling off so detached portal windows sharing this
+// renderer process stay smooth when the main window is occluded or minimized.
+// Production UI forbids iframes (windowRules.mjs), so the main window keeps
+// nodeIntegrationInSubFrames off while program and VS Code views keep frames.cjs
+// in subframes via appWindowPreferences / vscodeViewPreferences.
 export function mainWindowPreferences(preload: string, partition: string = APP_PARTITION) {
-  return { ...appWindowPreferences(preload, partition), autoplayPolicy: 'no-user-gesture-required' as const };
+  return {
+    ...appWindowPreferences(preload, partition),
+    nodeIntegrationInSubFrames: false,
+    backgroundThrottling: false,
+    autoplayPolicy: 'no-user-gesture-required' as const,
+  };
 }
 
 /** The default session partition of browser views; its cookies, storage and
@@ -304,7 +314,7 @@ export function allowGuestPermission(permission: string): boolean {
 }
 
 /** The user agents a browser session may have (WEB_APP_USER_AGENTS of
- * plugins/webapps/shared/contract.ts): `standard` is Chromium's without
+ * packages/desktop-contract/src/contract/webApps.ts): `standard` is Chromium's without
  * `Electron/…` and the app's name, what every partition has unless a Web App's
  * own profile asks for `embedded`, which keeps `Electron/…` (never the app's
  * name). A session has one of them for every page, frame, redirect and
@@ -406,5 +416,9 @@ export function applyBrowserSwitches(commandLine: CommandLineLike, platform: str
   }
   const value = merged.join(',');
   commandLine.appendSwitch('disable-features', value);
+  // A page's dns-prefetch hints ask this computer's DNS even for a host a
+  // proxy rule sends through a node (browser/proxy.ts).
+  const blink = commandLine.getSwitchValue('blink-settings');
+  commandLine.appendSwitch('blink-settings', (blink ? blink + ',' : '') + 'dnsPrefetchingEnabled=false');
   return value;
 }

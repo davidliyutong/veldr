@@ -1,8 +1,8 @@
-// Builds the hub's executable: hosts/bun/main.ts compiled by Bun with the
-// payloads (kernel/payloads.ts) embedded as one tar archive.
+// Build the multi-role runtime and its payload archive once, then link
+// that image into the target's Rust executable.
 //
 //   bun scripts/build.ts --out FILE [--target bun-linux-x64-baseline]
-//     [--version V] [--release-url URL] [--hc DIR] [--ext DIR]
+//     [--version V] [--release-url URL] [--hc DIR]
 //     [--encoder DIR] [--native DIR] [--payload-out DIR]
 //
 // The executable is both the hub (`serve`, `desktop`) and the machine build
@@ -10,26 +10,29 @@
 // (embedded as herdr-core.gz, which its node installs), the SHA-256 of
 // every herdr-core of --hc (machine/hc.json, which the hub holds the
 // machines' builds to), machine/release.json (its version, its platform and
-// the release's download URL), the bridge extension (--ext <bridge>.vsix),
+// the release's download URL),
 // and the Linux video encoders (--encoder encoder-linux-{amd64,arm64}{,-musl}.gz,
 // embedded in every hub executable so any hub can provision remote Linux
 // machines, and read directly by a Linux machine's carriedEncoder()). From
 // --native (dist/native, built by native/build.sh and checked against its
-// SHA256SUMS) it carries its platform's pty-holder (pty-holder.gz, which the
-// node installs for its own terminal core) and QUIC helper (quic.gz, for the
-// node's side of the QUIC transport and a headless hub's) and WebRTC helper
-// (rtc.gz, for a headless hub's Cloud connections), and a build for
-// Linux the GUI helper of its architecture (gui-helper.gz) and the GPU
-// selection library (gpupick.so).
+// SHA256SUMS) it carries its platform's veldr-holder (`veldr-holder.gz`),
+// standalone terminal core (`termcore.gz`), and core Rust N-API addon
+// (`native.node.gz` — in-process WebRTC, Hublink Noise IK + L1, QUIC, Yamux,
+// and byte splice), and a build for Linux carries the GUI helper of its
+// architecture (`gui-helper.gz`) and the GPU selection library (`gpupick.so`).
 //
 // Every executable is compiled without autoloading a .env or bunfig.toml
 // of the directory it runs in, and reproducibly for one output path (what
 // it embeds is staged beside it).
+import { machineServiceManifest, packHost, verifyHost } from './host-package.ts';
+import { HOLDER_BIN, SLUG } from '../shared/lib/brand.ts';
 import { openSigningKey } from '../hosts/bun/plugin-build.ts';
 import { iconFile, iconSource } from '../hosts/bun/workbench-icons.ts';
-import { archiveName, shippedArchive } from '../hosts/bun/distributions.ts';
-import { distributedIds } from '../hosts/common/distributions.ts';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { shippedArchiveName } from '../shared/plugins/archive.ts';
+import { shippedArchive } from '../hosts/bun/distributions.ts';
+import { distributedIds, packageIds } from '../hosts/common/distributions.ts';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { gunzipSync, gzipSync } from 'node:zlib';
@@ -37,7 +40,8 @@ import { keyOfTarget } from '../kernel/machines/transport/builds.ts';
 import { writePayloadArchive } from './payload-archive.ts';
 import { MAX_EXECUTABLE } from './hcdist.ts';
 import { ENCODER_PLATFORMS } from './deps.ts';
-import { missingEmbeddedHelper, nativeFile, readNativeSums, verified } from './native.ts';
+import { nativeFile, readNativeSums, verified } from './native.ts';
+import { EMBEDDED_DIGESTS_NAME } from '../shared/native/index.ts';
 import { sha256Hex } from './script-utils.ts';
 
 const { values: o } = parseArgs({
@@ -47,17 +51,66 @@ const { values: o } = parseArgs({
     target: { type: 'string', default: '' },
     version: { type: 'string', default: 'dev' },
     'release-url': { type: 'string', default: '' },
+    'all-plugins': { type: 'boolean', default: false },
     'plugins-out': { type: 'string' },
+    'plugins-in': { type: 'string' },
+    'shared-stage': { type: 'string' },
+    'no-require-all-native': { type: 'boolean', default: false },
     'plugin-key': { type: 'string' },
     'payload-out': { type: 'string', default: '' },
     hc: { type: 'string', default: '' },
-    ext: { type: 'string', default: '' },
     encoder: { type: 'string', default: '' },
     native: { type: 'string', default: '' },
   },
 });
 if (!o.out) throw new Error('--out is required');
+const embeddedIds = o['all-plugins'] ? packageIds : distributedIds;
+if (o['plugins-in'] && o['plugins-out']) throw new Error('--plugins-in and --plugins-out are mutually exclusive');
 if (o['release-url'] && !/^https:\/\/[^\s"'\\]+$/.test(o['release-url'])) throw new Error('--release-url is an https URL');
+
+/** Atomically reads or populates a shared compressed asset inside --shared-stage. */
+async function cachedSharedAsset(dir: string, filename: string, build: () => Promise<Buffer> | Buffer): Promise<Buffer> {
+  mkdirSync(dir, { recursive: true });
+  const dest = join(dir, filename);
+  if (existsSync(dest)) return readFileSync(dest);
+  const bytes = await build();
+  const tmp = join(dir, `.${filename}.${process.pid}.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(tmp, bytes);
+    renameSync(tmp, dest);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    if (existsSync(dest)) return readFileSync(dest);
+    throw e;
+  }
+  return bytes;
+}
+
+/** Reads and verifies pre-built plugin ZIP archives from --plugins-in against SHA256SUMS. */
+function readPrebuiltPlugins(dir: string): Map<string, Buffer> {
+  const sumsPath = join(dir, 'SHA256SUMS');
+  if (!existsSync(sumsPath)) throw new Error(`${sumsPath} is missing in --plugins-in`);
+  const sums = new Map<string, string>();
+  for (const line of readFileSync(sumsPath, 'utf8').split('\n')) {
+    if (!line.trim()) continue;
+    const m = /^([0-9a-f]{64}) {2}([A-Za-z0-9._-]+)$/.exec(line);
+    if (!m) throw new Error(`${sumsPath}: malformed line "${line}"`);
+    sums.set(m[2]!, m[1]!);
+  }
+  const out = new Map<string, Buffer>();
+  for (const id of embeddedIds) {
+    const name = id + '.zip';
+    const expected = sums.get(name);
+    if (!expected) throw new Error(`${sumsPath} does not list ${name}`);
+    const file = join(dir, name);
+    if (!existsSync(file)) throw new Error(`missing prebuilt plugin archive ${file}`);
+    const bytes = readFileSync(file);
+    const actual = sha256Hex(bytes);
+    if (actual !== expected) throw new Error(`${file}: sha256 ${actual} does not match ${expected}`);
+    out.set(id, bytes);
+  }
+  return out;
+}
 
 /** The platform of the executable: of --target, else this host's. */
 function ownKey(target: string): string {
@@ -66,12 +119,16 @@ function ownKey(target: string): string {
   return `${process.platform}-${process.arch === 'x64' ? 'amd64' : process.arch}`;
 }
 
-/** A string of the Agent SDK's code (sdk.mjs), in no source of ours. */
-const SDK_MARKER = 'CLAUDE_SDK_CAN_USE_TOOL' + '_SHADOWED';
+const windowsPlatform = (target: string): string => {
+  if (target) return target.includes('arm64') || target.includes('aarch64') ? 'windows-arm64' : 'windows-amd64';
+  return process.arch === 'arm64' ? 'windows-arm64' : 'windows-amd64';
+};
+
 const entries: Record<string, Uint8Array> = {};
 /** Files embedded beside the payload archive (Bun.embeddedFiles). */
 const extra: Record<string, Uint8Array> = {};
 const key = ownKey(o.target);
+const platform = key || windowsPlatform(o.target);
 if (o.native && !key && !(o.target ? o.target.startsWith('bun-windows-') : process.platform === 'win32'))
   throw new Error('No machine platform for native helpers');
 // The platform, os-arch, of the herdr-core this build carries.
@@ -80,6 +137,7 @@ entries['machine/release.json'] = Buffer.from(
   JSON.stringify({ version: o.version, key, ...(o['release-url'] ? { release: o['release-url'].replace(/\/$/, '') } : {}) }),
 );
 const hcs: Record<string, string> = {};
+const digests: Record<string, string> = {};
 if (o.hc)
   for (const name of readdirSync(o.hc).sort()) {
     const m = /^hc-([a-z0-9]+-[a-z0-9]+)\.gz$/.exec(name);
@@ -87,25 +145,45 @@ if (o.hc)
     const compressed = readFileSync(join(o.hc, name));
     const executable = gunzipSync(compressed, { maxOutputLength: MAX_EXECUTABLE });
     if (!executable.length) throw new Error(`Empty herdr-core in ${name}`);
-    hcs[m[1]!] = sha256Hex(executable);
-    if (m[1] === ownPlatform) extra['herdr-core.gz'] = compressed;
+    const sha = sha256Hex(executable);
+    hcs[m[1]!] = sha;
+    if (m[1] === ownPlatform) {
+      extra['herdr-core.gz'] = compressed;
+      digests['herdr-core.gz'] = sha;
+    }
   }
 entries['machine/hc.json'] = Buffer.from(JSON.stringify(hcs));
 if (key && o.hc && !extra['herdr-core.gz']) throw new Error(`Missing herdr-core for ${ownPlatform} in ${o.hc}`);
+if (key) extra['machine-services.bin'] = machineServiceManifest();
 if (key && o.native) {
   const sums = readNativeSums(o.native);
-  // musl builds get the static musl pty-holder; the Go helpers are static
-  // on Linux and serve both.
-  extra['pty-holder.gz'] = gzipSync(verified(o.native, nativeFile('pty-holder', key), sums), { level: 9 });
-  extra['rtc.gz'] = gzipSync(verified(o.native, nativeFile('rtc', ownPlatform), sums), { level: 9 });
-  extra['quic.gz'] = gzipSync(verified(o.native, nativeFile('quic', ownPlatform), sums), { level: 9 });
+  // musl builds get the musl veldr-holder, termcore, and native.node addon.
+  const embedNative = (embedName: string, file: string) => {
+    const raw = verified(o.native, file, sums);
+    extra[embedName] = gzipSync(raw, { level: 9 });
+    digests[embedName] = sha256Hex(raw);
+  };
+  embedNative(HOLDER_BIN + '.gz', nativeFile(HOLDER_BIN, key));
+  embedNative('termcore.gz', nativeFile('termcore', key));
+  embedNative('native.node.gz', nativeFile('native', key));
   if (ownPlatform.startsWith('linux-')) {
     const arch = ownPlatform.slice('linux-'.length);
-    extra['gui-helper.gz'] = gzipSync(verified(o.native, nativeFile('gui-helper', `linux-${arch}`), sums), { level: 9 });
+    embedNative('gui-helper.gz', nativeFile('gui-helper', `linux-${arch}`));
     extra['gpupick.so'] = verified(o.native, nativeFile('gpupick', `linux-${arch}`), sums);
   }
-} else if (key) console.warn(`${o.out}: no native helpers (--native): its node runs no terminal core of its own`);
-if (o.ext) for (const name of readdirSync(o.ext)) if (name.endsWith('.vsix')) entries[`ext/${name}`] = readFileSync(join(o.ext, name));
+} else if (key) {
+  // The transition fixture has no internal terminal core. Even this
+  // build must use the same verified addon as a packaged node.
+  const dir = join(import.meta.dir, '../../dist/native');
+  const name = 'native.node.gz';
+  const raw = verified(dir, nativeFile('native', key));
+  extra[name] = gzipSync(raw, { level: 9 });
+  digests[name] = sha256Hex(raw);
+}
+if (Object.keys(digests).length) {
+  const sorted = Object.fromEntries(Object.entries(digests).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  extra[EMBEDDED_DIGESTS_NAME] = Buffer.from(JSON.stringify(sorted));
+}
 if (o.encoder) {
   if (!existsSync(o.encoder)) throw new Error(`${o.encoder} is missing; run 'bun backend/scripts/fetch-deps.ts'`);
   for (const plat of ENCODER_PLATFORMS) {
@@ -117,20 +195,29 @@ if (o.encoder) {
 }
 
 extra['plugin-rpc.bin'] = readFileSync(join(import.meta.dir, '../../packages/services/src/rpc.ts'));
-extra[iconFile] = gzipSync(await iconSource(), { level: 9 });
-const signingKey = o['plugin-key'] === undefined ? undefined : await openSigningKey(o['plugin-key']);
-const sums: string[] = [];
-if (o['plugins-out']) mkdirSync(o['plugins-out'], { recursive: true });
-for (const id of distributedIds) {
-  const bytes = await shippedArchive(id, signingKey);
-  extra[archiveName(id)] = bytes;
-  if (o['plugins-out']) {
-    const name = id + '.zip';
-    writeFileSync(join(o['plugins-out'], name), bytes);
-    sums.push(sha256Hex(bytes) + '  ' + name);
+extra[iconFile] = o['shared-stage']
+  ? await cachedSharedAsset(o['shared-stage'], 'icons.js.gz', async () => gzipSync(await iconSource(), { level: 9 }))
+  : gzipSync(await iconSource(), { level: 9 });
+const requireAllNative = !o['no-require-all-native'];
+if (o['plugins-in']) {
+  const prebuilt = readPrebuiltPlugins(o['plugins-in']);
+  for (const id of embeddedIds) extra[shippedArchiveName(id)] = prebuilt.get(id)!;
+} else {
+  const signingKey = o['plugin-key'] === undefined ? undefined : await openSigningKey(o['plugin-key']);
+  const sums: string[] = [];
+  if (o['plugins-out']) mkdirSync(o['plugins-out'], { recursive: true });
+  const packNative = o.native ? { nativeDir: o.native, requireAllNative, requireNativeSums: true } : { nativeDir: null };
+  for (const id of embeddedIds) {
+    const bytes = await shippedArchive(id, signingKey, { ...packNative, e2e: o['all-plugins'] && !!process.env.E2E_DIR });
+    extra[shippedArchiveName(id)] = bytes;
+    if (o['plugins-out']) {
+      const name = id + '.zip';
+      writeFileSync(join(o['plugins-out'], name), bytes);
+      sums.push(sha256Hex(bytes) + '  ' + name);
+    }
   }
+  if (o['plugins-out']) writeFileSync(join(o['plugins-out'], 'SHA256SUMS'), sums.join('\n') + '\n');
 }
-if (o['plugins-out']) writeFileSync(join(o['plugins-out'], 'SHA256SUMS'), sums.join('\n') + '\n');
 if (o['payload-out'])
   for (const [path, b] of Object.entries(entries)) {
     const f = join(o['payload-out'], path);
@@ -152,6 +239,7 @@ try {
     writeFileSync(join(stage, name), b);
     files.push(join(stage, name));
   }
+  const runtime = join(stage, platform.startsWith('windows-') ? 'runtime.exe' : 'runtime');
   const args = [
     'build',
     '--compile',
@@ -160,6 +248,8 @@ try {
     '--no-compile-autoload-bunfig',
     '--entry-naming=[name].[ext]',
     '--asset-naming=[name].[ext]',
+    `--define=BUILD_ALL_PLUGINS=${o['all-plugins']}`,
+    `--define=BUILD_PLATFORM=${JSON.stringify(platform)}`,
     `--define=BUILD_VERSION=${JSON.stringify(o.version)}`,
   ];
   if (o.target) args.push(`--target=${o.target}`);
@@ -167,29 +257,33 @@ try {
   args.push(
     o.main ? resolve(o.main) : join(hosts, 'main.ts'),
     join(hosts, 'state-worker.ts'),
+    join(hosts, 'workspace-io.ts'),
     join(hosts, '..', 'common', 'hub-state-worker.ts'),
+    join(hosts, '..', 'common', 'extension-main.ts'),
     ...files,
     '--outfile',
-    resolve(o.out),
+    runtime,
   );
   const p = Bun.spawnSync([process.execPath, ...args], { cwd: stage, stdout: 'inherit', stderr: 'inherit' });
   if (p.exitCode !== 0) process.exit(p.exitCode ?? 1);
   // Anthropic's Agent SDK is fetched by the machines that use it, never
   // shipped (features/chat/claudesdk.ts): an executable with its code in it
   // is not one to release.
-  const image = readFileSync(o.out);
-  if (key && o.native) {
-    const missing = missingEmbeddedHelper(image, key, extra);
-    if (missing) {
-      rmSync(o.out, { force: true });
-      throw new Error(`Compiled ${key} executable lacks the staged ${missing}`);
-    }
-  }
-  if (image.includes(SDK_MARKER)) {
-    rmSync(o.out, { force: true });
-    console.error(`${o.out}: it holds @anthropic-ai/claude-agent-sdk's code (a value import of it outside the tests?); removed`);
-    process.exit(1);
-  }
+  const host = readFileSync(runtime);
+  const sha256 = sha256Hex(host);
+  const packed = join(stage, 'host.pack');
+  writeFileSync(packed, packHost(host, SLUG, platform, o.version, { ...extra, 'payload.tar': readFileSync(payload) }));
+  const core = join(stage, platform.startsWith('windows-') ? 'core.exe' : 'core');
+  const build = Bun.spawnSync(['bash', 'native/build.sh', 'core', platform, packed, core], {
+    cwd: join(import.meta.dir, '../..'),
+    env: { ...process.env, CORE_DIGEST: sha256 },
+    stdout: 'inherit',
+    stderr: 'inherit',
+  });
+  if (build.exitCode !== 0) throw new Error('native core build failed');
+  const image = readFileSync(core);
+  await verifyHost(image, SLUG, platform, Boolean(o.hc && o.native), undefined, { requireAllNative, embeddedIds });
+  renameSync(core, resolve(o.out));
   console.log(`${o.out}: ${Object.keys(entries).length} payload files`);
 } finally {
   rmSync(stage, { recursive: true, force: true });

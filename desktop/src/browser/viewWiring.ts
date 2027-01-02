@@ -41,6 +41,7 @@ export interface BrowserViewWiringContext {
   readonly guestClosed: (entry: BrowserViewEntry) => void;
   readonly refocusOpener: (windowId: string, openerViewId: string | undefined) => void;
   readonly sweepLifecycle: () => void;
+  readonly navigated: (wc: BrowserWebContentsLike) => void;
 }
 
 export function syncNavSnapshot(entry: BrowserViewEntry, wc: BrowserWebContentsLike): void {
@@ -94,8 +95,13 @@ export function wireBrowserWebContents(ctx: BrowserViewWiringContext, entry: Bro
     pushNavState(deps, entry);
   });
 
+  on('will-prevent-unload', (event) => {
+    if (entry.rerouting) event.preventDefault();
+  });
+
   on('did-stop-loading', () => {
     entry.loading = false;
+    entry.rerouting = undefined;
     syncNavSnapshot(entry, wc);
     pushNavState(deps, entry);
   });
@@ -110,6 +116,7 @@ export function wireBrowserWebContents(ctx: BrowserViewWiringContext, entry: Bro
 
   on('did-navigate', (_event, url) => {
     entry.error = undefined;
+    ctx.navigated(wc);
     navigated(url);
   });
 

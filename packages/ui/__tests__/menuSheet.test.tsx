@@ -47,6 +47,7 @@ describe('MenuSheet', () => {
     ]);
     const dialog = $('[role="dialog"]')!;
     expect(dialog.getAttribute('aria-modal')).toBe('true');
+    expect(dialog.hasAttribute('data-overlay-box')).toBe(true);
     expect(dialog.classList.contains('page-sheet')).toBe(true);
     const title = $(`#${CSS.escape(dialog.getAttribute('aria-labelledby')!)}`)!;
     expect(title.textContent).toBe('Actions of Ship it');

@@ -4,6 +4,7 @@
 // the working directory. Read at the call: bundles without import.meta (the
 // desktop shell's tests take the hub's modules in) find none.
 import { fileURLToPath } from 'node:url';
+import { dirname, resolve } from 'node:path';
 
 /** The repository's dist/native when running from the sources; undefined
  * in a compiled executable (standalone: Bun's isStandaloneExecutable) and
@@ -13,7 +14,7 @@ export function nativeDevDir(
 ): string | undefined {
   if (standalone) return undefined;
   try {
-    return fileURLToPath(new URL('../../../dist/native', import.meta.url));
+    return resolve(dirname(fileURLToPath(import.meta.url)), '../../../dist/native');
   } catch {
     return undefined;
   }

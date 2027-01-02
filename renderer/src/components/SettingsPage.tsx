@@ -9,7 +9,7 @@ import { SETTINGS_FIND_KEY, useFindTarget } from '../workbench/findTarget';
 import { t } from '../i18n';
 import { useKeys } from '../commands/keybindings';
 import { FileOpenerService, serviceRegistry } from '../plugin-host/platform';
-import { enableSetting, pluginEnabled, PluginSettingsBoundary, usePluginList } from '../plugin-host/registry';
+import { enableSetting, pluginEnabled, PluginSettingsBoundary, useEnabledPlugins, usePluginList } from '../plugin-host/registry';
 import { captureWrite } from '../state/writeContext';
 import { machineScoped, removeUnknownSettings, useSettings, type SettingProblem } from '../core/settings';
 import { canOpenSettingsFile, hubMachine, openSettingsFile } from '../actions/settingsFile';
@@ -25,7 +25,7 @@ import {
   problemText,
   resolvePageLabel,
   settingLabel,
-  shownInRows,
+  shownInRowsFor,
   valueLabel,
 } from './settings/helpers';
 import { useRememberedScroll } from './settings/memory';
@@ -35,6 +35,7 @@ import {
   MACHINE_PAGE,
   pageOf,
   PLUGINS_PAGE,
+  MARKET_PAGE,
   settingsExtra,
   settingsNavigation,
   settingsPages,
@@ -90,16 +91,16 @@ function SettingsBody({ view }: { view: SettingsView }) {
   // Never expose global writes while a machine target is unresolved.
   const machine = view.machine ? machines.find((m) => m.id === view.machine) : undefined;
   const scope = view.machine ?? '';
-  const rows = useMemo(() => st.defs.filter((d) => shownInRows(d) || d.key.startsWith('terminal.colors.')), [st.defs, plugins]);
+  const rows = useMemo(() => st.defs.filter((d) => shownInRowsFor(d, plugins) || d.key.startsWith('terminal.colors.')), [st.defs, plugins]);
   const catalogFor = (target?: MachineState) => {
     const defs = target ? rows.filter((d) => machineScoped(d, target)) : rows;
-    const shown = st.sections.filter((s) => defs.some((d) => d.section === s.id && shownInRows(d)));
+    const shown = st.sections.filter((s) => defs.some((d) => d.section === s.id && shownInRowsFor(d, plugins)));
     const routes = settingsPages({ shown, all: st.sections, plugins, core, machine: target });
     return { defs, routes };
   };
   const { defs, routes } = catalogFor(machine);
   // Suspended plugins still need their settings boundary to offer recovery.
-  const active = plugins.filter((p) => pluginEnabled(p, st.values, scope));
+  const active = useEnabledPlugins(scope);
   const { pages, hidden } = settingsNavigation(routes, active);
   const navGroups = useMemo(() => groupSettingsPages(machine ? pages.filter((p) => p.id !== MACHINE_PAGE) : pages), [pages, machine]);
   const current = routes.some((p) => p.id === page) ? page : pages[0]?.id;
@@ -265,9 +266,11 @@ function SettingsBody({ view }: { view: SettingsView }) {
                 onOpenShortcuts={(q) => setView({ page: KEYS_PAGE, query: q })}
               />
             ) : current === MACHINE_PAGE && machine && Overview ? (
-              <Overview m={machine} onReplaced={(id) => setView({ machine: id, page: MACHINE_PAGE })} />
-            ) : current === PLUGINS_PAGE && !machine ? (
-              <PluginsPage onOpen={go} />
+              <Suspense fallback={null}>
+                <Overview m={machine} onReplaced={(id) => setView({ machine: id, page: MACHINE_PAGE })} />
+              </Suspense>
+            ) : (current === PLUGINS_PAGE || current === MARKET_PAGE) && !machine ? (
+              <PluginsPage market={current === MARKET_PAGE} onOpen={go} />
             ) : Core ? (
               <Suspense fallback={null}>
                 <Core visit={visit} section={sectionRows} />
@@ -291,7 +294,11 @@ function SettingsBody({ view }: { view: SettingsView }) {
                       withSwitch={!machine && !defs.some((d) => d.section === current && d.key === enableSetting(currentPlugin))}
                     />
                   )) ||
-                  (Header && <Header />)
+                  (Header && (
+                    <Suspense fallback={null}>
+                      <Header />
+                    </Suspense>
+                  ))
                 }
                 footer={
                   (CurrentExtra && currentPlugin && (
@@ -303,7 +310,11 @@ function SettingsBody({ view }: { view: SettingsView }) {
                       <CurrentExtra machine={machine?.id} />
                     </PluginSettingsBoundary>
                   )) ||
-                  (Footer && <Footer key={footerRev} />)
+                  (Footer && (
+                    <Suspense fallback={null}>
+                      <Footer key={footerRev} machine={machine?.id} />
+                    </Suspense>
+                  ))
                 }
               />
             )}

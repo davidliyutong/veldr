@@ -307,12 +307,16 @@ describe.skipIf(process.platform === 'win32')('the Agent SDK on a machine', () =
 
     const legacyFeature = defineMachine(chatProtocol, () => ({
       actions: {
-        open: async () => {},
+        open: async () => {
+          throw new Error('unexpected open');
+        },
         restart: async () => {
           throw new Error('unexpected restart');
         },
         sdk: async () => ({ installed: true }),
         sdkUpload: async () => {},
+        runtime: async () => ({ ready: false }),
+        runtimeUpload: async () => {},
       },
     }));
     const rLegacy = await rig({ features: [legacyFeature] });
@@ -359,12 +363,16 @@ describe.skipIf(process.platform === 'win32')('the Agent SDK on a machine', () =
     // 4. Node returning a mismatched version string: refused with sdk_unavailable.
     const wrongVerFeature = defineMachine(chatProtocol, () => ({
       actions: {
-        open: async () => {},
+        open: async () => {
+          throw new Error('unexpected open');
+        },
         restart: async () => {
           throw new Error('unexpected restart');
         },
         sdk: async () => ({ installed: true, version: '0.0.1' }),
         sdkUpload: async () => {},
+        runtime: async () => ({ ready: false }),
+        runtimeUpload: async () => {},
       },
     }));
     const rWrong = await rig({ features: [wrongVerFeature] });

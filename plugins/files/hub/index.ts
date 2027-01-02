@@ -21,12 +21,15 @@ import {
   MAX_UPLOAD,
   MAX_USAGE_PATHS,
   MAX_WRITE,
+  MAX_FILTER_LINE,
   entry,
   filesProtocol,
+  filterEvent,
   result,
   type Change,
   type Entry,
   type Result,
+  type SaveParams,
 } from '../protocol.ts';
 import { excludeProblem } from '../shared/settings.ts';
 import { watchPaths } from '../../../backend/plugin-api/watches.ts';
@@ -36,7 +39,10 @@ import {
   type ResumableMeta,
   parseResumableMeta,
   uploadFailure,
-  remapUploadFail,
+  openUpload,
+  uploadBody,
+  queryUpload,
+  abortUpload,
   contentLength,
   wholeNumber,
 } from '../../../backend/plugin-api/transfer.ts';
@@ -70,20 +76,23 @@ export function auditTargets(
   if (p.dir) fields.dir = p.dir;
 }
 
-/** A save's query: path, and the state the editor loaded the file in
- * (mtime, in milliseconds since 1970, before it for an older file; size),
- * or new=1 for a file that must not exist, or force=1. */
-export function writeParams(q: URLSearchParams): { path: string; expect?: Entry; force?: true } {
-  const path = q.get('path') ?? '';
-  if (!path) throw new Fail('bad_request', 400, 'path required');
-  if (q.get('force') === '1') return { path, force: true };
-  if (q.get('new') === '1') return { path };
+// Require one explicit intent. A baseline alone used to require an
+// existing file and cannot authorize recreating a missing one.
+export function writeParams(q: URLSearchParams): SaveParams {
+  const path = q.get('path');
+  const modes = ['new', 'force', 'recreate'].filter((key) => q.has(key));
+  if (!path || modes.length !== 1 || q.getAll(modes[0]).length !== 1 || q.get(modes[0]) !== '1')
+    throw new Fail('bad_request', 400, 'path and one save mode required');
+  if (modes[0] !== 'recreate') {
+    if (q.has('mtime') || q.has('size') || q.has('sha256')) throw new Fail('bad_request', 400, 'unexpected save baseline');
+    return { path, mode: modes[0] === 'new' ? 'create' : 'overwrite' };
+  }
   const mtime = wholeNumber(q.get('mtime'), true);
   const size = wholeNumber(q.get('size'));
-  if (mtime === undefined || size === undefined) throw new Fail('bad_request', 400, 'mtime and size, new=1 or force=1 required');
+  if (mtime === undefined || size === undefined) throw new Fail('bad_request', 400, 'mtime and size required');
   const sha256 = q.get('sha256');
   if (sha256 !== null && !/^[0-9a-f]{64}$/.test(sha256)) throw new Fail('bad_request', 400, 'invalid sha256');
-  return { path, expect: { path, exists: true, size, mtime, ...(sha256 ? { sha256 } : {}) } };
+  return { path, mode: 'updateOrCreate', expect: { size, mtime, ...(sha256 ? { sha256 } : {}) } };
 }
 
 /** An upload's query (and optional X-Upload-* headers): path, replace=1 to
@@ -96,8 +105,6 @@ export function uploadParams(q: URLSearchParams, headers?: Headers): { path: str
   return { path, ...(q.get('replace') === '1' ? { replace: true as const } : {}), ...meta };
 }
 
-/** The status of a failure the agent answered with code, as for every
- * action (offline 409, transport 502, not_found 404, others 400). */
 /** A save refused because the file changed since the editor loaded it:
  * 409 with the file's state now (current), which the editor offers to
  * reload or overwrite. */
@@ -126,44 +133,43 @@ export function conflictOf(message: string): Entry {
   return r.success ? r.data : { path: '', exists: false, size: 0, mtime: 0 };
 }
 
-/** Runs an action that takes a body (write, upload): its reply, the body as
- * chunks, then the line with the result. */
+function uploaded(rep: Reply): Result {
+  if (!rep.ok) throw uploadFailure(rep, true);
+  const st = rep.stat;
+  if (!st?.path) throw new Fail('invalid_result', 502, 'missing upload stat');
+  return {
+    paths: [st.path],
+    entry: { path: st.path, exists: true, size: st.size, mtime: st.mtime, ...(st.is_dir ? { is_dir: true } : { stamp: st.stamp }) },
+  };
+}
+
+/** A conditional save uses the plugin's own preconditions and receipt. */
 async function send(
   open: Context['open'],
   m: Machine,
-  action: 'write' | 'writeChecked' | 'upload',
-  params: Record<string, unknown> & { path: string },
+  params: SaveParams,
   body: Uint8Array | Request,
   limit: number,
   signal: AbortSignal,
-  opts: { earlyReply?: boolean; offset?: number } = {},
 ): Promise<Result> {
-  const wireParams = opts.earlyReply ? { ...params, earlyReply: true } : params;
-  let init: unknown;
   let conn: AgentStream;
   try {
-    ({ result: init, conn } = await open(m, filesProtocol, action, wireParams as never, { signal }));
+    ({ conn } = await open(m, filesProtocol, 'save', params, { signal }));
   } catch (e) {
-    if (action === 'writeChecked' && e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message))
-      throw new Fail('outdated', 400, "the machine's node cannot verify file digests");
-    if (action === 'upload') remapUploadFail(e);
+    if (e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message))
+      throw new Fail('outdated', 400, "the machine's node cannot enforce save preconditions");
     throw e;
-  }
-  if ((opts.offset ?? 0) > 0 && !(init as { upload?: unknown }).upload) {
-    conn.reader.release();
-    conn.stream.destroy();
-    throw new Fail('outdated', 409, "the machine's node does not support resumable uploads");
   }
   let rep: Reply;
   try {
-    rep = await sendChunks(conn, body, limit, { earlyReply: opts.earlyReply });
+    rep = await sendChunks(conn, body, limit, { signal });
   } catch (e) {
     if (e instanceof Fail) throw e;
     throw new Fail('transport', 502, (e as Error).message);
   }
   if (!rep.ok) throw uploadFailure(rep, true);
   const r = result.safeParse(rep.plugin ?? {});
-  if (!r.success) throw new Fail('invalid_result', 502, `files.${action}: ${r.error.message}`);
+  if (!r.success) throw new Fail('invalid_result', 502, `files.save: ${r.error.message}`);
   return r.data;
 }
 
@@ -220,45 +226,21 @@ export const filesPlugin = (o: FilesOptions = {}) =>
       return c.json({ entries });
     });
 
-    // Bounded recursive file/dir search under ?dir= for @ path completion
-    // (match=fuzzy, .gitignore-aware) and the file explorer's whole-project
-    // filename filter (match=name, optional regex/hidden/exclude).
-    api.get('/find', async (c) => {
+    /** What a search below ?dir= is asked for, checked. */
+    const searchParams = (c: Ctx, machine: Machine) => {
       const q = queryOf(c);
       const dir = q.get('dir') ?? '';
       if (!dir || Buffer.byteLength(dir) > 4096 || dir.includes('\0')) throw new Fail('bad_request', 400, 'dir required');
-      assertLocalHubPathAllowed({
-        machine: c.var.machine,
-
-        action: HubFileAction.Read,
-        paths: [dir],
-        settingsPath: ctx.settings.path,
-      });
+      assertLocalHubPathAllowed({ machine, action: HubFileAction.Read, paths: [dir], settingsPath: ctx.settings.path });
       const query = q.get('query') ?? '';
       if (Buffer.byteLength(query) > 256 || /[\0\r\n]/.test(query)) throw new Fail('bad_request', 400, 'invalid query');
-      const limitRaw = q.get('limit');
-      let limit: number | undefined;
-      if (limitRaw !== null && limitRaw !== '') {
-        if (!/^\d+$/.test(limitRaw)) throw new Fail('bad_request', 400, 'limit must be an integer');
-        const n = Number(limitRaw);
-        if (n < 1 || n > MAX_FIND_LIMIT) throw new Fail('bad_request', 400, `limit must be between 1 and ${MAX_FIND_LIMIT}`);
-        limit = n;
-      }
-      const matchRaw = q.get('match');
-      let match: 'fuzzy' | 'name' | undefined;
-      if (matchRaw !== null && matchRaw !== '') {
-        if (matchRaw !== 'fuzzy' && matchRaw !== 'name') throw new Fail('bad_request', 400, 'match must be fuzzy or name');
-        match = matchRaw;
-      }
-      const parseFlag = (key: string): boolean | undefined => {
+      const flag = <K extends string>(key: K): { [k in K]?: boolean } => {
         const v = q.get(key);
-        if (v === null || v === '') return undefined;
-        if (v === '1' || v === 'true') return true;
-        if (v === '0' || v === 'false') return false;
+        if (v === null || v === '') return {};
+        if (v === '1' || v === 'true') return { [key]: true } as { [k in K]?: boolean };
+        if (v === '0' || v === 'false') return { [key]: false } as { [k in K]?: boolean };
         throw new Fail('bad_request', 400, `${key} must be 1 or 0`);
       };
-      const regex = parseFlag('regex');
-      const hidden = parseFlag('hidden');
       let exclude: string[] | undefined;
       if (q.has('exclude')) {
         const raw = q.getAll('exclude');
@@ -266,19 +248,24 @@ export const filesPlugin = (o: FilesOptions = {}) =>
         const problem = excludeProblem(exclude);
         if (problem) throw new Fail('bad_request', 400, problem);
       }
+      return { q, flag, query, below: { dir, ...flag('hidden'), ...(exclude !== undefined ? { exclude } : {}) } };
+    };
+
+    // Bounded recursive file/dir search under ?dir= for @ path completion.
+    api.get('/find', async (c) => {
+      const { q, query, below } = searchParams(c, c.var.machine);
+      const limitRaw = q.get('limit');
+      let limit: number | undefined;
+      if (limitRaw !== null && limitRaw !== '') {
+        if (!/^\d+$/.test(limitRaw)) throw new Fail('bad_request', 400, 'limit must be an integer');
+        limit = Number(limitRaw);
+        if (limit < 1 || limit > MAX_FIND_LIMIT) throw new Fail('bad_request', 400, `limit must be between 1 and ${MAX_FIND_LIMIT}`);
+      }
       const res = await ctx.call(
         c.var.machine,
         filesProtocol,
         'find',
-        {
-          dir,
-          ...(query ? { query } : {}),
-          ...(limit !== undefined ? { limit } : {}),
-          ...(match !== undefined ? { match } : {}),
-          ...(regex !== undefined ? { regex } : {}),
-          ...(hidden !== undefined ? { hidden } : {}),
-          ...(exclude !== undefined ? { exclude } : {}),
-        },
+        { ...below, ...(query ? { query } : {}), ...(limit !== undefined ? { limit } : {}) },
         { signal: c.req.raw.signal },
       );
       // A search of home (or /) reaches the hub's state directory below
@@ -286,6 +273,48 @@ export const filesPlugin = (o: FilesOptions = {}) =>
       const denied = localHubReadDenier({ machine: c.var.machine, settingsPath: ctx.settings.path });
       noStore(c);
       return c.json(denied ? { ...res, matches: res.matches.filter((m) => !denied(m.path)) } : res);
+    });
+
+    // Every name below ?dir= the explorer's filter matches, as NDJSON lines
+    // (filterEvent) while the machine finds them; the walk ends with the request.
+    api.get('/filter', async (c) => {
+      const { flag, query, below } = searchParams(c, c.var.machine);
+      if (!query) throw new Fail('bad_request', 400, 'query required');
+      const { conn } = await ctx.open(
+        c.var.machine,
+        filesProtocol,
+        'filter',
+        { ...below, query, ...flag('regex'), ...flag('noIgnore') },
+        { signal: c.req.raw.signal },
+      );
+      const denied = localHubReadDenier({ machine: c.var.machine, settingsPath: ctx.settings.path });
+      const close = () => void conn.stream.destroy();
+      c.req.raw.signal.addEventListener('abort', close, { once: true });
+      const text = new TextEncoder();
+      const body = new ReadableStream<Uint8Array>({
+        async pull(out) {
+          try {
+            let ev = filterEvent.parse(JSON.parse(await conn.reader.line(MAX_FILTER_LINE)));
+            if ('matches' in ev && denied) ev = { matches: ev.matches.filter((m) => !denied(m.path)) };
+            out.enqueue(text.encode(JSON.stringify(ev) + '\n'));
+            if (!('end' in ev)) return;
+            out.close();
+          } catch {
+            // Without its end line the client knows the answer is cut.
+            out.error(new Fail('transport', 502, 'the search ended early'));
+          }
+          c.req.raw.signal.removeEventListener('abort', close);
+          close();
+        },
+        cancel: close,
+      });
+      return new Response(body, {
+        headers: {
+          'Content-Type': 'application/x-ndjson; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
     });
 
     // The selection can exceed the URL limit. Abort the walk with the request.
@@ -357,7 +386,7 @@ export const filesPlugin = (o: FilesOptions = {}) =>
       const p = writeParams(queryOf(c));
       const size = contentLength(c.req.raw);
       auditTargets(c.var.audit, p);
-      if (p.force) c.var.audit.force = true;
+      if (p.mode === 'overwrite') c.var.audit.force = true;
       assertLocalHubPathAllowed({
         machine: c.var.machine,
 
@@ -368,15 +397,7 @@ export const filesPlugin = (o: FilesOptions = {}) =>
       if (size > maxWrite) throw new Fail('too_large', 413, `more than ${maxWrite} bytes`);
       let r: Result;
       try {
-        r = await send(
-          ctx.open,
-          c.var.machine,
-          p.expect?.sha256 ? 'writeChecked' : 'write',
-          p,
-          c.req.raw,
-          maxWrite,
-          AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(WRITE_MS)]),
-        );
+        r = await send(ctx.open, c.var.machine, p, c.req.raw, maxWrite, AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(WRITE_MS)]));
       } catch (e) {
         if (e instanceof Fail && e.code === 'conflict') throw new Conflict(conflictOf(e.message));
         throw e;
@@ -389,7 +410,7 @@ export const filesPlugin = (o: FilesOptions = {}) =>
     // Copies a file directly from another machine into a folder on this
     // machine (as /p/files/upload, supporting replace=true and resumable
     // uploadId/offset): reads Op.FsRead on the source machine and pipes
-    // straight into files.upload on this machine, streaming NDJSON progress.
+    // into a guarded Op.FsWrite, streaming NDJSON progress.
     api.post(
       '/copy-from',
       jsonBody(
@@ -425,27 +446,22 @@ export const filesPlugin = (o: FilesOptions = {}) =>
           { from, fromPath, offset, maxUpload, uploadId, sourceFingerprint },
           async (opened, effectiveFp, options) => {
             c.var.audit.size = opened.stat.size;
-            const params = {
-              path,
-              ...(replace ? { replace: true } : {}),
-              earlyReply: true,
-              ...(uploadId ? { uploadId, offset, totalBytes: opened.stat.size } : {}),
-              ...(effectiveFp ? { sourceFingerprint: effectiveFp } : {}),
-              ...(offset > 0 ? { verifyPrefix: true } : {}),
-            };
-            try {
-              const { result: init, conn } = await ctx.open(c.var.machine, filesProtocol, 'upload', params, options);
-              return { conn, offset: init.upload?.offset, prefix: init.upload?.prefixSha256 };
-            } catch (e) {
-              remapUploadFail(e);
-            }
+            return openUpload(
+              c.var.machine,
+              { path, guarded: true },
+              {
+                mode: replace ? 'overwrite' : 'rename',
+                ...(uploadId ? { uploadId, offset, totalBytes: opened.stat.size } : {}),
+                sourceFingerprint: effectiveFp,
+              },
+              options,
+              offset > 0,
+            );
           },
           (rep) => {
-            if (!rep.ok) throw uploadFailure(rep, true);
-            const parsed = result.safeParse(rep.plugin ?? {});
-            if (!parsed.success) throw new Fail('invalid_result', 502, `files.copy_from: ${parsed.error.message}`);
-            noteMutated([path, ...(parsed.data.paths ?? [])]);
-            return { t: 'done', result: parsed.data };
+            const result = uploaded(rep);
+            noteMutated([path, ...(result.paths ?? [])]);
+            return { t: 'done', result };
           },
         );
       },
@@ -459,7 +475,6 @@ export const filesPlugin = (o: FilesOptions = {}) =>
       const noteMutated = afterWrite(c.var.machine);
       const p = uploadParams(queryOf(c), c.req.raw.headers);
       const size = contentLength(c.req.raw);
-      const offset = p.offset ?? 0;
       auditTargets(c.var.audit, p);
       c.var.audit.size = size;
       if (p.replace || p.mode === 'overwrite') c.var.audit.replace = true;
@@ -471,14 +486,15 @@ export const filesPlugin = (o: FilesOptions = {}) =>
         paths: [p.path],
         settingsPath: ctx.settings.path,
       });
-      if (size > maxUpload || (size >= 0 && offset + size > maxUpload) || (p.totalBytes !== undefined && p.totalBytes > maxUpload)) {
-        throw new Fail('too_large', 413, `more than ${maxUpload} bytes`);
-      }
-      const remainingLimit = Math.max(0, maxUpload - offset);
-      const r = await send(ctx.open, c.var.machine, 'upload', p, c.req.raw, remainingLimit, c.req.raw.signal, {
-        earlyReply: true,
-        offset,
-      });
+      const r = uploaded(
+        await uploadBody(
+          c.var.machine,
+          { path: p.path, guarded: true },
+          { ...p, mode: p.mode ?? (p.replace ? 'overwrite' : 'rename') },
+          c.req.raw,
+          maxUpload,
+        ),
+      );
       noteMutated([p.path, ...(r.paths ?? [])]);
       noStore(c);
       return c.json(r);
@@ -487,37 +503,17 @@ export const filesPlugin = (o: FilesOptions = {}) =>
     // Queries persisted byte offset and lease expiry of a resumable explorer upload.
     api.get('/uploads/:uploadId', async (c) => {
       const uploadId = c.req.param('uploadId') ?? '';
-      if (!UPLOAD_ID_RE.test(uploadId)) throw new Fail('bad_request', 400, 'invalid uploadId');
-      let res;
-      try {
-        res = await ctx.call(c.var.machine, filesProtocol, 'uploadQuery', { uploadId }, { signal: c.req.raw.signal });
-      } catch (e) {
-        if (e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message)) {
-          throw new Fail('not_found', 404, 'upload not found');
-        }
-        throw e;
-      }
-      if (!res.lease) throw new Fail('not_found', 404, 'upload not found');
+      const result = await queryUpload(c.var.machine, uploadId, c.req.raw.signal);
       noStore(c);
-      return c.json(res.lease);
+      return c.json(result);
     });
 
-    // Explicitly aborts and deletes a resumable explorer upload's staged temp file.
     api.delete('/uploads/:uploadId', async (c) => {
       const uploadId = c.req.param('uploadId') ?? '';
-      if (!UPLOAD_ID_RE.test(uploadId)) throw new Fail('bad_request', 400, 'invalid uploadId');
       c.var.audit.uploadId = uploadId;
-      try {
-        const res = await ctx.call(c.var.machine, filesProtocol, 'uploadAbort', { uploadId }, { signal: c.req.raw.signal });
-        noStore(c);
-        return c.json(res);
-      } catch (e) {
-        if (e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message)) {
-          noStore(c);
-          return c.json({ removed: false });
-        }
-        throw e;
-      }
+      const result = await abortUpload(c.var.machine, uploadId, c.req.raw.signal);
+      noStore(c);
+      return c.json(result);
     });
 
     // Reveal in Finder: only for the hub's own machine (its agent runs on

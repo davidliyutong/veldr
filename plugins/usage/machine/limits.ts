@@ -364,7 +364,8 @@ async function codexFromLog(e: UsageEnv, home: string, force = false): Promise<A
   let newest: { path: string; stamp: string; mtimeNs: bigint } | undefined;
   for (const d of ['sessions', 'archived_sessions']) {
     const root = posix.join(home, d);
-    for (const rel of await walk(root, (p) => posix.basename(p).startsWith('rollout-') && p.endsWith('.jsonl'), e.signal)) {
+    const { files } = await walk(root, (p) => posix.basename(p).startsWith('rollout-') && p.endsWith('.jsonl'), e.signal);
+    for (const rel of files) {
       try {
         const path = posix.join(root, rel);
         const st = await lstat(path, { bigint: true });

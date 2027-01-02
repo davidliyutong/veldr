@@ -1,4 +1,4 @@
-import { isHtmlElement } from '@workspace/ui/window';
+import { isHtmlElement, useWindow } from '@workspace/ui/window';
 // The file explorer's panel: a tree of a machine's files rooted at the
 // focused terminal's directory (or a directory chosen in the crumbs of its
 // header's scope row), as VS Code's explorer is: expand and collapse, a
@@ -16,7 +16,20 @@ import { isHtmlElement } from '@workspace/ui/window';
 
 import { setClipboard, useFileClipboard } from './clipboard';
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ChevronsDownUp, Download, Eye, EyeOff, FileText, FolderPlus, FolderSync, Info, RefreshCw, Regex, Trash2 } from 'lucide-react';
+import {
+  ChevronsDownUp,
+  Download,
+  Eye,
+  EyeOff,
+  FilterX,
+  FileText,
+  FolderPlus,
+  FolderSync,
+  Info,
+  RefreshCw,
+  Regex,
+  Trash2,
+} from 'lucide-react';
 
 import { useTerms } from '@host/terminals';
 import { PanelInstance, recentDirectory, useWorkbenchTarget } from '@host/panelScope';
@@ -32,7 +45,16 @@ import { isDeleteKey, isRenameKey, isToggleKey } from '@host/rowKeys';
 import { useSize } from '@host/sizes';
 import { revealTop, useScrollView, visibleRange } from '@workspace/ui/windowed';
 import { TreeRow, TreeRowHints } from '@host/treeRow';
-import { TypeAhead, clickAdds, clickSelection, navigationKey, selectBand, stepId, type Selection } from '@workspace/ui/selection';
+import {
+  FoldClicks,
+  TypeAhead,
+  clickAdds,
+  clickSelection,
+  navigationKey,
+  selectBand,
+  stepId,
+  type Selection,
+} from '@workspace/ui/selection';
 import { Marquee, useMarquee } from '@workspace/ui/useMarquee';
 import { FileIcon } from '@workspace/session-views/fileIcons';
 import { PathBar, pathEditKey } from '@host/pathBar';
@@ -48,7 +70,9 @@ import {
   PlaceholderRows,
   SelectionBar,
   usePanelHeader,
+  usePanelShown,
   useSelectionMode,
+  useWhenShown,
   type ActionBarItem,
 } from '@workspace/ui';
 import { decorationsOf, useDecorationVersion, useShownDirs } from './decorations';
@@ -59,6 +83,7 @@ import {
   compileFilter,
   filterHighlight,
   filterSearchKey,
+  flushKeptTrees,
   getLastAutoRevealed,
   getScrollMemory,
   navRows,
@@ -75,6 +100,7 @@ import {
   setExpanded,
   setFilter,
   setFilterRegex,
+  setNoIgnore,
   setFollow,
   setHidden,
   setLastAutoRevealed,
@@ -88,6 +114,7 @@ import {
   treeRows,
   useUsedExplorer,
   within,
+  type Edit,
   type Row,
   type TreeState,
 } from './tree';
@@ -123,6 +150,8 @@ import './files.css';
 
 /** How often the shown directories are checked for changes. */
 export const POLL_MS = 2000;
+/** Trailing throttle interval for persisting scroll position while scrolling. */
+export const SCROLL_SAVE_MS = 150;
 /** The DownloadURL of rows dragged out of the page ("type:name:url", as
  * Chromium takes it): one file as itself, anything else as the zip the
  * hub makes, named as the hub names it. */
@@ -162,15 +191,46 @@ export function rootFor(
   return here ?? recent ?? recentDirectory(m, ws) ?? home ?? '/';
 }
 
+/** Whether the name of edit is typed in row. */
+const isEditRow = (row: Row, edit: Edit): boolean => row.path === edit.path && (row.creating ?? 'rename') === edit.kind;
+
+function decorationsForDir(m: string, dir: string, _version: number) {
+  return decorationsOf(m, dir);
+}
+
+const termsStore = useTerms;
+const clipboardStore = useFileClipboard;
+const usedExplorerStore = useUsedExplorer;
+const decorationVersionStore = useDecorationVersion;
+
 export function FilesPanel() {
+  const shown = usePanelShown();
   // Target machine, workspace and active directory from the unified platform
   // scope: tracks the focused/recent pane directory on the target machine
   // even when locked to a background machine.
-  const scope = useWorkbenchTarget('files');
+  const scope = useWorkbenchTarget('files', { enabled: shown });
   const m = scope.m ?? null;
   const home = scope.home;
 
-  const layout = useTerms((s) => (m ? s.machines[m]?.layout : undefined));
+  const ownerWindow = useWindow();
+  // Narrow subscription to just the active editor pane & path string so
+  // unrelated terminal title/status/layout updates never re-render FilesPanel.
+  const activeEditorKey = useWhenShown(
+    termsStore,
+    (s) => {
+      const layout = m ? s.machines[m]?.layout : undefined;
+      if (!layout) return undefined;
+      const selectedWs = L.selectedWorkspace(layout);
+      const tab = selectedWs?.tabs[selectedWs.selected];
+      if (!tab?.focused) return undefined;
+      const leaf = L.leafOf(tab.root, tab.focused);
+      if (!leaf || !L.isPluginLeaf(leaf) || leaf.view.plugin !== FILES_PLUGIN || leaf.view.kind !== EDITOR_VIEW) return undefined;
+      const path = typeof leaf.view.path === 'string' ? leaf.view.path : '';
+      return path ? `${tab.focused}\u0000${path}` : undefined;
+    },
+    shown,
+  );
+  const activeEditorPath = activeEditorKey ? activeEditorKey.slice(activeEditorKey.indexOf('\u0000') + 1) : undefined;
   const followed = scope.focusedDir;
   const recent = scope.recentDir;
   const ws = scope.wsId;
@@ -178,28 +238,32 @@ export function FilesPanel() {
   const instance = useContext(PanelInstance);
   const tree = useMemo(() => treeOf(instance), [instance]);
   const T = useCallback(<R,>(fn: () => R): R => inTree(tree, fn), [tree]);
-  const s = tree.store();
-  const clipboard = useFileClipboard();
-  const revealTick = tree.reveal((r) => r.seq);
-  const revealTarget = tree.reveal((r) => r.path);
+  const s = useWhenShown(tree.store, (st) => st, shown);
+  const clipboard = useWhenShown(clipboardStore, (c) => c, shown);
+  const revealTick = useWhenShown(tree.reveal, (r) => r.seq, shown);
+  const revealTarget = useWhenShown(tree.reveal, (r) => r.path, shown);
   // The explorer used last is the one the decorations' providers follow
-  // (useShownDirs): one machine's folders at a time.
-  const used = useUsedExplorer((u) => u.id === instance);
+  // (useShownDirs): one machine's folders at a time. Paused while hidden.
+  const used = useWhenShown(usedExplorerStore, (u) => u.id === instance, shown);
   useEffect(() => {
+    if (!shown) return;
     const u = useUsedExplorer.getState();
     if (!u.id || !u.mounted.includes(u.id)) useUsedExplorer.setState({ id: instance });
     useUsedExplorer.setState((x) => ({ mounted: [...x.mounted, instance] }));
-    return () =>
+    return () => {
       useUsedExplorer.setState((x) => {
         const i = x.mounted.indexOf(instance);
         const mounted = i < 0 ? x.mounted : [...x.mounted.slice(0, i), ...x.mounted.slice(i + 1)];
         return { mounted, id: x.id === instance && !mounted.includes(instance) ? mounted[mounted.length - 1] : x.id };
       });
-  }, [instance]);
+      if (!useUsedExplorer.getState().id) useShownDirs.setState({ m: undefined, dirs: [] });
+    };
+  }, [instance, shown]);
   const use = () => {
     if (useUsedExplorer.getState().id !== instance) useUsedExplorer.setState({ id: instance });
   };
-  useDecorationVersion((d) => d.v);
+  const decorationVersion = useWhenShown(decorationVersionStore, (d) => d.v, shown);
+  const [folderClicks] = useState(() => new FoldClicks());
   const treeRef = useRef<HTMLDivElement>(null);
   const [drop, setDrop] = useState<string>();
   // Rows are --h-row high, which scales with the UI font size.
@@ -210,23 +274,33 @@ export function FilesPanel() {
   // opens nothing.
   const mode = useSelectionMode();
 
-  // The active editor file in the currently shown workspace/tab, if any.
-  const activeEditor = useMemo(() => {
-    if (!m || !layout) return undefined;
-    const selectedWs = L.selectedWorkspace(layout);
-    const tab = selectedWs?.tabs[selectedWs.selected];
-    if (!tab?.focused) return undefined;
-    const leaf = L.leafOf(tab.root, tab.focused);
-    if (!leaf || !L.isPluginLeaf(leaf) || leaf.view.plugin !== FILES_PLUGIN || leaf.view.kind !== EDITOR_VIEW) return undefined;
-    const path = typeof leaf.view.path === 'string' ? leaf.view.path : '';
-    return path ? { pane: tab.focused, path } : undefined;
-  }, [m, layout]);
+  const scrollSaveRef = useRef<{ m: string; root: string; top: number; timer?: ReturnType<typeof setTimeout> } | undefined>(undefined);
+  const flushScrollSave = useCallback(() => {
+    const pending = scrollSaveRef.current;
+    if (!pending) return;
+    scrollSaveRef.current = undefined;
+    if (pending.timer !== undefined) clearTimeout(pending.timer);
+    T(() => setScrollMemory(pending.m, pending.root, pending.top));
+  }, [T]);
+  useLayoutEffect(() => flushScrollSave, [m, s.m, s.root, flushScrollSave]);
+  useEffect(() => {
+    const onPageHide = () => {
+      flushScrollSave();
+      flushKeptTrees();
+    };
+    ownerWindow?.addEventListener('pagehide', onPageHide);
+    return () => ownerWindow?.removeEventListener('pagehide', onPageHide);
+  }, [ownerWindow, flushScrollSave]);
+
+  useLayoutEffect(() => {
+    if (!shown) flushScrollSave();
+  }, [shown, flushScrollSave]);
 
   // The directories shown, for decoration providers: the explorer used last's.
   const shownKey = s.m === m && s.root ? shownDirs(s).sort().join('\n') : '';
   useEffect(() => {
-    if (used) useShownDirs.setState({ m: shownKey && m ? m : undefined, dirs: shownKey ? shownKey.split('\n') : [] });
-  }, [m, shownKey, used]);
+    if (shown && used) useShownDirs.setState({ m: shownKey && m ? m : undefined, dirs: shownKey ? shownKey.split('\n') : [] });
+  }, [m, shownKey, used, shown]);
   useEffect(
     () => () => {
       if (!useUsedExplorer.getState().id) useShownDirs.setState({ m: undefined, dirs: [] });
@@ -237,41 +311,43 @@ export function FilesPanel() {
   // The root (rootFor), taken before the panel is painted: another
   // machine's tree is never drawn, nor asked about, under this one's.
   useLayoutEffect(() => {
-    if (!m) return;
+    if (!m || !shown) return;
+    flushScrollSave();
     const st = tree.store.getState();
     T(() => showRoot(m, rootFor(st, m, ws, followed, home, recent), ws));
-  }, [m, ws, followed, recent, s.follow, home, tree]);
+  }, [m, ws, followed, recent, s.follow, home, tree, flushScrollSave, T, shown]);
 
   // Auto-reveal and highlight the active editor file when it changes (while
   // staying within the current root, without changing the user's root).
-  useEffect(
-    () =>
-      T(() => {
-        if (!activeEditor) {
-          setLastAutoRevealed(undefined);
-          return;
-        }
-        if (!m || s.m !== m || !s.root) return;
-        if (!within(activeEditor.path, s.root) || activeEditor.path === s.root) {
-          setLastAutoRevealed(undefined);
-          return;
-        }
-        const key = `${m}\u0000${s.root}\u0000${activeEditor.pane}\u0000${activeEditor.path}`;
-        if (key === getLastAutoRevealed()) return;
-        setLastAutoRevealed(key);
-        revealVisiblePath(activeEditor.path);
-      }),
-    [m, s.m, s.root, activeEditor, T],
-  );
+  useEffect(() => {
+    if (!shown) return;
+    return T(() => {
+      if (!activeEditorKey || !activeEditorPath) {
+        setLastAutoRevealed(undefined);
+        return;
+      }
+      if (!m || s.m !== m || !s.root) return;
+      if (!within(activeEditorPath, s.root) || activeEditorPath === s.root) {
+        setLastAutoRevealed(undefined);
+        return;
+      }
+      const key = `${m}\u0000${s.root}\u0000${activeEditorKey}`;
+      if (key === getLastAutoRevealed()) return;
+      setLastAutoRevealed(key);
+      revealVisiblePath(activeEditorPath);
+    });
+  }, [m, s.m, s.root, activeEditorKey, activeEditorPath, T, shown]);
 
   // The hub's watches of the shown directories tell their changes sooner,
   // and gone.ts's unified batched fallback poller covers any unpushed
   // directories (older nodes, network file systems, or past MAX_PUSHED)
   // without running a second overlapping stat timer here.
-  const available = !!m;
+  const available = !!m && shown;
   useEffect(() => (available ? T(followDirs) : undefined), [T, available]);
   // Whether its menus offer Reveal in Finder.
-  useEffect(() => loadRevealable(m ?? undefined), [m]);
+  useEffect(() => {
+    if (shown) loadRevealable(m ?? undefined);
+  }, [m, shown]);
   // Leaving the selection mode leaves nothing checked.
   const wasMode = useRef(mode.on);
   useEffect(() => {
@@ -281,8 +357,9 @@ export function FilesPanel() {
 
   const rows = useMemo(
     () => treeRows(s),
-    [s.m, s.root, s.dirs, s.expanded, s.hidden, s.filter, s.filterRegex, s.filterSearch, s.edit, s.exclude, s.sort],
+    [s.m, s.root, s.dirs, s.expanded, s.hidden, s.filter, s.filterRegex, s.noIgnore, s.filterSearch, s.edit, s.exclude, s.sort],
   );
+  const compiledFilter = useMemo(() => compileFilter(s.filter, s.filterRegex), [s.filter, s.filterRegex]);
   const kinds = useMemo(() => new Map(rows.map((r) => [r.path, r.dir])), [rows]);
   const isDir = (p: string) => kinds.get(p) ?? p === s.root;
 
@@ -299,7 +376,10 @@ export function FilesPanel() {
    * to a shorter root's rows, a restore), not the user's, and records
    * nothing. */
   const lastScroll = useRef(0);
-  const pendingReveal = useRef<string | undefined>(undefined);
+  /** The row to scroll to once the tree has it: a path's, or that of the
+   * name being typed (a new entry's row has its folder's path). */
+  const pendingReveal = useRef<string | Edit | undefined>(undefined);
+  const prevEdit = useRef<Edit | undefined>(undefined);
   const prevCursor = useRef<string | undefined>(s.cursor);
   const prevRevealSeq = useRef(revealTick);
 
@@ -351,7 +431,9 @@ export function FilesPanel() {
     [view.ref],
   );
 
-  // Keep the cursor's row (or an explicitly/auto-revealed row) in view.
+  // Keep the cursor's row (or an explicitly/auto-revealed row, or the one a
+  // name is typed in) in view.
+  const editRow = s.edit ? rows.findIndex((r) => isEditRow(r, s.edit!)) : -1;
   useEffect(() => {
     if (revealTick !== prevRevealSeq.current) {
       prevRevealSeq.current = revealTick;
@@ -361,15 +443,19 @@ export function FilesPanel() {
       prevCursor.current = s.cursor;
       pendingReveal.current = s.cursor;
     }
+    if (s.edit !== prevEdit.current) {
+      if (s.edit || pendingReveal.current === prevEdit.current) pendingReveal.current = s.edit;
+      prevEdit.current = s.edit;
+    }
     const el = treeRef.current;
     const target = pendingReveal.current;
     if (!el || !target || !el.clientHeight) return;
-    const i = rows.findIndex((r) => r.path === target);
+    const i = typeof target === 'string' ? rows.findIndex((r) => r.path === target && !r.creating) : editRow;
     if (i >= 0) {
       el.scrollTop = revealTop(el.scrollTop, el.clientHeight, i * ROW_HEIGHT, (i + 1) * ROW_HEIGHT);
       pendingReveal.current = undefined;
     }
-  }, [s.cursor, revealTick, revealTarget, rows, ROW_HEIGHT]);
+  }, [s.cursor, s.edit, editRow, revealTick, revealTarget, rows, ROW_HEIGHT]);
 
   // ---- a band dragged from the tree's empty space selects the rows it
   // covers; the rows themselves are dragged (moved, copied, dropped into a
@@ -407,7 +493,10 @@ export function FilesPanel() {
   };
 
   const editPath = useRef<(() => void) | null>(null);
-  const goTo = (path: string) => T(() => navigate({ kind: 'visit', root: path }));
+  const goTo = (path: string) => {
+    flushScrollSave();
+    T(() => navigate({ kind: 'visit', root: path }));
+  };
   const submit = async (value: string, signal: AbortSignal) => {
     const typed = value.trim();
     if (!m || !typed) return folderProblemText('missing');
@@ -415,8 +504,10 @@ export function FilesPanel() {
     const path = typed.startsWith('/') || typed === '~' || typed.startsWith('~/') ? typed : join(root, typed);
     try {
       const listing = await fileRead('directory', signal, () => listTypedFolder(m, path, signal));
-      if (tree.generation === generation && tree.store.getState().ws === s.ws && !signal.aborted)
+      if (tree.generation === generation && tree.store.getState().ws === s.ws && !signal.aborted) {
+        flushScrollSave();
         T(() => navigate({ kind: 'listed', listing }));
+      }
     } catch (error) {
       const problem = folderProblem(error);
       if (problem) return folderProblemText(problem);
@@ -477,8 +568,18 @@ export function FilesPanel() {
             navigation={{
               editPath,
               submit,
-              back: s.history?.back.length ? () => T(() => navigate({ kind: 'back' })) : undefined,
-              forward: s.history?.forward.length ? () => T(() => navigate({ kind: 'forward' })) : undefined,
+              back: s.history?.back.length
+                ? () => {
+                    flushScrollSave();
+                    T(() => navigate({ kind: 'back' }));
+                  }
+                : undefined,
+              forward: s.history?.forward.length
+                ? () => {
+                    flushScrollSave();
+                    T(() => navigate({ kind: 'forward' }));
+                  }
+                : undefined,
             }}
             path={root}
             home={home}
@@ -680,7 +781,8 @@ export function FilesPanel() {
       if (how !== 'only') return select(row.path, how === 'range' && clickAdds(ev) ? 'addRange' : how, rows);
       select(row.path);
       if (row.dir) {
-        if (ev.detail < 2) setExpanded(row.path, !row.expanded);
+        if (folderClicks.double(row.path, ev)) goTo(row.path);
+        else setExpanded(row.path, !row.expanded);
       }
       // A click shows the file in the preview editor; a double click keeps it
       // open (onDoubleClick), in the same pane.
@@ -708,14 +810,16 @@ export function FilesPanel() {
   // ---- rows, windowed: only those in view are drawn (all of them
   // until the tree is measured) ----
   const [first, last] = visibleRange(rows.length, ROW_HEIGHT, view.top, view.height || rows.length * ROW_HEIGHT);
+  const drawn = Array.from({ length: last - first }, (_, i) => first + i);
+  // The row a name is typed in stays drawn out of view: it holds the text.
+  if (editRow >= 0 && (editRow < first || editRow >= last)) drawn.push(editRow);
   const decorations = new Map<string, ReturnType<typeof decorationsOf>>();
   const decorationOf = (row: Row) => {
     const dir = parentOf(row.path);
-    if (!decorations.has(dir)) decorations.set(dir, decorationsOf(m, dir));
+    if (!decorations.has(dir)) decorations.set(dir, decorationsForDir(m, dir, decorationVersion));
     return decorations.get(dir)![row.name];
   };
   const selected = new Set(s.selection);
-  const compiledFilter = compileFilter(s.filter, s.filterRegex);
   const activeSearchKey = compiledFilter.active ? filterSearchKey(s) : '';
   const activeSearch = compiledFilter.active && s.filterSearch?.key === activeSearchKey ? s.filterSearch : undefined;
   const filterError = compiledFilter.error
@@ -724,9 +828,14 @@ export function FilesPanel() {
       ? t('files.error.bad_regex')
       : activeSearch?.error;
   const filterLoading = !!activeSearch?.loading;
-  const filterTruncated = !filterError && !filterLoading && !!activeSearch?.truncated && (activeSearch?.matches?.length ?? 0) > 0;
-  // The filter's text or regular expression in each name, marked.
-  const matched = (name: string): Array<[number, number]> | undefined => filterHighlight(name, s.filter, s.filterRegex);
+  const found = activeSearch?.matches?.length ?? 0;
+  const filterNote = filterError
+    ? undefined
+    : filterLoading
+      ? found > 0 && t('files.searchingMore', { n: found })
+      : activeSearch?.cut && t(`files.filterCut.${activeSearch.cut}`, { n: found });
+  // The filter's text or regular expression in each name, marked (reusing pre-compiled filter).
+  const matched = (name: string): Array<[number, number]> | undefined => filterHighlight(name, compiledFilter);
   const cut = new Set(clipboard?.cut && clipboard.m === m ? clipboard.paths : []);
   // The rows selected, counted under the tree once there are several.
   const shownSelection = s.selection.filter((p) => kinds.has(p));
@@ -766,7 +875,7 @@ export function FilesPanel() {
     }
     const deco = decorationOf(row);
     const renaming = s.edit?.kind === 'rename' && s.edit.path === row.path;
-    const isActive = activeEditor?.path === row.path;
+    const isActive = activeEditorPath === row.path;
     const icon = <FileIcon name={row.name} kind={row.dir ? 'dir' : 'file'} open={row.dir && row.expanded} link={row.link} />;
     return (
       <TreeRow
@@ -791,8 +900,7 @@ export function FilesPanel() {
         onClick={(ev) => onRowClick(ev, row)}
         onDoubleClick={(ev) => {
           if (mode.on || clickSelection(ev) !== 'only') return;
-          if (row.dir) goTo(row.path);
-          else void openPath(m, row.path, false);
+          if (!row.dir) void openPath(m, row.path, false);
         }}
         onContextMenu={(ev) =>
           T(() => {
@@ -924,6 +1032,7 @@ export function FilesPanel() {
           }
         />
         <IconButton icon={Regex} label={t('files.regex')} pressed={s.filterRegex} onPress={() => T(() => setFilterRegex(!s.filterRegex))} />
+        <IconButton icon={FilterX} label={t('files.noIgnore')} pressed={s.noIgnore} onPress={() => T(() => setNoIgnore(!s.noIgnore))} />
       </div>
       <div
         ref={setTreeEl}
@@ -950,7 +1059,21 @@ export function FilesPanel() {
           if (top !== lastScroll.current) {
             lastScroll.current = top;
             pendingScroll.current = undefined;
-            T(() => setScrollMemory(m, root, top));
+            const prev = scrollSaveRef.current;
+            if (prev && (prev.m !== m || prev.root !== root)) flushScrollSave();
+            const cur = scrollSaveRef.current;
+            if (cur) {
+              cur.top = top;
+            } else {
+              const entry: { m: string; root: string; top: number; timer?: ReturnType<typeof setTimeout> } = { m, root, top };
+              entry.timer = setTimeout(() => {
+                if (scrollSaveRef.current === entry) {
+                  scrollSaveRef.current = undefined;
+                  T(() => setScrollMemory(entry.m, entry.root, entry.top));
+                }
+              }, SCROLL_SAVE_MS);
+              scrollSaveRef.current = entry;
+            }
           }
           view.onScroll(e);
         }}
@@ -970,7 +1093,7 @@ export function FilesPanel() {
         <TreeRowHints container={treeRef} />
         {firstLoad && <PlaceholderRows rowHeight={ROW_HEIGHT} />}
         <div className="files-rows" style={{ height: rows.length * ROW_HEIGHT }}>
-          {rows.slice(first, last).map((r, i) => drawRow(r, first + i))}
+          {drawn.map((i) => drawRow(rows[i], i))}
           <Marquee rect={marquee.rect} />
         </div>
         {rootError && <ErrorState onRetry={() => T(refresh)}>{rootError}</ErrorState>}
@@ -979,10 +1102,12 @@ export function FilesPanel() {
         {!filterError && !filterLoading && !rows.length && (compiledFilter.active || rootDir?.entries) && (
           <EmptyState>{t(compiledFilter.active ? 'files.noMatch' : 'files.emptyDir')}</EmptyState>
         )}
-        {filterTruncated && (
-          <div className="files-note muted small">{t('files.filterTruncated', { n: activeSearch!.matches!.length })}</div>
-        )}
       </div>
+      {filterNote && (
+        <div className="files-status small muted" role="status">
+          <span className="files-status-text ellipsis">{filterNote}</span>
+        </div>
+      )}
       {!mode.on && shownSelection.length > 1 && (
         <div className="files-status small muted" role="status">
           <span className="files-status-text ellipsis">{selectionText(selectionCounts(shownSelection, kinds))}</span>

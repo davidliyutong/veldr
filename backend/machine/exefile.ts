@@ -1,9 +1,9 @@
 // An executable the node keeps at a fixed path of its own (herdr-core,
-// pty-holder, the QUIC helper): its SHA-256, read again only when the file
+// veldr-holder, termcore): its SHA-256, read again only when the file
 // changed, and installs that write a gzip-compressed copy beside it, check
 // its digest and rename it into place. A rename replaces only the directory
 // entry: processes started from the old file keep running from it (a
-// running core, its pty-holders).
+// running core, its veldr-holders).
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, createWriteStream } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, rename, rm, stat } from 'node:fs/promises';
@@ -13,6 +13,7 @@ import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import { Fail } from '#shared/lib/fail.ts';
 import { classifySystemError } from '#shared/lib/syserr.ts';
+import { embeddedDigest, isStandaloneProcess, type EmbeddedAddonFile } from '#shared/native/index.ts';
 
 /** Bounds an executable (releases are about 8 MB). */
 export const MAX_BINARY = 64 << 20;
@@ -22,10 +23,19 @@ const STAGING_RETENTION_MS = 60 * 60_000;
 /** Whether d is a SHA-256 in lowercase hex. */
 export const validDigest = (d: string | undefined): d is string => !!d && /^[0-9a-f]{64}$/.test(d);
 
-/** A gzip-compressed executable and the SHA-256 of what it unpacks to. */
+/** A gzip-compressed executable (or lazy reader for one) and the SHA-256 of
+ * what it unpacks to. */
 export interface Carried {
-  gz: Buffer;
+  gz: Buffer | (() => Promise<Buffer>);
   digest: string;
+}
+
+type GzChunk = Buffer | (() => Promise<Buffer>);
+
+async function* resolveGzChunks(chunks: AsyncIterable<Buffer> | Iterable<GzChunk>): AsyncGenerator<Buffer> {
+  for await (const chunk of chunks) {
+    yield typeof chunk === 'function' ? await chunk() : chunk;
+  }
 }
 
 export class ExecutableFile {
@@ -71,7 +81,7 @@ export class ExecutableFile {
   /** Writes the gzip-compressed executable of chunks beside the file (mode
    * 0700), checks it unpacks to digest and renames it into place; nothing
    * is written when the file already has that digest. */
-  async installGz(digest: string, chunks: AsyncIterable<Buffer> | Iterable<Buffer>): Promise<void> {
+  async installGz(digest: string, chunks: AsyncIterable<Buffer> | Iterable<GzChunk>): Promise<void> {
     if (!validDigest(digest)) throw new Fail('bad_digest', 400, 'bad digest');
     if ((await this.digest()) === digest) {
       for await (const _ of chunks) {
@@ -109,7 +119,7 @@ export class ExecutableFile {
           cb(null, b);
         },
       });
-      await pipeline(Readable.from(chunks), createGunzip(), check, createWriteStream(tmp, { flags: 'wx', mode: 0o700 }));
+      await pipeline(Readable.from(resolveGzChunks(chunks)), createGunzip(), check, createWriteStream(tmp, { flags: 'wx', mode: 0o700 }));
       await chmod(tmp, 0o700);
       const got = hash.digest('hex');
       if (got !== digest) throw new Error(`sha256 ${got} does not match expected ${digest}`);
@@ -124,21 +134,42 @@ export class ExecutableFile {
     }
   }
 
-  /** Installs carried unless the file already is it. */
-  async ensure(carried: Carried): Promise<void> {
-    if ((await this.digest()) === carried.digest) return;
+  /** Installs carried unless the file already is it. Returns true when the
+   * file was installed or replaced, false when the existing file already
+   * matched `carried.digest`. */
+  async ensure(carried: Carried): Promise<boolean> {
+    if ((await this.digest()) === carried.digest) return false;
     await this.installGz(carried.digest, [carried.gz]);
+    return true;
   }
 }
 
 /** A file this executable carries beside its payload (backend/scripts/build.ts),
  * gzip-compressed, and the SHA-256 of what it unpacks to: null in a run
  * from the sources or a build without it. */
-export async function carriedFile(name: string): Promise<Carried | null> {
-  if (typeof Bun === 'undefined' || !Bun.isStandaloneExecutable) return null;
-  const f = Bun.embeddedFiles.find((b) => (b as File).name === name) as File | undefined;
+export async function carriedFile(
+  name: string,
+  opts?: { readonly standalone?: boolean; readonly embeddedFiles?: readonly EmbeddedAddonFile[] },
+): Promise<Carried | null> {
+  if (!isStandaloneProcess(opts?.standalone)) return null;
+  const files = opts?.embeddedFiles ?? (typeof Bun !== 'undefined' ? (Bun.embeddedFiles as readonly EmbeddedAddonFile[]) : undefined);
+  if (!Array.isArray(files)) return null;
+  const f = files.find((b) => b?.name === name);
   if (!f) return null;
-  const gz = Buffer.from(await f.bytes());
+  const knownDigest = await embeddedDigest(name, opts);
+  if (knownDigest && validDigest(knownDigest)) {
+    let cachedGz: Promise<Buffer> | undefined;
+    return {
+      digest: knownDigest,
+      gz: () =>
+        (cachedGz ??= Promise.resolve(f.arrayBuffer()).then((ab) => {
+          const gz = Buffer.from(ab);
+          if (!gz.length) throw new Error(`embedded ${name} is empty`);
+          return gz;
+        })),
+    };
+  }
+  const gz = Buffer.from(await f.arrayBuffer());
   if (!gz.length) return null;
   const hash = createHash('sha256');
   let n = 0;
@@ -152,16 +183,16 @@ export async function carriedFile(name: string): Promise<Carried | null> {
   return { gz, digest: hash.digest('hex') };
 }
 
-/** Puts the helper this build carries as name (quic.gz, rtc.gz) at path,
- * checked by its SHA-256, unless it is there, and hashes the file again: its
- * path once it is the carried helper; null for a build that carries none (a
- * run from the sources); an error otherwise. A helper that runs keeps the
- * file it started from. */
+/** Puts a helper this build carries as name (e.g. gui-helper.gz) at path,
+ * checked by its SHA-256, unless it is there, and hashes the file again after
+ * installation: its path once it is the carried helper; null for a build that
+ * carries none (a run from the sources); an error otherwise. A helper that
+ * runs keeps the file it started from. */
 export async function installCarried(name: string, path: string, carried?: Carried | null): Promise<string | null> {
   const c = carried === undefined ? await carriedFile(name) : carried;
   if (!c) return null;
   const f = new ExecutableFile(path);
-  await f.ensure(c);
-  if ((await f.digest(true)) !== c.digest) throw new Error(`${path} is not the helper this build carries`);
+  const installed = await f.ensure(c);
+  if (installed && (await f.digest(true)) !== c.digest) throw new Error(`${path} is not the helper this build carries`);
   return path;
 }

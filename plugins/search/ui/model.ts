@@ -54,6 +54,45 @@ export function stepRow(rows: readonly Row[], id: string | undefined, step: numb
 export const paramsKey = (m: string, p: SearchParams) =>
   JSON.stringify([m, p.dir, p.query, !!p.regex, !!p.caseSensitive, !!p.wholeWord, !!p.noIgnore, p.include ?? '', p.exclude ?? '']);
 
+/** Appends a subsequent page to the accumulated result, merging a split
+ * boundary file without duplicating lines and accumulating match and
+ * skipped-long-line counts. */
+export function appendSearchPage(prev: SearchResult, page: SearchResult): SearchResult {
+  const files = prev.files.slice();
+  let duplicateMatches = 0;
+  for (const incoming of page.files) {
+    const last = files[files.length - 1];
+    if (last && last.path === incoming.path) {
+      const seen = new Set(last.matches.map((m) => m.line));
+      const added: SearchMatch[] = [];
+      for (const m of incoming.matches) {
+        if (seen.has(m.line)) duplicateMatches += Math.max(1, m.ranges.length);
+        else added.push(m);
+      }
+      if (added.length) files[files.length - 1] = { ...last, matches: [...last.matches, ...added] };
+    } else if (files.some((f) => f.path === incoming.path)) {
+      duplicateMatches += matchesOf(incoming);
+    } else {
+      files.push(incoming);
+    }
+  }
+  const skippedLongLines = (prev.skippedLongLines ?? 0) + (page.skippedLongLines ?? 0);
+  const hasMore = !!page.nextCursor;
+  const stopReason = page.reason && page.reason !== 'max_results' && page.reason !== 'long_line' ? page.reason : undefined;
+  const reason = stopReason ?? (hasMore ? 'max_results' : skippedLongLines > 0 ? 'long_line' : undefined);
+  const truncated = !!(stopReason || hasMore || skippedLongLines > 0);
+  return {
+    engine: page.engine,
+    dir: prev.dir,
+    files,
+    matchCount: prev.matchCount + Math.max(0, page.matchCount - duplicateMatches),
+    ...(truncated ? { truncated: true } : {}),
+    ...(reason ? { reason } : {}),
+    ...(skippedLongLines > 0 ? { skippedLongLines } : {}),
+    ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+  };
+}
+
 /** A directory as the panel shows it: the home directory as "~". */
 export function shortDir(dir: string, home: string | undefined): string {
   if (!home || home === '/') return dir;

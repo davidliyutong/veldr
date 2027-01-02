@@ -697,3 +697,26 @@ button.git-ref-more:focus-visible {
   outline: 1px solid var(--focus-ring);
   outline-offset: 1px;
 }
+
+/* ---- SSH authentication prompt dialog (GitAuthDialog.tsx) ---- */
+.git-auth .git-auth-meta {
+  overflow-wrap: anywhere;
+}
+.git-auth-prompt-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.git-auth-hostkey {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.git-auth-hostkey-fp {
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  font-family: var(--mono);
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+  user-select: all;
+}

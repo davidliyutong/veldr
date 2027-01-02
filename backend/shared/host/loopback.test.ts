@@ -14,45 +14,30 @@ async function hasIPv6(): Promise<boolean> {
   }
 }
 
-// The other loopback address of a listener's port is taken, so "localhost"
-// leads here; held by another program it is not, and the caller is told.
+// An ephemeral port in one family can already be in use in the other.
+// Let the destination family allocate it and keep that socket for the
+// second attempt, which must bind the exact port and report the conflict.
 test.skipIf(!(await hasIPv6()))('the other loopback address', async () => {
-  const ln = await listenTCP('127.0.0.1', 0);
-  try {
-    const r = await other(ln.address());
-    expect(r.err).toBeUndefined();
-    expect(r.owned).toBe(true);
-    expect(r.other).not.toBeNull();
-    const a = addr(r.other!);
-    expect(loopbackFamily(a.address)).toBe(6);
-    expect(a.port).toBe(addr(ln).port);
-    // Asked again, this program's own listener holds it: in use.
-    const again = await other(ln.address());
-    expect(again.other).toBeNull();
-    expect(again.owned).toBe(false);
-    expect(inUse(again.err)).toBe(true);
-    await close(r.other);
-  } finally {
-    await close(ln);
+  for (const [address, family, target] of [
+    ['127.0.0.1', 'IPv4', 6],
+    ['::1', 'IPv6', 4],
+  ] as const) {
+    const r = await other({ address, family, port: 0 });
+    try {
+      expect(r.err).toBeUndefined();
+      expect(r.owned).toBe(true);
+      const bound = addr(r.other!);
+      expect(loopbackFamily(bound.address)).toBe(target);
+      const again = await other({ address, family, port: bound.port });
+      await close(again.other);
+      expect(again.other).toBeNull();
+      expect(again.owned).toBe(false);
+      expect(inUse(again.err)).toBe(true);
+    } finally {
+      await close(r.other);
+    }
   }
-  // From ::1 the other is 127.0.0.1.
-  const six = await listenTCP('::1', 0);
-  try {
-    const r = await other(six.address());
-    expect(r.err).toBeUndefined();
-    expect(r.owned).toBe(true);
-    expect(loopbackFamily(addr(r.other!).address)).toBe(4);
-    await close(r.other);
-  } finally {
-    await close(six);
-  }
-  // A listener on every address has no other loopback address to take.
-  const all = await listenTCP('0.0.0.0', 0);
-  try {
-    expect(await other(all.address())).toEqual({ other: null, owned: false });
-  } finally {
-    await close(all);
-  }
+  expect(await other({ address: '0.0.0.0', family: 'IPv4', port: 0 })).toEqual({ other: null, owned: false });
 });
 
 /** An error as the system reports a listen's failure: a code, or (raw

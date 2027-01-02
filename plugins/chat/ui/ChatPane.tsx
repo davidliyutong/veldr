@@ -8,7 +8,7 @@ import { isDomElement, useWindow } from '@workspace/ui/window';
 // NoticeBar: deleted, offline, attach failure; the failed agent's stderr)
 // and the conversation itself.
 import { useProviders } from '@host/providers';
-import { createElement, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { createElement, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent } from 'react';
 import { WifiOff } from 'lucide-react';
 import { actions } from '@host/workspace';
 import { openMenu } from '@workspace/ui/contextMenu';
@@ -39,16 +39,21 @@ import { chatRef } from './view';
 
 export { stateLabel, useChatKind };
 
-function useChatGitBranch(m: string, cwd: string | undefined): string | undefined {
-  const git = useService(m && cwd ? GitRepoService : undefined);
+const openGitPanel = () => showPanel('git');
+
+const NOOP_UNSUB = () => {};
+
+function useChatGitBranch(m: string, cwd: string | undefined, shown: boolean): string | undefined {
+  const activeCwd = shown ? cwd : undefined;
+  const git = useService(m && activeCwd ? GitRepoService : undefined);
   const root = useSyncExternalStore(
-    useCallback((update) => (git && cwd ? git.watchReposOf(m, cwd, update) : () => {}), [git, m, cwd]),
-    () => (git && cwd ? git.getReposOf(m, cwd).roots?.[0] : undefined),
+    useCallback((update) => (git && activeCwd ? git.watchReposOf(m, activeCwd, update) : NOOP_UNSUB), [git, m, activeCwd]),
+    () => (git && activeCwd ? git.getReposOf(m, activeCwd).roots?.[0] : undefined),
     () => undefined,
   );
 
   return useSyncExternalStore(
-    useCallback((update) => (git && root ? git.watchRepoBranch(m, root, update) : () => {}), [git, m, root]),
+    useCallback((update) => (git && root ? git.watchRepoBranch(m, root, update) : NOOP_UNSUB), [git, m, root]),
     () => (git && root ? git.getRepoBranch(m, root) : undefined),
     () => undefined,
   );
@@ -93,6 +98,10 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
   const transcriptPointer = useRef(false);
 
   useEffect(() => {
+    if (!shown) {
+      transcriptPointer.current = false;
+      return;
+    }
     const clear = () => {
       if (!transcriptPointer.current) return;
       queueMicrotask(() => {
@@ -103,14 +112,15 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
     window.addEventListener('pointercancel', clear, true);
     window.addEventListener('mouseup', clear, true);
     return () => {
+      transcriptPointer.current = false;
       window.removeEventListener('pointerup', clear, true);
       window.removeEventListener('pointercancel', clear, true);
       window.removeEventListener('mouseup', clear, true);
     };
-  }, []);
+  }, [shown, window]);
   const gitEnabled = usePluginOn(GitRepoService.pluginId, m);
   const pricingEnabled = usePluginOn('pricing');
-  const branch = useChatGitBranch(m, gitEnabled ? cwd : undefined);
+  const branch = useChatGitBranch(m, gitEnabled ? cwd : undefined, shown);
   const state = live?.state ?? st?.state;
   const offline = live?.link === 'offline' || (!!st?.stale && st.state !== 'closed');
   const failed = !gone && live?.link === 'failed' ? live.linkError : undefined;
@@ -172,6 +182,15 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
     },
     [m, pane],
   );
+
+  const openProjectMenu = useCallback(
+    (e: MouseEvent) => {
+      if (cwd) openMenu(e, folderMenu(m, cwd));
+    },
+    [m, cwd],
+  );
+  const onProjectMenu = cwd ? openProjectMenu : undefined;
+  const onBranchOpen = gitEnabled ? openGitPanel : undefined;
 
   const onOpenFile = useCallback(
     (path: string, line?: number, col?: number) => {
@@ -247,8 +266,8 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
             rewindRequest={rewindRequest}
             base={mdBase}
             branch={branch}
-            onProjectMenu={cwd ? (e) => openMenu(e, folderMenu(m, cwd)) : undefined}
-            onBranchOpen={gitEnabled ? () => showPanel('git') : undefined}
+            onProjectMenu={onProjectMenu}
+            onBranchOpen={onBranchOpen}
             viewOnly={!!handedOverTo}
             allowFull={allowFull}
             compactOptions={compactOptions}

@@ -1,17 +1,16 @@
 // Hub-side SSH+Yamux -> optional QUIC/UDP transport upgrade.
 // Resolves the target UDP host safely (skipping ProxyJump / tunneled hosts),
 // negotiates an ephemeral mutually-pinned QUIC listener over Op.TransportUpgrade,
-// dials it within connectTimeoutMs, and falls back silently to SSH+Yamux on any failure.
+// dials it in-process via Rust `net-quic` (`native.node`) within connectTimeoutMs,
+// and falls back silently to SSH+Yamux on any failure.
 // Node APIs only: runs under both Bun and Electron (Node).
+import { network } from '#shared/host/network.ts';
+import { ServiceMachine } from '#shared/host/machine-network.ts';
 import { randomBytes } from 'node:crypto';
-import { statSync } from 'node:fs';
 import { isIP } from 'node:net';
-import { dirname, join } from 'node:path';
 import { isLoopbackIP } from '#shared/host/loopback.ts';
-import { env as brandEnv, SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
-import { nativeDevDir } from '#shared/lib/nativedev.ts';
-import { nativeDevFile } from '#shared/lib/nativefile.ts';
+import { getLoadedNativeAddonSync, loadNativeAddon, type NativeAddon } from '#shared/native/index.ts';
 import { Op } from '#shared/proto/agentproto/index.ts';
 import { QuicMux } from '#shared/proto/quicmux.ts';
 import type { Spec } from '../spec.ts';
@@ -22,59 +21,8 @@ const PORT_RE = /^\d{1,5}$/;
 const UPGRADE_REPLY_TIMEOUT_MS = 5_000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 1_500;
 const DEFAULT_ACCEPT_TIMEOUT_MS = 10_000;
-const READY_TIMEOUT_MS = 5_000;
 
-function isRegularFile(path: string): boolean {
-  try {
-    return statSync(path).isFile();
-  } catch {
-    return false;
-  }
-}
-
-/** Resolves the hub-side QUIC transport helper binary (`<slug>-quic[.exe]`) in priority order:
- * 1. Explicit `opts.quicBin`
- * 2. `${ENV_PREFIX}QUIC_BIN` environment variable
- * 3. Sibling of the hub executable
- * 4. `dist/native/quic-<os>-<arch>[.exe]` (native/build.sh) of the repository, in a run from the
- *    sources only (nativeDevDir): never a directory of the working directory's
- */
-export function resolveHubQuicBinary(
-  opts: {
-    readonly quicBin?: string;
-    readonly env?: NodeJS.ProcessEnv;
-    readonly execPath?: string;
-    /** dist/native of a run from the sources (nativeDevDir); none in a compiled hub. */
-    readonly devDir?: string | null;
-    readonly platform?: NodeJS.Platform;
-    readonly arch?: string;
-    readonly exists?: (path: string) => boolean;
-  } = {},
-): string | undefined {
-  const exists = opts.exists ?? isRegularFile;
-  const explicit = opts.quicBin?.trim();
-  if (explicit) return exists(explicit) ? explicit : undefined;
-  const fromEnv = (opts.env ?? process.env)[brandEnv('QUIC_BIN')]?.trim();
-  if (fromEnv) return exists(fromEnv) ? fromEnv : undefined;
-
-  const platform = opts.platform ?? process.platform;
-  const ext = platform === 'win32' ? '.exe' : '';
-  const binName = `${SLUG}-quic${ext}`;
-
-  const execPath = opts.execPath ?? process.execPath;
-  if (execPath) {
-    const sibling = join(dirname(execPath), binName);
-    if (exists(sibling)) return sibling;
-  }
-
-  const dev = nativeDevFile('quic', platform, opts.arch ?? process.arch);
-  const devDir = opts.devDir === undefined ? nativeDevDir() : opts.devDir;
-  if (!dev || !devDir) return undefined;
-  const candidate = join(devDir, dev);
-  return exists(candidate) ? candidate : undefined;
-}
-
-/** Formats a host (IPv4, IPv6, or hostname) and UDP port into a Go net.JoinHostPort address. */
+/** Formats a host (IPv4, IPv6, or hostname) and UDP port into a `host:port` socket address. */
 export function formatHostPort(host: string, port: number): string {
   if (host.startsWith('[') && host.endsWith(']')) return `${host}:${port}`;
   if (host.includes(':')) return `[${host}]:${port}`;
@@ -215,27 +163,49 @@ export function resolveQuicHost(spec: Pick<Spec, 'kind' | 'target'>, sshConn?: s
 
 export interface TryUpgradeToQuicOptions {
   readonly host: string;
-  readonly quicBin: string;
+  /** Optional pre-loaded native addon (defaults to loading the core native addon). */
+  readonly addon?: NativeAddon;
+  /** Optional explicit path to `native.node` (tests / overrides). */
+  readonly addonPath?: string;
+  /** Optional host-private directory for embedded extraction in compiled binaries. */
+  readonly hostDir?: string;
+  /** Optional instance name used to derive `hostDir`. */
+  readonly instance?: string;
   readonly connectTimeoutMs?: number;
   readonly acceptTimeoutMs?: number;
   readonly logger: Logger;
   readonly signal: AbortSignal;
 }
 
-/** Negotiates and dials a mutually-authenticated QUIC session over an existing
- * SSH+Yamux session. Returns the upgraded `Session` on success, or `null` on
- * any failure (older node, missing helper, UDP blocked, timeout, bad SPKI, abort)
- * so the caller silently continues on SSH+Yamux. */
+/** Negotiates and dials a mutually-authenticated in-process Rust QUIC session
+ * over an existing SSH+Yamux session. Returns the upgraded `Session` on
+ * success, or `null` on any failure (older node, missing native addon, UDP
+ * blocked, timeout, bad SPKI, abort) so the caller silently continues on
+ * SSH+Yamux. */
 export async function tryUpgradeToQuic(sshSession: Session, opts: TryUpgradeToQuicOptions): Promise<Session | null> {
-  if (opts.signal.aborted || sshSession.closed || !opts.host || !opts.quicBin || !isRegularFile(opts.quicBin)) {
+  if (opts.signal.aborted || sshSession.closed || sshSession.transport === 'quic' || !opts.host) {
     return null;
   }
 
-  const quicMux = new QuicMux({
-    binaryPath: opts.quicBin,
-    readyTimeoutMs: READY_TIMEOUT_MS,
-    onStderr: (line) => opts.logger(`quic: ${line}`),
-  });
+  let quicMux: ServiceMachine | QuicMux;
+  if (network) quicMux = new ServiceMachine(network, undefined, sshSession.transportIdentity);
+  else {
+    let addon = opts.addon ?? (!opts.addonPath ? getLoadedNativeAddonSync({ hostDir: opts.hostDir, instance: opts.instance }) : null);
+    if (!addon) {
+      try {
+        addon = await loadNativeAddon({
+          addonPath: opts.addonPath,
+          hostDir: opts.hostDir,
+          instance: opts.instance,
+        });
+      } catch {
+        return null;
+      }
+    }
+    if (opts.signal.aborted || sshSession.closed) return null;
+
+    quicMux = new QuicMux({ addon });
+  }
 
   const onAbort = () => quicMux.close();
   opts.signal.addEventListener('abort', onAbort, { once: true });

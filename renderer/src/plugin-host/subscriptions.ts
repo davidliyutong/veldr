@@ -7,7 +7,7 @@ import { useHubPlugins } from '../core/hubPlugins';
 import { useSettings } from '../core/settings';
 import type { PluginDef } from './api';
 import { DisposableStore, pluginHost, safeInvoke, subscribeSuspendedPlugins } from './platform';
-import { activePlugins, catalogReady, usePluginList } from './catalog';
+import { activePlugins, allPlugins, catalogReady, enableSetting, pluginEnabled, usePluginList } from './catalog';
 
 type Contribution = {
   key: string;
@@ -45,6 +45,25 @@ export function observeContributions(select: (p: PluginDef) => Contribution[], a
   // A nested update can request another pass, but cannot publish a
   // partially updated set of listeners.
   let pass: { rescan: boolean; changed: boolean } | undefined;
+  let lastEnableKey = '';
+  const enableSnapshot = (values = useSettings.getState().values) => {
+    const parts: string[] = [];
+    for (const p of allPlugins()) {
+      const on = pluginEnabled(p, values) ? '1' : '0';
+      const key = enableSetting(p);
+      const machines = key ? values[key]?.machines : undefined;
+      if (machines) {
+        const entries = Object.entries(machines)
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([m, v]) => `${m}=${v === false ? '0' : '1'}`)
+          .join(',');
+        parts.push(`${p.id}:${on}:${entries}`);
+      } else {
+        parts.push(`${p.id}:${on}`);
+      }
+    }
+    return parts.join(';');
+  };
 
   function changed() {
     if (pass) {
@@ -66,6 +85,7 @@ export function observeContributions(select: (p: PluginDef) => Contribution[], a
     try {
       do {
         current.rescan = false;
+        lastEnableKey = enableSnapshot();
         const wanted = new Map<string, Omit<Slot, 'resources'>>();
         if (listeners.size)
           for (const p of activePlugins()) {
@@ -139,7 +159,11 @@ export function observeContributions(select: (p: PluginDef) => Contribution[], a
       store.addFn(usePluginList.subscribe(() => sync(true)));
       store.addFn(
         useSettings.subscribe((next, prev) => {
-          if (next.values !== prev.values) sync();
+          if (next.values === prev.values) return;
+          const nextKey = enableSnapshot(next.values);
+          if (nextKey === lastEnableKey) return;
+          lastEnableKey = nextKey;
+          sync(true);
         }),
       );
       store.addFn(useHubPlugins.subscribe(() => sync()));

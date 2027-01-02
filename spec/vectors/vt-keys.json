@@ -513,6 +513,29 @@
       "bytes": null
     },
     {
+      "name": "Ctrl+Shift+V pastes on Windows and Linux",
+      "event": {
+        "key": "V",
+        "code": "KeyV",
+        "ctrlKey": true,
+        "shiftKey": true
+      },
+      "bytes": null
+    },
+    {
+      "name": "Ctrl+V reaches the program",
+      "event": {
+        "key": "v",
+        "code": "KeyV",
+        "ctrlKey": true
+      },
+      "bytes": {
+        "legacy": "\u0016",
+        "app": "\u0016",
+        "kitty": "\u001b[118;5u"
+      }
+    },
+    {
       "name": "Cmd+V",
       "event": {
         "key": "v",

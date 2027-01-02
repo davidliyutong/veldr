@@ -1020,7 +1020,7 @@ export async function readAntigravitySessionUsage(
   opts: { session: string; cwd: string; sinceMs?: number; own?: Record<string, Tier>; dbLimits?: DBLimits },
 ): Promise<SessionUsage> {
   return reader.withSlot(e.signal, async () => {
-    const dbs = await antigravityDBs(e);
+    const { files: dbs } = await antigravityDBs(e);
     if (!dbs.length) throw notFound();
     const limits = opts.dbLimits ?? DB_LIMITS;
     let worker: SQLiteWorker | null = null;
@@ -1183,7 +1183,7 @@ export async function readOpenCodeSessionUsage(
   opts: { session: string; cwd: string; sinceMs?: number; own?: Record<string, Tier>; dbLimits?: DBLimits },
 ): Promise<SessionUsage> {
   return reader.withSlot(e.signal, async () => {
-    const dbs = await openCodeDBs(e);
+    const { files: dbs } = await openCodeDBs(e);
     if (!dbs.length) throw notFound();
     const limits = opts.dbLimits ?? DB_LIMITS;
     let worker: SQLiteWorker | null = null;

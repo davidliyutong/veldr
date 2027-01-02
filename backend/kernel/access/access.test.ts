@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { withShared } from '#shared/store/index.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { Access, MAX_PENDING_PAIR_REQUESTS, PAIR_REQUEST_TTL_MS, sanitizeDeviceName, sanitizeRemote } from './index.ts';
@@ -84,7 +85,8 @@ describe('pending pairing requests', () => {
       db.exec(
         "CREATE TRIGGER block_consumption BEFORE DELETE ON access_pending_pair_requests BEGIN SELECT RAISE(ABORT, 'dequeue failed'); END;",
       );
-      expect(() => access.approvePairRequest(req1.id)).toThrow('dequeue failed');
+      expect(() => access.approvePairRequest(req1.id)).toThrow('database_unavailable');
+      expect(access.listPendingPairRequests().map((r) => r.id)).toContain(req1.id);
       expect(access.devices.size).toBe(0);
       expect(Access.open(dbPath, { now: () => now }).devices.size).toBe(0);
       db.exec('DROP TRIGGER block_consumption');
@@ -123,7 +125,7 @@ describe('pending pairing requests', () => {
       // Device-only writes are still possible. A registration which also
       // consumes a request must check access on its own transaction handle.
       const input = { pubkey: req.pubkey, name: req.deviceName };
-      expect(() => live.devices.register(input, req.id)).toThrow('read-only');
+      expect(() => live.devices.registerConsumingPending(input)).toThrow('read-only');
       expect(live.devices.size).toBe(0);
       expect(db.all('SELECT id FROM paired_devices')).toEqual([]);
       expect(live.devices.register({ ...input, pubkey: pubkey(21) }).name).toBe('Box');
@@ -133,5 +135,107 @@ describe('pending pairing requests', () => {
       expect(() => live.submitPairRequest(req)).toThrow('read-only');
       expect(db.all('SELECT id FROM access_pending_pair_requests')).toEqual([{ id: req.id }]);
     });
+  });
+
+  test('listPendingPairRequests is read-only and does not take a write lock or delete expired rows', () => {
+    const dbPath = join(tempDir('pair-'), 'pair-read.db');
+    let now = 1_700_000_000_000;
+    const access = Access.open(dbPath, { now: () => now });
+    const req = access.submitPairRequest({ pubkey: pubkey(30), deviceName: 'Reader', deviceClass: 'desktop' });
+    now = req.expiresAt + 1;
+
+    // Hold a shared handle open so openShared reuses the connection without
+    // re-running PRAGMA journal_mode = WAL, and hold an external write lock:
+    // listPendingPairRequests must neither take a write lock nor delete rows.
+    withShared(dbPath, () => {
+      const writer = new DatabaseSync(dbPath, { timeout: 100 });
+      try {
+        writer.exec('BEGIN IMMEDIATE');
+        expect(access.listPendingPairRequests()).toEqual([]);
+        expect(writer.prepare('SELECT id FROM access_pending_pair_requests').all()).toEqual([{ id: req.id }]);
+      } finally {
+        writer.exec('ROLLBACK');
+        writer.close();
+      }
+    });
+
+    // The next durable submission prunes the expired row.
+    const fresh = access.submitPairRequest({ pubkey: pubkey(31), deviceName: 'Fresh', deviceClass: 'mobile' });
+    withShared(dbPath, (db) => {
+      expect(db.all('SELECT id FROM access_pending_pair_requests')).toEqual([{ id: fresh.id }]);
+    });
+  });
+
+  test('approvePairRequest uses a single timestamp without clock drift and approvePairCode tolerates expired or absent pending rows', () => {
+    const dbPath = join(tempDir('pair-atomic-'), 'pair-atomic.db');
+    let tick = 1_700_000_000_000;
+    // Ticking clock: every call to now() advances by 1000ms.
+    const access = Access.open(dbPath, { now: () => (tick += 1000) });
+
+    const req = access.submitPairRequest({ pubkey: pubkey(40), deviceName: 'Atomic', deviceClass: 'desktop' });
+    const approved = access.approvePairRequest(req.id);
+    const saved = access.devices.get(approved.deviceId)!;
+    // Single timestamp across expiry check, device creation, lastSeen, and approvedAt.
+    expect(approved.approvedAt).toBe(saved.createdAt);
+    expect(approved.approvedAt).toBe(saved.lastSeen);
+    expect(access.listPendingPairRequests()).toEqual([]);
+
+    // Persistent approvePairCode: consumes matching pending request atomically.
+    const events: string[] = [];
+    access.onChange((ev) => events.push(ev.kind));
+    const pkWithPending = pubkey(41);
+    access.submitPairRequest({ pubkey: pkWithPending, deviceName: 'Phone Pending', deviceClass: 'mobile' });
+    const issued1 = access.issuePairCode({ deviceClass: 'mobile', issuer: 'admin' });
+    access.claimPairCode({
+      code: issued1.secret,
+      pubkey: pkWithPending,
+      deviceName: 'Phone Code',
+      deviceClass: 'mobile',
+      transport: 'wss',
+      limitKey: '127.0.0.1',
+    });
+    events.length = 0;
+    const res1 = access.approvePairCode(issued1.view.id);
+    expect(res1.approved.pubkey).toBe(pkWithPending);
+    expect(access.listPendingPairRequests()).toEqual([]);
+    expect(events).toContain('pair_request');
+
+    // Persistent approvePairCode: when pending row expired right before approval,
+    // registration STILL succeeds (no 404 expiry race) and cleans up the stale row.
+    const pkExpiredPending = pubkey(42);
+    const expReq = access.submitPairRequest({ pubkey: pkExpiredPending, deviceName: 'Stale', deviceClass: 'mobile' });
+    withShared(dbPath, (db) => {
+      db.run('UPDATE access_pending_pair_requests SET expires_at = 1 WHERE id = ?', expReq.id);
+    });
+    const issued2 = access.issuePairCode({ deviceClass: 'mobile', issuer: 'admin' });
+    access.claimPairCode({
+      code: issued2.secret,
+      pubkey: pkExpiredPending,
+      deviceName: 'Fresh Phone',
+      deviceClass: 'mobile',
+      transport: 'wss',
+      limitKey: '127.0.0.1',
+    });
+    const res2 = access.approvePairCode(issued2.view.id);
+    expect(res2.approved.pubkey).toBe(pkExpiredPending);
+    withShared(dbPath, (db) => {
+      expect(db.all('SELECT id FROM access_pending_pair_requests WHERE id = ?', expReq.id)).toEqual([]);
+    });
+
+    // Persistent approvePairCode with no pending request does not emit a spurious pair_request event.
+    const pkNoPending = pubkey(43);
+    const issued3 = access.issuePairCode({ deviceClass: 'mobile', issuer: 'admin' });
+    access.claimPairCode({
+      code: issued3.secret,
+      pubkey: pkNoPending,
+      deviceName: 'Clean Phone',
+      deviceClass: 'mobile',
+      transport: 'wss',
+      limitKey: '127.0.0.1',
+    });
+    events.length = 0;
+    const res3 = access.approvePairCode(issued3.view.id);
+    expect(res3.approved.pubkey).toBe(pkNoPending);
+    expect(events).not.toContain('pair_request');
   });
 });

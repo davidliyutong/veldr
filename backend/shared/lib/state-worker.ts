@@ -7,18 +7,43 @@ import { Fail } from './fail.ts';
 import type { Logger } from './log.ts';
 import { failFromSystemError } from './syserr.ts';
 
-type Operations = Record<string, (signal: AbortSignal, ...args: never[]) => unknown>;
-type Args<F> = F extends (signal: AbortSignal, ...args: infer A) => unknown ? A : never;
+export type Operations = Record<string, (signal: AbortSignal, ...args: never[]) => unknown> & {
+  dispose?: (signal: AbortSignal) => void | Promise<void>;
+};
+export type OperationArgs<F> = F extends (signal: AbortSignal, ...args: infer A) => unknown ? A : never;
+export type OperationResult<F> = F extends (...args: never[]) => infer R ? Awaited<R> : never;
+export type ClientOperationKey<M extends Operations> = Exclude<keyof M & string, 'dispose'>;
 
-type WorkerLog = { log: string };
+export interface StateWorkerClient<M extends Operations> {
+  request<K extends ClientOperationKey<M>>(op: K, signal: AbortSignal, ...args: OperationArgs<M[K]>): Promise<OperationResult<M[K]>>;
+  write<K extends ClientOperationKey<M>>(op: K, signal: AbortSignal, ...args: OperationArgs<M[K]>): Promise<OperationResult<M[K]>>;
+  close(): Promise<void>;
+}
+
+export type WorkerLog = { log: string };
+export type WorkerErrorReply = { ok: false; code: string; status: number; message: string; detail?: string };
+
+export function failFromReply(r: WorkerErrorReply): Fail {
+  return new Fail(r.code, r.status, r.message, r.detail ? { detail: r.detail } : {});
+}
+
+export function errorReplyFields(e: unknown): WorkerErrorReply {
+  const err = failFromSystemError(e, 'io', 500);
+  return {
+    ok: false,
+    code: err.code,
+    status: err.status,
+    message: err.message,
+    ...(err.detail ? { detail: err.detail } : {}),
+  };
+}
 
 export const stateLog: Logger = (log) => parentPort!.postMessage({ log } satisfies WorkerLog);
 
 type Request = { id: number; op: string; args: unknown[] } | { id: number; cancel: true };
-type Reply =
-  { id: number; ok: true; value: unknown } | { id: number; ok: false; code: string; status: number; message: string; detail?: string };
+type Reply = { id: number; ok: true; value: unknown } | ({ id: number } & WorkerErrorReply);
 
-export class StateWorker<M extends Operations> {
+export class StateWorker<M extends Operations> implements StateWorkerClient<M> {
   private thread: Worker | null = null;
   private next = 0;
   private readonly pending = new Map<number, (r: Reply | Error) => void>();
@@ -32,13 +57,13 @@ export class StateWorker<M extends Operations> {
     this.onLog = onLog;
   }
 
-  request<K extends keyof M & string>(op: K, signal: AbortSignal, ...args: Args<M[K]>) {
+  request<K extends keyof M & string>(op: K, signal: AbortSignal, ...args: OperationArgs<M[K]>) {
     return this.send(false, op, signal, args);
   }
 
   /** A retiring machine must keep its write lease until the worker has
    * acknowledged completion or actually exited, even on cancellation. */
-  write<K extends keyof M & string>(op: K, signal: AbortSignal, ...args: Args<M[K]>) {
+  write<K extends keyof M & string>(op: K, signal: AbortSignal, ...args: OperationArgs<M[K]>) {
     return this.send(true, op, signal, args);
   }
 
@@ -46,15 +71,15 @@ export class StateWorker<M extends Operations> {
     write: boolean,
     op: K,
     signal: AbortSignal,
-    args: Args<M[K]>,
-  ): Promise<Awaited<ReturnType<M[K]>>> {
+    args: OperationArgs<M[K]>,
+  ): Promise<OperationResult<M[K]>> {
     signal.throwIfAborted();
     if (this.stopping) throw new Fail('io', 500, 'the state worker is stopping');
     if (this.closing) throw new Fail('io', 500, 'the state worker has closed');
     if (this.pending.size >= 16) throw new Fail('busy', 409, 'the state worker is busy');
     const worker = (this.thread ??= this.start());
     const id = ++this.next;
-    return new Promise<Awaited<ReturnType<M[K]>>>((resolve, reject) => {
+    return new Promise<OperationResult<M[K]>>((resolve, reject) => {
       const abort = () => {
         if (!write) {
           this.pending.set(id, () => {});
@@ -70,8 +95,8 @@ export class StateWorker<M extends Operations> {
         signal.removeEventListener('abort', abort);
         if (signal.aborted) reject(signal.reason);
         else if (r instanceof Error) reject(r);
-        else if (r.ok) resolve(r.value as Awaited<ReturnType<M[K]>>);
-        else reject(new Fail(r.code, r.status, r.message, r.detail ? { detail: r.detail } : {}));
+        else if (r.ok) resolve(r.value as OperationResult<M[K]>);
+        else reject(failFromReply(r));
       };
       this.pending.set(id, done);
       signal.addEventListener('abort', abort, { once: true });
@@ -141,16 +166,9 @@ export function serveStateWorker(ops: Operations): void {
       const value = await run(ac.signal, ...m.args);
       port.postMessage({ id: m.id, ok: true, value } satisfies Reply);
     } catch (e) {
-      const err = failFromSystemError(e, 'io', 500);
-      stateLog(`state-worker ${m.op} failed (${err.code}): ${err.message}`);
-      port.postMessage({
-        id: m.id,
-        ok: false,
-        code: err.code,
-        status: err.status,
-        message: err.message,
-        ...(err.detail ? { detail: err.detail } : {}),
-      } satisfies Reply);
+      const reply = errorReplyFields(e);
+      stateLog(`state-worker ${m.op} failed (${reply.code}): ${reply.message}`);
+      port.postMessage({ id: m.id, ...reply } satisfies Reply);
     } finally {
       active.delete(m.id);
     }

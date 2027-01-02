@@ -7,8 +7,10 @@ import { expandPath } from '#machine/paths.ts';
 import type { Protocol } from '#shared/proto/protocol.ts';
 import { z } from 'zod';
 import { Fail } from '#shared/lib/fail.ts';
+import { preloadNativeAddon } from '#shared/native/index.ts';
 import { readRegular } from '#shared/host/regular.ts';
 import { importModule } from '#shared/plugins/loader.ts';
+import { packagedNativeLoader } from '../machine/installed.ts';
 import type { PackageActions, PackageWorkerData } from '#machine/package-action.ts';
 
 // Only the session's verified cache can supply code. Recheck after opening
@@ -17,7 +19,9 @@ export function packageActions({ module: m, target, directory }: PackageWorkerDa
   const cachePath = path.join(directory, 'cache');
   const stop = new AbortController();
   const session = { client: target.client };
+  const loadNativeAddon = packagedNativeLoader(m, directory);
   async function load() {
+    await preloadNativeAddon({ hostDir: target.host, instance: target.instance }).catch(() => {});
     const code = await readRegular(path.join(directory, 'machine.mjs'), m.size, { noFollow: true });
     if (!code || code.length !== m.size) throw new Fail('plugin_not_installed', 409);
     const module = await importModule(code, m.integrity, sdk);
@@ -34,11 +38,19 @@ export function packageActions({ module: m, target, directory }: PackageWorkerDa
       signal: stop.signal,
       environ: () => cleanEnv(),
       expand: (p: string) => expandPath(target.home, p),
+      loadNativeAddon,
     };
     const served = plugin.start(env);
     if (!served) throw new Fail('bad_params');
     await served.housekeep?.(new Date());
-    return { actions: served.actions, env, protocol, housekeep: (now: Date) => served.housekeep?.(now), close: () => served.close?.() };
+    return {
+      actions: served.actions,
+      env,
+      protocol,
+      housekeep: (now: Date) => served.housekeep?.(now),
+      canSuspend: () => served.canSuspend?.() ?? true,
+      close: () => served.close?.(),
+    };
   }
   let loaded: ReturnType<typeof load> | undefined;
   return {
@@ -63,6 +75,7 @@ export function packageActions({ module: m, target, directory }: PackageWorkerDa
         instance: target.instance,
         platform: process.platform,
         arch: process.arch,
+        loadNativeAddon,
       } satisfies MachineContext);
       return z.json().parse(result);
     },
@@ -71,6 +84,9 @@ export function packageActions({ module: m, target, directory }: PackageWorkerDa
       const program = await loaded;
       signal.throwIfAborted();
       await program.housekeep?.(new Date(now));
+    },
+    async canSuspend() {
+      return (await loaded)?.canSuspend?.() ?? true;
     },
     async dispose() {
       stop.abort();

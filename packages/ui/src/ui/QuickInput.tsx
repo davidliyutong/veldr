@@ -118,10 +118,10 @@ function Body({
   // The same list while its words are the same: the combo box's state
   // follows a new one.
   const words = fixed ?? found;
-  const wordsKey = words.join('\n');
+  const wordsKey = JSON.stringify(words);
   const items = useMemo(
-    () => words.filter((s, i, all) => all.indexOf(s) === i).map((s): Suggestion => ({ id: s })),
-    [wordsKey], // eslint-disable-line react-hooks/exhaustive-deps
+    () => (JSON.parse(wordsKey) as string[]).filter((s, i, all) => all.indexOf(s) === i).map((s): Suggestion => ({ id: s })),
+    [wordsKey],
   );
   const state = useComboBoxState<Suggestion>({
     ...(fixed ? { defaultItems: items, defaultFilter: contains } : { items }),

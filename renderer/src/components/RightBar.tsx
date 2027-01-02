@@ -20,7 +20,16 @@ import { commandWindow, useWindow } from '@workspace/ui/window';
 // the dock's Move to Right moves a panel. The rail is one Tab stop (the
 // arrows move between its buttons), and the wheel steps through the group
 // under the pointer.
-import { memo, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
+import {
+  memo,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from 'react';
 import { ArrowDown, ArrowUp, Check, PanelBottom, PanelLeft, PanelRight } from 'lucide-react';
 import {
   moveRailId,
@@ -49,11 +58,14 @@ import {
   createPanelHeaderStore,
   PanelHeader,
   PanelHeaderSlot,
+  PanelShownContext,
   usePanelHeaderConfig,
   type PanelHeaderStore,
   type PanelPlaceButton,
 } from '@workspace/ui/PanelHeader';
+import { clearHiddenSubtreeState } from '@workspace/session-views/selectionScope';
 import { Tooltip } from '@workspace/ui/Tooltip';
+import { useFloatSurface } from '@workspace/ui/overlay';
 import { useWheelStep } from '@workspace/ui/useWheelStep';
 import { useRegion } from '@workspace/ui/useRegion';
 
@@ -198,6 +210,54 @@ export function usePanelFrame(): PanelFrame {
   return { store, slot, setSlot };
 }
 
+/** Maximum number of visited `keepMounted` panels retained per place (LRU). */
+export const MAX_KEPT_PANELS = 6;
+
+const EMPTY_KEPT_IDS: readonly string[] = [];
+
+/** Computes the bounded LRU list of `keepMounted` panel ids retained for `place`,
+ * evicting disabled panels, panels that moved to another place, and the oldest
+ * entries past `MAX_KEPT_PANELS`. Returns `prev` unchanged when identical. */
+export function nextKeptPanelIds(
+  prev: readonly string[],
+  place: 'right' | 'bottom',
+  panels: readonly PanelDef[],
+  panelPlaces: Readonly<Record<string, PanelPlace>>,
+  shown: PanelDef | undefined,
+): readonly string[] {
+  const allowed = new Set<string>();
+  for (const p of panels) {
+    if (p.keepMounted && panelPlace(p.id, panelPlaces) === place) allowed.add(p.id);
+  }
+  const next = prev.filter((id) => allowed.has(id));
+  if (shown?.keepMounted && allowed.has(shown.id)) {
+    const idx = next.indexOf(shown.id);
+    if (idx >= 0) next.splice(idx, 1);
+    next.push(shown.id);
+  }
+  if (next.length > MAX_KEPT_PANELS) next.splice(0, next.length - MAX_KEPT_PANELS);
+  if (next.length === prev.length && next.every((id, i) => id === prev[i])) return prev;
+  return next;
+}
+
+/** Retains visited `keepMounted` panels for `place` in stable `panels` declaration
+ * order so switching panels never reorders or unmounts kept DOM nodes. */
+export function useKeptPanels(
+  place: 'right' | 'bottom',
+  panels: readonly PanelDef[],
+  panelPlaces: Readonly<Record<string, PanelPlace>>,
+  shown: PanelDef | undefined,
+): PanelDef[] {
+  const [keptIds, setKeptIds] = useState<readonly string[]>(() => nextKeptPanelIds(EMPTY_KEPT_IDS, place, panels, panelPlaces, shown));
+  const nextIds = nextKeptPanelIds(keptIds, place, panels, panelPlaces, shown);
+  if (nextIds !== keptIds) setKeptIds(nextIds);
+  return useMemo(() => {
+    if (!nextIds.length) return [];
+    const set = new Set(nextIds);
+    return panels.filter((p) => set.has(p.id));
+  }, [panels, nextIds]);
+}
+
 /** A panel's body, in its plugin's error boundary, under its header; with
  * tab, the tab panel of the header's tab that shows it (the dock's);
  * hidden, still mounted, so that its header keeps what the body says
@@ -208,23 +268,29 @@ export function PanelBody({
   className,
   tab,
   hidden,
+  shown,
 }: {
   panel: PanelDef;
   frame: PanelFrame;
   className: string;
   tab?: { id: string; labelledBy: string };
   hidden?: boolean;
+  /** Whether the panel is currently shown; defaults to `!hidden`. */
+  shown?: boolean;
 }) {
   const Body = panel.component;
+  const visible = shown ?? !hidden;
   return (
     <div className={className} id={tab?.id} role={tab ? 'tabpanel' : undefined} aria-labelledby={tab?.labelledBy} hidden={hidden}>
-      <PanelHeaderSlot.Provider value={frame.store}>
-        <PanelActionsSlot.Provider value={frame.slot}>
-          <PluginBoundary plugin={t(panel.title)} pluginId={panelPlugin(panel)?.id} resetKey={panel.id}>
-            <Body />
-          </PluginBoundary>
-        </PanelActionsSlot.Provider>
-      </PanelHeaderSlot.Provider>
+      <PanelShownContext.Provider value={visible}>
+        <PanelHeaderSlot.Provider value={frame.store}>
+          <PanelActionsSlot.Provider value={frame.slot}>
+            <PluginBoundary plugin={t(panel.title)} pluginId={panelPlugin(panel)?.id} resetKey={panel.id}>
+              <Body />
+            </PluginBoundary>
+          </PanelActionsSlot.Provider>
+        </PanelHeaderSlot.Provider>
+      </PanelShownContext.Provider>
     </div>
   );
 }
@@ -289,6 +355,7 @@ export const RightBar = memo(function RightBar({ covered = false }: { covered?: 
   const { right, bottom } = railGroups(panels, { railOrder, hiddenRailPanels, panelPlaces });
   const visible = [...right, ...bottom];
   const shown = panels.find((p) => p.id === id);
+  const kept = useKeptPanels('right', panels, panelPlaces, shown);
   const nav = useRef<HTMLElement>(null);
   const region = useRegion(nav, { label: t('plugins.rail'), role: 'navigation', enabled: panels.length > 0 });
   // The wheel over a group steps through its panels, as a click on each would.
@@ -308,6 +375,7 @@ export const RightBar = memo(function RightBar({ covered = false }: { covered?: 
   // The button the rail's one Tab stop is on: the one the keyboard was on
   // last, else the panel shown's, else the first.
   const [focused, setFocused] = useState<string>();
+  const backdropRef = useFloatSurface<HTMLDivElement>(!!shown && !covered);
   const stop = [focused, id, dock].find((x) => x && visible.some((p) => p.id === x)) ?? visible[0]?.id;
   if (!panels.length) return null;
 
@@ -350,8 +418,13 @@ export const RightBar = memo(function RightBar({ covered = false }: { covered?: 
 
   return (
     <>
-      {shown && <Panel panel={shown} covered={covered} />}
-      {shown && !covered && <div className="panel-backdrop" data-float="" onClick={() => useStore.getState().setPanel(undefined)} />}
+      {kept.map((p) => (
+        <Panel key={p.id} panel={p} active={p.id === shown?.id} covered={covered} />
+      ))}
+      {shown && !kept.some((p) => p.id === shown.id) && <Panel key={shown.id} panel={shown} active covered={covered} />}
+      {shown && !covered && (
+        <div ref={backdropRef} className="panel-backdrop" data-float="" onClick={() => useStore.getState().setPanel(undefined)} />
+      )}
       <nav
         ref={nav}
         className="panel-rail"
@@ -379,15 +452,18 @@ export const RightBar = memo(function RightBar({ covered = false }: { covered?: 
   );
 });
 
-const Panel = memo(function Panel({ panel, covered }: { panel: PanelDef; covered: boolean }) {
+const Panel = memo(function Panel({ panel, active, covered }: { panel: PanelDef; active: boolean; covered: boolean }) {
   const window = useWindow();
   const document = window?.document;
 
   const frame = usePanelFrame();
   const ref = useRef<HTMLElement>(null);
-  const region = useRegion(ref, { label: t(panel.title), role: 'complementary', enabled: !covered });
+  const region = useRegion(ref, { label: t(panel.title), role: 'complementary', enabled: active && !covered });
+  useLayoutEffect(() => {
+    if (!active) clearHiddenSubtreeState(ref.current);
+  }, [active]);
   useEffect(() => {
-    if (covered) return;
+    if (!active || covered) return;
     // Escape hides the panel while it lies over the panes, unless an overlay or dialog is open.
     const onKey = (ev: KeyboardEvent) => {
       if (ev.defaultPrevented || ev.key !== 'Escape' || keyContext() === 'dialog') return;
@@ -396,12 +472,22 @@ const Panel = memo(function Panel({ panel, covered }: { panel: PanelDef; covered
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [covered]);
+  }, [active, covered]);
   return (
-    <aside inert={covered} ref={ref} className="panel" data-panel={panel.id} aria-label={t(panel.title)} {...region}>
-      <PanelResizer />
-      <PanelHead panel={panel} frame={frame} className="panel-head" onHide={() => useStore.getState().setPanel(undefined)} />
-      <PanelBody panel={panel} frame={frame} className="panel-body" />
+    <aside
+      ref={ref}
+      hidden={!active || undefined}
+      inert={!active || covered || undefined}
+      aria-hidden={!active || undefined}
+      className={active ? 'panel' : 'panel-kept'}
+      data-panel={active ? panel.id : undefined}
+      data-panel-kept={active ? undefined : panel.id}
+      aria-label={active ? t(panel.title) : undefined}
+      {...(active ? region : undefined)}
+    >
+      {active && <PanelResizer />}
+      {active && <PanelHead panel={panel} frame={frame} className="panel-head" onHide={() => useStore.getState().setPanel(undefined)} />}
+      <PanelBody panel={panel} frame={frame} className="panel-body" shown={active} />
     </aside>
   );
 });
@@ -413,35 +499,70 @@ const Panel = memo(function Panel({ panel, covered }: { panel: PanelDef; covered
 const PanelResizer = memo(function PanelResizer() {
   const window = useWindow();
   const document = window?.document;
+  const cancelActiveRef = useRef<(() => void) | undefined>(undefined);
+  useEffect(() => () => cancelActiveRef.current?.(), []);
 
   const onPointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
     if (ev.button !== 0) return;
     ev.preventDefault();
+    cancelActiveRef.current?.();
     const s = useStore.getState();
+    const pointerId = ev.pointerId;
     const start = ev.clientX;
     const startW = s.panelWidth;
     const panel = s.panel;
-    const appEl = ev.currentTarget.closest<HTMLElement>('.app');
+    const handle = ev.currentTarget;
+    const appEl = handle.closest<HTMLElement>('.app');
     let moved = false;
+    let ended = false;
+    let lastApplied = startW;
+    let pendingW: number | undefined;
+    let raf: number | undefined;
     document.body.classList.add(DragClass.Resizing);
+    handle.setAttribute('data-dragging', '');
     const rawWidth = (e: PointerEvent) => startW - (e.clientX - start);
     const clamp = (w: number) => Math.round(Math.min(PANEL_WIDTH.max, Math.max(PANEL_WIDTH.min, w)));
     const applyVar = (w: number) => {
+      if (w === lastApplied) return;
+      lastApplied = w;
       if (!appEl) return;
       appEl.style.setProperty('--panel-w', `${w}px`);
       appEl.style.setProperty('--panel-px', `${w}px`);
     };
-    const move = (e: PointerEvent) => {
-      moved = true;
-      applyVar(clamp(rawWidth(e)));
+    const flush = () => {
+      raf = undefined;
+      if (pendingW !== undefined) {
+        const w = pendingW;
+        pendingW = undefined;
+        applyVar(w);
+      }
     };
-    const finish = (e: PointerEvent, commit: boolean) => {
+    const move = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+      moved = true;
+      const w = clamp(rawWidth(e));
+      if (w === lastApplied && pendingW === undefined) return;
+      pendingW = w;
+      if (raf === undefined) raf = window.requestAnimationFrame(flush);
+    };
+    const finish = (e: PointerEvent | undefined, commit: boolean) => {
+      if (ended) return;
+      ended = true;
+      if (cancelActiveRef.current === abortDrag) cancelActiveRef.current = undefined;
+      if (raf !== undefined) {
+        window.cancelAnimationFrame(raf);
+        raf = undefined;
+      }
+      pendingW = undefined;
       document.body.classList.remove(DragClass.Resizing);
+      handle.removeAttribute('data-dragging');
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', cancel);
+      window.removeEventListener('blur', abortDrag);
+      window.removeEventListener('pagehide', abortDrag);
       if (!moved) return;
-      if (!commit) {
+      if (!commit || !e) {
         applyVar(startW);
         return;
       }
@@ -455,11 +576,21 @@ const PanelResizer = memo(function PanelResizer() {
       applyVar(nextW);
       if (nextW !== startW) useStore.getState().setPanelWidth(nextW);
     };
-    const up = (e: PointerEvent) => finish(e, true);
-    const cancel = (e: PointerEvent) => finish(e, false);
+    const up = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+      finish(e, true);
+    };
+    const cancel = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+      finish(e, false);
+    };
+    const abortDrag = () => finish(undefined, false);
+    cancelActiveRef.current = abortDrag;
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
     window.addEventListener('pointercancel', cancel);
+    window.addEventListener('blur', abortDrag);
+    window.addEventListener('pagehide', abortDrag);
   };
   return (
     <Tooltip content={t('sidebar.resize')} placement="left">

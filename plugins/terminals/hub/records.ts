@@ -1,7 +1,5 @@
-// The terminal core's terminal records as the clients get them: passed on
-// with every field the core sent, without the terminals that are none of
-// the clients' — the product's own helpers (hidden terminals, the chat
-// host) and the terminals of other machines the terminal core has.
+// Preserve local records verbatim, excluding legacy helpers and terminals
+// belonging to another machine.
 import { HIDDEN_LABEL, hidden } from '../../../backend/plugin-api/agentproto.ts';
 import { stripPath, type CoreInfo } from '../../../backend/plugin-api/terminal.ts';
 
@@ -15,9 +13,8 @@ export const isObject = (v: unknown): v is Record<string, unknown> => typeof v =
  * addresses without a machine ("t7"). */
 export const otherMachine = (addr: string): boolean => addr.includes('/');
 
-/** Whether a record is a hidden terminal's (agentproto.hidden): named as
- * the chat host and labeled as one, both; a label alone hides nothing,
- * since any program can set one. */
+/** A legacy Chat Host must have both the reserved name and the label.
+ * Any program can set the label. */
 export function hiddenRecord(rec: unknown): boolean {
   if (!isObject(rec)) return false;
   const name = typeof rec.name === 'string' ? rec.name : '';

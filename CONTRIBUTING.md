@@ -6,12 +6,14 @@ Thanks for helping! Issues and pull requests are welcome in English or Chinese (
 
 ## Setup
 
-Requirements: Bun 1.4.5, Node.js 22.12+ and pnpm; a C compiler (`cc`) for the tests that build `pty-holder`; on Windows, Git for Windows for its bash. `native/build.sh` fetches and checks the pinned zig and Go itself ([native/README.md](native/README.md)).
+Requirements: Bun 1.4.5, Node.js 22.12+ and pnpm; a C compiler (`cc`) for native test fixtures; on Windows, Git for Windows for its bash. `native/build.sh` fetches and checks the pinned zig and Rust itself ([native/README.md](native/README.md)).
 
 ```bash
 make deps          # the packages of every part, and the pinned native parts
 make dev-desktop   # the desktop app on instance dev: the hub from its sources, the UI from Vite
 ```
+
+For the packaged execution path build the core with `make build` and use `make dev-desktop-build`. Each target embeds one compiled host with its workers. Keep service protocols in sync across the [Rust workspace](native/README.md) and the [host](backend/README.md). Use the [isolated packaged tests](e2e/native/README.md) for ownership, upgrade and performance changes.
 
 Development never touches the state or the terminals of your daily veldr (AGENTS.md rule 1). Local test hosts and paths (`LINUX_TEST_HOST`, `WIN_TEST_HOST`, `WINVM_BASE`, `E2E_CODE_SERVER_SEED`) go into a gitignored `.env` ([`.env.example`](.env.example)); never commit it or keep keys or passwords in it.
 
@@ -46,11 +48,13 @@ Use `tsc -p welcome` for a type check. Packing bundles local imports and install
 
 ### Developing a shipped plugin
 
-Generate a standalone TypeScript workspace with `bun scripts/dev.ts plugin sdk /tmp/my-project --id search`. Choose a new output directory. Omit `--id search` for all bundled ZIP projects. The directory includes the declarations of the public SDK and each selected project's runtime sources. You can move it outside the checkout. Run `pnpm install --ignore-scripts` there for editor support. Run `pnpm typecheck` to refresh manifest types and check the sources. Pack one project with `veldr plugin pack plugins/search`. The generated workspace does not include the repository’s test fixtures.
+Run `make plugins-dev` after installing dependencies to build unsigned optional ZIPs in `dist/plugin-test/`. In **Settings › Plugin marketplace › Local & bundled**, add that directory once, then rescan after rebuilding. Bump the plugin version to test an update. This target leaves the application's preinstalled packages alone and ignores release signing credentials.
+
+Generate a standalone TypeScript workspace with `bun scripts/dev.ts plugin sdk /tmp/my-project --id search`. Choose a new output directory. Omit `--id search` for all standalone SDK projects. Build packages with service or desktop entries in the repository because they use host contracts. Run `bash scripts/plugin-assets.sh` first when packaging Chat or VS Code. The directory includes the declarations of the public SDK and each selected project's runtime sources. You can move it outside the checkout. Run `pnpm install --ignore-scripts` there for editor support. Run `pnpm typecheck` to refresh manifest types and check the sources. Pack one project with `veldr plugin pack plugins/search`. The generated workspace does not include the repository’s test fixtures.
 
 Declare required plugins under `dependencies` in `manifest.json`. Use a SemVer range for each ZIP ID and `"*"` for a linked service. The [LaTeX package](plugins/latex/manifest.json) uses both. Keep optional integrations in the service registry. UI ordering alone belongs in `uiRequires`. Test against a separate folder with `veldr plugin source add DIR --instance dev` and `veldr plugin sources --instance dev`.
 
-The [workbench examples](plugins/) with `api` set to `workbench` are independently buildable projects. Copy a whole project directory, including its `package.json`. Update `manifest.json` and the implementation together. Increase the version before replacing the shipped copy. Set `PLUGIN_SIGNING_KEY` to the absolute path of the original signing key for a signed installation. To develop with your own key in a disposable instance, uninstall the shipped plugin in that instance first and use `install` for the first build.
+The [workbench examples](plugins/) exported by this command are independently buildable projects. Copy a whole project directory, including its `package.json`. Update `manifest.json` and the implementation together. Increase the version before replacing the shipped copy. Set `PLUGIN_SIGNING_KEY` to the absolute path of the original signing key for a signed installation. To develop with your own key in a disposable instance, uninstall the shipped plugin in that instance first and use `install` for the first build.
 
 ```sh
 project=$(mktemp -d)
@@ -67,7 +71,7 @@ Use named imports from `lucide-react`. The offline packer includes just the sele
 
 A workspace package declaring `hub.machineState` registers a [machine-removal handler](plugins/whiteboard/hub/machines.ts) inside the first transaction on its private database. Its trigger receives `NEW.machine`. Make cleanup idempotent. The host can deliver a removal before the first activation and after the ZIP has been uninstalled. In a checkout run `make tokens` after editing a descriptor. The standalone compiler reads the source manifest directly.
 
-A repository workbench project joins the bundled directory automatically. To preinstall it, set `"defaultInstall": true` in its project manifest and run `make tokens`. Each required package must also be preinstalled. The packer leaves this build choice out of the distribution manifest. Use `hub.defaultOff` for a plugin that starts disabled.
+List each linked project in `linked` in [the distribution file](spec/plugin-distribution.json). A packaged machine service can provide `machine/state-worker.ts` and re-export its `operations` from the machine entry to share its worker with source runs. A repository workbench project joins the release registry automatically. To preinstall it, add its ID to `bundled` in `spec/plugin-distribution.json` and run `make tokens`. Each required package must also be preinstalled. The packer leaves this build choice out of the distribution manifest. Use `hub.defaultOff` for a plugin that starts disabled.
 
 Stage 1 also uses `PLUGIN_SIGNING_KEY` when set. It writes the same ZIPs it embeds to `dist/plugins/`. Use `veldr plugin export ID` for the original ZIP from an installed build. Each machine receives only its selected machine module. See [deployment](docs/deployment.md#installing-plugins) for the desktop trust boundary.
 
@@ -103,13 +107,15 @@ After changing a [reserved desktop path](packages/desktop-contract/src/shellPath
 
 With `make dev-desktop`, activate the template plugin before editing its panel or command handlers. Keep every declared command in the module when saving. A missing handler leaves the previous set active. A panel that fails to mount falls back to its last working version. After changing a manifest, regenerate with `make tokens` and reload the window.
 
-Use `bun scripts/dev.ts plugin verify --packages` to preview a merge of existing features. With `--run` the command puts LaTeX and Statistics source, translations and tests on separate branches in a temporary Git repository. It builds each branch and both merge orders against the same local source snapshot. Regenerate shared catalogs after combining the package sources. The report compares generated reference tables and route ownership, a compiled Hub without native payloads, exported ZIPs and staged desktop files. The renderer must leave those packages’ implementations out of its linked chunks. The Mobile PWA and Cloud Portal runtime files must also remain identical across the four builds. The full renderer digest includes debug source maps. A final build removes all default ZIP projects from the temporary source tree, type-checks the standalone projects and uses the empty host to pack them again. The installed digests must match the original archives.
+Use `bun scripts/dev.ts plugin verify --packages` to preview a merge of existing features. Before using `--run`, build the [native helpers and plugin addons](native/README.md#building) with `make native`. The command puts LaTeX and Statistics source, translations and tests on separate branches in a temporary Git repository. It builds each branch and both merge orders against the same local source snapshot. Regenerate shared catalogs after combining the package sources. The report compares generated reference tables and route ownership, the compiled Rust hub and embedded host, exported ZIPs and staged desktop files. The renderer must leave those packages’ implementations out of its linked chunks. The Mobile PWA and Cloud Portal runtime files must also remain identical across the four builds. The full renderer digest includes source maps and the inspection manifest. The report compares manifest entries by key because workers can finish in any order. A final build removes all default ZIP projects from the temporary source tree, type-checks the standalone projects and uses the empty host to pack them again. The installed digests must match the original archives.
 
 Use `bun scripts/dev.ts plugin verify` to preview the merge exercise. Run `bun scripts/dev.ts plugin verify --run` from a trusted checkout after installing dependencies. It snapshots local source files, builds the sample panel and command in both orders and checks activation, unload and lazy loading. It also builds the Mobile PWA and Cloud Portal to check that the desktop identifiers stay out of their runtime files. The report on standard output compares generated trees and the UI files staged by `scripts/desktop.sh`. It lists differences in the full build too. Source maps can contain build-specific asset references and are left out of the desktop package. The exercise uses temporary copies with links to the installed dependencies. It neither installs packages nor submits changes.
 
 ## Reviewing a change
 
 Run `make guide` for the affected suites and additional integration checks. The guide does not run them. Use `bun scripts/dev.ts inventory` for the static command, backend route, collaboration tool and browser bridge inventories. It includes desktop-local routes, WebSocket events, MCP parameter names and operation categories. A category's eligibility for mobile or view access leaves the caller, resource and handler checks to the running service.
+
+`make it` checks real packaged host deployment. The extended suite exercises the SSH installer with a small executable. Linux CI selects `make test-databases` (Docker) and full grammar coverage (`make test-grammars`) when their inputs change. `make test-changed` also selects full grammar coverage locally. Use `make test-gui-latency` for the optional display benchmark in Docker.
 
 Use `bun scripts/dev.ts inventory --plugin vscode` to review the editor’s routes, including the stop operation. Use `bun scripts/dev.ts inventory --operation show_sidebar` to review what a desktop launcher can request before changing consent or retry behavior. Both commands run offline and omit the unrelated state scan.
 

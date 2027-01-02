@@ -38,6 +38,7 @@ import type { RemoteWindowRouter } from '../remoteRouter';
 import type { RemoteVaultRouter } from '../remoteVault';
 import type { ScreenshotModeConfig } from '../screenshotMode';
 import type { StartupGate } from '../startup';
+import type { StartupBounds, StartupStateStore, StartupTheme } from '../startupState';
 import type { ShellAssets } from '../uiAssets';
 import type { Verifier } from '../verify';
 import { DEFAULT_LOCAL_HUB_ID, type VscodeHost } from '../vscodeHost';
@@ -45,6 +46,7 @@ import type { WebAppIcons } from '../webAppIcons';
 import type { ProfileWhitelist } from '../webApps';
 import type { Updates } from '../updates';
 import type { WebAppsCatalog } from '../webAppsCatalog';
+import type { BrowserProxy } from '../browser/proxy';
 import type { ElectronAdapters } from './adapters';
 
 export const MAIN_WINDOW_ID = 'main';
@@ -55,6 +57,8 @@ interface WindowEntry {
   readonly hubId: string;
   readonly win: BrowserWindow;
   disabledCommands: Set<string>;
+  revealPage?: () => void;
+  cancelReveal?: () => void;
 }
 
 export interface DetachedEntry extends WindowEntry {
@@ -63,7 +67,8 @@ export interface DetachedEntry extends WindowEntry {
   transferred?: boolean;
 }
 
-export type TrackedWindow = (WindowEntry & { readonly kind: 'main'; readonly guard: CloseGuard }) | DetachedEntry;
+export type TrackedWindow =
+  (WindowEntry & { readonly kind: 'main'; readonly guard: CloseGuard; showWindow?: () => void; revealed?: boolean }) | DetachedEntry;
 
 export interface MainState {
   readonly platform: Platform;
@@ -92,6 +97,7 @@ export interface MainState {
   extensions?: LocalExtensions;
   hub?: HubHost;
   webAppsCatalog?: WebAppsCatalog;
+  browserProxy?: BrowserProxy;
   profileWhitelist?: ProfileWhitelist;
   webAppIcons?: WebAppIcons;
   browserHost?: BrowserHost;
@@ -117,6 +123,7 @@ export interface MainState {
   switchingMainWindow: boolean;
   serving: boolean;
   bootGate?: StartupGate;
+  startupState?: StartupStateStore;
   quitting: boolean;
   quitAfterClose: boolean;
   quitTarget?: BrowserWindow;
@@ -127,6 +134,7 @@ export interface MainState {
   stopDevWatch: () => void;
 
   bindings: Binding[];
+  theme: StartupTheme;
   language: string;
   zoomFactor: number;
   uiFontSize: number;
@@ -184,6 +192,7 @@ export function createMainState(init: {
     stopFollowing: () => {},
     stopDevWatch: () => {},
     bindings: registry.keybindings[keys] as Binding[],
+    theme: 'system',
     language: 'auto',
     zoomFactor: 1,
     uiFontSize: tokens.font.root,
@@ -247,6 +256,13 @@ export function liveWindows(state: MainState): TrackedWindow[] {
   return [...state.windows.values()].filter(({ win }) => !win.isDestroyed());
 }
 
+/** Captures the main window's restorable geometry without clobbering normal
+ * bounds or maximized state while minimized (Windows -32000 coords) or fullscreen. */
+export function captureMainWindowGeometry(win: BrowserWindow | undefined): { bounds: StartupBounds; maximized: boolean } | undefined {
+  if (!win || win.isDestroyed() || win.isMinimized() || win.isFullScreen()) return undefined;
+  return { bounds: win.getNormalBounds(), maximized: win.isMaximized() };
+}
+
 export function advanceQuit(state: MainState, finish: () => void): void {
   // An unrelated close must not send a second close to the window whose
   // page is deciding. A repeated explicit Quit still does (lifecycle.ts).
@@ -297,11 +313,16 @@ export function resetWindowPage(entry: TrackedWindow): void {
 export function retireWindow(state: MainState, entry: TrackedWindow): boolean {
   const { id, win } = entry;
   if (state.windows.get(id) !== entry) return false;
+  entry.cancelReveal?.();
   state.browserHost?.destroyWindow(id);
   state.vscodeHost?.destroyWindow(id);
   state.presence?.removeWindow(id);
   state.remoteHubs?.detachWindow(id);
   if (entry.kind === 'main') {
+    if (state.bootGate) {
+      state.bootGate.abort();
+      state.bootGate = undefined;
+    }
     state.plugins?.emitMainWindowClosing(win);
     forgetMainPage(state);
   }
@@ -344,6 +365,11 @@ export function broadcastForwardsChanged(
 /** Every window of every hub reloads the Web Apps catalog at revision rev. */
 export function broadcastWebAppsCatalog(state: MainState, rev: number): void {
   broadcast(state, channels.profilesCatalogChanged, rev);
+}
+
+/** Every window of every hub reads the proxy rules again. */
+export function broadcastProxyRules(state: MainState): void {
+  broadcast(state, channels.browserProxyRulesChanged, undefined);
 }
 
 export function broadcastAppIcon(state: MainState, update: WebAppIconUpdate): void {

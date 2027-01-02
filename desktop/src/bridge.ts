@@ -17,13 +17,11 @@ export const channels = {
   /** page → shell: the commands that cannot run now, whose menu items are
    * disabled. */
   menuState: HOST_ENDPOINTS['menu.setDisabled'].channel,
-  /** page → shell (macOS): open System Settings at Full Disk Access. */
-  openFullDiskAccess: HOST_ENDPOINTS['fullDiskAccess.open'].channel,
-  /** page → shell (macOS): show the local terminal core's executable in
-   * Finder. */
-  revealTerminalCore: HOST_ENDPOINTS['fullDiskAccess.revealTerminalCore'].channel,
+  /** page → shell (macOS): open System Settings at a permission's list, with
+   * the programs to drag into it. */
+  grantPrivacy: HOST_ENDPOINTS['privacy.grant'].channel,
   /** page → shell (macOS): quit and open the app again. */
-  relaunch: HOST_ENDPOINTS['fullDiskAccess.relaunch'].channel,
+  relaunch: HOST_ENDPOINTS['privacy.relaunch'].channel,
   /** page → shell (macOS): one tick of the trackpad's haptic feedback, a
    * step of a swipe through the sidebar's tools or the tabs (haptics.ts). */
   haptic: HOST_ENDPOINTS['haptics.tick'].channel,
@@ -96,6 +94,13 @@ export const channels = {
   browserStopFindInPage: HOST_ENDPOINTS['browser.stopFindInPage'].channel,
   /** shell → page: match count update pushed from Electron's found-in-page event. */
   browserFoundInPage: HOST_ENDPOINTS['browser.foundInPage'].channel,
+  /** page → shell, answered: the hosts reached through a node, and their changes. */
+  browserProxyRules: HOST_ENDPOINTS['browser.proxyRules'].channel,
+  browserSetProxyRule: HOST_ENDPOINTS['browser.setProxyRule'].channel,
+  browserEnableProxyRule: HOST_ENDPOINTS['browser.enableProxyRule'].channel,
+  browserRemoveProxyRule: HOST_ENDPOINTS['browser.removeProxyRule'].channel,
+  /** shell → page: read the rules again. */
+  browserProxyRulesChanged: HOST_ENDPOINTS['browser.proxyRulesChanged'].channel,
   /** page → shell (main only), answered: clear and remove a deleted profile's partition. */
   profilesDeletePartition: HOST_ENDPOINTS['profiles.deletePartition'].channel,
   /** main page → shell, answered: clear a profile's site data ('' the Default one). */
@@ -145,6 +150,8 @@ export const channels = {
   windowDock: HOST_ENDPOINTS['windows.dock'].channel,
   /** detached page → shell, answered: whether a screen point lies over the main window. */
   windowIsOverMain: HOST_ENDPOINTS['windows.isOverMain'].channel,
+  /** page → shell: the window committed its first frame and is ready to reveal. */
+  windowReady: HOST_ENDPOINTS['windows.ready'].channel,
   /** shell → page: desktop human presence snapshot (idleMs, focused, screenLocked). */
   presenceState: HOST_ENDPOINTS['presence.state'].channel,
   /** page → shell: asks the shell to push the current desktop presence snapshot. */

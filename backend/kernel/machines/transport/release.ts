@@ -46,7 +46,7 @@ import { MAX_SUMS, parseSums, releaseManifest, SUMS } from '#shared/artifacts/re
 import { createOutboundFetch, type OutboundFetch } from '#shared/lib/outbound.ts';
 import { redactURLs } from '#shared/lib/urls.ts';
 import { waitForResult } from '#shared/lib/wait.ts';
-import { archiveMember, archiveName, bareName, type BuildDigests, type BuildPayload } from './builds.ts';
+import { archiveMember, archiveName, bareName, type BuildDigests, type BuildPayload, type LocalBuildPayload } from './builds.ts';
 import { DeployCode, Unsupported } from './errors.ts';
 import { tunnelGet, type OpenStream } from './tunnel.ts';
 
@@ -107,6 +107,9 @@ export interface OwnExecutable {
   digest(): Promise<string>;
   /** It gzip-compressed. */
   gz(): Promise<Buffer>;
+  /** Uncompressed bytes directly from the open executable fd, when backed
+   * by a local file rather than an embedded .gz blob. */
+  raw?(): Promise<Buffer>;
 }
 
 /** The own executable as an open file (the command line's, compiled):
@@ -116,14 +119,16 @@ export interface OwnExecutable {
 export function ownFile(key: string, fd: number): OwnExecutable {
   const stream = () => createReadStream('', { fd, start: 0, autoClose: false });
   let d: Promise<string> | undefined;
+  const readVerified = async () => {
+    const r = await collect(stream(), MAX_EXECUTABLE, 'the own executable');
+    if (r.digest !== (await (d ??= Promise.resolve(r.digest)))) throw new Error('the own executable changed');
+    return r.bytes;
+  };
   return {
     key,
     digest: () => (d ??= hashOwnFile(stream())),
-    gz: async () => {
-      const r = await collect(stream(), MAX_EXECUTABLE, 'the own executable');
-      if (r.digest !== (await (d ??= Promise.resolve(r.digest)))) throw new Error('the own executable changed');
-      return gzipAsync(r.bytes, { level: 6 });
-    },
+    raw: readVerified,
+    gz: async () => gzipAsync(await readVerified(), { level: 6 }),
   };
 }
 
@@ -444,6 +449,35 @@ export class Release {
       DeployCode.BuildUnavailable,
       `no machine build for ${key}: ${reasons.join('; ')}; put the release's ${SUMS} and ${archiveName(key)} into the hub's --agent-dir`,
     );
+  }
+
+  /** Local-only loader: returns uncompressed executable bytes directly from
+   * `--agent-dir`'s bare file or the hub's own open executable fd (checked
+   * against `d.exe`) before falling back to `load()` (`archive` or `gz`). */
+  async loadLocal(key: string, d: BuildDigests): Promise<LocalBuildPayload> {
+    if (this.o.dir) {
+      const x = join(this.o.dir, bareName(key));
+      if (await exists(x)) {
+        try {
+          const r = await collect(createReadStream(x), MAX_EXECUTABLE, x);
+          if (r.digest !== d.exe) throw new Error(`sha256 ${r.digest} is not the build's ${d.exe}`);
+          return { kind: 'raw', bytes: r.bytes };
+        } catch (e) {
+          this.log(`machine build ${key}: ${x} refused: ${(e as Error).message}`);
+        }
+      }
+    }
+    const own = this.o.own;
+    if (own && own.key === key && own.raw) {
+      try {
+        const mine = await own.digest();
+        if (mine !== d.exe) throw new Error(`sha256 ${mine} is not the build's ${d.exe}`);
+        return { kind: 'raw', bytes: await own.raw() };
+      } catch (e) {
+        this.log(`machine build ${key}: the hub's own executable refused: ${(e as Error).message}`);
+      }
+    }
+    return this.load(key, d);
   }
 
   /** What the hub uploads for key's build of digests d (one load per

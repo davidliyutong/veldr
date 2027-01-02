@@ -74,6 +74,51 @@
 .package-sources {
   overflow-wrap: anywhere;
 }
+.package-choice {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.package-choice input,
+.package-item .setting-title input[type='checkbox'] {
+  margin: 0;
+  accent-color: var(--accent);
+}
+.package-selection {
+  position: sticky;
+  top: 0;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+}
+.package-removals {
+  list-style: none;
+  margin: 12px 0;
+  padding: 0;
+}
+.package-removals li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.package-filters > :nth-child(2) {
+  margin-left: auto;
+}
+@container settings-content (max-width: 36rem) {
+  .package-filters {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .package-filters > :nth-child(2) {
+    grid-column: 1/-1;
+    grid-row: 2;
+    margin-left: 0;
+    justify-self: start;
+  }
+}
 .package-directory {
   user-select: text;
 }
@@ -142,6 +187,14 @@
   min-width: 0;
   font: var(--fs-sm)/1.5 var(--mono);
   user-select: text;
+}
+html.select-scoped :is(.package-directory, .package-digest code):not([data-select-active], [data-select-active] *) {
+  -webkit-user-select: none;
+  user-select: none;
+}
+[data-package-review] .dialog-body {
+  max-height: 65vh;
+  overflow: auto;
 }
 .package-review code {
   max-width: 32ch;

@@ -19,7 +19,9 @@ export interface PaneInputHost {
   getMetrics(): Metrics | undefined;
   getAppearance(): Appearance;
   getDpr(): number;
+  getScrollOffsetPx(): number;
   getStream(): number | undefined;
+  flushHistory(): void;
   send(bytes: Uint8Array, user?: boolean): void;
   paste(text: string, o?: { safeNewlines?: boolean }): void;
   type(text: string): void;
@@ -94,7 +96,7 @@ export class PaneInputController {
     const dpr = this.h.getDpr();
     const c = this.h.getFrame().cursor;
     const left = `${(c.x * m.cw) / dpr}px`;
-    const top = `${(c.y * m.ch) / dpr}px`;
+    const top = `${(c.y * m.ch - this.h.getScrollOffsetPx()) / dpr}px`;
     const height = `${m.ch / dpr}px`;
     if (left !== this.lastTaLeft) {
       this.lastTaLeft = left;
@@ -112,6 +114,7 @@ export class PaneInputController {
 
   /** Copies the selection (the menu's Copy). */
   copySelection() {
+    this.h.flushHistory();
     const text = this.h.getTerm()?.selectionText();
     if (text) void navigator.clipboard?.writeText(text).catch(() => {});
   }
@@ -184,7 +187,7 @@ export class PaneInputController {
     const family = m.cjkFamily && isCjkText(text) ? m.cjkFamily : m.family;
     Object.assign(el.style, {
       display: 'block',
-      top: `${(c.y * m.ch) / dpr}px`,
+      top: `${(c.y * m.ch - this.h.getScrollOffsetPx()) / dpr}px`,
       height: `${m.ch / dpr}px`,
       font: `${m.weight} ${m.fontPx / dpr}px ${family}`,
       lineHeight: `${m.ch / dpr}px`,
@@ -229,6 +232,7 @@ export class PaneInputController {
   };
 
   private onCopy = (ev: ClipboardEvent) => {
+    this.h.flushHistory();
     const text = this.h.getTerm()?.selectionText();
     if (text) {
       ev.preventDefault();

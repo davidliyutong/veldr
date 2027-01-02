@@ -7,14 +7,25 @@ import { withTestRoot } from '@test/teardown';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Puzzle } from 'lucide-react';
 import { useAccess } from '../../platform/access';
+import { APP_SLUG, storage } from '@workspace/client-core/brand';
+import type { LocalPackage } from '@workspace/hub-contract/plugins';
+import { useHubPlugins } from '../../core/hubPlugins';
+import { uiFeed } from '../../core/uiCapabilities';
 import {
   cachedFontWeight,
+  cachedLocale,
   loadConfig,
   rememberFontWeight,
+  rememberLocale,
   resetBootstrapForTests,
   retryFailedBootstrap,
   startBootstrap,
 } from '../../app/bootstrap';
+import { workbenchPackage, workbenchPanelPackage } from '../../app/workbenchPackages';
+import { conn } from '../../lib/conn';
+import * as transport from '../../host/transport';
+import { terms } from '../../state/terms';
+import { setLocale, t, type MessageKey } from '../../i18n';
 import { initUpdateCheck } from '../../shell/update';
 import { FileTitle } from '../../components/PluginPane';
 import { FileWatchService, serviceRegistry } from '../../plugin-host/platform';
@@ -175,6 +186,424 @@ describe('startBootstrap', () => {
     expect(cachedFontWeight()).toBe(500);
     rememberFontWeight(400);
     expect(cachedFontWeight()).toBe(400);
+  });
+
+  it('caches locale so mountReady resolves without waiting on /api/backend/settings or /api/ui/settings', async () => {
+    const resolveMap = new Map<string, (r: Response) => void>();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        (input: string | URL) =>
+          new Promise<Response>((resolve) => {
+            resolveMap.set(String(input), resolve);
+          }),
+      ),
+    );
+    try {
+      // First-ever boot (no cached locale): mountReady waits for /api/ui/settings, NOT /api/backend/settings.
+      storage.remove('locale');
+      expect(cachedLocale()).toBeUndefined();
+      const first = startBootstrap();
+      let firstReady = false;
+      void first.mountReady.then(() => {
+        firstReady = true;
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(firstReady).toBe(false);
+
+      resolveMap.get('/api/ui/settings')!(
+        Response.json({
+          defsRev: 0,
+          definitions: [
+            { key: 'appearance.language', owner: 'ui', scope: 'app', type: 'enum', default: 'auto', section: 'appearance', order: 1 },
+          ],
+          sections: [],
+          values: { 'appearance.language': { value: 'zh-CN', source: 'global' } },
+          problems: [],
+        }),
+      );
+      await first.mountReady;
+      expect(firstReady).toBe(true);
+      expect(cachedLocale()).toBe('zh-CN');
+
+      // Subsequent boot (cached locale hit): mountReady resolves immediately without waiting on EITHER settings fetch!
+      resetBootstrapForTests();
+      resolveMap.clear();
+      const second = startBootstrap();
+      await second.mountReady;
+      expect(resolveMap.has('/api/ui/settings')).toBe(true);
+      expect(resolveMap.has('/api/backend/settings')).toBe(true);
+
+      rememberLocale('en');
+      expect(cachedLocale()).toBe('en');
+      rememberLocale('invalid-locale');
+      expect(cachedLocale()).toBe('en');
+    } finally {
+      storage.remove('locale');
+      setLocale('auto');
+      for (const resolve of resolveMap.values()) resolve(Response.json({}));
+    }
+  });
+
+  it('reloads once cleanly on initial cached-locale mismatch with sessionStorage loop guard and never on cache hit or retry', async () => {
+    const guardKey = `${APP_SLUG}.localeReloaded`;
+    const uiSettingsBody = (lang: string) =>
+      Response.json({
+        defsRev: 0,
+        definitions: [
+          { key: 'appearance.language', owner: 'ui', scope: 'app', type: 'enum', default: 'auto', section: 'appearance', order: 1 },
+        ],
+        sections: [],
+        values: { 'appearance.language': { value: lang, source: 'global' } },
+        problems: [],
+      });
+    try {
+      // 1. Stale cached 'en' while server reports 'zh-CN': remembers 'zh-CN' and reloads once.
+      sessionStorage.removeItem(guardKey);
+      rememberLocale('en');
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: string | URL) => (String(input) === '/api/ui/settings' ? uiSettingsBody('zh-CN') : Response.json({}))),
+      );
+      const reload1 = vi.fn();
+      const boot1 = startBootstrap({ reloadOnLocaleMismatch: reload1 });
+      await boot1.ui;
+      expect(cachedLocale()).toBe('zh-CN');
+      expect(reload1).toHaveBeenCalledTimes(1);
+      expect(sessionStorage.getItem(guardKey)).toBe('zh-CN');
+
+      // 2. If storage persistence failed (cache still reads 'en'), sessionStorage guard prevents a reload loop.
+      resetBootstrapForTests();
+      rememberLocale('en');
+      const reload2 = vi.fn();
+      const boot2 = startBootstrap({ reloadOnLocaleMismatch: reload2 });
+      await boot2.ui;
+      expect(reload2).toHaveBeenCalledTimes(0);
+
+      // 3. Matching cached locale ('zh-CN' === 'zh-CN') clears guard and does not reload.
+      resetBootstrapForTests();
+      rememberLocale('zh-CN');
+      const reload3 = vi.fn();
+      const boot3 = startBootstrap({ reloadOnLocaleMismatch: reload3 });
+      await boot3.ui;
+      expect(reload3).toHaveBeenCalledTimes(0);
+      expect(sessionStorage.getItem(guardKey)).toBeNull();
+
+      // 4. Transient startup 503 followed by retryFailedBootstrap never triggers reload.
+      resetBootstrapForTests();
+      rememberLocale('en');
+      let uiAttempt = 0;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: string | URL) => {
+          if (String(input) === '/api/ui/settings') {
+            uiAttempt++;
+            return uiAttempt === 1 ? new Response('unavailable', { status: 503 }) : uiSettingsBody('zh-CN');
+          }
+          return Response.json({});
+        }),
+      );
+      const reload4 = vi.fn();
+      const boot4 = startBootstrap({ reloadOnLocaleMismatch: reload4 });
+      expect(await boot4.ui).toBe(false);
+      await retryFailedBootstrap(boot4, 'ui');
+      expect(cachedLocale()).toBe('zh-CN');
+      expect(reload4).toHaveBeenCalledTimes(0);
+    } finally {
+      sessionStorage.removeItem(guardKey);
+      storage.remove('locale');
+      setLocale('auto');
+    }
+  });
+
+  it('preconnects /ws and /api/v1/term in parallel when connect: true', () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => new Promise<Response>(() => {})),
+    );
+    const preconnectSpy = vi.spyOn(conn, 'preconnect').mockImplementation(() => {});
+    const termsStartSpy = vi.spyOn(terms, 'start').mockImplementation(() => {});
+    startBootstrap({ connect: true });
+    expect(preconnectSpy).toHaveBeenCalledTimes(1);
+    expect(termsStartSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('conn preconnect buffering', () => {
+  it('buffers incoming frames while preconnecting, delivers onConnection and flushes in order on start', () => {
+    const sockets: Array<{
+      onopen: (() => void) | null;
+      onclose: ((ev?: CloseEvent) => void) | null;
+      onmessage: ((ev: MessageEvent) => void) | null;
+      send: ReturnType<typeof vi.fn>;
+      close: ReturnType<typeof vi.fn>;
+      readyState: number;
+    }> = [];
+    const openSpy = vi.spyOn(transport, 'openChannel').mockImplementation(() => {
+      const ws = { onopen: null, onclose: null, onmessage: null, send: vi.fn(), close: vi.fn(), readyState: 1 };
+      sockets.push(ws);
+      return ws as unknown as WebSocket;
+    });
+    try {
+      conn.close();
+      conn.preconnect();
+      expect(sockets).toHaveLength(1);
+      sockets[0]!.onopen?.();
+      sockets[0]!.onmessage?.({ data: JSON.stringify({ t: 'machines', list: [{ id: 'm1' }] }) } as MessageEvent);
+      sockets[0]!.onmessage?.({ data: JSON.stringify({ t: 'plugins', document: { rev: 2 } }) } as MessageEvent);
+      // Flushing while no listener is attached must retain buffered frames.
+      conn.flushIncoming();
+
+      const events: string[] = [];
+      const stop = conn.start({
+        onConnection: (up) => events.push(`conn:${up}`),
+        onMachines: (list) => events.push(`machines:${list.length}`),
+        onMachine: () => {},
+        onAgent: () => {},
+        onPlugins: (doc) => events.push(`plugins:${(doc as { rev: number }).rev}`),
+      });
+      expect(events).toEqual(['conn:true', 'machines:1', 'plugins:2']);
+      stop();
+
+      // Frames buffered on a socket that closes before a listener attaches are discarded.
+      conn.close();
+      conn.preconnect();
+      expect(sockets).toHaveLength(2);
+      sockets[1]!.onopen?.();
+      sockets[1]!.onmessage?.({ data: JSON.stringify({ t: 'machines', list: [{ id: 'stale' }] }) } as MessageEvent);
+      sockets[1]!.onclose?.({ code: 1006 } as CloseEvent);
+
+      const afterDrop: string[] = [];
+      const stop2 = conn.start({
+        onConnection: (up) => afterDrop.push(`conn:${up}`),
+        onMachines: (list) => afterDrop.push(`machines:${list.length}`),
+        onMachine: () => {},
+        onAgent: () => {},
+      });
+      expect(afterDrop).toEqual([]);
+      stop2();
+
+      // Overflow during preconnect (>512 bursts) coalesces & preserves snapshot frames
+      // (machines, plugins, settings, keybindings) and evicts oldest non-snapshot frames instead.
+      conn.close();
+      conn.preconnect();
+      expect(sockets).toHaveLength(3);
+      sockets[2]!.onopen?.();
+      sockets[2]!.onmessage?.({ data: JSON.stringify({ t: 'machines', list: [{ id: 'm-old' }] }) } as MessageEvent);
+      sockets[2]!.onmessage?.({ data: JSON.stringify({ t: 'plugins', document: { rev: 5 } }) } as MessageEvent);
+      sockets[2]!.onmessage?.({ data: JSON.stringify({ t: 'settings', values: { k: 1 } }) } as MessageEvent);
+      sockets[2]!.onmessage?.({ data: JSON.stringify({ t: 'keybindings', effective: {} }) } as MessageEvent);
+      for (let i = 0; i < 600; i++) {
+        sockets[2]!.onmessage?.({
+          data: JSON.stringify({ t: 'agent', m: 'm1', data: { terminal: `t-${i}`, status: 'working' } }),
+        } as MessageEvent);
+      }
+      sockets[2]!.onmessage?.({ data: JSON.stringify({ t: 'machines', list: [{ id: 'm-latest' }] }) } as MessageEvent);
+
+      const seenMachines: string[][] = [];
+      const seenPlugins: number[] = [];
+      let seenSettings = 0;
+      let seenKeys = 0;
+      const seenAgents: string[] = [];
+      const stop3 = conn.start({
+        onConnection: () => {},
+        onMachines: (list) => seenMachines.push(list.map((m) => m.id)),
+        onMachine: () => {},
+        onAgent: (_m, data) => seenAgents.push(String((data as { terminal?: string }).terminal)),
+        onPlugins: (doc) => seenPlugins.push((doc as { rev: number }).rev),
+        onSettings: () => void (seenSettings += 1),
+        onKeybindings: () => void (seenKeys += 1),
+      });
+      expect(seenMachines).toEqual([['m-latest']]);
+      expect(seenPlugins).toEqual([5]);
+      expect(seenSettings).toBe(1);
+      expect(seenKeys).toBe(1);
+      expect(seenAgents.length).toBeLessThan(600);
+      expect(seenAgents.at(-1)).toBe('t-599');
+      stop3();
+    } finally {
+      conn.close();
+      openSpy.mockRestore();
+    }
+  });
+});
+
+describe('workbenchPackages lazy loading', () => {
+  it('mounts workbench.panel plugins synchronously with zero ui.mjs fetch until opened and cleans up on dispose', async () => {
+    let imports = 0;
+    const PanelView = () => createElement('div', { className: 'stub-panel-body' }, 'loaded');
+    const pack: LocalPackage = {
+      id: 'panelstub',
+      digest: 'a'.repeat(64),
+      version: '1.0.0',
+      ui: true,
+      extension: false,
+      workspace: false,
+      toggle: null,
+      title: { en: 'Panel Stub', 'zh-CN': '面板桩' },
+      description: { en: 'Stub description' },
+      commands: [],
+      workbench: {
+        shipped: false,
+        imports: ['@workspace/ui/Chart'],
+        manifestImports: [],
+        panel: 'Sigma',
+        panelIcon: { name: 'sigma', size: 24, node: [['path', { d: 'M18 7V5', key: 'k' }]] },
+        panelLabel: { en: 'Show Panel Stub' },
+      },
+    };
+    const entry = workbenchPanelPackage(pack, async () => {
+      imports++;
+      return {
+        panelIcon: Puzzle,
+        loadPanel: async () => PanelView,
+        messagesEn: { 'panelstub.extra': 'Extra Text' },
+        stylesheet: '.panelstub-marker { color: red; }',
+      };
+    });
+    try {
+      expect(imports).toBe(0);
+      expect(t('panelstub.title' as MessageKey)).toBe('Panel Stub');
+      expect(t('panelstub.description' as MessageKey)).toBe('Stub description');
+      expect(t('command.view.panel.panelstub' as MessageKey)).toBe('Show Panel Stub');
+      expect(entry.plugin.panels?.[0]?.icon).toBeDefined();
+
+      definePlugins([entry.plugin]);
+      const real = await ensurePluginLoaded('panelstub');
+      expect(imports).toBe(1);
+      expect(real?.panels?.[0]?.component).toBe(PanelView);
+      expect(t('panelstub.extra' as MessageKey)).toBe('Extra Text');
+      expect([...document.head.querySelectorAll('style')].some((s) => s.textContent?.includes('.panelstub-marker'))).toBe(true);
+    } finally {
+      entry.dispose();
+    }
+    expect([...document.head.querySelectorAll('style')].some((s) => s.textContent?.includes('.panelstub-marker'))).toBe(false);
+    expect(t('panelstub.extra' as MessageKey)).toBe('panelstub.extra');
+  });
+
+  it('defers heavy runtime workbench.imports until loadPlugin for mode: lazy packages', async () => {
+    const sdk = (globalThis as Record<symbol, { get(name: string): unknown }>)[Symbol.for('workbench.sdk')]!;
+    const pack: LocalPackage = {
+      id: 'lazysplit',
+      digest: 'b'.repeat(64),
+      version: '1.0.0',
+      ui: true,
+      extension: false,
+      workspace: false,
+      toggle: null,
+      commands: [],
+      workbench: {
+        shipped: false,
+        mode: 'lazy',
+        manifestImports: ['@host/icons'],
+        imports: ['@host/icons', '@host/editor'],
+      },
+    };
+    let runtimeResolvedBeforeLoad: boolean | undefined;
+    let runtimeResolvedInsideLoad: boolean | undefined;
+    const mount = await workbenchPackage(pack, async () => {
+      // @host/icons is in manifestImports (and core), so available immediately:
+      expect(sdk.get('@host/icons')).toBeDefined();
+      try {
+        sdk.get('@host/editor');
+        runtimeResolvedBeforeLoad = true;
+      } catch {
+        runtimeResolvedBeforeLoad = false;
+      }
+      return {
+        manifest: { id: 'lazysplit', title: 'files.title', icon: Puzzle },
+        loadPlugin: async () => {
+          runtimeResolvedInsideLoad = Boolean(sdk.get('@host/editor'));
+          return { id: 'lazysplit', title: 'files.title', icon: Puzzle };
+        },
+      };
+    });
+    const entry = mount();
+    try {
+      expect(runtimeResolvedBeforeLoad).toBe(false);
+      definePlugins([entry.plugin!]);
+      await ensurePluginLoaded('lazysplit');
+      expect(runtimeResolvedInsideLoad).toBe(true);
+    } finally {
+      entry.dispose();
+    }
+  });
+
+  it('uiFeed().receive() preserves description, manifestImports, panelIcon, and panelLabel end-to-end into workbench packages', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => new Promise<Response>(() => {})),
+    );
+    const feed = uiFeed();
+    const raw = {
+      bootId: 'boot-roundtrip',
+      revision: 1,
+      available: {},
+      packages: [
+        {
+          id: 'roundpanel',
+          digest: 'c'.repeat(64),
+          title: { en: 'Round Panel', 'zh-CN': '往返面板' },
+          description: { en: 'Round panel description' },
+          version: '1.0.0',
+          workbench: {
+            shipped: true,
+            imports: ['@workspace/ui/Chart'],
+            manifestImports: [],
+            panel: 'Sigma',
+            panelIcon: { name: 'sigma', size: 24, node: [['path', { d: 'M18 7V5', key: 'k' }]] },
+            panelLabel: { en: 'Show Round Panel' },
+          },
+          commands: [],
+          ui: true,
+          extension: false,
+          workspace: false,
+          toggle: 'plugins.roundpanel.enabled',
+        },
+        {
+          id: 'roundlazy',
+          digest: 'd'.repeat(64),
+          title: { en: 'Round Lazy' },
+          description: { en: 'Lazy description' },
+          version: '1.0.0',
+          workbench: {
+            shipped: true,
+            mode: 'lazy',
+            manifestImports: ['@host/icons'],
+            imports: ['@host/icons', '@host/editor'],
+          },
+          commands: [],
+          ui: true,
+          extension: false,
+          workspace: false,
+          toggle: null,
+        },
+      ],
+    };
+    try {
+      feed.receive(raw);
+      const parsed = useHubPlugins.getState().local?.packages;
+      expect(parsed).toHaveLength(2);
+      const [panelPkg, lazyPkg] = parsed!;
+      expect(panelPkg.description).toEqual({ en: 'Round panel description' });
+      expect(panelPkg.workbench?.manifestImports).toEqual([]);
+      expect(panelPkg.workbench?.panelIcon).toEqual(raw.packages[0].workbench.panelIcon);
+      expect(panelPkg.workbench?.panelLabel).toEqual({ en: 'Show Round Panel' });
+      expect(lazyPkg.workbench?.manifestImports).toEqual(['@host/icons']);
+
+      const panelEntry = workbenchPanelPackage(panelPkg);
+      try {
+        expect(t('roundpanel.description' as MessageKey)).toBe('Round panel description');
+        expect(t('settings.plugins.roundpanel.enabled.desc' as MessageKey)).toBe('Round panel description');
+        expect(t('command.view.panel.roundpanel' as MessageKey)).toBe('Show Round Panel');
+        expect(panelEntry.plugin.panels?.[0]?.icon).not.toBe(Puzzle);
+      } finally {
+        panelEntry.dispose();
+      }
+    } finally {
+      feed.close();
+    }
   });
 });
 

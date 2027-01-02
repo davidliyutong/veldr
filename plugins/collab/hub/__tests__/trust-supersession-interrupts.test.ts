@@ -53,6 +53,7 @@ async function makeFullChatCollabHub() {
   const features = withDependencies([chatFeat, collab]);
 
   const settings = new Settings('', { catalog: catalogModules(features) });
+  settings.set('plugins.collab.enabled', '', true);
   const hub = createHub({
     guard: new Guard({ allowedOrigins: [], logger: discard }),
     audit: memoryAudit().audit,

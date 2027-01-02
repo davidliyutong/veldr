@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { Fail } from '../../../../backend/shared/lib/fail.ts';
 import { MAX_ARG_BYTES, MAX_IGNORED, cleanPath, literal, pathArgs, plainName, redactURL, remoteURLs } from '../check.ts';
 import { logical, parseRawDiff, parseStatus, parseWorktrees } from '../read.ts';
-import { classify, gitEnv } from '../run.ts';
+import { classify, extractErrorDetail, gitEnv, TimeoutGate } from '../run.ts';
 
 const codeOf = (f: () => unknown): string => {
   try {
@@ -117,20 +117,34 @@ describe('runs of git', () => {
     const cases: Record<string, string> = {
       "fatal: could not read Username for 'https://example.com': terminal prompts disabled": 'auth_required',
       'git@example.com: Permission denied (publickey).': 'auth_required',
+      'git@example.com: Permission denied (publickey,password,keyboard-interactive).': 'auth_required',
+      'Permission denied (gssapi-keyex,gssapi-with-mic).': 'auth_required',
+      'Received disconnect from 1.2.3.4 port 22:2: Too many authentication failures': 'auth_required',
+      "Enter passphrase for key '/home/u/.ssh/id_ed25519': ": 'auth_required',
+      'Bad passphrase, try again for /home/u/.ssh/id_ed25519: ': 'auth_required',
+      'Load key "/home/u/.ssh/id_ed25519": error in libcrypto': 'auth_required',
+      'Load key "/home/u/.ssh/id_ed25519": invalid format': 'auth_required',
+      'Load key "/home/u/.ssh/id_ed25519": Permission denied': 'auth_required',
+      'Load key "/home/u/.ssh/id_ed25519": bad permissions': 'auth_required',
+      'sign_and_send_pubkey: signing failed for ED25519 "/home/u/.ssh/id_ed25519" from agent: agent refused operation': 'auth_required',
+      'WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!': 'auth_required',
       'Host key verification failed.': 'auth_required',
+      'send_pubkey_test: no mutual signature algorithm': 'auth_required',
       'remote: HTTP Basic: Access denied': 'auth_required',
       'fatal: not a git repository (or any of the parent directories): .git': 'not_a_repo',
       'error: could not apply 1234... x': 'conflicts',
       'hint: You have divergent branches and need to specify how to reconcile divergent branches.': 'diverged',
+      "fatal: could not open '.git/FETCH_HEAD': Permission denied": 'git_failed',
       'fatal: something else': 'git_failed',
     };
-    for (const [msg, code] of Object.entries(cases)) expect(classify('x', { out: Buffer.alloc(0), err: Buffer.from(msg) }).code).toBe(code);
+    for (const [msg, code] of Object.entries(cases))
+      expect([msg, classify('x', { out: Buffer.alloc(0), err: Buffer.from(msg) }).code]).toEqual([msg, code]);
     expect(classify('merge', { out: Buffer.from('CONFLICT (content): a.txt'), err: Buffer.alloc(0) }).code).toBe('conflicts');
   });
 
   // What git said is the failure's detail where the UI's text cannot say
   // it: the refusal, the sign-in it could not do, the conflicts' lines.
-  test('a failed run keeps what git said as its detail', () => {
+  test('a failed run keeps what git said as its detail and extracts tail error lines past 500 chars', () => {
     const said = (out: string, err: string) => classify('push', { out: Buffer.from(out), err: Buffer.from(err) });
     const push = said('', ' ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs\n');
     expect([push.code, push.message, push.detail]).toEqual([
@@ -148,11 +162,29 @@ describe('runs of git', () => {
     );
     // A repository the UI already explains needs no words of git's.
     expect(said('', 'fatal: not a git repository').detail).toBeUndefined();
+
+    // Verbose SSH banner / git progress past 500 chars (and even past 4000 chars):
+    // classification and Fail.detail still capture the trailing auth error lines.
+    const verboseBanner = Array.from({ length: 60 }, (_, i) => `banner line ${i}: ${'x'.repeat(80)}`).join('\n');
+    const longAuth = `${verboseBanner}\ngit@example.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n`;
+    const classified = said('', longAuth);
+    expect(classified.code).toBe('auth_required');
+    expect(classified.detail).toContain('Permission denied (publickey).');
+    expect(classified.detail).toContain('fatal: Could not read from remote repository.');
+    expect(classified.detail!.length).toBeLessThanOrEqual(500);
+
+    // Non-priority output past 500 chars keeps tail lines within 500 chars.
+    const verboseHook = Array.from({ length: 20 }, (_, i) => `remote: step ${i} ${'z'.repeat(40)}`).join('\n');
+    const tailDetail = extractErrorDetail(verboseHook, 500);
+    expect(tailDetail).toContain('remote: step 19');
+    expect(tailDetail.length).toBeLessThanOrEqual(500);
   });
 
-  test('the environment points git nowhere else and asks for nothing; reads take no optional locks', () => {
+  test('the environment points git nowhere else, drops DISPLAY, isolates GIT_ASKPASS, and supports interactive extraEnv', () => {
     const base = {
       PATH: '/bin',
+      DISPLAY: ':0',
+      SSH_AUTH_SOCK: '/tmp/agent.sock',
       GIT_DIR: '/x',
       GIT_ASKPASS: '/a',
       GIT_CONFIG_COUNT: '1',
@@ -164,6 +196,7 @@ describe('runs of git', () => {
       GIT_EXEC_PATH: '/x',
       GIT_PAGER: 'less',
       SSH_ASKPASS: '/a',
+      SSH_ASKPASS_PROMPT: 'none',
       GIT_SSH_COMMAND: 'ssh -i k',
       GIT_SSH: '/usr/bin/ssh',
       GIT_SSH_VARIANT: 'ssh',
@@ -174,8 +207,8 @@ describe('runs of git', () => {
     };
     const env = gitEnv(base, true);
     for (const k of [
+      'DISPLAY',
       'GIT_DIR',
-      'GIT_ASKPASS',
       'GIT_CONFIG_COUNT',
       'GIT_CONFIG_KEY_0',
       'LANG',
@@ -184,14 +217,17 @@ describe('runs of git', () => {
       'GIT_TRACE',
       'GIT_EXEC_PATH',
       'SSH_ASKPASS',
+      'SSH_ASKPASS_PROMPT',
       'GIT_LITERAL_PATHSPECS',
       'GIT_GLOB_PATHSPECS',
     ])
       expect(env[k]).toBeUndefined();
     expect(env).toMatchObject({
       PATH: '/bin',
+      SSH_AUTH_SOCK: '/tmp/agent.sock',
       LC_ALL: 'C',
       GIT_TERMINAL_PROMPT: '0',
+      GIT_ASKPASS: '',
       GIT_PAGER: 'cat',
       GIT_EDITOR: 'true',
       GIT_OPTIONAL_LOCKS: '0',
@@ -203,6 +239,43 @@ describe('runs of git', () => {
       GIT_COMMITTER_EMAIL: 'c@x',
     });
     expect(gitEnv(base, false).GIT_OPTIONAL_LOCKS).toBeUndefined();
+
+    // Interactive extraEnv enables SSH_ASKPASS + DISPLAY while keeping GIT_ASKPASS empty
+    // even if extraEnv tries to set it, and preserving user SSH settings.
+    const interactive = gitEnv(base, false, {
+      SSH_ASKPASS: '/run/git-askpass',
+      SSH_ASKPASS_REQUIRE: 'force',
+      DISPLAY: ':0',
+      GIT_ASKPASS: '/should-never-stick',
+    });
+    expect(interactive).toMatchObject({
+      GIT_ASKPASS: '',
+      SSH_ASKPASS: '/run/git-askpass',
+      SSH_ASKPASS_REQUIRE: 'force',
+      DISPLAY: ':0',
+      GIT_SSH_COMMAND: 'ssh -i k',
+      GIT_SSH: '/usr/bin/ssh',
+      SSH_AUTH_SOCK: '/tmp/agent.sock',
+    });
+  });
+
+  test('TimeoutGate tracks nested pause/resume transitions cleanly', () => {
+    const gate = new TimeoutGate();
+    const events: boolean[] = [];
+    const off = gate.subscribe((p) => events.push(p));
+    expect(gate.isPaused).toBe(false);
+    gate.pause();
+    gate.pause();
+    expect(gate.isPaused).toBe(true);
+    gate.resume();
+    expect(gate.isPaused).toBe(true);
+    gate.resume();
+    expect(gate.isPaused).toBe(false);
+    gate.resume();
+    expect(events).toEqual([true, false]);
+    off();
+    gate.pause();
+    expect(events).toEqual([true, false]);
   });
 });
 

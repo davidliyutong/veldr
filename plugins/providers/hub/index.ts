@@ -51,7 +51,9 @@ export const providersPlugin = (o: ProvidersOptions = {}) =>
     const file = ctx.settings.path;
     const providersFile = file ? besideSettings(file, 'ai-providers') : '';
     const credentialsFile = file ? besideSettings(file, 'ai-credentials') : '';
-    const cache = o.cache ?? (file ? new WorkerModelCache(hubDBBeside(file, 'settings'), ctx.logger) : new MemoryModelCache());
+    const cache =
+      o.cache ??
+      (file ? new WorkerModelCache(hubDBBeside(file, 'settings'), ctx.logger, ctx.host.stateWorkerPool) : new MemoryModelCache());
     const declared = ctx.catalog(purposes);
     const reg = new Registry({
       providersFile,

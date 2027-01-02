@@ -4,14 +4,15 @@ export const manifest = {
   version: '1.0.1',
   engines: { host: '^1.0.0' },
   api: 'workbench',
+  category: 'development',
   entrypoints: { hub: 'hub/index.ts', machine: 'machine/index.ts', ui: 'ui/package.ts' },
   order: 28,
-  build: true,
   ui: 'lazy',
   hub: { host: 'extension', reload: false },
   operation: 'search',
   machine: true,
   machineOrder: 125,
+  native: { rust: 'native', targets: ['machine'] },
   shortcuts: [
     {
       id: 'view.panel.search',

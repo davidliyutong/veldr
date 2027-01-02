@@ -40,11 +40,14 @@ jobs:
           ELECTRON_SKIP_BINARY_DOWNLOAD: 1
       - run: bun backend/scripts/external-sources.ts --check
       - run: bun scripts/check-all.ts --only typecheck
-      - name: Verify changed Go modules and SSH fixture
+      - name: Select grammar and database checks for dependency updates
+        run: git diff --no-renames --name-only -z HEAD^ HEAD | bun scripts/test-inputs.ts >> "$GITHUB_ENV"
+      - if: env.ALL_GRAMMARS == '1'
+        run: make test-grammars
+      - if: env.RUN_DATABASE_TESTS == '1'
+        run: make test-databases
+      - name: Verify changed SSH fixture
         run: |
-          if ! git diff --quiet HEAD^ HEAD -- native/go.mod native/go.sum; then
-            (cd native && go mod download && go mod verify && git diff --exit-code -- go.mod go.sum)
-          fi
           if ! git diff --quiet HEAD^ HEAD -- e2e/sshd/Dockerfile; then
             docker build --check e2e/sshd
           fi
@@ -59,10 +62,13 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .toolchains
-          key: native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/scripts/toolchains.env', 'native/go.sum') }}
+          key: native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/scripts/toolchains.env', 'native/rust/Cargo.lock', 'plugins/*/native/Cargo.lock') }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
       - run: native/build.sh test
       - run: native/build.sh release
-      - run: native/scripts/go-notices.sh --check
+      - run: native/scripts/rust-notices.sh --check
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native
@@ -78,7 +84,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .toolchains
-          key: native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/scripts/toolchains.env', 'native/go.sum') }}
+          key: native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/scripts/toolchains.env', 'native/rust/Cargo.lock', 'plugins/*/native/Cargo.lock') }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: native
@@ -133,6 +139,14 @@ jobs:
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: 1
           SKIP_AI_RUNTIME: 1
+      - name: Select full grammar and database checks
+        shell: bash
+        run: |
+          if git rev-parse --verify --quiet HEAD^ >/dev/null; then
+            git diff --no-renames --name-only -z HEAD^ HEAD
+          else
+            git ls-files -z
+          fi | bun scripts/test-inputs.ts >> "$GITHUB_ENV"
       - name: Static checks, typecheck and formatting (all packages)
         id: checks
         env:
@@ -152,6 +166,9 @@ jobs:
           --retry 1
           --report-dir dist/test-reports/linux
           --summary-title "Linux Test Summary (all suites)"
+      - name: Live database drivers
+        if: env.RUN_DATABASE_TESTS == '1'
+        run: make test-databases
       - name: Upload Linux check and test reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -173,7 +190,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, windows-2025]
+        os: [macos-26, windows-2025, windows-11-arm]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -219,7 +236,7 @@ jobs:
         run: |
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             suites="backend:hub,packages,web,desktop,scripts"
-            title="Windows Test Summary"
+            title="Windows (${{ matrix.os }}) Test Summary"
           else
             suites="backend,packages,web,desktop,scripts"
             title="macOS Test Summary"
@@ -243,6 +260,14 @@ jobs:
     needs: native
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .toolchains
+          key: native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/scripts/toolchains.env', 'native/rust/Cargo.lock', 'plugins/*/native/Cargo.lock') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist/deps/cache
+          key: deps-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('backend/scripts/deps.ts', 'backend/scripts/hcdist.ts') }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: native
@@ -256,7 +281,14 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-          cache-dependency-path: backend/pnpm-lock.yaml
+          cache-dependency-path: |
+            backend/pnpm-lock.yaml
+            packages/ui/pnpm-lock.yaml
+            packages/session-i18n/pnpm-lock.yaml
+            packages/terminal/pnpm-lock.yaml
+            packages/conversation/pnpm-lock.yaml
+            packages/session-views/pnpm-lock.yaml
+            mobile/pnpm-lock.yaml
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.5
@@ -267,12 +299,78 @@ jobs:
         env:
           HC_TEST_BIN: ${{ runner.temp }}/hc/herdr-core
           SKIP_NATIVE: 1
+          SKIP_AI_RUNTIME: 1
 
-  e2e:
+  # Runs synthetic UI geometry and playground inspection checks in isolated
+  # Chromium without waiting on Rust, Bun host or Electron E2E builds.
+  playground:
+    if: ${{ !(github.event.pull_request.user.login == 'dependabot[bot]' && github.base_ref == 'dev') }}
     runs-on: ubuntu-24.04
-    needs: native
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: e2e/package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: |
+            packages/ui/pnpm-lock.yaml
+            packages/session-i18n/pnpm-lock.yaml
+            packages/terminal/pnpm-lock.yaml
+            packages/conversation/pnpm-lock.yaml
+            packages/session-views/pnpm-lock.yaml
+            renderer/pnpm-lock.yaml
+            e2e/pnpm-lock.yaml
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: playwright-cache
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('e2e/pnpm-lock.yaml') }}
+      - name: Install UI and Playwright Chromium
+        run: |
+          bash scripts/install-client-packages.sh
+          pnpm -C renderer install --frozen-lockfile
+          pnpm -C e2e install --frozen-lockfile
+          if [[ "${{ steps.playwright-cache.outputs.cache-hit }}" == "true" ]]; then
+            pnpm -C e2e exec playwright install-deps chromium
+          else
+            pnpm -C e2e exec playwright install --with-deps chromium
+          fi
+      - name: Check synthetic UI geometry and inspection in Chromium
+        run: make playground PLAYGROUND_ARGS='--check --extended --evidence'
+      - name: Upload synthetic UI geometry and screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ui-playground
+          path: |
+            dist/playground/report.json
+            dist/playground/*.png
+          if-no-files-found: error
+          retention-days: 7
+
+  # Builds dist/e2e and desktop/dist once per PR, packing them into a
+  # mode-preserving tar.zst archive consumed by e2e-headless and all e2e shards.
+  e2e-build:
+    runs-on: ubuntu-24.04
+    needs: native
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .toolchains
+          key: native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/scripts/toolchains.env', 'native/rust/Cargo.lock', 'plugins/*/native/Cargo.lock') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist/deps/cache
+          key: deps-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('backend/scripts/deps.ts', 'backend/scripts/hcdist.ts') }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: native
@@ -296,54 +394,142 @@ jobs:
             desktop/pnpm-lock.yaml
             e2e/pnpm-lock.yaml
             backend/pnpm-lock.yaml
+            mobile/pnpm-lock.yaml
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.5
-      - name: Desktop Electron, Xvfb and system libraries
+      - name: Install build dependencies
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: 1
         run: |
           pnpm -C desktop install --frozen-lockfile
+          pnpm -C backend install --frozen-lockfile
+          bash scripts/install-client-packages.sh
+          pnpm -C renderer install --frozen-lockfile
+          pnpm -C mobile install --frozen-lockfile
+      - name: Build E2E artifacts
+        run: scripts/e2e.sh --build-only
+        env:
+          SKIP_NATIVE: 1
+          SKIP_AI_RUNTIME: 1
+          E2E_REQUIRE_DOCKER: 1
+      - name: Pack mode-preserving E2E artifact bundle
+        run: tar -I 'zstd -3' -cf dist/e2e-dist.tar.zst dist/e2e desktop/dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-dist
+          path: dist/e2e-dist.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  # Headless Docker-SSH and multi-version node-upgrade Bun suite (zero Electron/Xvfb).
+  e2e-headless:
+    runs-on: ubuntu-24.04
+    needs: [native, e2e-build]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native
+          path: dist/native
+      - name: Restore native helper execute permissions
+        run: chmod +x dist/native/* 2>/dev/null || true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: e2e-dist
+          path: dist
+      - name: Extract mode-preserving E2E artifacts
+        run: tar -I zstd -xpf dist/e2e-dist.tar.zst && rm -f dist/e2e-dist.tar.zst
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: backend/package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: backend/pnpm-lock.yaml
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - run: pnpm -C backend install --frozen-lockfile
+      - name: Run headless SSH and node-upgrade E2E suite
+        run: make e2e-headless
+        env:
+          SKIP_BUILD: 1
+          E2E_REQUIRE_DOCKER: 1
+
+  e2e:
+    runs-on: ubuntu-24.04
+    needs: [native, e2e-build]
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native
+          path: dist/native
+      - name: Restore native helper execute permissions
+        run: chmod +x dist/native/* 2>/dev/null || true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: e2e-dist
+          path: dist
+      - name: Extract mode-preserving E2E artifacts
+        run: tar -I zstd -xpf dist/e2e-dist.tar.zst && rm -f dist/e2e-dist.tar.zst
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: e2e/package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: |
+            desktop/pnpm-lock.yaml
+            e2e/pnpm-lock.yaml
+            backend/pnpm-lock.yaml
+            packages/*/pnpm-lock.yaml
+            renderer/pnpm-lock.yaml
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: playwright-cache
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('e2e/pnpm-lock.yaml') }}
+      - name: Desktop Electron, Xvfb and system libraries
+        run: |
+          pnpm -C backend install --frozen-lockfile
+          pnpm -C desktop install --frozen-lockfile
           pnpm -C e2e install --frozen-lockfile
-          # The UI fixtures need a standalone browser and the same fonts
-          # across runs. Electron exercises the desktop windows separately.
-          pnpm -C e2e exec playwright install --with-deps chromium
+          if [[ "${{ steps.playwright-cache.outputs.cache-hit }}" == "true" ]]; then
+            pnpm -C e2e exec playwright install-deps chromium
+          else
+            pnpm -C e2e exec playwright install --with-deps chromium
+          fi
           if ! command -v xvfb-run >/dev/null 2>&1 || ! command -v dbus-daemon >/dev/null 2>&1 || ! command -v gnome-keyring-daemon >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb dbus gnome-keyring
           fi
-      - name: Check synthetic UI geometry in Chromium
-        id: playground
-        continue-on-error: true
-        run: |
-          bash scripts/install-client-packages.sh
-          pnpm -C renderer install --frozen-lockfile
-          make playground PLAYGROUND_ARGS='--check --extended --evidence'
-      - name: Run E2E under Xvfb
-        run: xvfb-run -a -s "-screen 0 2200x1300x24" make e2e
+      - name: Run E2E shard ${{ matrix.shard }}/4 under Xvfb
+        run: xvfb-run -a -s "-screen 0 2200x1300x24" make e2e E2E_ARGS='--shard=${{ matrix.shard }}/4'
         env:
+          SKIP_BUILD: 1
           E2E_REQUIRE_DOCKER: 1
           E2E_REQUIRE_DESKTOP: 1
           E2E_ELECTRON_NO_SANDBOX: 1
-          SKIP_AI_RUNTIME: 1
-          SKIP_NATIVE: 1
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: e2e-results
+          name: e2e-results-shard-${{ matrix.shard }}
           path: dist/e2e/results
-      - name: Upload synthetic UI geometry and screenshots
-        if: always() && steps.playground.outcome != 'skipped'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ui-playground
-          path: |
-            dist/playground/report.json
-            dist/playground/*.png
-          if-no-files-found: error
-          retention-days: 7
-      - name: Fail on UI geometry regressions
-        if: "!cancelled() && steps.playground.outcome == 'failure'"
-        run: exit 1
 
-  # Stage 1 cross-compilation of all 6 POSIX archives + Windows hub executable.
+  # Stage 1 cross-compilation of all 6 POSIX archives + Windows hub executables.
   # Runs in parallel with `check` and `test-platforms` so build/bundle/packaging
   # issues surface in the same CI run rather than waiting on a lint or test fix.
   cross-compile:
@@ -393,6 +579,8 @@ jobs:
           SKIP_NATIVE: 1
       - name: Run the packaged Linux node and terminal
         run: bash e2e/machines/payloads/machine-node/archive.sh
+      - name: Check packaged service ownership and recovery
+        run: bash e2e/native/smoke.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-packages
@@ -401,7 +589,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hub-windows
-          path: dist/*-windows-amd64.exe
+          path: dist/*-windows-*.exe
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -419,7 +607,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-26, windows-2025]
+        os: [ubuntu-24.04, macos-26, windows-2025, windows-11-arm]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -466,6 +654,12 @@ jobs:
           export STAGE1_ARCHIVES=dist/archives
           export STAGE1_UI=dist/ui
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            export STAGE1_HUB_EXE="dist/hub-windows/$slug-windows-amd64.exe"
+            win_cpu=$([[ "$RUNNER_ARCH" == "ARM64" ]] && echo arm64 || echo amd64)
+            export STAGE1_HUB_EXE="dist/hub-windows/$slug-windows-$win_cpu.exe"
           fi
-          scripts/desktop.sh app
+          scripts/desktop.sh build
+          if [[ "$RUNNER_OS" == "Windows" && "$RUNNER_ARCH" == "ARM64" ]]; then
+            # windows-11-arm runners have a 14 GB SSD; drop redundant Stage 1 inputs once staged.
+            rm -rf dist/archives dist/hub-windows dist/native dist/ui
+          fi
+          SKIP_BUILD=1 scripts/desktop.sh app

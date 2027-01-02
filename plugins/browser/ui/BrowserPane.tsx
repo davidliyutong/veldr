@@ -70,6 +70,7 @@ import {
   type LoadFailure,
 } from './frames';
 import { BrowserSlot } from './BrowserLayer';
+import { enableProxyRule, proxyHost, proxyNode, proxyRuleOf, useProxyRules, type ProxyRule } from './proxyRules';
 import { listeningFresh, readListening, useListening } from './listening';
 import { WebAppsService, type WebProfile } from '@host/contracts';
 
@@ -119,6 +120,9 @@ export const LISTEN_POLL_MS = 10_000;
  * response), which a forward or a loopback address gives when no program
  * listens there. */
 const REFUSED = new Set([-100, -101, -102, -104, -324]);
+
+/** Chromium's errors of a proxy that could not connect: itself, or the host. */
+const PROXY_ERRORS = new Set([-120, -121, -130]);
 
 /** The value of the Default profile among the profiles (no profile's id). */
 const DEFAULT_PROFILE = ':default';
@@ -422,6 +426,10 @@ export function BrowserPane({ m, pane, view, shown }: PaneViewProps) {
     },
   ];
 
+  const proxyRules = useProxyRules((s) => s.rules);
+  const proxied = page && !page.forward ? proxyRuleOf(proxyRules, nav?.url || url) : undefined;
+  const failedRule = failure && PROXY_ERRORS.has(failure.code ?? 0) ? proxyRuleOf(proxyRules, failure.url ?? nav?.url) : undefined;
+
   const collab = useService(CollabLinkService);
   const AgentNotice = (collab as { BrowserAgentNotice?: ComponentType<{ viewId: string }> } | null)?.BrowserAgentNotice;
 
@@ -436,6 +444,7 @@ export function BrowserPane({ m, pane, view, shown }: PaneViewProps) {
         machine={label}
         originPort={originPort}
         local={page?.forward?.local}
+        proxied={proxied}
         canBack={!!nav?.back}
         canForward={!!nav?.forward}
         loading={!!nav?.loading}
@@ -453,7 +462,13 @@ export function BrowserPane({ m, pane, view, shown }: PaneViewProps) {
       {note ? (
         <NoticeBar tone="danger" text={note} onDismiss={() => setNote('')} data-notice="refused" />
       ) : (
-        failure && status.s === 'ready' && <LoadFailed failure={failure} />
+        failure &&
+        status.s === 'ready' &&
+        (failedRule ? (
+          <ProxyFailed rule={failedRule} host={proxyHost(failure.url ?? nav?.url) ?? ''} onRetry={() => reloadPage(k)} onError={setNote} />
+        ) : (
+          <LoadFailed failure={failure} />
+        ))
       )}
       <BrowserSlot m={m} id={view.id} shown={shown}>
         <Cover
@@ -660,6 +675,43 @@ function ProfileCover({
  * resolve (-105, -137), and the resolver's own (-800 to -899). */
 const nameError = (code?: number) => code === -105 || code === -137 || (code !== undefined && code <= -800 && code > -900);
 
+/** A page its node could not reach. It is never loaded around the node: that
+ * would show this computer's address, or another network's host. */
+function ProxyFailed({ rule, host, onRetry, onError }: { rule: ProxyRule; host: string; onRetry(): void; onError(text: string): void }) {
+  useStore((s) => s.machines[rule.machine]?.status);
+  const node = proxyNode(rule);
+  return (
+    <NoticeBar
+      tone="danger"
+      text={t(node.here && !node.ready ? 'browser.proxy.failedOffline' : 'browser.proxy.failed', { machine: node.label, host })}
+      actions={[
+        { label: t('browser.retry'), onPress: onRetry, 'data-action': 'retry' },
+        {
+          label: t('browser.proxy.turnOff'),
+          onPress: () => void enableProxyRule(rule.pattern, false).catch((e: Error) => onError(e.message)),
+          'data-action': 'proxy-off',
+        },
+      ]}
+      data-notice="proxy-failed"
+    />
+  );
+}
+
+/** That the page comes through a node; a press shows the rules. */
+function ProxiedBy({ rule }: { rule: ProxyRule }) {
+  useStore((s) => s.machines[rule.machine]?.label);
+  return (
+    <button
+      type="button"
+      className="browser-via ellipsis"
+      data-testid="browser-via"
+      onClick={() => useStore.getState().setPanel(FORWARDS_PANEL)}
+    >
+      {t('browser.proxy.via', { machine: proxyNode(rule).label })}
+    </button>
+  );
+}
+
 function LoadFailed({ failure }: { failure: LoadFailure }) {
   const url = failure.url ? safeWebUrl(failure.url) : undefined;
   let name = '';
@@ -782,6 +834,8 @@ function AddressBar(props: {
   machine: string;
   originPort?: number;
   local?: number;
+  /** The rule that reaches the page through a node. */
+  proxied?: ProxyRule;
   canBack: boolean;
   canForward: boolean;
   loading: boolean;
@@ -869,6 +923,7 @@ function AddressBar(props: {
           else if (e.key === 'Escape') setDraft(url);
         }}
       />
+      {props.proxied && <ProxiedBy rule={props.proxied} />}
       {props.profiles && <ProfileSelect profiles={props.profiles} value={props.activeProfileId} onChange={props.onSelectProfile} />}
     </div>
   );

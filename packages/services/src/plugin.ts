@@ -58,6 +58,8 @@ export interface WorkspaceContext extends PluginStorage {
   callMachine(action: string, params: Json, signal?: AbortSignal): Promise<Json>;
   broadcast(data: Json, machine?: string): void;
   logger(text: string): void;
+  /** Loads this plugin's SHA-256 verified native N-API addon for the current host platform. */
+  loadNativeAddon<T = Record<string, unknown>>(): T;
   /** Starts after registration commits. */
   start(task: (signal: AbortSignal) => Promise<void>): void;
   dispose(cleanup: () => void | Promise<void>): void;
@@ -89,6 +91,8 @@ export interface MachineContext {
   readonly instance: string;
   readonly platform: string;
   readonly arch: string;
+  /** Loads this plugin's SHA-256 verified native N-API addon for the current machine platform. */
+  loadNativeAddon<T = Record<string, unknown>>(): T;
 }
 
 export type LocalAction = (input: unknown, context: LocalContext) => unknown;

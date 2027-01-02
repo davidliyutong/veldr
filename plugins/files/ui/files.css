@@ -77,9 +77,6 @@
   min-height: 0;
   height: var(--ctl-sm);
 }
-.files-note {
-  padding: 8px 12px;
-}
 /* How many rows are selected, under the tree once there are several. */
 .files-status {
   display: flex;
@@ -128,6 +125,10 @@
   margin: 0;
   overflow-wrap: anywhere;
   user-select: text;
+}
+html.select-scoped .files-props-row dd:not([data-select-active], [data-select-active] *) {
+  -webkit-user-select: none;
+  user-select: none;
 }
 .files-props-note {
   margin: 0 0 6px;

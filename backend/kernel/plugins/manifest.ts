@@ -20,8 +20,10 @@ export function needsReload(entry: Entry): boolean {
   );
 }
 
-/** Sort whole readiness levels so an unrelated optional edge cannot move a provider forward. */
-export function activationOrder<T extends Entry>(entries: readonly T[], { allowMissing = false } = {}): T[] {
+/** Group entries into topological readiness levels so an unrelated optional edge
+ * cannot move a provider forward. Each level holds entries whose required
+ * providers belong strictly to earlier levels, sorted deterministically. */
+export function activationLevels<T extends Entry>(entries: readonly T[], { allowMissing = false } = {}): T[][] {
   const pending = new Map(entries.filter((e) => e.hub).map((e) => [e.id, e]));
   const tokens = new Set<string>();
   for (const entry of pending.values()) {
@@ -39,13 +41,18 @@ export function activationOrder<T extends Entry>(entries: readonly T[], { allowM
         throw Error('reload depends on switchable hot plugin: ' + entry.id + ' -> ' + id);
     }
   }
-  const order: T[] = [];
+  const levels: T[][] = [];
   while (pending.size) {
     const ready = [...pending.values()].filter((e) => !e.hub!.requires?.some((id) => pending.has(id)));
     if (!ready.length) throw Error('cyclic hub dependencies: ' + [...pending.keys()].join(', '));
     ready.sort((a, b) => a.order - b.order || (a.id < b.id ? -1 : 1));
     for (const entry of ready) pending.delete(entry.id);
-    order.push(...ready);
+    levels.push(ready);
   }
-  return order;
+  return levels;
+}
+
+/** Sort whole readiness levels so an unrelated optional edge cannot move a provider forward. */
+export function activationOrder<T extends Entry>(entries: readonly T[], options?: { allowMissing?: boolean }): T[] {
+  return activationLevels(entries, options).flat();
 }

@@ -23,7 +23,7 @@ import { waitFor } from '../harness/wait';
 // window (either machine build serves it).
 const seed = process.env.E2E_CODE_SERVER_SEED;
 
-// VS Code (off by default) is on when it can be installed.
+// Enable VS Code when code-server can be installed.
 test.use({ desktopOptions: { settings: seed ? { 'plugins.vscode.enabled': true } : {}, codeServerSeed: seed } });
 
 test('the desktop app runs its hub in process, without a listener', async ({ desktop }) => {

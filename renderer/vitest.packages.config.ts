@@ -1,12 +1,28 @@
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
-import react from '@vitejs/plugin-react';
+import react, { reactCompilerPreset } from '@vitejs/plugin-react';
+import babel from '@rolldown/plugin-babel';
 import { uiResolve, uiRuntime, uiTestServer } from '@workspace/ui/vite';
+
+const compilerPreset = reactCompilerPreset();
+const compilerPlugin = babel({
+  parallel: true,
+  include: /[\\/]packages[\\/](?:ui|session-views)[\\/]src[\\/].*\.(?:ts|tsx)$/,
+  presets: [
+    {
+      ...compilerPreset,
+      rolldown: {
+        ...compilerPreset.rolldown,
+        applyToEnvironmentHook: (env) => env.config.consumer === 'client' || Boolean(process.env.VITEST),
+      },
+    },
+  ],
+});
 
 export default defineConfig({
   resolve: uiResolve(import.meta.dirname, ['vitest', 'zod']),
-  plugins: [uiRuntime(), react()],
+  plugins: [uiRuntime(), react(), compilerPlugin],
   server: {
     fs: {
       allow: [

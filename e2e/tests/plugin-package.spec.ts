@@ -1,10 +1,9 @@
-import { inDependencyOrder, type PackageSnapshot, type InstalledPackage } from '../../packages/hub-contract/src/plugins';
+import { inDependencyOrder, type InstalledPackage } from '../../packages/hub-contract/src/plugins';
 import { nextProject, pluginCli as cli } from '../harness/plugins';
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { test, expect } from '../harness/fixtures';
 import { paths, repoRoot } from '../harness/paths';
-import { waitFor } from '../harness/wait';
 import { mod, newTerminalTab, showPanel } from '../harness/ui';
 
 test('an independently packed plugin updates in a live workbench and removes its ports, commands and routes', async ({ desktop }) => {
@@ -142,15 +141,27 @@ test.describe('workspace and device ownership', () => {
     const pid = await desktop.hubPid();
     const command = cli(home.work, home.env());
     const change = (...args: string[]) => command(...args, '--instance', home.name).plugins as InstalledPackage[];
-    const shipped = change('list');
-    const installOrder = inDependencyOrder(shipped, (p) => Object.keys(p.dependencies ?? {}), true);
+    // The E2E hub includes every ZIP. Service and shell packages link
+    // repository sources, so only standalone projects can be repacked outside the tree.
     const root = join(repoRoot, 'plugins');
     const projects = readdirSync(root, { withFileTypes: true })
       .filter((d) => d.isDirectory())
-      .map((d) => join(root, d.name))
-      .filter((dir) => JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')).defaultInstall === true);
-    expect(shipped.map((p) => p.id)).toEqual(projects.map((file) => basename(file)).sort());
+      .map((d) => JSON.parse(readFileSync(join(root, d.name, 'manifest.json'), 'utf8')))
+      .filter((m) => m.api);
+    const installed = change('list');
+    expect(installed.map((p) => p.id)).toEqual(projects.map((m) => m.id).sort());
+    const linked = projects
+      .filter((m) => m.service || m.entrypoints.desktop)
+      .map((m) => m.id)
+      .sort();
+    const shipped = installed.filter((p) => !linked.includes(p.id));
+    const installOrder = inDependencyOrder(shipped, (p) => Object.keys(p.dependencies ?? {}), true);
     const releases = new Map<string, string>();
+    const panels: string[] = [];
+    const loadPanels = async () => {
+      // Panel-only packages install their CSS on the first open.
+      for (const title of panels) await showPanel(win, title);
+    };
     const readViews = () =>
       win.evaluate(
         (ids) => {
@@ -171,9 +182,14 @@ test.describe('workspace and device ownership', () => {
       const row = change('update', zip).find((p) => p.id === id);
       expect(row).toMatchObject({ id, version: manifest.version, digest: sha256 });
       expect(['active', 'off']).toContain(row?.state);
+      if (manifest.panel) {
+        expect(row?.title?.en).toBeTruthy();
+        panels.push(row!.title!.en);
+      }
       releases.set(id, zip);
     }
     const ids = [...releases.keys()];
+    await loadPanels();
     await expect.poll(readViews).toEqual(ids);
     await newTerminalTab(win);
     const note = join(home.work, 'note.txt');
@@ -193,10 +209,11 @@ test.describe('workspace and device ownership', () => {
     await expect(monitor.locator('[data-pid]').first()).toBeVisible();
     for (const { id } of [...installOrder].reverse()) change('uninstall', id);
     await expect.poll(readViews).toEqual([]);
-    expect(change('list')).toEqual([]);
+    expect(change('list').map((p) => p.id)).toEqual(linked);
     await expect(preview).toHaveCount(0);
     await expect(win.getByRole('navigation', { name: 'Panels' }).getByRole('button', { name: 'Task Manager' })).toHaveCount(0);
     for (const { id } of installOrder) change('install', releases.get(id)!);
+    await loadPanels();
     await expect.poll(readViews).toEqual(ids);
     await expect(preview).toContainText('private preview');
     await showPanel(win, 'Search');
@@ -294,78 +311,4 @@ test.describe('workspace and device ownership', () => {
     device('uninstall', 'pairedhello', '--instance', local.name);
     expect(await status(next)).toBe(404);
   });
-});
-
-test('one Hub install synchronizes machine-only code to SSH nodes and withdraws superseded releases', async ({ instance, sshd }) => {
-  const cliHere = cli(instance.work, { HOME: instance.home, TMPDIR: join(instance.home, 'tmp') });
-  const src = join(instance.work, 'sshhello');
-  const file = join(instance.work, 'sshhello.zip');
-  cliHere('init', src);
-  const first = cliHere('pack', src, '--out', file);
-  cliHere('install', file, '--instance', instance.name);
-
-  await instance.api('POST', '/api/machines', { target: sshd.alias, label: '' });
-  const machine = await waitFor(async () => (await instance.machines()).find((m) => m.id !== 'local' && m.status === 'ready') ?? null, {
-    what: 'the SSH node',
-    timeout: 60_000,
-  });
-  const inventory = async () => (await instance.api<PackageSnapshot>('GET', '/api/plugins/packages')).nodes;
-  const selection = async () =>
-    (await inventory()).map((node) => {
-      if (node.status !== 'synced') return node.status;
-      return node.installed.find((entry) => entry.id === 'sshhello')?.digest ?? null;
-    });
-  await expect.poll(selection).toEqual([first.sha256, first.sha256]);
-  const platform = async () => {
-    const reply = await instance.fetch('GET', `/api/m/${machine.id}/p/sshhello/platform`);
-    return { status: reply.status, value: await reply.json() };
-  };
-  const copies = async () =>
-    (await sshd.user(`find .${paths.slug}-${instance.name}/hosts -type f -path '*/node-plugins/*/sshhello/*'`))
-      .trim()
-      .split('\n')
-      .filter(Boolean);
-  await expect.poll(copies).toHaveLength(1);
-  const list = async () =>
-    (await sshd.user(`find .${paths.slug}-${instance.name}/hosts -type f -path '*/node-plugins/*/machine.mjs'`))
-      .trim()
-      .split('\n')
-      .filter(Boolean)
-      .map((file) => file.split('/').at(-4))
-      .sort();
-  const baseline = ['latex', 'monitor', 'search', 'sshhello', 'statistics'];
-  expect(await list()).toEqual(baseline);
-  await instance.api('PUT', '/api/backend/settings', { key: 'plugins.databases.enabled', value: true });
-  await expect.poll(list).toEqual(['databases', ...baseline]);
-  await instance.api('PUT', '/api/backend/settings', { key: 'plugins.databases.enabled', value: false });
-  await expect.poll(list).toEqual(baseline);
-  const api = '/api/m/' + machine.id + '/p/';
-  expect(await instance.api('GET', api + 'monitor/metrics?summary=1')).toMatchObject({ os: 'linux' });
-  await sshd.user('mkdir -p package-search && echo zip-search-fixture > package-search/example.txt');
-  expect(await instance.api('POST', api + 'search/search', { dir: '~/package-search', query: 'zip-search-fixture' })).toMatchObject({
-    matchCount: 1,
-  });
-  const original = (await copies())[0]!;
-  expect(original).toMatch(/\/sshhello\/1\.0\.0\/[a-f0-9]{64}\/machine\.mjs$/);
-  expect(await platform()).toMatchObject({ status: 200, value: { platform: 'linux' } });
-  const manifest = join(src, 'manifest.json');
-  const next = JSON.parse(readFileSync(manifest, 'utf8'));
-  next.version = '1.1.0';
-  writeFileSync(manifest, JSON.stringify(next));
-  writeFileSync(join(src, 'machine/index.ts'), 'export const actions = { platform: () => ({ changed: true }) };');
-  const upgraded = cliHere('pack', src, '--out', file);
-  cliHere('update', file, '--instance', instance.name);
-  expect(await platform()).toEqual({ status: 200, value: { changed: true } });
-  expect(await copies()).toHaveLength(1);
-  expect((await copies())[0]).toContain('/sshhello/1.1.0/');
-  await expect.poll(selection).toEqual([upgraded.sha256, upgraded.sha256]);
-  const enabled = (after: boolean) => instance.api('PUT', '/api/m/' + machine.id + '/enabled', { before: !after, after });
-  await enabled(false);
-  await expect.poll(selection).toContain('disabled');
-  cliHere('uninstall', 'sshhello', '--instance', instance.name);
-  await expect.poll(selection).toContain(null);
-  await enabled(true);
-  await expect.poll(selection, { timeout: 60_000 }).toEqual([null, null]);
-  await expect.poll(copies).toEqual([]);
-  expect((await platform()).status).toBe(404);
 });

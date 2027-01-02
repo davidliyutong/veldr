@@ -16,6 +16,8 @@ export async function connectByPriority<T extends { close(reason: string): void 
   signal: AbortSignal;
   wss: (url: string) => Promise<T>;
   rtc?: () => Promise<T>;
+  /** Fused WebRTC + Noise IK + L1 session opener (runs handshake in-process in Rust). */
+  rtcSession?: () => Promise<S>;
   handshake: (transport: T) => Promise<S>;
   transportLost: (error: unknown) => boolean;
   unreachable: () => Error;
@@ -55,6 +57,7 @@ export async function connectByPriority<T extends { close(reason: string): void 
     }
   }
   signal.throwIfAborted();
+  if (opts.rtcSession) return opts.rtcSession();
   if (opts.rtc) return open(await opts.rtc());
   throw lost ?? opts.unreachable();
 }

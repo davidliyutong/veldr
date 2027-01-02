@@ -7,10 +7,15 @@ import type { Adapter } from '../../adapter.ts';
 import type { AgentProcesses } from '../../agentproc.ts';
 import { resolveAdapterCommand } from '../../runtime.ts';
 import { agentEnv, type Env } from '../env.ts';
-import { AGENT_TITLE_RUNES, clip } from '../events.ts';
+import { AGENT_TITLE_RUNES, clip, lineOf } from '../events.ts';
 import type { Row } from '../journal.ts';
 import type { ChatLifecycle } from './lifecycle.ts';
 import { CATCH_UP_MS, Way, errorOf, now } from './policy.ts';
+
+/** Max buffered events per journal batch during history import. */
+export const HISTORY_BATCH_MAX_EVENTS = 128;
+/** Max buffered payload bytes per journal batch during history import. */
+export const HISTORY_BATCH_MAX_BYTES = 512 << 10;
 
 /** Host callbacks required by ChatHistory. */
 export interface HistoryHost {
@@ -24,6 +29,7 @@ export interface HistoryHost {
   spec(kind: string): { spec: ChatSpec; adapter: Adapter } | chat.ChatError;
   env(signal: AbortSignal): Promise<Env>;
   emit(ev: chat.Event): void;
+  emitBatch(evs: readonly chat.Event[]): void;
   emitInfo(): void;
   madeSeq(): number;
   save(): void;
@@ -82,29 +88,44 @@ export class ChatHistory {
     const argv = resolved.ok ? resolved.argv : [];
     let n = 0;
     let err: chat.ChatError | undefined;
+    const batch: chat.Event[] = [];
+    let batchBytes = 0;
+    const flushBatch = () => {
+      if (batch.length === 0) return;
+      const evs = batch.splice(0);
+      batchBytes = 0;
+      if (h.lifecycle.deleted) return;
+      h.emitBatch(evs);
+      h.row.chat.seen = h.madeSeq();
+    };
     try {
       await found.adapter.history(
-        { kind, argv, env, cwd, sessionId: session, after, procs: h.procs, logger: h.logger },
+        { kind, argv, env, cwd, sessionId: session, after, procs: h.procs.forSession(h.id, kind, session), logger: h.logger },
         (ev) => {
           if (ev.live) return;
           switch (ev.t) {
             case chat.EventType.Info:
-              if (way === Way.ImportAll && ev.chat && this.importTitle(sig, ev.chat.title)) n++;
+              if (way === Way.ImportAll && ev.chat && this.importTitle(sig, ev.chat.title, flushBatch)) n++;
               return;
             case chat.EventType.Ack:
             case chat.EventType.State:
               return;
           }
           if (h.lifecycle.deleted || sig.aborted) return;
-          h.emit(ev);
-          h.row.chat.seen = h.madeSeq();
+          const line = lineOf(ev);
+          const size = line !== null ? Buffer.byteLength(line, 'utf8') : 0;
+          if (batch.length > 0 && batchBytes + size > HISTORY_BATCH_MAX_BYTES) flushBatch();
+          batch.push(ev);
+          batchBytes += size;
           n++;
+          if (batch.length >= HISTORY_BATCH_MAX_EVENTS || batchBytes >= HISTORY_BATCH_MAX_BYTES) flushBatch();
         },
         sig,
       );
     } catch (e) {
       err = errorOf(e, sig);
     }
+    flushBatch();
     if (err && !h.lifecycle.deleted) {
       if (way !== Way.ImportAll && err.code === chat.Code.NotFound) {
         h.logger(`chat ${h.id}: no catch-up of ${session} after ${clip(after, 64)}: ${chat.errorText(err)}`);
@@ -127,10 +148,11 @@ export class ChatHistory {
   /** Takes the title an import's adapter stated of the session as the
    * chat's, unless the user named the chat here; the clients are told at
    * once, with an info event that counts as seen. */
-  private importTitle(signal: AbortSignal, title: string): boolean {
+  private importTitle(signal: AbortSignal, title: string, beforeEmit?: () => void): boolean {
     const h = this.host;
     title = clip(title ?? '', AGENT_TITLE_RUNES).trim();
     if (title === '' || title === h.row.chat.title || h.row.renamed || h.lifecycle.deleted || signal.aborted) return false;
+    beforeEmit?.();
     h.row.chat.title = title;
     h.emitInfo();
     h.row.chat.seen = h.madeSeq();

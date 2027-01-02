@@ -248,6 +248,7 @@ export function menuTemplate(
   platform: Platform,
   disabled: ReadonlySet<string> = new Set(),
   update?: () => void,
+  restartWorkspace?: () => void,
 ): MenuItemConstructorOptions[] {
   const mac = platform === 'darwin';
   const item = (it: Item): MenuItemConstructorOptions => {
@@ -274,6 +275,9 @@ export function menuTemplate(
   return menusFor(platform).map(({ title, items, role }) => ({
     label: title === 'app' ? appName : text(`desktop.menu.${title}`),
     ...(mac && role && { role }),
-    submenu: items.filter((it) => update || it === '-' || !('title' in it) || it.title !== 'checkForUpdates').map(item),
+    submenu: [
+      ...items.filter((it) => update || it === '-' || !('title' in it) || it.title !== 'checkForUpdates').map(item),
+      ...(title === 'window' && restartWorkspace ? [{ label: text('desktop.menu.restartWorkspace'), click: restartWorkspace }] : []),
+    ],
   }));
 }

@@ -1,8 +1,5 @@
-// @state terminal-records | Instance and host | holder exit or adoption | reconcile holder sockets and exit records | retain allocation watermark and recoverable records | Terminal database and live holders
-// Persistent SQLite WAL state for the in-node InternalTerminalCore:
-// documents (`doc.get` / `doc.set` with optimistic version CAS), persistent
-// terminal metadata / kept records / pty-holder socket paths across node
-// restarts, and core identity / monotonic address allocation.
+// Offline migration and herdr-core compatibility use termcore's v1 schema.
+// Only the daemon writes terminal state while the service is live.
 import { randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { layoutPlacements, LAYOUT_DOCUMENT } from '#shared/lib/layout.ts';

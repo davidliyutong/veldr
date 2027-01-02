@@ -1,17 +1,18 @@
 // Full-stack offline L4 integration test for Scenario 2:
 //   Desktop main process and Mobile PWA -> Local Cloud Server (Hono + SQLite + Mock OIDC + Signaling WS)
 //   -> Real Hub (composeHub + HubPublisher + HubCloudConnector + HublinkServer)
-//   -> Real WebRTC DataChannels (Go/Pion <-> Go/Pion) + Noise IK + L1 Mux + Mobile Ops
+//   -> Real WebRTC DataChannels (in-process Rust str0m <-> str0m) + Noise IK + L1 Mux + Mobile Ops
 //   -> Lock-screen notifications: the phone's push target on the Hub, an agent
 //      that blocks (held while the app is shown, told once the phone says its
 //      page is hidden), the Hub's HPKE ciphertext through the Cloud's relay to a
 //      fake Web Push service on loopback, opened as the phone's Service Worker does
 //
 // Zero external network access, temporary HOME, free ephemeral loopback ports.
-// Needs the rtc helper of this host (native/build.sh release rtc). Run directly with:
+// Needs the native addon of this host (native/build.sh release native). Run directly with:
 //   bun test e2e/cloud-mobile.test.ts
 // Set CLOUD_TEST_COTURN to a local turnserver executable to force the desktop through a relay.
 
+import { CookieJar, connectLoopbackMobileRtc } from './native/cloud-loopback.ts';
 import { afterAll, describe, expect, test } from 'bun:test';
 import { createSocket } from 'node:dgram';
 import { createProxyWebSocketFactory, type OutboundWebSocketLike } from '../backend/shared/lib/outbound.ts';
@@ -60,25 +61,43 @@ import { pairDuplex } from '../backend/shared/proto/yamux.ts';
 import { SLUG } from '../backend/shared/lib/brand.ts';
 import { discard } from '../backend/shared/lib/log.ts';
 import { base64UrlEncode } from '../backend/shared/push/hpke.ts';
-import { keyFingerprint } from '../backend/shared/proto/pairing/request.ts';
-import { RtcHelperManager, type RtcTransport } from '../backend/shared/proto/hublink-transports/rtc.ts';
-import { MIN_MAX_MESSAGE } from '../backend/shared/proto/hublink-transports/transport.ts';
+import { createRequire } from 'node:module';
+import {
+  acceptServerSession,
+  generateX25519KeyPair,
+  HUBLINK_API_VERSION,
+  HUBLINK_PROTO_VERSION,
+  type MuxStream,
+} from '../backend/shared/proto/hublink/index.ts';
+import { AUX_CHUNK, AUX_JSON } from '../backend/shared/proto/hublink/bridgewire.ts';
+import { generateSelfSignedCert } from '../backend/shared/proto/hublink-transports/cert.ts';
+import { WssEndpointServer } from '../backend/shared/proto/hublink-transports/wss.ts';
+import { encodePairingOffer } from '../backend/shared/proto/pairing/offer.ts';
+import {
+  keyFingerprint,
+  PAIR_REQUEST_TYPE,
+  PAIRING_CODE_CAPABILITY,
+  PairReplyStatus,
+  type PairRequestMessage,
+} from '../backend/shared/proto/pairing/request.ts';
 
-import { CloudApiError, MobileCloudClient, type FetchLike, type IssuedClientSignalingTicket } from '../mobile/src/auth/cloudClient.ts';
+import { CloudApiError, MobileCloudClient } from '../mobile/src/auth/cloudClient.ts';
+import { pairWithOffer, readPairingInput, PairingInputKind } from '../mobile/src/auth/directPairing.ts';
 import { claimQrPairing, finalizeConfirmedPairing, parseQrPairingPayload, waitForPairingConfirmation } from '../mobile/src/auth/pairing.ts';
+import { hostNameOfMachines, hubNameOfConfig } from '../mobile/src/model/hubName.ts';
 import { MobileOpsClient } from '../mobile/src/ops/client.ts';
 import { HubOpsLink } from '../mobile/src/ops/hubLink.ts';
 import { reportPushTarget } from '../mobile/src/push/hubTarget.ts';
 import { subscribeWebPush, type BrowserPushSubscriptionLike } from '../mobile/src/push/subscription.ts';
 import { resolvePushNotificationDisplay } from '../mobile/src/push/swHandler.ts';
-import { MemoryIndexedDbDriver, MobileNamespaceStore } from '../mobile/src/storage/idb.ts';
+import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore } from '../mobile/src/storage/idb.ts';
 import { hubHost, hublinkRequest } from '../mobile/src/transport/bridge.ts';
 import { MobileNoiseError, openMobileHublinkSession } from '../mobile/src/transport/hublink.ts';
+import { connectBrowserWssTransport, type BrowserWebSocketLike } from '../mobile/src/transport/wss.ts';
 import { nativeDevFile } from '../backend/shared/lib/nativefile.ts';
-import type { Transport as MobileTransport } from '../mobile/src/transport/transport.ts';
 
 const REPO_ROOT = resolve(import.meta.dir, '..');
-const DEFAULT_RTC_BIN = join(REPO_ROOT, 'dist', 'native', nativeDevFile('rtc'));
+const DEFAULT_NATIVE_ADDON = join(REPO_ROOT, 'dist', 'native', nativeDevFile('native'));
 const CLOUD_WEB_DIST = join(REPO_ROOT, 'cloud', 'web', 'dist');
 
 const HUB_HOST = `${SLUG}.localhost`;
@@ -185,55 +204,6 @@ async function localRelay(bin: string, home: string) {
   };
 }
 
-/** Minimal per-origin cookie jar for browser-equivalent `credentials: 'include'` requests in Bun. */
-class CookieJar {
-  private readonly cookies = new Map<string, string>();
-
-  capture(res: Response): string[] {
-    const raw =
-      typeof res.headers.getSetCookie === 'function'
-        ? res.headers.getSetCookie()
-        : res.headers.get('set-cookie')
-          ? [res.headers.get('set-cookie')!]
-          : [];
-    for (const header of raw) {
-      const first = header.split(';', 1)[0]?.trim();
-      if (!first) continue;
-      const eq = first.indexOf('=');
-      if (eq <= 0) continue;
-      const name = first.slice(0, eq).trim();
-      const value = first.slice(eq + 1).trim();
-      if (!value || /max-age=0/i.test(header)) {
-        this.cookies.delete(name);
-      } else {
-        this.cookies.set(name, value);
-      }
-    }
-    return raw;
-  }
-
-  header(): string {
-    return [...this.cookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
-  }
-
-  hasAny(): boolean {
-    return this.cookies.size > 0;
-  }
-
-  createFetch(): FetchLike {
-    return async (input, init) => {
-      const headers = new Headers(init?.headers);
-      const cookie = this.header();
-      if (cookie && !headers.has('cookie')) {
-        headers.set('cookie', cookie);
-      }
-      const res = await fetch(input, { ...init, headers });
-      this.capture(res);
-      return res;
-    };
-  }
-}
-
 async function waitUntil(pred: () => Promise<boolean> | boolean, timeoutMs = 15_000, label = 'condition'): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -241,13 +211,6 @@ async function waitUntil(pred: () => Promise<boolean> | boolean, timeoutMs = 15_
     await new Promise((r) => setTimeout(r, 25));
   }
   throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`);
-}
-
-function wsEventDataToString(data: unknown): string {
-  if (typeof data === 'string') return data;
-  if (data instanceof ArrayBuffer) return Buffer.from(data).toString('utf8');
-  if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('utf8');
-  return String(data);
 }
 
 async function hubDesktopApi<T = Record<string, unknown>>(
@@ -324,208 +287,9 @@ async function fakeBrowserPushSubscription(endpoint: string): Promise<{
   };
 }
 
-interface LoopbackRtcClientHandle {
-  readonly transport: MobileTransport;
-  readonly rtcTransport: RtcTransport;
-  readonly ticket: IssuedClientSignalingTicket;
-  readonly signalMessages: Array<Record<string, unknown>>;
-  readonly ws: WebSocket;
-  iceRestart(): Promise<void>;
-  close(reason?: string): Promise<void>;
-}
-
-/**
- * Loopback WebRTC mobile client adapter using a second real Go/Pion `RtcHelperManager`
- * (role `'offerer'`, `includeLoopback: true`) exchanging real SDP offer/answer and
- * trickle ICE candidates through the real Cloud signaling WebSocket `/v1/signal/:hubId`.
- */
-async function connectLoopbackMobileRtc(opts: {
-  readonly cloud: MobileCloudClient;
-  readonly hubId: string;
-  readonly deviceId: string;
-  readonly rtcBin: string;
-  readonly connectTimeoutMs?: number;
-}): Promise<LoopbackRtcClientHandle> {
-  const ticket = await opts.cloud.issueClientSignalingTicket({
-    hubId: opts.hubId,
-    deviceId: opts.deviceId,
-    requirePairing: true,
-  });
-
-  const sessionId = `rtc_e2e_${randomBytes(8).toString('hex')}`;
-  const wsUrl = opts.cloud.signalingWebSocketUrl(opts.hubId, ticket.ticket);
-  const helper = new RtcHelperManager({
-    enabled: true,
-    binaryPath: opts.rtcBin,
-    args: ['--allow-loopback'],
-    idleTimeoutMs: 0,
-  });
-
-  const offerer = await helper.openSession({
-    role: 'offerer',
-    includeLoopback: true,
-  });
-
-  const ws = new WebSocket(wsUrl);
-  const signalMessages: Array<Record<string, unknown>> = [];
-  const pendingLocalIce: Array<{ candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }> = [];
-  let closed = false;
-  let offerSent = false;
-
-  const sendSignal = (payload: Record<string, unknown>) => {
-    if (closed || ws.readyState !== WebSocket.OPEN) return;
-    ws.send(JSON.stringify(payload));
-  };
-
-  offerer.onIceCandidate((cand) => {
-    if (closed || !cand.candidate) return;
-    const msg = {
-      candidate: cand.candidate,
-      sdpMid: cand.sdpMid ?? null,
-      sdpMLineIndex: cand.sdpMLineIndex ?? null,
-    };
-    if (ws.readyState === WebSocket.OPEN && offerSent) {
-      sendSignal({ type: 'ice', sessionId, ...msg });
-    } else {
-      pendingLocalIce.push(msg);
-    }
-  });
-
-  const sendOfferOnce = async () => {
-    if (offerSent || closed) return;
-    offerSent = true;
-    const offer = await offerer.createOffer();
-    if (closed) return;
-    sendSignal({ type: 'offer', sessionId, sdp: offer.sdp });
-    for (const c of pendingLocalIce.splice(0)) {
-      sendSignal({ type: 'ice', sessionId, ...c });
-    }
-  };
-
-  let wsReadyReject: ((err: Error) => void) | null = null;
-  const wsReady = new Promise<void>((resolveReady, rejectReady) => {
-    wsReadyReject = rejectReady;
-    ws.onopen = () => {
-      resolveReady();
-    };
-    ws.onerror = () => {
-      rejectReady(new Error('Cloud signaling WebSocket error'));
-    };
-  });
-
-  ws.onmessage = (ev) => {
-    if (closed) return;
-    let msg: Record<string, unknown>;
-    try {
-      msg = JSON.parse(wsEventDataToString(ev.data)) as Record<string, unknown>;
-    } catch {
-      return;
-    }
-    signalMessages.push(msg);
-
-    if (msg.type === 'welcome') {
-      void sendOfferOnce().catch((err) => {
-        wsReadyReject?.(err instanceof Error ? err : new Error(String(err)));
-        offerer.close('offer_failed');
-      });
-      return;
-    }
-
-    if (msg.type === 'revoked') {
-      const reason = typeof msg.reason === 'string' ? msg.reason : 'device_revoked';
-      offerer.close(reason);
-      return;
-    }
-
-    if (msg.type === 'answer' && msg.sessionId === sessionId && typeof msg.sdp === 'string') {
-      void offerer.setRemoteDescription({ type: 'answer', sdp: msg.sdp }).catch(() => {
-        offerer.close('set_remote_answer_failed');
-      });
-      return;
-    }
-
-    if (msg.type === 'ice' && msg.sessionId === sessionId && typeof msg.candidate === 'string') {
-      offerer.addIceCandidate({
-        candidate: msg.candidate,
-        ...(typeof msg.sdpMid === 'string' ? { sdpMid: msg.sdpMid } : {}),
-        ...(typeof msg.sdpMLineIndex === 'number' ? { sdpMLineIndex: msg.sdpMLineIndex } : {}),
-      });
-      return;
-    }
-
-    if (msg.type === 'error' && !offerer.isOpen) {
-      const code = typeof msg.code === 'string' ? msg.code : 'signaling_error';
-      offerer.close(code);
-    }
-  };
-
-  ws.onclose = (ev) => {
-    if (!offerer.isOpen && !closed) {
-      offerer.close(ev.reason || 'signaling_closed_before_open');
-    }
-  };
-
-  try {
-    await wsReady;
-    const openInfo = await offerer.waitForOpen(opts.connectTimeoutMs ?? 15_000);
-    expect(openInfo.maxMessage).toBeGreaterThanOrEqual(MIN_MAX_MESSAGE);
-    expect(openInfo.lanes).toEqual(['control', 'events', 'bulk']);
-  } catch (err) {
-    closed = true;
-    try {
-      ws.close();
-    } catch {
-      // ignore
-    }
-    await helper.shutdown('connect_failed').catch(() => {});
-    throw err;
-  }
-
-  return {
-    transport: offerer as unknown as MobileTransport,
-    rtcTransport: offerer,
-    ticket,
-    signalMessages,
-    ws,
-    async iceRestart() {
-      const completed = new Promise<void>((resolveRestart, rejectRestart) => {
-        const timer = setTimeout(() => rejectRestart(new Error('ICE restart timed out')), 10_000);
-        offerer.onIceRestart((ev) => {
-          if (ev.phase === 'completed') {
-            clearTimeout(timer);
-            resolveRestart();
-          } else if (ev.phase === 'failed') {
-            clearTimeout(timer);
-            rejectRestart(new Error(ev.message || 'ICE restart failed'));
-          }
-        });
-      });
-      sendSignal({ type: 'ice_restart', sessionId });
-      const restartOffer = await offerer.iceRestart();
-      sendSignal({ type: 'offer', sessionId, sdp: restartOffer.sdp });
-      await completed;
-    },
-    async close(reason = 'test_done') {
-      if (closed) return;
-      closed = true;
-      try {
-        offerer.close(reason);
-      } catch {
-        // ignore
-      }
-      try {
-        ws.close(1000, reason.slice(0, 120));
-      } catch {
-        // ignore
-      }
-      await helper.shutdown(reason).catch(() => {});
-    },
-  };
-}
-
 /** The machine executable of this host, built from the sources with the
  * native helpers of dist/native (the node's own terminal core and its
- * pty-holder), as the hub's local machine runs it: the build source the
+ * veldr-holder), as the hub's local machine runs it: the build source the
  * Hub's payloads give for this host's platform. */
 function localMachineBuild(dir: string): { exe: string; machine: Payloads['machine'] } {
   const { os, arch } = localPlatform();
@@ -541,6 +305,7 @@ function localMachineBuild(dir: string): { exe: string; machine: Payloads['machi
       'e2e-cloud-mobile',
       '--native',
       join(REPO_ROOT, 'dist', 'native'),
+      '--no-require-all-native',
     ],
     { stdio: 'ignore' },
   );
@@ -605,7 +370,7 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
   });
 
   test('validates sign-in, headless publication, directory and QR pairing, reconnect, mobile ops and scoped revocation', async () => {
-    expect(existsSync(DEFAULT_RTC_BIN)).toBe(true);
+    expect(existsSync(DEFAULT_NATIVE_ADDON)).toBe(true);
 
     // Isolate HOME completely so neither Hub state nor locks ever touch the user's real instance.
     const prevHome = process.env.HOME;
@@ -891,7 +656,6 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
       serveStaticUI: false,
       maintenanceDelayMs: 600_000,
       publish: { headless: true, strictFlags: true },
-      rtcBin: DEFAULT_RTC_BIN,
       logger: discard,
     });
 
@@ -906,6 +670,9 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
       await hubRunDone;
     });
 
+    // Startup plugins may still change the setting definitions. A writer
+    // must read the revision after those registrations become visible.
+    await composed.hub.ready;
     // Run the shipped CLI over the private owner socket. Never use the
     // desktop instance or the caller's home, even on error paths.
     const runCli = (...args: string[]) => {
@@ -930,7 +697,9 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
       return { out: () => out, stdin: child.stdin, exited };
     };
     // The private owner socket still works while SSH relays are disabled.
-    expect((await hubDesktopApi(composed, 'PUT', '/api/backend/settings', { key: RemoteKey.Ssh, value: 'off' })).status).toBe(200);
+    expect(await hubDesktopApi(composed, 'PUT', '/api/backend/settings', { key: RemoteKey.Ssh, value: 'off' })).toMatchObject({
+      status: 200,
+    });
     await composed.publisher.reconcile();
     const remoteBeforeLogin = await hubDesktopApi<RemoteStatus>(composed, 'GET', '/api/remote');
     expect(remoteBeforeLogin.status).toBe(200);
@@ -1115,7 +884,6 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
           nodeInstance: hubInstance,
           selfSignedFile: '',
           cloudFile: credentials,
-          rtcBin: DEFAULT_RTC_BIN,
         },
       });
       cleanups.push(local.mount(publisher));
@@ -1128,7 +896,7 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
           userDataDir,
           cloudNetwork: relay ? { createWebSocket: relay.createWebSocket } : undefined,
           appVersion: 'e2e',
-          rtcBin: DEFAULT_RTC_BIN,
+          nativeAddon: { addonPath: DEFAULT_NATIVE_ADDON },
           defaultDeviceName: 'Offline desktop',
           localHub: (path, init) => local.hub.fetch(new Request(HUB_ORIGIN + path, init), DESKTOP_PEER),
           safeStorage: {
@@ -1236,10 +1004,10 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
       });
       expect(second.deviceId).toBe(pairingRecord.deviceId);
       const rtc = await connectLoopbackMobileRtc({
+        addonPath: DEFAULT_NATIVE_ADDON,
         cloud: mobileCloud,
         hubId: second.hubId,
         deviceId: second.deviceId,
-        rtcBin: DEFAULT_RTC_BIN,
       });
       try {
         const link = await openMobileHublinkSession(rtc.transport, {
@@ -1318,10 +1086,10 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
 
     // 3b) The phone tells the Hub its target (`PUT /api/push/target`) over a real WebRTC + Noise IK session.
     const pushRtc = await connectLoopbackMobileRtc({
+      addonPath: DEFAULT_NATIVE_ADDON,
       cloud: mobileCloud,
       hubId: pairingRecord.hubId,
       deviceId: pairingRecord.deviceId,
-      rtcBin: DEFAULT_RTC_BIN,
     });
     const pushSession = await openMobileHublinkSession(pushRtc.transport, {
       staticKeyPair: { privateKey: claimed.deviceKeys.noisePrivateKey, publicKey: claimed.deviceKeys.noisePublicKeyRaw },
@@ -1485,16 +1253,16 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
     await waitUntil(() => composed.hub.machines.get(LOCAL_ID)!.state().status === 'disabled', 15_000, 'the local machine disabled');
 
     // =========================================================================
-    // 4. Real WebRTC DataChannel (Go/Pion <-> Go/Pion) + Cloud Signaling
+    // 4. Real WebRTC DataChannel (Rust str0m <-> str0m) + Cloud Signaling
     //    + Noise IK + ICE Restart + Hublink Mobile Ops + Revocation
     // =========================================================================
 
     // 4a) MITM guard: connecting over real WebRTC with a mismatched pinned Hub static pubkey MUST fail Noise IK!
     const mitmRtc = await connectLoopbackMobileRtc({
+      addonPath: DEFAULT_NATIVE_ADDON,
       cloud: mobileCloud,
       hubId: pairingRecord.hubId,
       deviceId: pairingRecord.deviceId,
-      rtcBin: DEFAULT_RTC_BIN,
     });
     try {
       const wrongPubkey = Buffer.from(composed.identity.staticKeyPair.publicKey);
@@ -1523,17 +1291,17 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
 
     // 4b) Real WebRTC + Noise IK session with the pinned Hub static X25519 pubkey.
     const rtcClient = await connectLoopbackMobileRtc({
+      addonPath: DEFAULT_NATIVE_ADDON,
       cloud: mobileCloud,
       hubId: pairingRecord.hubId,
       deviceId: pairingRecord.deviceId,
-      rtcBin: DEFAULT_RTC_BIN,
     });
     cleanups.push(() => rtcClient.close('afterAll'));
 
     expect(rtcClient.ticket.lease).toBeDefined();
     const initialLease = rtcClient.ticket.lease!;
 
-    // Open real Noise IK + L1 Mux session over the real Pion <-> Pion WebRTC DataChannels,
+    // Open real Noise IK + L1 Mux session over the real Rust str0m WebRTC DataChannels,
     // strictly authenticating against the Hub's pinned static X25519 public key.
     const mobileSession = await openMobileHublinkSession(rtcClient.transport, {
       staticKeyPair: {
@@ -1694,4 +1462,150 @@ describe('Offline Cloud integration: desktop and Mobile PWA to real Hubs over We
     expect((renewErr as CloudApiError).status).toBe(403);
     expect(['lease_revoked', 'device_revoked']).toContain((renewErr as CloudApiError).code);
   }, 180_000);
+
+  test('direct WSS pairing against a legacy Hub omitting hub_name falls back to local machine hostname', async () => {
+    const WebSocketWithCA = createRequire(join(REPO_ROOT, 'backend', 'package.json'))('ws') as new (
+      url: string,
+      opts: { ca: string },
+    ) => BrowserWebSocketLike;
+    const cert = generateSelfSignedCert({ commonName: 'localhost', dnsNames: ['localhost'], ipAddresses: ['127.0.0.1'] });
+    const hubKeyPair = generateX25519KeyPair();
+    const hubId = randomBytes(16).toString('hex');
+    const pairCode = '23456789AB';
+    const pairedPubkeys = new Set<string>();
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+
+    const sendJsonResponse = (stream: MuxStream, status: number, body: unknown) => {
+      stream.trySend(encoder.encode(JSON.stringify({ t: 'head', head: { status, headers: [['content-type', 'application/json']] } })), {
+        aux: AUX_JSON,
+      });
+      stream.trySend(encoder.encode(JSON.stringify(body)), { aux: AUX_CHUNK });
+      stream.trySend(encoder.encode(JSON.stringify({ t: 'end' })), { aux: AUX_JSON });
+      stream.end();
+    };
+
+    const wssServer = new WssEndpointServer({
+      enabled: true,
+      host: '127.0.0.1',
+      port: 0,
+      tls: { mode: 'provided', cert: cert.certPem, key: cert.keyPem },
+      onConnection: (transport) => {
+        let peerHex = '';
+        void acceptServerSession(transport, {
+          hello: {
+            proto: { min: HUBLINK_PROTO_VERSION, max: HUBLINK_PROTO_VERSION },
+            api: { min: HUBLINK_API_VERSION, max: HUBLINK_API_VERSION },
+            caps: [PAIRING_CODE_CAPABILITY],
+            build: '0.9.0-legacy',
+          },
+          staticKeyPair: hubKeyPair,
+          lookupDevice: (remotePubkey) => {
+            peerHex = Buffer.from(remotePubkey).toString('hex');
+            if (pairedPubkeys.has(peerHex)) return { status: 'ok', deviceId: 'dev_legacy_1' };
+            return { status: 'unknown', allowPairing: true };
+          },
+          mux: {
+            onStream: (stream) => {
+              let openMsg: Record<string, unknown> | null = null;
+              try {
+                openMsg = JSON.parse(decoder.decode(stream.openPayload)) as Record<string, unknown>;
+              } catch {
+                openMsg = null;
+              }
+              if (!openMsg) {
+                stream.end();
+                return;
+              }
+              if (openMsg.t === PAIR_REQUEST_TYPE) {
+                const req = openMsg as unknown as PairRequestMessage;
+                if (req.code === pairCode && peerHex) {
+                  pairedPubkeys.add(peerHex);
+                  stream.trySend(
+                    encoder.encode(
+                      JSON.stringify({
+                        ok: true,
+                        status: PairReplyStatus.Approved,
+                        hubId,
+                        device: { id: 'dev_legacy_1', user: 'owner', deviceClass: 'mobile' },
+                      }),
+                    ),
+                  );
+                } else {
+                  stream.trySend(encoder.encode(JSON.stringify({ ok: false, error: 'pairing_code_invalid' })));
+                }
+                stream.end();
+                return;
+              }
+              if (openMsg.t === 'request') {
+                const head = openMsg.head as { url?: string } | undefined;
+                const pathname = head?.url ? new URL(head.url).pathname : '/';
+                if (pathname === '/api/backend/config') {
+                  sendJsonResponse(stream, 200, { version: '0.9.0' });
+                  return;
+                }
+                if (pathname === '/api/machines') {
+                  sendJsonResponse(stream, 200, [
+                    {
+                      id: 'local',
+                      label: 'LegacyBox (local)',
+                      kind: 'local',
+                      status: 'ready',
+                      enabled: true,
+                      info: { hostname: 'legacy-workstation.local' },
+                    },
+                  ]);
+                  return;
+                }
+                sendJsonResponse(stream, 200, {});
+              }
+            },
+          },
+        }).catch(() => {});
+      },
+    });
+
+    const started = await wssServer.start();
+    try {
+      const legacyOffer = encodePairingOffer({
+        v: 2,
+        t: 'hublink-pair',
+        hub: hubId,
+        key: base64UrlEncode(hubKeyPair.publicKey),
+        code: pairCode,
+        exp: Date.now() + 10 * 60_000,
+        cls: 'mobile',
+        wss: [{ url: started.url }],
+      });
+      const parsed = readPairingInput(legacyOffer, Date.now());
+      expect(parsed.kind).toBe(PairingInputKind.Offer);
+      if (parsed.kind !== PairingInputKind.Offer) throw new Error('expected offer');
+
+      const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
+      const connect = (url: string) =>
+        connectBrowserWssTransport({ url, createWebSocket: (u) => new WebSocketWithCA(u, { ca: cert.certPem }) });
+      const paired = await pairWithOffer({ offer: parsed.offer, store, deviceName: 'Legacy Test Phone', connect });
+      expect(paired.hubId).toBe(hubId);
+      expect(paired.hubName).toBe('');
+
+      const keys = (await store.getDeviceKeys(LOCAL_ACCOUNT_ID))!;
+      const session = await openMobileHublinkSession(await connect(started.url), {
+        staticKeyPair: { privateKey: keys.noisePrivateKey, publicKey: keys.noisePublicKeyRaw },
+        pinnedHubPubkey: hubKeyPair.publicKey,
+      });
+      try {
+        const host = hubHost(hubId, SLUG);
+        const cfg = await hublinkRequest(session.mux, host, { method: 'GET', path: '/api/backend/config' });
+        expect(cfg.status).toBe(200);
+        expect(hubNameOfConfig(JSON.parse(new TextDecoder().decode(cfg.body)))).toBeUndefined();
+        const machines = await hublinkRequest(session.mux, host, { method: 'GET', path: '/api/machines' });
+        expect(machines.status).toBe(200);
+        expect(hostNameOfMachines(JSON.parse(new TextDecoder().decode(machines.body)))).toBe('legacy-workstation');
+      } finally {
+        session.close('done');
+      }
+    } finally {
+      await wssServer.close();
+    }
+  }, 30_000);
 });

@@ -12,7 +12,7 @@ import { describe, expect, it } from 'vitest';
 import { act, createElement } from 'react';
 
 import { Globe, Mail } from 'lucide-react';
-import { WEB_APP_ICON_NAMES } from '../../shared/contract';
+import { WEB_APP_ICON_NAMES } from '@workspace/desktop-contract/contract/webApps';
 import { CONTRACT_LIMITS, isWebAppIcon } from '../../../../renderer/src/host';
 import { definePlugins } from '../../../../renderer/src/plugin-host/registry';
 import { webappsPlugin } from '..';

@@ -359,6 +359,9 @@ describe('MobileHubController (React-free pure-state machine)', () => {
     controller.resumeConnection();
     await until(() => useMobileStore.getState().connectionStatus === 'connected');
     const resumed = controller.ops.connectionId;
+    // Apply the reconnect's machine list before aging the ready layout.
+    // A late snapshot would replace the ready machine during the PING.
+    await until(() => !useMobileStore.getState().syncing);
     await vi.advanceTimersByTimeAsync(FOREGROUND_REFRESH_MS);
     expect(controller.ops.connectionId).toBe(resumed);
 

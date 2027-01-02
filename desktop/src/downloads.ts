@@ -82,11 +82,34 @@ export class DownloadRecords {
   /** In-progress or interrupted Electron DownloadItems keyed by `${hub}\0${id}`
    * so the page can call downloads.resume(id) without restarting from byte 0. */
   private readonly tracked = new Map<string, TrackedDownload>();
+  /** One session activity lease per hub while at least one download is active. */
+  private readonly activityLeases = new Map<string, () => void>();
 
   constructor(
     private readonly host: DownloadsHost,
     private readonly max = MAX_RECORDS,
+    private readonly acquireActivity?: (hubId: string) => () => void,
   ) {}
+
+  private hasActiveDownloads(hub: string): boolean {
+    const prefix = `${hub}\0`;
+    for (const [key, entry] of this.tracked) {
+      if (key.startsWith(prefix) && entry.phase === 'active') return true;
+    }
+    return false;
+  }
+
+  private syncActivity(hub: string): void {
+    const active = this.hasActiveDownloads(hub);
+    const held = this.activityLeases.get(hub);
+    if (active && !held) {
+      const release = this.acquireActivity?.(hub);
+      if (release) this.activityLeases.set(hub, release);
+    } else if (!active && held) {
+      this.activityLeases.delete(hub);
+      held();
+    }
+  }
 
   /** Follows a download of a window of `hub` served at `origin`; anything
    * but the hub's download route is not the page's and stays unrecorded. */
@@ -99,20 +122,29 @@ export class DownloadRecords {
     const watch = () => {
       const entry: TrackedDownload = { item, phase: 'active' };
       this.tracked.set(key, entry);
+      this.syncActivity(hub);
       item.once('done', (_ev, state) => {
         if (this.tracked.get(key) !== entry) return;
         if (state === 'interrupted' && entry.item?.canResume?.()) {
           this.tracked.set(key, { item, phase: 'interrupted', watch });
+          this.syncActivity(hub);
           return;
         }
         this.tracked.delete(key);
-        if (state !== 'completed') return;
-        const path = item.getSavePath();
-        if (path) this.put({ hub, id, path, at: this.host.now() });
+        if (state === 'completed') {
+          const path = item.getSavePath();
+          if (path) this.put({ hub, id, path, at: this.host.now() });
+        }
+        this.syncActivity(hub);
       });
     };
     this.tracked.delete(key);
-    if (this.tracked.size >= MAX_RECORDS) this.tracked.delete(this.tracked.keys().next().value!);
+    if (this.tracked.size >= MAX_RECORDS) {
+      const evictedKey = this.tracked.keys().next().value!;
+      const evictedHub = evictedKey.slice(0, evictedKey.indexOf('\0'));
+      this.tracked.delete(evictedKey);
+      if (evictedHub !== hub) this.syncActivity(evictedHub);
+    }
     watch();
     // Keep native handles only for the latest MAX_LIVE items. A running
     // download can still finish later, so retain its identity for the
@@ -141,6 +173,7 @@ export class DownloadRecords {
       return 'resumed';
     } catch {
       if (this.tracked.get(key)?.item === item) this.tracked.delete(key);
+      this.syncActivity(hub);
       return 'not_resumable';
     }
   }
@@ -185,6 +218,7 @@ export class DownloadRecords {
     for (const key of this.tracked.keys()) {
       if (key.startsWith(prefix)) this.tracked.delete(key);
     }
+    this.syncActivity(hub);
     const list = this.list();
     const kept = list.filter((r) => r.hub !== hub);
     if (kept.length === list.length) return;

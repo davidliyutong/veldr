@@ -30,7 +30,8 @@
 // A DB has one connection, no pool: node:sqlite's calls are synchronous,
 // so no two statements of a process ever run on it at once.
 import * as fs from 'node:fs';
-import { DatabaseSync, type SQLInputValue, type SQLOutputValue, type StatementResultingChanges, type StatementSync } from 'node:sqlite';
+import { hubConnection, type Connection, type Statement } from './service.ts';
+import { DatabaseSync, type SQLInputValue, type SQLOutputValue, type StatementResultingChanges } from 'node:sqlite';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { markUsed } from './host.ts';
 import { MODE_BITS, NO_FOLLOW, owned } from './owner.ts';
@@ -89,17 +90,40 @@ export type Row = Record<string, SQLOutputValue>;
 
 /** A connection and what the handles of it share. */
 export interface Conn {
-  sqlite: DatabaseSync;
+  sqlite: Connection;
   newer?: NewerError;
   version: number;
   /** Transactions open on the connection: the outermost is BEGIN
    * IMMEDIATE, the ones inside it savepoints. */
   depth: number;
-  statements: Map<string, StatementSync>;
+  statements: Map<string, Statement>;
 }
 
 /** Prepared statements kept per connection at most. */
-const MAX_STATEMENTS = 128;
+const MAX_STATEMENTS = 256;
+
+const POISONING_SQLITE_PRIMARY = new Set([
+  7, // SQLITE_NOMEM
+  10, // SQLITE_IOERR
+  11, // SQLITE_CORRUPT
+  13, // SQLITE_FULL
+  14, // SQLITE_CANTOPEN
+  15, // SQLITE_PROTOCOL
+  26, // SQLITE_NOTADB
+]);
+
+const POISONING_SQLITE_MSG =
+  /\b(?:SQLITE_IOERR|SQLITE_CORRUPT|SQLITE_NOTADB|SQLITE_FULL|SQLITE_PROTOCOL|SQLITE_CANTOPEN|SQLITE_NOMEM)\b|disk I\/O error|database disk image is malformed|file is not a database|database or disk is full/i;
+
+export function isPoisoningSqliteError(e: unknown): boolean {
+  if (!e || typeof e !== 'object') return false;
+  const err = e as { errcode?: unknown; errno?: unknown; name?: unknown; message?: unknown; cause?: unknown };
+  if (typeof err.errcode === 'number' && POISONING_SQLITE_PRIMARY.has(err.errcode & 0xff)) return true;
+  if (err.name === 'SQLiteError' && typeof err.errno === 'number' && POISONING_SQLITE_PRIMARY.has(err.errno & 0xff)) return true;
+  if (typeof err.message === 'string' && POISONING_SQLITE_MSG.test(err.message)) return true;
+  if (err.cause && err.cause !== e) return isPoisoningSqliteError(err.cause);
+  return false;
+}
 
 /** An open database: open's own connection, or a handle of a shared
  * database's (openShared). */
@@ -136,29 +160,104 @@ export class DB {
   }
 
   /** The connection; it fails once this handle is closed. */
-  get sqlite(): DatabaseSync {
+  get sqlite(): Connection {
     if (this.#closed) throw new Error('store: the database is closed');
     return this.conn.sqlite;
   }
 
+  #noteError(e: unknown): never {
+    if (this.pool && isPoisoningSqliteError(e)) this.pool.poisoned = true;
+    throw e;
+  }
+
   /** Runs sql, which may hold several statements, without parameters. */
   exec(sql: string): void {
-    this.sqlite.exec(sql);
+    try {
+      this.sqlite.exec(sql);
+    } catch (e) {
+      this.#noteError(e);
+    }
   }
 
   /** A new prepared statement of sql, the caller's (to iterate, or to set
-   * its options). */
-  prepare(sql: string): StatementSync {
-    return this.sqlite.prepare(sql);
+   * its options). When backed by a shared pool, wraps execution and iteration
+   * so poisoning SQLite errors never park a broken connection in the idle pool. */
+  prepare(sql: string): Statement {
+    let st: Statement;
+    try {
+      st = this.sqlite.prepare(sql);
+    } catch (e) {
+      this.#noteError(e);
+    }
+    if (!this.pool) return st;
+    const note: (e: unknown) => never = (e) => this.#noteError(e);
+    const wrapIter = (iter: IterableIterator<Row>): IterableIterator<Row> => {
+      const wrapped: IterableIterator<Row> = {
+        [Symbol.iterator]() {
+          return wrapped;
+        },
+        next() {
+          try {
+            return iter.next();
+          } catch (e) {
+            return note(e);
+          }
+        },
+        return(value?: unknown) {
+          try {
+            return iter.return ? iter.return(value as never) : { done: true as const, value: undefined };
+          } catch (e) {
+            return note(e);
+          }
+        },
+        throw(err?: unknown) {
+          try {
+            if (iter.throw) return iter.throw(err);
+            throw err;
+          } catch (e) {
+            return note(e);
+          }
+        },
+      };
+      return wrapped;
+    };
+    return new Proxy(st, {
+      get(target, prop) {
+        if (prop === 'run' || prop === 'get' || prop === 'all') {
+          return (...args: SQLInputValue[]) => {
+            try {
+              return (target[prop] as (...a: SQLInputValue[]) => unknown).apply(target, args);
+            } catch (e) {
+              return note(e);
+            }
+          };
+        }
+        if (prop === 'iterate') {
+          return (...args: SQLInputValue[]) => {
+            try {
+              return wrapIter(target.iterate(...args));
+            } catch (e) {
+              return note(e);
+            }
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
   }
 
   /** The prepared statement of sql that run, get and all share, kept for
    * the next call with the same text. */
-  private cached(sql: string): StatementSync {
+  private cached(sql: string): Statement {
     const db = this.sqlite;
     let st = this.conn.statements.get(sql);
     if (!st) {
-      st = db.prepare(sql);
+      try {
+        st = db.prepare(sql);
+      } catch (e) {
+        this.#noteError(e);
+      }
       if (this.conn.statements.size >= MAX_STATEMENTS) this.conn.statements.clear();
       this.conn.statements.set(sql, st);
     }
@@ -167,17 +266,63 @@ export class DB {
 
   /** Runs one statement with params. */
   run(sql: string, ...params: SQLInputValue[]): StatementResultingChanges {
-    return this.cached(sql).run(...params);
+    try {
+      return this.cached(sql).run(...params);
+    } catch (e) {
+      this.#noteError(e);
+    }
   }
 
   /** The first row of one statement with params; undefined for none. */
   get<T = Row>(sql: string, ...params: SQLInputValue[]): T | undefined {
-    return this.cached(sql).get(...params) as T | undefined;
+    try {
+      return this.cached(sql).get(...params) as T | undefined;
+    } catch (e) {
+      this.#noteError(e);
+    }
   }
 
   /** Every row of one statement with params. */
   all<T = Row>(sql: string, ...params: SQLInputValue[]): T[] {
-    return this.cached(sql).all(...params) as T[];
+    try {
+      return this.cached(sql).all(...params) as T[];
+    } catch (e) {
+      this.#noteError(e);
+    }
+  }
+
+  /** Incremental blob I/O stays in the transaction that selected or
+   * allocated the row. Direct SQLite clients bind the whole value. */
+  readBlob(table: string, column: string, id: number | bigint, length: number): Uint8Array {
+    const blob = this.#blob(table, column, id);
+    try {
+      if (this.sqlite.readBlob) return this.sqlite.readBlob(blob, length);
+      const data = this.get<{ data: Uint8Array }>('SELECT ' + column + ' AS data FROM ' + table + ' WHERE rowid=?', id)?.data;
+      if (data?.length !== length) throw Error('store: incomplete blob');
+      return data;
+    } catch (e) {
+      this.#noteError(e);
+    }
+  }
+  writeBlob(table: string, column: string, id: number | bigint, data: Uint8Array) {
+    const blob = this.#blob(table, column, id);
+    try {
+      if (this.sqlite.writeBlob) return this.sqlite.writeBlob(blob, data);
+      const result = this.run(
+        'UPDATE ' + table + ' SET ' + column + '=? WHERE rowid=? AND length(' + column + ')=?',
+        data,
+        id,
+        data.length,
+      );
+      if (Number(result.changes) !== 1) throw Error('store: incomplete blob');
+    } catch (e) {
+      this.#noteError(e);
+    }
+  }
+  #blob(table: string, column: string, id: number | bigint) {
+    if (this.conn.depth === 0 || ![table, column].every((name) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)))
+      throw Error('store: invalid blob access');
+    return { table, column, id: String(id) };
   }
 
   /** Runs fn in a transaction, which takes the database's write lock when
@@ -199,7 +344,11 @@ export class DB {
     const c = this.conn;
     const db = this.sqlite;
     const sp = `store_${c.depth}`;
-    db.exec(c.depth === 0 ? begin : `SAVEPOINT ${sp}`);
+    try {
+      db.exec(c.depth === 0 ? begin : `SAVEPOINT ${sp}`);
+    } catch (e) {
+      this.#noteError(e);
+    }
     const outer = c.depth === 0;
     c.depth++;
     try {
@@ -210,10 +359,15 @@ export class DB {
       db.exec(outer ? 'COMMIT' : `RELEASE ${sp}`);
       return r;
     } catch (e) {
+      if (this.pool && isPoisoningSqliteError(e)) this.pool.poisoned = true;
       try {
         db.exec(outer ? 'ROLLBACK' : `ROLLBACK TO ${sp}; RELEASE ${sp}`);
-      } catch {
-        // SQLite rolled the transaction back itself
+      } catch (rbErr) {
+        // SQLite may have auto-rolled back; poison if ROLLBACK itself hit a
+        // poisoning I/O/corruption error or if a transaction still lingers.
+        if (this.pool && (isPoisoningSqliteError(rbErr) || (db as { isTransaction?: boolean }).isTransaction === true)) {
+          this.pool.poisoned = true;
+        }
       }
       throw e;
     } finally {
@@ -229,14 +383,20 @@ export class DB {
   durable<T>(fn: (db: DB) => T): T {
     const db = this.sqlite;
     if (this.conn.depth > 0) throw new Error('store: a durable transaction inside another transaction');
-    db.exec('PRAGMA synchronous = FULL');
+    try {
+      db.exec('PRAGMA synchronous = FULL');
+    } catch (e) {
+      this.#noteError(e);
+    }
     try {
       return this.update(fn);
     } finally {
-      try {
-        db.exec('PRAGMA synchronous = NORMAL');
-      } catch {
-        // closed by fn
+      if (!this.#closed) {
+        try {
+          db.exec('PRAGMA synchronous = NORMAL');
+        } catch {
+          if (this.pool) this.pool.poisoned = true;
+        }
       }
     }
   }
@@ -322,12 +482,12 @@ export function closeConn(c: Conn): void {
  * until timeout. A read-only connection is query_only: it takes SQLite's
  * locks as a writer's does, which a connection opened read-only of a
  * database in write-ahead logging could not. */
-function connect(path: string, timeout: number, readOnly: boolean): DatabaseSync {
+function connect(path: string, timeout: number, readOnly: boolean): Connection {
   const deadline = Date.now() + timeout;
   for (;;) {
-    let db: DatabaseSync | undefined;
+    let db: Connection | undefined;
     try {
-      db = new DatabaseSync(path, { timeout, enableForeignKeyConstraints: true });
+      db = hubConnection(path, timeout) ?? new DatabaseSync(path, { timeout, enableForeignKeyConstraints: true });
       db.exec('PRAGMA foreign_keys = ON');
       db.exec('PRAGMA synchronous = NORMAL');
       // A database created here gives the pages its rows freed back when
@@ -362,14 +522,14 @@ function sleep(ms: number): void {
 }
 
 /** The database's user_version. */
-export function userVersion(db: DatabaseSync): number {
+export function userVersion(db: Connection): number {
   return Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
 }
 
 /** Brings the database to the version of migrations in one transaction
  * and returns its version; NewerError, with the database's version, for
  * one above it. */
-function migrate(db: DatabaseSync, migrations: readonly string[]): number {
+function migrate(db: Connection, migrations: readonly string[]): number {
   const n = migrations.length;
   let version = userVersion(db);
   if (version > n) throw new NewerError(`${version}, the code knows ${n}`, version);
@@ -430,7 +590,7 @@ function privateFile(path: string): void {
 
 /** Fails for a path that is there and is not a regular file of this user
  * (a journal file SQLite would open). */
-function notLink(path: string): void {
+export function notLink(path: string): void {
   let st: fs.Stats;
   try {
     st = fs.lstatSync(path);

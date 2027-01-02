@@ -8,6 +8,8 @@ export {
   allPlugins,
   capturePanel,
   ensurePluginLoaded,
+  getViewChangeVersion,
+  getViewStatusVersion,
   isPluginOn,
   onViewChange,
   onViewStatus,
@@ -29,7 +31,9 @@ export {
   usePluginList,
   usePluginActivation,
   usePluginOn,
+  useViewChangeVersion,
   useViewStatusOf,
+  useViewStatusVersion,
   useViewsOf,
   viewStatus,
 } from './registry';

@@ -39,6 +39,8 @@ import {
   type Listening,
 } from '../forwards.ts';
 import { SavedForwards } from '../saved.ts';
+import { ChannelStream } from '../../../../backend/shared/proto/channelStream.ts';
+import type { ChannelHandlers } from '../../../../backend/kernel/channel.ts';
 import { tempDir } from '../../../../backend/shared/testdata/tempdir.ts';
 import { Fail } from '../../../../backend/kernel/fail.ts';
 import { DEFAULT_IDLE, settings } from '../settings.ts';
@@ -58,10 +60,16 @@ const browserAgent =
       return closeStream(conn.stream);
     }
     const params = (h.params_length ? await readBody(conn.reader, h.params_length) : (h.params ?? {})) as {
+      host?: string;
       port?: number;
       ports?: number[];
       pid?: number;
     };
+    if (h.action === 'connect' && params.host !== 'service.corp') {
+      await writeLine(conn.stream, { ok: false, code: 'refused', error: 'no such host' });
+      conn.reader.release();
+      return closeStream(conn.stream);
+    }
     if (h.action === 'stop') {
       await writeLine(conn.stream, stop ? stop(params) : { ok: false, code: 'bad_params', error: 'unknown action "stop"' });
       conn.reader.release();
@@ -81,7 +89,7 @@ const browserAgent =
     // dial: 127.0.0.1, else ::1.
     const dial = (host: string) =>
       new Promise<Socket>((resolve, reject) => {
-        const s = connect({ host, port: params.port ?? 0 });
+        const s = connect({ host, port: params.port ?? 0, allowHalfOpen: h.action === 'connect' });
         s.once('connect', () => resolve(s)).once('error', reject);
       });
     let sock: Socket;
@@ -98,6 +106,13 @@ const browserAgent =
       sock.destroy();
       closeStream(conn.stream);
     };
+    if (h.action === 'connect') {
+      sock.on('error', end);
+      rest.on('error', end);
+      rest.pipe(sock);
+      sock.pipe(conn.stream);
+      return;
+    }
     sock.on('error', end).on('close', end);
     rest.on('error', end).on('end', end).on('close', end);
     rest.pipe(sock);
@@ -114,6 +129,7 @@ interface Setup {
   events: Array<Record<string, unknown>>;
   logs: string[];
   forget(m: string): void;
+  fetch(path: string, peer: Parameters<typeof testPeer>[0]): Promise<Response>;
 }
 
 /** The feature in a hub with two machines: x, an ssh machine whose agent
@@ -174,8 +190,71 @@ async function setup(
     events,
     logs,
     forget: (m) => hub.forget(m),
+    fetch: async (path, peer) =>
+      await hub.fetch(new Request(`https://${TEST_HOST}${path}`, { headers: { Host: TEST_HOST, upgrade: 'websocket' } }), testPeer(peer)),
   };
 }
+
+/** Opens the proxy channel of machine x as a client does. */
+async function proxied(s: Setup, host: string, port: number, who: { desktop?: true; remote?: string } = { desktop: true }) {
+  let server: ChannelHandlers | undefined;
+  const client: ChannelStream = new ChannelStream({
+    send: (d) => queueMicrotask(() => server?.message(d)),
+    close: () => server?.close?.(1000, ''),
+  });
+  client.on('error', () => {});
+  const res = await s.fetch(`/api/m/x/p/browser/connect?host=${host}&port=${port}`, {
+    ...who,
+    upgrade: (open) => {
+      server = open({
+        send: (d) => queueMicrotask(() => client.receive(d)),
+        buffered: 0,
+        close: () => queueMicrotask(() => client.channelClosed()),
+      });
+      return new Response(null, { status: 200 });
+    },
+  });
+  return { res, client, opened: () => !!server };
+}
+
+test('a proxied connection carries both directions, for a paired desktop too, and its audit names no host', async () => {
+  const s = await setup();
+  const srv = createServer({ allowHalfOpen: true }, (c) => {
+    let got = '';
+    c.on('error', () => {});
+    c.on('data', (d) => (got += d)).on('end', () => c.end('reply to ' + got));
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  cleanups.push(() => void srv.close());
+  const port = (srv.address() as AddressInfo).port;
+  for (const who of [{ desktop: true as const }, { remote: '192.0.2.1' }]) {
+    const { client, res } = await proxied(s, 'service.corp', port, who);
+    expect(res.status).toBe(200);
+    client.end('a question');
+    let text = '';
+    client.on('data', (d) => (text += d));
+    await new Promise((r) => client.once('close', r));
+    expect(text).toBe('reply to a question');
+  }
+  const lines = JSON.stringify(s.audit.lines);
+  expect(lines).toContain('browser.proxy');
+  expect(lines).not.toContain('service.corp');
+});
+
+test('a proxied connection is refused before the upgrade, and ends with the plugin', async () => {
+  const s = await setup();
+  const srv = createServer((c) => void c.on('error', () => {}));
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  cleanups.push(() => void srv.close());
+  const port = (srv.address() as AddressInfo).port;
+  const other = await proxied(s, 'other.corp', port);
+  expect([other.res.status, await other.res.json(), other.opened()]).toEqual([400, expect.objectContaining({ error: 'refused' }), false]);
+  expect((await proxied(s, 'service.corp', 0)).res.status).toBe(400);
+  const { client } = await proxied(s, 'service.corp', port);
+  const closed = new Promise((r) => client.once('close', r));
+  await s.toggle(false);
+  await closed;
+});
 
 test('a forwarded client can send FIN before the service replies', async () => {
   const srv = createServer({ allowHalfOpen: true }, (c) => {
@@ -1208,4 +1287,43 @@ test('reap timer is armed only while auto forwards exist and disarmed when empty
   expect(t.hasReapTimer()).toBe(true);
   expect((await t.request('DELETE', `/api/m/x/p/browser/forwards/${portA}`)).status).toBe(200);
   expect(t.hasReapTimer()).toBe(false);
+});
+
+test('Forwards rejects an early listenerFailed replayed on attach without saving or clobbering an existing forward', async () => {
+  let failOnAttach = true;
+  let closedCount = 0;
+  let nextPort = 24000;
+  const forwards = new Forwards({
+    logger: () => {},
+    dial: async () => {
+      throw new Error('unused');
+    },
+    bindLocal: async (port) => {
+      const local = port || ++nextPort;
+      const failNow = failOnAttach;
+      return {
+        local,
+        attach(handlers) {
+          if (failNow) handlers.failed(new Error('accept failed'));
+        },
+        close() {
+          closedCount++;
+        },
+      };
+    },
+  });
+  cleanups.push(() => forwards.close());
+
+  // 1. New forward failing before attach rejects and leaves no dead entry.
+  await expect(forwards.set('x', 3000)).rejects.toThrow('accept failed');
+  expect(forwards.list()).toEqual([]);
+  expect(closedCount).toBe(1);
+
+  // 2. Live forward stays intact when rebind's replacement fails early on attach.
+  failOnAttach = false;
+  const live = await forwards.set('x', 3000, { local: 24100 });
+  expect(live.local).toBe(24100);
+  failOnAttach = true;
+  await expect(forwards.set('x', 3000, { local: 24200 })).rejects.toThrow('accept failed');
+  expect(forwards.list().map((f) => [f.port, f.local])).toEqual([[3000, 24100]]);
 });

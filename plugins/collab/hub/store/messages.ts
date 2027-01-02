@@ -18,9 +18,11 @@ import { toMessage, type MessageRow, type SendMessageInput, type SendMessageResu
 /** Urgent first, then priority, then normal; the oldest first within each. */
 const QUEUE_ORDER = "CASE priority WHEN 'urgent' THEN 2 WHEN 'priority' THEN 1 ELSE 0 END DESC, created_at ASC, rowid ASC";
 
+const expiryCutoff = (ctx: StoreContext): number => ctx.now() - MESSAGE_RETENTION_MS;
+
 export function pruneExpiredMessages(ctx: StoreContext): number {
   const db = ctx.open();
-  const cutoff = ctx.now() - MESSAGE_RETENTION_MS;
+  const cutoff = expiryCutoff(ctx);
   const res = db.run('DELETE FROM collab_messages WHERE created_at < ?', cutoff);
   return Number(res.changes);
 }
@@ -104,9 +106,13 @@ export function sendMessage(ctx: StoreContext, input: SendMessageInput): SendMes
 }
 
 export function getMessage(ctx: StoreContext, messageId: string): CollabMessage | undefined {
-  pruneExpiredMessages(ctx);
   const db = ctx.open();
-  const row = db.get<MessageRow>('SELECT * FROM collab_messages WHERE id = ? AND hub_id = ?', messageId, ctx.hubId());
+  const row = db.get<MessageRow>(
+    'SELECT * FROM collab_messages WHERE id = ? AND hub_id = ? AND created_at >= ?',
+    messageId,
+    ctx.hubId(),
+    expiryCutoff(ctx),
+  );
   return row ? toMessage(row) : undefined;
 }
 
@@ -116,14 +122,14 @@ export function getMessageByDeliveryId(
   toSessionId: string,
   deliveryId: string,
 ): CollabMessage | undefined {
-  pruneExpiredMessages(ctx);
   const db = ctx.open();
   const row = db.get<MessageRow>(
-    'SELECT * FROM collab_messages WHERE hub_id = ? AND from_session_id = ? AND to_session_id = ? AND delivery_id = ?',
+    'SELECT * FROM collab_messages WHERE hub_id = ? AND from_session_id = ? AND to_session_id = ? AND delivery_id = ? AND created_at >= ?',
     ctx.hubId(),
     fromSessionId,
     toSessionId,
     deliveryId,
+    expiryCutoff(ctx),
   );
   return row ? toMessage(row) : undefined;
 }
@@ -153,14 +159,23 @@ export function settleMessage(
 export function hasQueued(ctx: StoreContext, sessionId: string): boolean {
   return !!ctx
     .open()
-    .get("SELECT 1 FROM collab_messages WHERE hub_id = ? AND to_session_id = ? AND status = 'queued' LIMIT 1", ctx.hubId(), sessionId);
+    .get(
+      "SELECT 1 FROM collab_messages WHERE hub_id = ? AND to_session_id = ? AND status = 'queued' AND created_at >= ? LIMIT 1",
+      ctx.hubId(),
+      sessionId,
+      expiryCutoff(ctx),
+    );
 }
 
 /** The messages queued for sessionId, in the order they are delivered. */
 export function listQueued(ctx: StoreContext, sessionId: string): CollabMessage[] {
   const db = ctx.open();
   return db
-    .all<MessageRow>(`SELECT * FROM collab_messages WHERE to_session_id = ? AND status = 'queued' ORDER BY ${QUEUE_ORDER}`, sessionId)
+    .all<MessageRow>(
+      `SELECT * FROM collab_messages WHERE to_session_id = ? AND status = 'queued' AND created_at >= ? ORDER BY ${QUEUE_ORDER}`,
+      sessionId,
+      expiryCutoff(ctx),
+    )
     .map((r) => toMessage(r));
 }
 
@@ -168,7 +183,11 @@ export function listQueued(ctx: StoreContext, sessionId: string): CollabMessage[
 export function sessionsWithQueued(ctx: StoreContext): string[] {
   return ctx
     .open()
-    .all<{ s: string }>("SELECT DISTINCT to_session_id AS s FROM collab_messages WHERE status = 'queued' AND hub_id = ?", ctx.hubId())
+    .all<{ s: string }>(
+      "SELECT DISTINCT to_session_id AS s FROM collab_messages WHERE status = 'queued' AND hub_id = ? AND created_at >= ?",
+      ctx.hubId(),
+      expiryCutoff(ctx),
+    )
     .map((r) => r.s);
 }
 
@@ -184,8 +203,8 @@ export interface MessageFilter {
 
 function filtered(ctx: StoreContext, column: 'to_session_id' | 'from_session_id', sessionId: string, f: MessageFilter): CollabMessage[] {
   const peerColumn = column === 'to_session_id' ? 'from_session_id' : 'to_session_id';
-  const clauses = [`${column} = ?`];
-  const params: (string | number)[] = [sessionId];
+  const clauses = [`${column} = ?`, 'created_at >= ?'];
+  const params: (string | number)[] = [sessionId, expiryCutoff(ctx)];
   if (f.status) {
     clauses.push('status = ?');
     params.push(f.status);
@@ -203,7 +222,6 @@ function filtered(ctx: StoreContext, column: 'to_session_id' | 'from_session_id'
     params.push(f.chainId);
   }
   const limit = Math.max(1, Math.min(MAX_MESSAGES_PER_AGENT, f.limit ?? 100));
-  pruneExpiredMessages(ctx);
   return ctx
     .open()
     .all<MessageRow>(
@@ -231,8 +249,9 @@ export function repliesTo(ctx: StoreContext, messageIds: readonly string[]): Map
   const rows = ctx
     .open()
     .all<{ id: string; reply_to: string }>(
-      `SELECT id, reply_to FROM collab_messages WHERE reply_to IN (${messageIds.map(() => '?').join(',')}) ORDER BY created_at ASC, rowid ASC`,
+      `SELECT id, reply_to FROM collab_messages WHERE reply_to IN (${messageIds.map(() => '?').join(',')}) AND created_at >= ? ORDER BY created_at ASC, rowid ASC`,
       ...messageIds,
+      expiryCutoff(ctx),
     );
   for (const r of rows) out.set(r.reply_to, [...(out.get(r.reply_to) ?? []), r.id]);
   return out;
@@ -243,20 +262,24 @@ export function repliesTo(ctx: StoreContext, messageIds: readonly string[]): Map
 export function pendingSubjectsTo(ctx: StoreContext, fromSessionIds: readonly string[], toSessionId: string): string[] {
   if (fromSessionIds.length === 0) return [];
   const db = ctx.open();
+  const cutoff = expiryCutoff(ctx);
   const rows = db.all<{ id: string; subject: string; body: string; status: string; awaits_reply: number }>(
     `SELECT m.id, m.subject, m.body, m.status, m.awaits_reply
      FROM collab_messages m
      WHERE m.hub_id = ?
        AND m.to_session_id = ?
        AND m.from_session_id IN (${fromSessionIds.map(() => '?').join(',')})
+       AND m.created_at >= ?
        AND (m.status = 'queued' OR (m.status = 'delivered' AND NOT EXISTS (
-         SELECT 1 FROM collab_messages r WHERE r.reply_to = m.id
+         SELECT 1 FROM collab_messages r WHERE r.reply_to = m.id AND r.created_at >= ?
        )))
      ORDER BY m.created_at DESC, m.rowid DESC
      LIMIT 10`,
     ctx.hubId(),
     toSessionId,
     ...fromSessionIds,
+    cutoff,
+    cutoff,
   );
   const out: string[] = [];
   for (const r of rows) {

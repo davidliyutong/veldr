@@ -104,6 +104,7 @@ export const Op = {
   TermEnv: 'term.env',
   /** Opened by a node towards each hub once another node took its socket. */
   NodeDrain: 'node.drain',
+  NodeProbe: 'node.probe',
   /** Opened by the agent towards a hub for one MCP request of an agent's
    * collaboration session it relays: the hub takes the node's identity from
    * the connection (plugins/collab/hub/index.ts). */
@@ -170,6 +171,9 @@ export function newer(n: NodeInfo, o: NodeInfo): boolean {
 /** The first line of every stream. */
 export interface Header {
   op: Op;
+  transfer?: import('../protocol.ts').Action['transfer'];
+  /** Service activation is an explicit transport operation with no plugin body. */
+  service_start?: boolean;
   // fs
   path?: string;
   offset?: number;
@@ -180,6 +184,8 @@ export interface Header {
   max_size?: number;
   mkdirs?: boolean;
   unique?: boolean;
+  /** Protect machine state and preserve existing permissions on replacement. */
+  guarded?: boolean;
   paths?: string[];
   chunked?: boolean;
   /** fs.write: hub listens concurrently for an early error reply while sending chunks. */
@@ -203,8 +209,8 @@ export interface Header {
    * none runs (terminals.core); a core that already answers is adopted
    * whatever it is. Absent (older hubs): auto. */
   core?: CoreChoice;
-  /** Opt-in read-only inventory for hc status. */
-  hc_inventory?: boolean;
+  /** Include occupancy and this document's revision in a status reply. */
+  hc_inventory?: string;
   // plugin
   plugin?: string;
   params?: unknown;
@@ -224,6 +230,7 @@ export interface Header {
 
 /** The first line written back by the acceptor. */
 export interface Reply {
+  node_generation?: string;
   prefix_sha256?: string;
   ok: boolean;
   error?: string;
@@ -250,12 +257,15 @@ export interface Reply {
   /** term.open probe: when a client of the hub typed into the terminal. */
   open?: OpenProbe;
   plugin?: unknown;
+  /** plugin.sync: per-platform native addons requested from the hub. */
+  plugin_native?: Array<{ id: string; platform: string }>;
   plugin_length?: number;
   entries_length?: number;
   transport_upgrade?: TransportUpgradeReply;
   logs?: LogsReply;
   /** fs.write / upload lease handshake or query reply. */
   upload?: UploadLeaseReply;
+  removed?: boolean;
 }
 
 export interface UploadLeaseReply {
@@ -263,6 +273,7 @@ export interface UploadLeaseReply {
   offset: number;
   total_bytes: number;
   lease_expires_at: number;
+  commit?: import('../../../../packages/hub-contract/src/machine.ts').UploadLeaseInfo['commit'];
 }
 
 export interface LogsReply {
@@ -304,10 +315,13 @@ export interface TermEnvStaged {
 export const Access = { Granted: 'granted', Denied: 'denied', Unknown: 'unknown' } as const;
 
 export interface PrivacyStatus {
+  /** Full Disk Access of the node's own process, and of the terminals. */
   files: string;
   terminals: string;
-  /** The program the terminals' Full Disk Access is granted to: the
-   * pty-holder of the node's own core, or herdr-core's executable. */
+  /** Accessibility of the same two. */
+  accessibility: { app: string; terminals: string };
+  /** The program the terminals' permissions are granted to: the
+   * veldr-holder of the node's own core, or herdr-core's executable. */
   hc: string;
   /** The core it belongs to; absent from nodes of earlier releases
    * (herdr-core). */
@@ -377,52 +391,15 @@ export interface CSStatus {
   digest?: string;
 }
 
-/** The terminal cores a node runs: its own (one pty-holder per terminal,
+/** The terminal cores a node runs: its own (one veldr-holder per terminal,
  * the node serving the hc protocol) or herdr-core, kept as a fallback. */
 export type CoreKind = 'internal' | 'herdr-core';
 /** What the hub asks for when no core runs (terminals.core). */
 export type CoreChoice = 'auto' | CoreKind;
 
-/** Chat host activity as observed during a read-only core inventory check. */
-export type CoreChatActivity = 'busy' | 'idle' | 'unknown';
+import type { CoreInventory } from '../../../../packages/hub-contract/src/machine.ts';
+export type { CoreInventory, CoreInventoryUnknownReason } from '../../../../packages/hub-contract/src/machine.ts';
 
-/** Why a read-only core inventory observation could not establish occupancy. */
-export type CoreInventoryUnknownReason = 'offline' | 'stopped' | 'unreachable' | 'incomplete' | 'changed';
-
-/** A point-in-time observation. Even an empty list cannot authorize a switch. */
-export type CoreInventory =
-  | {
-      instance: string;
-      host: string;
-      state: 'unknown';
-      reason?: CoreInventoryUnknownReason;
-    }
-  | {
-      instance: string;
-      host: string;
-      state: 'internal';
-      live: number;
-      chatHosts: number;
-      chatActivity?: CoreChatActivity;
-      layoutVersion: number;
-    }
-  | {
-      instance: string;
-      host: string;
-      state: 'legacy-empty';
-      live: 0;
-      chatHosts: 0;
-      layoutVersion: number;
-    }
-  | {
-      instance: string;
-      host: string;
-      state: 'legacy-occupied';
-      live: number;
-      chatHosts: number;
-      chatActivity?: CoreChatActivity;
-      layoutVersion: number;
-    };
 export interface HCStatus {
   inventory?: CoreInventory;
   /** The node can install and start or restart under one lock. */
@@ -442,7 +419,7 @@ export interface HCStatus {
   /** The core that runs, else the one a start would run; absent from nodes
    * of earlier releases (herdr-core). */
   kind?: CoreKind;
-  /** The node's pty-holder (internal core): installed and carried. */
+  /** The node's veldr-holder (internal core): installed and carried. */
   pty_holder?: { digest?: string; embedded?: string };
   /** herdr-core's executable whatever runs: installed and carried. */
   herdr_core?: { digest?: string; embedded?: string };
@@ -471,7 +448,7 @@ export const MAX_BODY = 64 << 20;
 export { writeLine };
 
 /** Reads one JSON line, leaving the bytes after it in the stream. */
-export async function readLine<T>(r: Reader): Promise<T> {
+export async function readLine<T>(r: Pick<Reader, 'line'>): Promise<T> {
   const line = await r.line(MAX_HEADER_LINE).catch((e) => {
     if (e instanceof Error && e.message === 'line too long') throw new Error('agentproto: line too long');
     throw e;

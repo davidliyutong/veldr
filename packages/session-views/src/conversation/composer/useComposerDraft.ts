@@ -11,6 +11,7 @@ import {
   type RefObject,
   type SetStateAction,
 } from 'react';
+import { DraftEdits } from './editField';
 import type { ChatSource } from '@workspace/conversation/source';
 import {
   acknowledgeDraft,
@@ -22,7 +23,6 @@ import {
   invalidateTextareaMetrics,
   isEmptyDraft,
   keepDraft,
-  normalizeDraft,
   resolveDraftConflict,
   retryDraftSave,
   subscribeDraft,
@@ -57,10 +57,15 @@ export function useComposerDraft({
   const [draft, setDraft] = useState(() => draftOf(source));
   // Async callbacks also need edits made before React's next render.
   const draftRef = useRef(draft);
-  const display = useCallback((next: ComposerDraft) => {
-    draftRef.current = next;
-    setDraft(next);
-  }, []);
+  const [edits] = useState(() => new DraftEdits());
+  const display = useCallback(
+    (next: ComposerDraft, edited = false) => {
+      if (!edited) edits.clear();
+      draftRef.current = next;
+      setDraft(next);
+    },
+    [edits],
+  );
 
   const subscribeSync = useCallback(
     (onChange: () => void) => (source.id ? subscribeDraftSync(source.id, onChange) : () => {}),
@@ -138,12 +143,12 @@ export function useComposerDraft({
   }, [draft.text, preview, inputRef, backdropRef, nextSelection, setCaret]);
 
   const updateDraft = useCallback(
-    (patch: Partial<ComposerDraft>) => {
-      const next = normalizeDraft({ ...draftRef.current, ...patch });
-      display(next);
+    (patch: Partial<ComposerDraft>, inputType?: string) => {
+      const next = edits.apply(draftRef.current, patch, inputType);
+      display(next, true);
       keepDraft(source, next);
     },
-    [source, display],
+    [source, display, edits],
   );
 
   const retrySave = useCallback(() => {
@@ -187,4 +192,4 @@ export function useComposerDraft({
   return { draft, draftRef, syncState, updateDraft, retrySave, resolveConflict, clear };
 }
 
-export type ChangeDraftText = (text: string, pos?: number, patch?: Partial<Omit<ComposerDraft, 'text'>>) => void;
+export type ChangeDraftText = (text: string, pos?: number, patch?: Partial<Omit<ComposerDraft, 'text'>>, inputType?: string) => void;

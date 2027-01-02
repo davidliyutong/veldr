@@ -437,11 +437,8 @@ export function bindingLabel(seq: string): string {
 
 /** The key shown for a command: its direct shortcut when it has one, else
  * its first key ("cmd+t", "ctrl+k c", "Hold ⌥"); "" when it has none. */
-export function keyHint(command: string): string {
-  const keys = useKeys
-    .getState()
-    .effective.filter((b) => b.command === command)
-    .map((b) => b.key);
+export function keyHint(command: string, effective = useKeys.getState().effective): string {
+  const keys = effective.filter((b) => b.command === command).map((b) => b.key);
   const key = keys.find((k) => !k.includes(' ') || gestureOf(k)) ?? keys[0];
   return key ? bindingLabel(key) : '';
 }

@@ -11,6 +11,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SourceEvent } from '@workspace/conversation/model';
+import { creditFrame, FrameKind } from '@workspace/terminal/protocol';
 import { App } from '../App.tsx';
 import { PROBE_EVENTS } from '../app/approvalProbe.ts';
 import { keepUiState, restoreUiState, UI_STATE_WRITE_MS } from '../app/uiState.ts';
@@ -445,23 +446,20 @@ describe('terminal output', () => {
     hub({ t: 'attached', rid: ask.rid, s: 7, cols: 80, rows: 24 });
     await attached;
     for (const n of [100, 200, 300]) hub(frame(7, n));
+    const credits = () => sent.filter((m) => m instanceof Uint8Array && m[4] === FrameKind.Credit);
     // Nothing is acknowledged before the view drew it.
     await vi.advanceTimersByTimeAsync(ACK_FRAME_MS);
-    expect(json().filter((m) => m.t === 'ack')).toEqual([]);
+    expect(credits()).toEqual([]);
     for (const n of [100, 200, 300]) term.ack(7, n);
-    expect(json().filter((m) => m.t === 'ack')).toEqual([]);
+    expect(credits()).toEqual([]);
     await vi.advanceTimersByTimeAsync(ACK_FRAME_MS);
-    expect(json().filter((m) => m.t === 'ack')).toEqual([{ t: 'ack', s: 7, n: 600 }]);
+    expect(credits()).toEqual([creditFrame(7, 600)]);
     term.ack(7, ACK_MAX_BYTES);
-    expect(
-      json()
-        .filter((m) => m.t === 'ack')
-        .at(-1),
-    ).toEqual({ t: 'ack', s: 7, n: ACK_MAX_BYTES });
+    expect(credits().at(-1)).toEqual(creditFrame(7, ACK_MAX_BYTES));
     // A stream it does not have is not acknowledged.
     term.ack(9, 10);
     await vi.advanceTimersByTimeAsync(ACK_FRAME_MS);
-    expect(json().filter((m) => m.t === 'ack')).toHaveLength(2);
+    expect(credits()).toHaveLength(2);
     // The emulator's answers to the program: kind 6 frames.
     await term.answer(7, new TextEncoder().encode('\x1b[?62c'));
     const answer = sent.filter((m): m is Uint8Array => m instanceof Uint8Array).at(-1)!;

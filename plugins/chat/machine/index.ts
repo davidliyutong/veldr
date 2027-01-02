@@ -1,40 +1,44 @@
-// The chat feature's machine side (docs/features/37-agent-chats.md): the
-// relay between the hub and this machine's chat host (machine/host/), which
-// runs coding agents headless and keeps their conversations. Its one action:
-//
-//   - open {start?}: a connection to the chat host's socket (<run
-//     dir>/chat.sock) for the hub. After the reply the stream carries the
-//     host's bytes both ways, the host's hello first, until either side
-//     closes; one open is one connection to the host.
-//
-// The host is no child of the agent: when no host serves the socket, the
-// agent has the instance's terminal core run one, this build's own
-// executable, as a terminal no client shows (MachineEnv.runHidden). It then
-// lives as the user's terminals do, while agents, ssh sessions and hubs
-// come and go, and ends by itself when it has had nothing to do for a
-// while, when the terminal core stops, or when the agent of a newer build
-// asks it to make way (never one of an older build: two hubs of different
-// builds that reach one machine do not take turns). A host's terminal that
-// holds the host's name while nothing serves the socket for longer than a
-// host takes to end is stuck: the agent has the terminal core kill it
-// (MachineEnv.killHidden) and starts another. Nothing listens on the
-// machine for the hub: the hub opens a stream per connection.
-import { closeSync, constants, openSync } from 'node:fs';
+// The Chat Host owns conversations independently of the node. This
+// activator serializes startup and upgrades, then grants the node a direct
+// connection to the verified service. Only an authorized upgrade may keep
+// the activator alive while the old host finishes a turn.
+import { prepareHolder } from '../../../backend/machine/holder.ts';
+import { closeSync, constants, fstatSync, openSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
 import { posix } from 'node:path';
+import { detectHostJsRuntimePlatform } from '../../../backend/shared/artifacts/pins/js-runtime.ts';
 import { Fail } from '../../../backend/shared/lib/fail.ts';
 import { Reader, write } from '../../../backend/shared/lib/streamio.ts';
 import { sleep } from '../../../backend/shared/lib/wait.ts';
-import { CHAT_HOST_NAME, VERSION, olderVersion } from '../../../backend/shared/proto/agentproto/index.ts';
+import semver from '../../../backend/shared/vendor/semver.ts';
+import { VERSION, olderVersion } from '../../../backend/shared/proto/agentproto/index.ts';
 import * as chat from '../../../backend/shared/proto/chatproto/index.ts';
-import { closeStream } from '../../../backend/shared/proto/yamux.ts';
 import { ChunkReader, writeLine } from '../../../backend/shared/proto/agentproto/index.ts';
-import { defineMachine, type ActionStream } from '../../../backend/machine/feature.ts';
+import { defineService } from '../../../backend/machine/feature.ts';
 import { tryLock } from '../../../backend/machine/sys/fs.ts';
-import { startToken } from '../../../backend/machine/sys/proc.ts';
+import { peerCred, socketFd, startToken } from '../../../backend/machine/sys/proc.ts';
 import { selfCommand } from '../../../backend/machine/self.ts';
 import { CLAUDE_SDK, type NpmTarball } from '../shared/claudesdk.ts';
 import { GROUPS_DIR, sweepGroups, type SweepTiming } from './groups.ts';
+import {
+  JsRuntimeStore,
+  defaultJsRuntimePin,
+  formatRuntimeChoice,
+  inspectManagedRuntime,
+  jsRuntimePinKey,
+  normalizeJsRuntimePin,
+  probeJsRuntime,
+  readActiveJsRuntimePin,
+  resolveChatHostLaunch,
+  stageChatHostBundle,
+  runtimeFailures,
+  sameJsRuntimePin,
+  writeActiveJsRuntimePin,
+  type ChatHostRuntimeChoice,
+  type JsRuntimeWirePin,
+  type ProbedRuntime,
+} from './jsruntime.ts';
+import type { HostRuntimeInfo } from './host/host.ts';
 import { normalizeSdkPin, readActiveSdkPin, sameSdkPin, sdkPinKey, SdkStore, writeActiveSdkPin } from './sdkstore.ts';
 import { NOT_RUNNING, chatProtocol } from '../protocol.ts';
 
@@ -42,9 +46,6 @@ import { NOT_RUNNING, chatProtocol } from '../protocol.ts';
 export const OpenCode = {
   /** No chat host serves, and the open was not to start one. */
   NotRunning: NOT_RUNNING,
-  /** The instance's terminal core does not run, and the chat host runs as
-   * one of its terminals. */
-  NoTerminalCore: 'no_terminal_core',
   /** The chat host did not start, or did not serve in time. */
   StartFailed: 'start_failed',
   /** A chat host of another build serves, speaks another protocol than
@@ -55,18 +56,8 @@ export const OpenCode = {
 
 /** The times of open, which tests shorten. */
 export interface ChatMachineTiming {
-  /** How long a host has to serve once the terminal core was asked to run
-   * it, and how often its socket is tried. */
   startMs: number;
   pollMs: number;
-  /** How long after the terminal core was asked it is asked again, each
-   * time twice as long up to askMaxMs: the host's name may still be that of
-   * a host that ends, and the terminal core then starts nothing. */
-  askAgainMs: number;
-  askMaxMs: number;
-  /** How long a host takes to end at the most: an old host that makes way
-   * is waited for this long, and a name taken this long past startMs while
-   * nothing serves is a stuck host's. */
   stopGraceMs: number;
   /** How often an old host's process is looked for. */
   goneMs: number;
@@ -83,8 +74,6 @@ export interface ChatMachineTiming {
 export const CHAT_MACHINE_TIMING: ChatMachineTiming = {
   startMs: 15_000,
   pollMs: 100,
-  askAgainMs: 500,
-  askMaxMs: 2000,
   stopGraceMs: chat.STOP_GRACE_MS,
   goneMs: 50,
   dialMs: 1000,
@@ -92,6 +81,9 @@ export const CHAT_MACHINE_TIMING: ChatMachineTiming = {
   shutdownMs: 10_000,
   idleGraceMs: 1000,
 };
+
+/** An external runtime with which no host came to serve. */
+class RuntimeFailed extends Error {}
 
 /** The longest first line taken from a host. */
 const MAX_HELLO = 64 << 10;
@@ -109,8 +101,8 @@ const DEFAULT_IDLE_SCHEDULER: IdleScheduler = {
 
 export interface ChatMachineOptions {
   timing?: Partial<ChatMachineTiming>;
-  /** The command that runs this build (selfCommand): the host is its
-   * chat-host command. */
+  /** The command that runs this build (selfCommand): the built-in host is
+   * its chat-host command. */
   command?: () => string[];
   /** This build's version (VERSION). */
   version?: string;
@@ -118,6 +110,13 @@ export interface ChatMachineOptions {
    * machine's download of it may take. */
   sdkPin?: NpmTarball;
   sdkDownloadMs?: number;
+  /** Managed JS runtime pin & hooks for 3-tier standalone chat-host.mjs resolution (tests). */
+  runtimePin?: JsRuntimeWirePin | null;
+  runtimeDownloadMs?: number;
+  bundle?: import('../../../backend/machine/exefile.ts').Carried;
+  stageBundle?: () => Promise<string | null>;
+  probeRuntime?: (signal?: AbortSignal) => Promise<ProbedRuntime | null>;
+  verifyRuntimeExecutable?: (bin: string, signal?: AbortSignal) => Promise<void>;
   /** The times of the housekeeping's end of the groups a killed host left
    * (tests). */
   groupsTiming?: Partial<SweepTiming>;
@@ -132,10 +131,10 @@ interface HostConn {
   sock: Socket;
   /** What came after the hello (the rest of the socket's stream). */
   reader: Reader;
-  /** The host's first line with its newline, as it came. */
-  hello: Buffer;
   info: chat.HostInfo;
+  runtime?: HostRuntimeInfo;
   token: string | null;
+  cacheable?: boolean;
 }
 
 /** Connects to the chat host on sock and reads its first line. */
@@ -160,7 +159,19 @@ function dial(path: string, t: ChatMachineTiming): Promise<HostConn> {
       reader.line(MAX_HELLO).then(
         (line) => {
           if (done) return;
-          let hello: { host?: { proto?: unknown; version?: unknown; pid?: unknown; modes?: unknown } } | null = null;
+          let hello: {
+            host?: {
+              proto?: unknown;
+              pluginVersion?: unknown;
+              version?: unknown;
+              pid?: unknown;
+              modes?: unknown;
+            };
+            runtime?: {
+              kind?: unknown;
+              version?: unknown;
+            };
+          } | null = null;
           try {
             hello = JSON.parse(line);
           } catch {
@@ -170,15 +181,33 @@ function dial(path: string, t: ChatMachineTiming): Promise<HostConn> {
           if (!h || typeof h.proto !== 'number' || h.proto < 1)
             return fail(new Error(`the chat host's first line is no hello: ${JSON.stringify(line.slice(0, 120))}`));
           const pid = typeof h.pid === 'number' && Number.isSafeInteger(h.pid) && h.pid > 1 && h.pid <= 0x7fffffff ? h.pid : 0;
+          try {
+            const peer = peerCred(socketFd(sock));
+            if (peer.uid !== (process.geteuid?.() ?? process.getuid!()) || peer.pid !== pid)
+              return fail(new Error('service identity changed'));
+          } catch (e) {
+            return fail(e as Error);
+          }
           const modes = Array.isArray(h.modes) ? chat.MODES.filter((m) => (h.modes as unknown[]).includes(m)) : undefined;
+          const rt = hello?.runtime;
+          const runtime: HostRuntimeInfo | undefined =
+            rt && (rt.kind === 'node' || rt.kind === 'bun' || rt.kind === 'builtin') && typeof rt.version === 'string'
+              ? { kind: rt.kind, version: rt.version }
+              : undefined;
           done = true;
           clearTimeout(timer);
           sock.off('error', fail);
           resolve({
             sock,
             reader,
-            hello: Buffer.from(line + '\n', 'utf8'),
-            info: { proto: h.proto, version: typeof h.version === 'string' ? h.version : '', pid, ...(modes ? { modes } : {}) },
+            info: {
+              proto: h.proto,
+              ...(typeof h.pluginVersion === 'string' && semver.valid(h.pluginVersion) ? { pluginVersion: h.pluginVersion } : {}),
+              version: typeof h.version === 'string' ? h.version : '',
+              pid,
+              ...(modes ? { modes } : {}),
+            },
+            ...(runtime ? { runtime } : {}),
             token: pid ? startToken(pid) : null,
           });
         },
@@ -217,6 +246,36 @@ interface DeferredHost {
   token: string;
   stop: AbortController;
   watching: boolean;
+  lockFd: number;
+}
+
+function tryAcquireDeferLock(run: string): number | null {
+  let fd: number;
+  try {
+    fd = openSync(
+      posix.join(run, 'chat.defer.lock'),
+      constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      0o600,
+    );
+  } catch {
+    return null;
+  }
+  try {
+    const st = fstatSync(fd);
+    const uid = process.geteuid?.() ?? process.getuid!();
+    if (!st.isFile() || st.uid !== uid || st.nlink !== 1 || (st.mode & 0o077) !== 0) {
+      closeSync(fd);
+      return null;
+    }
+    if (!tryLock(fd, 'exclusive')) {
+      closeSync(fd);
+      return null;
+    }
+    return fd;
+  } catch {
+    closeSync(fd);
+    return null;
+  }
 }
 
 function sameHost(h: HostConn, pending: DeferredHost) {
@@ -224,6 +283,7 @@ function sameHost(h: HostConn, pending: DeferredHost) {
     h.token === pending.token &&
     h.info.pid === pending.info.pid &&
     h.info.version === pending.info.version &&
+    h.info.pluginVersion === pending.info.pluginVersion &&
     h.info.proto === pending.info.proto
   );
 }
@@ -317,44 +377,32 @@ async function gone({ info: { pid }, token }: HostConn, ms: number, t: ChatMachi
   }
 }
 
-/** Copies both ways between the hub's stream (after the reply) and the
- * host's connection, and closes both once either side ends. */
-function relay(s: ActionStream, h: HostConn, signal: AbortSignal): Promise<void> {
-  const st = s.stream;
-  const fromHub = s.reader.release();
-  const fromHost = h.reader.release();
-  return new Promise((resolve) => {
-    let done = false;
-    const end = () => {
-      if (done) return;
-      done = true;
-      signal.removeEventListener('abort', end);
-      fromHub.unpipe(h.sock);
-      fromHost.unpipe(st);
-      h.sock.destroy();
-      closeStream(st);
-      resolve();
-    };
-    signal.addEventListener('abort', end, { once: true });
-    h.sock.on('error', end).on('end', end).on('close', end);
-    fromHost.on('error', end).on('end', end);
-    fromHub.on('error', end).on('end', end);
-    st.on('close', end);
-    fromHub.pipe(h.sock, { end: false });
-    fromHost.pipe(st, { end: false });
-    if (signal.aborted) end();
-  });
-}
-
 export function chatMachine(o: ChatMachineOptions = {}) {
   const t: ChatMachineTiming = { ...CHAT_MACHINE_TIMING, ...o.timing };
   const version = () => o.version ?? VERSION;
-  return defineMachine(chatProtocol, (env) => {
+  return defineService(chatProtocol, (env) => {
     const path = posix.join(env.run, chat.SOCKET_NAME);
+    const selected = env.packageVersion;
+    // A newer node or a newer package on another hub must never be
+    // downgraded. Only comparable releases can authorize replacement.
+    function older(info: chat.HostInfo) {
+      if (info.version !== version() && !olderVersion(info.version, version())) return false;
+      if (selected && info.pluginVersion && semver.gt(info.pluginVersion, selected)) return false;
+      return info.version !== version() || (!!selected && (!info.pluginVersion || semver.lt(info.pluginVersion, selected)));
+    }
+    const sameRelease = (info: chat.HostInfo) => info.version === version() && info.pluginVersion === selected;
+    const atLeastSelected = (info: chat.HostInfo) =>
+      (info.version === version() || olderVersion(version(), info.version)) &&
+      (!selected || (!!info.pluginVersion && semver.gte(info.pluginVersion, selected)));
     // Anthropic's Agent SDK in the instance's data directory, which this
     // build's chat host loads for Claude Code's chats.
     const defaultPin = o.sdkPin ?? CLAUDE_SDK;
-    const sdk = new SdkStore({ base: env.base, logger: env.logger, pin: defaultPin, downloadMs: o.sdkDownloadMs });
+    const sdk = new SdkStore({
+      base: env.base,
+      logger: env.logger,
+      pin: defaultPin,
+      downloadMs: o.sdkDownloadMs,
+    });
     const sdkStores = new Map<string, SdkStore>();
     const storeForPin = (rawPin: unknown): SdkStore => {
       if (rawPin === undefined) return sdk;
@@ -364,25 +412,87 @@ export function chatMachine(o: ChatMachineOptions = {}) {
       const key = sdkPinKey(pin);
       let s = sdkStores.get(key);
       if (!s) {
-        s = new SdkStore({ base: env.base, logger: env.logger, pin, downloadMs: o.sdkDownloadMs });
+        s = new SdkStore({
+          base: env.base,
+          logger: env.logger,
+          pin,
+          downloadMs: o.sdkDownloadMs,
+        });
         sdkStores.set(key, s);
       }
       return s;
     };
-    // Held while a host is started or replaced: the streams the hub opens
-    // at the same time find the host the first of them started, instead
-    // of each asking the terminal core for one. One start at a time.
+    const builtinCommand = o.command ?? selfCommand;
+    /** The host started last is the built-in one for want of a runtime,
+     * which the next open that may start a host tells the hub once. */
+    let needsRuntime = false;
+    const defaultRuntimePin = o.runtimePin !== undefined ? o.runtimePin : defaultJsRuntimePin();
+    const hostRuntimePlatform = defaultRuntimePin?.platform ?? detectHostJsRuntimePlatform();
+    const defaultRuntimeStore = defaultRuntimePin
+      ? new JsRuntimeStore({
+          base: env.base,
+          logger: env.logger,
+          pin: defaultRuntimePin,
+          downloadMs: o.runtimeDownloadMs,
+          verifyExecutable: o.verifyRuntimeExecutable,
+        })
+      : null;
+    const runtimeStores = new Map<string, JsRuntimeStore>();
+    const storeForRuntimePin = (rawPin: unknown): { store: JsRuntimeStore | null; mismatch?: string } => {
+      if (rawPin === undefined) return { store: defaultRuntimeStore };
+      const pin = normalizeJsRuntimePin(rawPin);
+      if (!pin) throw new Fail('bad_request', 400, 'invalid js-runtime pin');
+      if (!hostRuntimePlatform || pin.platform !== hostRuntimePlatform) {
+        return {
+          store: null,
+          mismatch: `js-runtime pin platform ${pin.platform} does not match host platform ${hostRuntimePlatform ?? 'unsupported'}`,
+        };
+      }
+      if (defaultRuntimePin && sameJsRuntimePin(pin, defaultRuntimePin) && defaultRuntimeStore) {
+        return { store: defaultRuntimeStore };
+      }
+      const key = jsRuntimePinKey(pin);
+      let s = runtimeStores.get(key);
+      if (!s) {
+        s = new JsRuntimeStore({
+          base: env.base,
+          logger: env.logger,
+          pin,
+          downloadMs: o.runtimeDownloadMs,
+          verifyExecutable: o.verifyRuntimeExecutable,
+        });
+        runtimeStores.set(key, s);
+      }
+      return { store: s };
+    };
+    // Coalesce concurrent starts within one plugin generation.
     let connecting: Promise<unknown> = Promise.resolve();
     let deferred: DeferredHost | undefined;
 
     function cancelDeferred() {
-      deferred?.stop.abort();
+      if (!deferred) return;
+      const old = deferred;
       deferred = undefined;
+      old.stop.abort();
+      try {
+        closeSync(old.lockFd);
+      } catch {
+        // already closed
+      }
     }
-    function defer(info: chat.HostInfo, token: string) {
-      const pending: DeferredHost = { info, token, stop: new AbortController(), watching: info.proto === chat.PROTO };
+    function defer(info: chat.HostInfo, token: string): boolean {
+      cancelDeferred();
+      const lockFd = tryAcquireDeferLock(env.run);
+      if (lockFd === null) return false;
+      const pending: DeferredHost = {
+        info,
+        token,
+        stop: new AbortController(),
+        watching: info.proto === chat.PROTO,
+        lockFd,
+      };
       deferred = pending;
-      if (info.proto !== chat.PROTO) return;
+      if (info.proto !== chat.PROTO) return true;
       const signal = AbortSignal.any([env.signal, pending.stop.signal]);
       void watchIdle(path, pending, t, signal, () => retryDeferred(pending), o.idleScheduler)
         .catch(() => {
@@ -392,6 +502,7 @@ export function chatMachine(o: ChatMachineOptions = {}) {
         .finally(() => {
           pending.watching = false;
         });
+      return true;
     }
 
     let restarting: Promise<{ version: string; modes?: chat.Mode[] }> | undefined;
@@ -403,7 +514,7 @@ export function chatMachine(o: ChatMachineOptions = {}) {
       signal.throwIfAborted();
       const fd = openSync(posix.join(env.run, 'chat.transition.lock'), constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
       try {
-        const until = Date.now() + t.stopGraceMs + t.startMs + t.helloMs;
+        const until = Date.now() + t.stopGraceMs + 2 * t.startMs + t.helloMs;
         while (!tryLock(fd)) {
           if (!wait || Date.now() >= until) throw new Fail(OpenCode.Upgrading, 503, 'chat host transition in progress');
           await sleep(t.pollMs, signal);
@@ -424,7 +535,7 @@ export function chatMachine(o: ChatMachineOptions = {}) {
             if (startToken(pending.info.pid) !== pending.token) cancelDeferred();
             return;
           }
-          if (env.signal.aborted || !sameHost(host, pending) || !olderVersion(host.info.version, version())) {
+          if (env.signal.aborted || !sameHost(host, pending) || !older(host.info)) {
             host.sock.destroy();
             cancelDeferred();
             return;
@@ -446,10 +557,10 @@ export function chatMachine(o: ChatMachineOptions = {}) {
     // Once the host accepts shutdown, recovery belongs to the node.
     async function replace(old: HostConn) {
       cancelDeferred();
-      const recovery = AbortSignal.any([env.signal, AbortSignal.timeout(t.stopGraceMs + t.startMs + t.helloMs)]);
+      const recovery = AbortSignal.any([env.signal, AbortSignal.timeout(t.stopGraceMs + 2 * t.startMs + t.helloMs)]);
       if (!(await gone(old, t.stopGraceMs, t, recovery))) throw upgrading(old.info);
       const next = await start(recovery, old);
-      if (!next.token || (next.info.version !== version() && !olderVersion(version(), next.info.version))) {
+      if (!next.token || !atLeastSelected(next.info)) {
         next.sock.destroy();
         throw upgrading(next.info);
       }
@@ -483,7 +594,7 @@ export function chatMachine(o: ChatMachineOptions = {}) {
       const v = version();
       try {
         const h = await dial(path, t);
-        if (h.info.proto === chat.PROTO && (!olderVersion(h.info.version, v) || (deferred?.watching && sameHost(h, deferred)))) return h;
+        if (h.info.proto === chat.PROTO && (!older(h.info) || (deferred?.watching && sameHost(h, deferred)))) return h;
         h.sock.destroy();
       } catch {
         // none serves: one is started
@@ -501,7 +612,7 @@ export function chatMachine(o: ChatMachineOptions = {}) {
         return start(signal);
       }
       if (deferred?.watching && sameHost(h, deferred)) return h;
-      if (!h.token || !olderVersion(h.info.version, v)) {
+      if (!h.token || !older(h.info)) {
         // Never a downgrade, nor a guess.
         if (h.info.proto !== chat.PROTO) {
           h.sock.destroy();
@@ -519,113 +630,129 @@ export function chatMachine(o: ChatMachineOptions = {}) {
         env.logger(`chat: the host of version ${h.info.version} (pid ${h.info.pid}) ends for one of version ${v}`);
         return replace(h);
       }
-      if (result === 'busy') defer(h.info, h.token);
+      const deferredOk = result === 'busy' && defer(h.info, h.token);
       if (h.info.proto !== chat.PROTO) throw upgrading(h.info);
       let again: HostConn;
       try {
         again = await dial(path, t);
       } catch {
-        // Losing the socket after a refusal or a lost acknowledgement
-        // cannot authorize the stuck-terminal recovery in start().
+        // A missing socket after a refusal cannot authorize another launch.
         throw upgrading(h.info);
       }
       if (again.info.proto !== chat.PROTO) {
         again.sock.destroy();
         throw upgrading(again.info);
       }
+      if (!older(again.info)) {
+        cancelDeferred();
+      } else if (!deferredOk || !deferred || !sameHost(again, deferred)) {
+        again.cacheable = false;
+      }
       return again;
     }
 
-    /** Has the terminal core run a chat host of this build and returns a
-     * connection to it once it serves: once a host says hello that is not
-     * the one of pid old, which made way and may still answer while it
-     * ends. A name that stays taken past startMs while nothing serves is
-     * waited for until a host that ends would have ended (stopGraceMs);
-     * then the terminal that holds it is killed (killHidden), and the
-     * terminal core asked again. */
     async function start(signal: AbortSignal, old?: HostConn): Promise<HostConn> {
-      const argv = [...(o.command ?? selfCommand)(), 'chat-host', '--base', env.base, '--run', env.run];
-      const began = Date.now();
-      let deadline = began + t.startMs;
-      let ask = Date.now();
-      let wait = t.askAgainMs;
-      let phase: 'starting' | 'held' | 'killed' = 'starting';
-      for (;;) {
-        signal.throwIfAborted();
-        if (Date.now() >= ask) {
-          try {
-            await env.runHidden(CHAT_HOST_NAME, argv, signal);
-          } catch (e) {
-            if (e instanceof Fail && e.code === OpenCode.NoTerminalCore) throw e;
-            throw new Fail(OpenCode.StartFailed, 500, (e as Error).message);
-          }
-          ask = Date.now() + wait;
-          wait = Math.min(2 * wait, t.askMaxMs);
+      const failed = runtimeFailures(env.run);
+      const launch = await resolveChatHostLaunch({
+        base: env.base,
+        host: env.host,
+        run: env.run,
+        home: env.home,
+        env: env.environ(),
+        logger: env.logger,
+        signal,
+        builtinCommand,
+        stageBundle: o.stageBundle ?? (() => stageChatHostBundle(env.host, { carried: async () => o.bundle ?? null })),
+        probeRuntime: o.probeRuntime,
+        managedPin: o.runtimePin,
+        verifyExecutable: o.verifyRuntimeExecutable,
+        avoid: failed.avoid,
+      });
+      env.logger(formatRuntimeChoice(launch.choice));
+      if (launch.choice.tier === 3) {
+        needsRuntime = launch.choice.reason === 'no_runtime';
+        return serveWith(launch.argv, signal, old);
+      }
+      needsRuntime = false;
+      const { kind, version: runtimeVersion, bin } = launch.choice;
+      try {
+        const holder = await prepareHolder(env.host);
+        return await serveWith([...launch.argv, '--host-version', version(), '--holder-sha256', holder.digest], signal, old, true);
+      } catch (e) {
+        if (!(e instanceof RuntimeFailed)) throw e;
+        failed.record(bin);
+        env.logger(`chat: no host served with ${kind} ${runtimeVersion} (${bin}): ${e.message}`);
+        if (launch.choice.tier === 1) {
+          const managed = await inspectManagedRuntime({
+            base: env.base,
+            logger: env.logger,
+            managedPin: o.runtimePin,
+            verifyExecutable: o.verifyRuntimeExecutable,
+            avoid: failed.avoid,
+          });
+          needsRuntime = managed.status === 'absent';
+        } else {
+          // Tier 2 itself failed and was quarantined; do not re-trigger provisioning.
+          needsRuntime = false;
         }
-        let last: Error | null = null;
+        const fallback: ChatHostRuntimeChoice = {
+          tier: 3,
+          source: 'builtin',
+          kind: 'builtin',
+          reason: 'trial_failed',
+        };
+        env.logger(formatRuntimeChoice(fallback));
+      }
+      return serveWith([...builtinCommand(), 'chat-host', '--base', env.base, '--run', env.run, '--host', env.host], signal, old);
+    }
+
+    async function serveWith(argv: string[], signal: AbortSignal, old?: HostConn, trial = false): Promise<HostConn> {
+      if (selected) argv = [...argv, '--plugin-version', selected];
+      for (let attempt = 0; ; attempt++) {
+        const child = await env.launchService(argv, signal).catch((e) => {
+          signal.throwIfAborted();
+          if (trial) throw new RuntimeFailed(e.message);
+          throw new Fail(OpenCode.StartFailed, 500, e.message);
+        });
+        const until = Date.now() + t.startMs;
+        let ready = false;
         try {
-          const h = await dial(path, t);
-          // The host that made way, still ending.
-          if (old && h.info.pid === old.info.pid && (!old.token || !h.token || old.token === h.token)) h.sock.destroy();
-          else {
-            // Another agent (of another build) may have started it.
-            if (h.info.proto !== chat.PROTO) {
-              h.sock.destroy();
-              throw upgrading(h.info);
-            }
-            return h;
-          }
-        } catch (e) {
-          if (e instanceof Fail) throw e;
-          last = e as Error;
-        }
-        if (Date.now() >= deadline) {
-          let next = 0;
-          if (!old && phase === 'starting') {
-            try {
-              if (await env.killHidden(CHAT_HOST_NAME, argv, false, signal)) {
-                phase = 'held';
-                next = began + t.startMs + t.stopGraceMs - Date.now();
+          while (Date.now() < until) {
+            signal.throwIfAborted();
+            const h = await dial(path, t).catch(() => undefined);
+            if (h) {
+              if (!old || h.info.pid !== old.info.pid || (old.token && h.token && h.token !== old.token)) {
+                ready = h.info.pid === child.pid;
+                if (h.info.proto !== chat.PROTO) {
+                  h.sock.destroy();
+                  throw upgrading(h.info);
+                }
+                return h;
               }
-            } catch {
-              // not the host's: nothing to wait for
+              h.sock.destroy();
             }
-          } else if (phase === 'held') {
-            let ok = false;
-            let failed: Error | null = null;
-            try {
-              ok = await env.killHidden(CHAT_HOST_NAME, argv, true, signal);
-            } catch (e) {
-              failed = e as Error;
-            }
-            if (ok)
-              env.logger(
-                `chat: the host's terminal held its name and served nothing for ${Math.round((Date.now() - began) / 1000)} s: killed`,
-              );
-            else if (failed) env.logger(`chat: a stuck host's terminal: ${failed.message}`);
-            if (ok || !failed) {
-              // The name is free: once more.
-              phase = 'killed';
-              next = t.startMs;
-              ask = Date.now();
-              wait = t.askAgainMs;
-            }
+            if (child.exitCode !== null || child.signalCode !== null) break;
+            await sleep(t.pollMs, signal);
           }
-          if (next <= 0) {
-            env.logger(`chat: the host does not serve ${path}: ${last?.message ?? 'no answer'}`);
-            throw new Fail(OpenCode.StartFailed, 500, `the chat host did not serve within ${Math.round((Date.now() - began) / 1000)} s`);
+        } finally {
+          // Only the child we started can be abandoned. Never signal a PID
+          // observed through a stale socket or another node's handshake.
+          if (!ready && child.exitCode === null && child.signalCode === null) {
+            const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+            child.kill('SIGKILL');
+            await exited;
           }
-          deadline = Date.now() + next;
         }
-        if (signal.aborted) throw new Fail(OpenCode.StartFailed, 500, 'the agent stops');
-        await sleep(t.pollMs, signal);
+        const reason = 'chat service failed before the readiness handshake';
+        if (trial) throw new RuntimeFailed(reason);
+        if (attempt) throw new Fail(OpenCode.StartFailed, 500, reason);
       }
     }
 
     async function restart(signal: AbortSignal) {
       signal.throwIfAborted();
       const old = await serving();
-      if (!old.token || (old.info.version !== version() && !olderVersion(old.info.version, version()))) {
+      if (!old.token || (!sameRelease(old.info) && !older(old.info))) {
         old.sock.destroy();
         throw upgrading(old.info);
       }
@@ -638,7 +765,7 @@ export function chatMachine(o: ChatMachineOptions = {}) {
       if (result !== 'accepted') throw upgrading(old.info);
       const next = await replace(old);
       try {
-        if (next.info.version !== version()) throw upgrading(next.info);
+        if (!sameRelease(next.info)) throw upgrading(next.info);
         return { version: next.info.version, modes: next.info.modes };
       } finally {
         next.sock.destroy();
@@ -646,6 +773,7 @@ export function chatMachine(o: ChatMachineOptions = {}) {
     }
 
     return {
+      canSuspend: () => !deferred && !restarting,
       actions: {
         restart: async (_p, ctx) => {
           if (!restarting) {
@@ -658,22 +786,22 @@ export function chatMachine(o: ChatMachineOptions = {}) {
           }
           return restarting;
         },
-        // Makes sure a chat host serves (with start, else it takes one that
-        // serves), answers, and then carries bytes both ways between the
-        // stream and a connection to the host until either side ends: the
-        // host's first line, which says who it is, comes first, as the host
-        // wrote it.
-        open: async (p, ctx, s) => {
+        open: async (p, ctx) => {
           const h = p.start === false ? await serving() : await connectHost(ctx.signal);
           try {
-            await s.reply();
-            await write(s.stream, h.hello);
-          } catch {
+            if (!h.token) throw upgrading(h.info);
+            const tell = p.start !== false && needsRuntime;
+            if (tell) needsRuntime = false;
+            return {
+              socket: chat.SOCKET_NAME,
+              pid: h.info.pid,
+              token: h.token,
+              ...(h.cacheable === false ? { cacheable: false } : {}),
+              result: { needsRuntime: tell },
+            };
+          } finally {
             h.sock.destroy();
-            closeStream(s.stream);
-            return;
           }
-          await relay(s, h, ctx.signal);
         },
         // Whether the Agent SDK is installed; with url, the machine's own
         // download of it, checked as an upload is (fetched when it was).
@@ -685,14 +813,21 @@ export function chatMachine(o: ChatMachineOptions = {}) {
           }
           if (!p.url) return { installed: false, version: store.pin.version };
           try {
-            const fetched = await store.fetch(p.url, { env: ctx.environ(), signal: ctx.signal });
+            const fetched = await store.fetch(p.url, {
+              env: ctx.environ(),
+              signal: ctx.signal,
+            });
             if (p.pin !== undefined) await writeActiveSdkPin(env.base, store.pin, defaultPin);
             return fetched
               ? { installed: true, fetched: true, version: store.pin.version }
               : { installed: true, version: store.pin.version };
           } catch (e) {
             if (e instanceof Fail) throw e;
-            return { installed: false, version: store.pin.version, error: (e as Error).message };
+            return {
+              installed: false,
+              version: store.pin.version,
+              error: (e as Error).message,
+            };
           }
         },
         // The tarball in chunks after the reply, installed, then a second
@@ -712,18 +847,123 @@ export function chatMachine(o: ChatMachineOptions = {}) {
           }
           await writeLine(s.stream, out);
         },
+        // Checks Tier 1 external runtime (node >= 22.13 / bun >= 1.4) first, then
+        // Tier 2 managed js-runtime; installs via url when online and missing.
+        runtime: async (p, ctx) => {
+          const { avoid } = runtimeFailures(env.run);
+          const probed = await (o.probeRuntime
+            ? o.probeRuntime(ctx.signal)
+            : probeJsRuntime({
+                env: ctx.environ(),
+                home: env.home,
+                signal: ctx.signal,
+                logger: env.logger,
+                avoid,
+              }));
+          if (probed && !avoid(probed.bin)) {
+            return {
+              ready: true,
+              tier: 1,
+              kind: probed.kind,
+              version: probed.version,
+            };
+          }
+          const resolved = storeForRuntimePin(p.pin);
+          if (resolved.mismatch) {
+            return {
+              ready: false,
+              ...(hostRuntimePlatform ? { platform: hostRuntimePlatform } : {}),
+              error: resolved.mismatch,
+            };
+          }
+          const store = resolved.store;
+          if (!store) {
+            return {
+              ready: false,
+              tier: 3,
+              kind: 'builtin',
+              error: 'no managed js-runtime pin for this platform',
+            };
+          }
+          if (await store.installed()) {
+            if (p.pin !== undefined) await writeActiveJsRuntimePin(env.base, store.pin, defaultRuntimePin);
+            return {
+              ready: true,
+              tier: 2,
+              kind: 'managed',
+              version: store.pin.version,
+              platform: store.pin.platform,
+            };
+          }
+          if (!p.url) {
+            return {
+              ready: false,
+              version: store.pin.version,
+              platform: store.pin.platform,
+            };
+          }
+          try {
+            const fetched = await store.fetch(p.url, {
+              env: ctx.environ(),
+              signal: ctx.signal,
+            });
+            if (p.pin !== undefined) await writeActiveJsRuntimePin(env.base, store.pin, defaultRuntimePin);
+            return {
+              ready: true,
+              tier: 2,
+              kind: 'managed',
+              version: store.pin.version,
+              platform: store.pin.platform,
+              ...(fetched ? { fetched: true } : {}),
+            };
+          } catch (e) {
+            if (e instanceof Fail) throw e;
+            return {
+              ready: false,
+              version: store.pin.version,
+              platform: store.pin.platform,
+              error: (e as Error).message,
+            };
+          }
+        },
+        // Hub-uploaded verified js-runtime archive in chunks (offline transfer).
+        runtimeUpload: async (p, ctx, s) => {
+          const resolved = storeForRuntimePin(p.pin);
+          if (resolved.mismatch) throw new Fail('bad_request', 400, resolved.mismatch);
+          const store = resolved.store;
+          if (!store) throw new Fail('bad_request', 400, 'no managed js-runtime pin for this platform');
+          await s.reply();
+          let out: { ok: boolean; error?: string } = { ok: true };
+          try {
+            await store.receive(new ChunkReader(s.reader), ctx.signal);
+            if (p.pin !== undefined) await writeActiveJsRuntimePin(env.base, store.pin, defaultRuntimePin);
+          } catch (e) {
+            out = { ok: false, error: (e as Error).message };
+            s.reader.release().resume();
+          }
+          await writeLine(s.stream, out);
+        },
       },
-      // A version of the Agent SDK unused for 14 days goes; the agents'
-      // groups that a chat host that was killed left go too, while they
-      // are provably its own (machine/groups.ts), also when no host starts
-      // again.
+      // A version of the Agent SDK or managed js-runtime unused for 14 days
+      // goes; the agents' groups that a chat host that was killed left go too,
+      // while they are provably its own (machine/groups.ts), also when no host
+      // starts again.
       housekeep: async (now) => {
         // Only a start-authorized demand can schedule this retry. Passive
         // observers cannot create a host or replace an unrelated process.
         if (deferred) await retryDeferred(deferred);
         const active = await readActiveSdkPin(env.base);
         await sdk.prune(now, active?.version ?? '');
-        await sweepGroups({ dir: posix.join(env.run, GROUPS_DIR), logger: env.logger, timing: o.groupsTiming });
+        const activeRuntime = await readActiveJsRuntimePin(env.base);
+        if (defaultRuntimeStore) await defaultRuntimeStore.prune(now, activeRuntime?.version ?? '');
+        await sweepGroups({
+          dir: posix.join(env.run, GROUPS_DIR),
+          logger: env.logger,
+          timing: o.groupsTiming,
+        });
+      },
+      close: () => {
+        cancelDeferred();
       },
     };
   });

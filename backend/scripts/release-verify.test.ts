@@ -6,10 +6,12 @@ import { gzipSync } from 'node:zlib';
 import { Header } from 'tar';
 import { MACHINE_KEYS } from '../kernel/machines/transport/builds.ts';
 import { NAME, SLUG } from '../shared/lib/brand.ts';
+import { syntheticCore } from './test-host.ts';
 import { REPO } from './native.ts';
 import {
   checkTransitionRepo,
   inspectMacSigning,
+  desktopReceipt,
   parseSha256Sums,
   verifyReleaseDir,
   type CommandResult,
@@ -21,7 +23,7 @@ const sha256 = (data: Uint8Array | string) => createHash('sha256').update(data).
 
 interface TarMember {
   path: string;
-  body?: string;
+  body?: string | Buffer;
   type?: 'File' | 'Directory' | 'SymbolicLink' | 'Link';
   linkpath?: string;
   paxPath?: string;
@@ -55,7 +57,7 @@ function buildTarGz(members: readonly TarMember[]): Buffer {
         ),
       );
     }
-    const body = Buffer.from(m.body ?? '', 'utf8');
+    const body = Buffer.isBuffer(m.body) ? m.body : Buffer.from(m.body ?? '', 'utf8');
     parts.push(
       encodeTarBlock(
         new Header({
@@ -73,7 +75,7 @@ function buildTarGz(members: readonly TarMember[]): Buffer {
   return gzipSync(Buffer.concat([...parts, Buffer.alloc(1024)]));
 }
 
-function buildSyntheticRelease(
+async function buildSyntheticRelease(
   opts: {
     withDesktop?: boolean;
     withAiRuntimeZip?: boolean;
@@ -92,7 +94,7 @@ function buildSyntheticRelease(
 
   for (const key of MACHINE_KEYS) {
     const base = `${slug}-${key}`;
-    const exeBody = `exe-binary-${key}`;
+    const exeBody = await syntheticCore(slug, key);
     const gz = buildTarGz([
       { path: `${base}/${slug}`, body: exeBody },
       { path: `${base}/README.txt`, body: `release ${key}\n` },
@@ -103,6 +105,10 @@ function buildSyntheticRelease(
     sumLines.push(`${sha256(exeBody)}  ${base}/${slug}`);
   }
 
+  if (opts.withDesktop) {
+    files['search-1.0.0.zip'] = Buffer.from('plugin-zip');
+    sumLines.push(`${sha256(files['search-1.0.0.zip'])}  search-1.0.0.zip`);
+  }
   if (opts.withAiRuntimeZip) {
     const name = `${slug}-ai-runtime-windows-amd64.zip`;
     const body = Buffer.from('ai-runtime-zip');
@@ -118,6 +124,7 @@ function buildSyntheticRelease(
       `${productName}-${version}-mac-arm64.zip`,
       `${productName}-${version}-mac-x64.zip`,
       `${productName}-${version}-win-x64.exe`,
+      `${productName}-${version}-win-arm64.exe`,
       `${productName}-${version}-linux-amd64.deb`,
       `${productName}-${version}-linux-arm64.deb`,
       `${productName}-${version}-linux-x86_64.AppImage`,
@@ -127,6 +134,7 @@ function buildSyntheticRelease(
     for (const file of installers) {
       const body = Buffer.from(`installer:${file}`);
       files[file] = body;
+      files[`evidence/${file}.json`] = desktopReceipt(file, sha256(body), parseSha256Sums(sumLines.join('\n')).entries, slug);
       sumLines.push(`${sha256(body)}  ${file}`);
     }
   }
@@ -155,8 +163,9 @@ describe('checkTransitionRepo', () => {
     const repo = createTestRepo(
       {
         'native/scripts/toolchains.env': readFileSync(join(REPO, 'native/scripts/toolchains.env'), 'utf8'),
-        'native/go.mod': readFileSync(join(REPO, 'native/go.mod'), 'utf8'),
-        'licenses/native-go/MODULES': readFileSync(join(REPO, 'licenses/native-go/MODULES'), 'utf8'),
+        'native/rust/Cargo.toml': readFileSync(join(REPO, 'native/rust/Cargo.toml'), 'utf8'),
+        'native/rust/Cargo.lock': readFileSync(join(REPO, 'native/rust/Cargo.lock'), 'utf8'),
+        'licenses/native-rust/CRATES': readFileSync(join(REPO, 'licenses/native-rust/CRATES'), 'utf8'),
         '.github/workflows/release.yml': [
           'jobs:',
           '  desktop:',
@@ -172,6 +181,7 @@ describe('checkTransitionRepo', () => {
     expect(res.ok).toBe(false);
     expect(res.errors.some((e) => e.includes('mac/x64'))).toBe(true);
     expect(res.errors.some((e) => e.includes('win/x64'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('win/arm64'))).toBe(true);
     expect(res.errors.some((e) => e.includes('linux/x64'))).toBe(true);
     expect(res.errors.some((e) => e.includes('linux/arm64'))).toBe(true);
   });
@@ -195,7 +205,7 @@ describe('parseSha256Sums', () => {
 
 describe('verifyReleaseDir', () => {
   test('verifies Stage 1 archives and their executables', async () => {
-    const repo = buildSyntheticRelease({ withAiRuntimeZip: true });
+    const repo = await buildSyntheticRelease({ withAiRuntimeZip: true });
     const res = await verifyReleaseDir(repo.root);
     expect(res.errors).toEqual([]);
     expect(res.ok).toBe(true);
@@ -203,19 +213,24 @@ describe('verifyReleaseDir', () => {
     expect(res.verifiedMembers.length).toBe(6);
   });
 
-  test('verifies all 9 desktop installers and rejects missing mac zip or unlisted files even when ai-runtime zip exists', async () => {
-    const full = buildSyntheticRelease({ withDesktop: true, withAiRuntimeZip: true });
+  test('verifies all 10 desktop installers and rejects missing mac zip or unlisted files even when ai-runtime zip exists', async () => {
+    const full = await buildSyntheticRelease({ withDesktop: true, withAiRuntimeZip: true });
     const ok = await verifyReleaseDir(full.root, { expectDesktop: true });
     expect(ok.errors).toEqual([]);
     expect(ok.ok).toBe(true);
-    expect(ok.desktopInstallers.length).toBe(9);
+    expect(ok.desktopInstallers.length).toBe(10);
 
-    const noDesktop = buildSyntheticRelease({ withDesktop: false, withAiRuntimeZip: true });
+    const changed = ok.desktopInstallers[0]!;
+    full.write('evidence/' + changed + '.json', '{}');
+    const mismatch = await verifyReleaseDir(full.root, { expectDesktop: true });
+    expect(mismatch.errors.some((e) => e.includes(changed) && e.includes('evidence'))).toBe(true);
+
+    const noDesktop = await buildSyntheticRelease({ withDesktop: false, withAiRuntimeZip: true });
     const missingAll = await verifyReleaseDir(noDesktop.root, { expectDesktop: true });
     expect(missingAll.ok).toBe(false);
     expect(missingAll.errors.some((e) => e.includes('no desktop installers'))).toBe(true);
 
-    const missingMacZip = buildSyntheticRelease({
+    const missingMacZip = await buildSyntheticRelease({
       withDesktop: true,
       withAiRuntimeZip: true,
       omitInstallers: [`${NAME}-1.0.0-mac-arm64.zip`],
@@ -232,7 +247,7 @@ describe('verifyReleaseDir', () => {
   });
 
   test('rejects missing per-target desktop installers individually', async () => {
-    const noMacX64Dmg = buildSyntheticRelease({
+    const noMacX64Dmg = await buildSyntheticRelease({
       withDesktop: true,
       omitInstallers: [`${NAME}-1.0.0-mac-x64.dmg`],
     });
@@ -240,17 +255,25 @@ describe('verifyReleaseDir', () => {
     expect(macRes.ok).toBe(false);
     expect(macRes.errors.some((e) => e.includes('mac-x64.dmg'))).toBe(true);
 
-    const noLinuxArmDeb = buildSyntheticRelease({
+    const noLinuxArmDeb = await buildSyntheticRelease({
       withDesktop: true,
       omitInstallers: [`${NAME}-1.0.0-linux-arm64.deb`],
     });
     const linuxRes = await verifyReleaseDir(noLinuxArmDeb.root, { expectDesktop: true });
     expect(linuxRes.ok).toBe(false);
     expect(linuxRes.errors.some((e) => e.includes('linux-arm64.deb'))).toBe(true);
+
+    const noWinArmExe = await buildSyntheticRelease({
+      withDesktop: true,
+      omitInstallers: [`${NAME}-1.0.0-win-arm64.exe`],
+    });
+    const winArmRes = await verifyReleaseDir(noWinArmExe.root, { expectDesktop: true });
+    expect(winArmRes.ok).toBe(false);
+    expect(winArmRes.errors.some((e) => e.includes('win-arm64.exe'))).toBe(true);
   });
 
   test('rejects mixed desktop installer versions', async () => {
-    const mixed = buildSyntheticRelease({
+    const mixed = await buildSyntheticRelease({
       withDesktop: true,
       extraInstallers: [`${NAME}-2.0.0-mac-arm64.dmg`],
     });
@@ -259,9 +282,9 @@ describe('verifyReleaseDir', () => {
     expect(res.errors.some((e) => e.includes('1.0.0') && e.includes('2.0.0'))).toBe(true);
   });
 
-  test('rejects non-standard desktop installer filename alongside a complete 9-installer set', async () => {
+  test('rejects non-standard desktop installer filename alongside a complete 10-installer set', async () => {
     const stale = `${NAME}-0.9.0-linux-x64.AppImage`;
-    const repo = buildSyntheticRelease({
+    const repo = await buildSyntheticRelease({
       withDesktop: true,
       withAiRuntimeZip: true,
       version: '1.0.0',
@@ -273,12 +296,12 @@ describe('verifyReleaseDir', () => {
   });
 
   test('detects tampered archive member, symlink member, duplicate member, and PAX path entries', async () => {
-    const repo = buildSyntheticRelease();
+    const repo = await buildSyntheticRelease();
     const key = 'linux-amd64';
     const base = `${SLUG}-${key}`;
 
     // Replace one archive with a PAX-overridden path for the executable and valid digests: should pass.
-    const exeBody = 'pax-exe-body';
+    const exeBody = await syntheticCore(SLUG, key);
     const paxGz = buildTarGz([{ path: 'short-placeholder', paxPath: `${base}/${SLUG}`, body: exeBody }]);
     repo.write(`${base}.tar.gz`, paxGz);
     const updatedSums = repo
@@ -316,7 +339,7 @@ describe('verifyReleaseDir', () => {
   });
 
   test('rejects empty top-level files listed in SHA256SUMS even when checksums match', async () => {
-    const repo = buildSyntheticRelease({ withDesktop: true, withAiRuntimeZip: true });
+    const repo = await buildSyntheticRelease({ withDesktop: true, withAiRuntimeZip: true });
     const emptyDigest = sha256('');
     const emptyInstaller = `${NAME}-1.0.0-win-x64.exe`;
     const emptyAiZip = `${SLUG}-ai-runtime-windows-amd64.zip`;
@@ -382,6 +405,22 @@ describe('inspectMacSigning', () => {
     expect(res.gatekeeperOk).toBe(true);
     expect(res.stapled).toBe(true);
     expect(res.errors).toEqual([]);
+  });
+
+  test('a local Gatekeeper override cannot certify a notarized distribution', () => {
+    const runner = makeFakeRunner({
+      'codesign --verify': { exitCode: 0, stdout: '', stderr: '' },
+      'codesign -dvv': {
+        exitCode: 0,
+        stdout: '',
+        stderr: 'Authority=Developer ID Application: Example (TEAM123456)\nTeamIdentifier=TEAM123456',
+      },
+      spctl: { exitCode: 0, stdout: '', stderr: '/tmp/App.app: accepted\noverride=security disabled' },
+      xcrun: { exitCode: 0, stdout: 'The validate action worked!', stderr: '' },
+    });
+    const result = inspectMacSigning('/tmp/App.app', { requireNotarized: true }, runner);
+    expect(result.ok).toBe(false);
+    expect(result.gatekeeperOk).toBe(false);
   });
 
   test('distinguishes Developer ID without notarization', () => {

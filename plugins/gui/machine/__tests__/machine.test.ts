@@ -233,7 +233,7 @@ describe('two hubs of one display', () => {
       await a.send({ cmd: 'key', id: 5, keycode: 38, down: true, capsLock: true });
       await until(() => keys().length === 3, 'the Lock and the key');
       expect(fake.ended()).toBe(false);
-      if (how === 'hand over') r.agent.drain({ pid: 1, version: 'next' } as never);
+      if (how === 'hand over') r.agent.retire({ pid: 1, version: 'next' } as never);
       else await r.agent.close();
       await until(() => fake.ended(), `the window manager to end (${how})`);
       await until(() => keys().length === 5, `the Lock turned off (${how})`);

@@ -420,7 +420,7 @@ export class Atlas {
       ctx.textBaseline = 'alphabetic';
       ctx.fillText(g.text, x, y + m.baseline);
       // Emoji keep their own colors: any pixel that is not gray.
-      if (color === '#fff' && !/^[\x20-\x7e]$/.test(g.text)) colored = hasColor(ctx, x, y, w, h);
+      if (color === '#fff' && mayBeColorEmojiText(g.text)) colored = hasColor(ctx, x, y, w, h);
     }
     ctx.restore();
     s = { x, y, w, h, colored };
@@ -429,6 +429,45 @@ export class Atlas {
     this.dirty = d ? [Math.min(d[0], x), Math.min(d[1], y), Math.max(d[2], x + w), Math.max(d[3], y + h)] : [x, y, x + w, y + h];
     return s;
   }
+}
+
+/** Whether a single Unicode codepoint may rasterize as a color emoji glyph.
+ * Skips expensive 2D canvas `getImageData()` readbacks for Latin, Cyrillic,
+ * Greek, Box Drawing, CJK Unified Ideographs, Kana, Hangul, etc. */
+export function mayBeColorEmojiCode(code: number): boolean {
+  if (code < 0x203c) return code === 0x00a9 || code === 0x00ae;
+  if (code >= 0x1f000) return code <= 0x1ffff;
+  if (code >= 0x3400) return false;
+  if (code >= 0x3040 && code <= 0x3296) return false;
+  if (code >= 0x2500 && code <= 0x259f) return false;
+  return (
+    code === 0x203c ||
+    code === 0x2049 ||
+    code === 0x2122 ||
+    code === 0x2139 ||
+    (code >= 0x2194 && code <= 0x21aa) ||
+    (code >= 0x231a && code <= 0x23fa) ||
+    code === 0x24c2 ||
+    (code >= 0x25aa && code <= 0x27bf) ||
+    code === 0x2934 ||
+    code === 0x2935 ||
+    (code >= 0x2b05 && code <= 0x2b55) ||
+    code === 0x3030 ||
+    code === 0x303d ||
+    code === 0x3297 ||
+    code === 0x3299
+  );
+}
+
+/** Whether a grapheme cluster string may rasterize as a color emoji glyph. */
+export function mayBeColorEmojiText(text: string): boolean {
+  if (text.length === 1) return mayBeColorEmojiCode(text.charCodeAt(0));
+  for (let i = 0; i < text.length;) {
+    const cp = text.codePointAt(i)!;
+    if (cp === 0xfe0f || cp === 0x200d || cp === 0x20e3 || mayBeColorEmojiCode(cp)) return true;
+    i += cp > 0xffff ? 2 : 1;
+  }
+  return false;
 }
 
 function hasColor(ctx: Ctx2D, x: number, y: number, w: number, h: number): boolean {
@@ -466,8 +505,12 @@ export class MetricPartition {
   readonly packedIds = new Map<number, number>();
   /** Numeric glyph IDs for multi-codepoint grapheme clusters. */
   readonly graphemeIds = new Map<string, number>();
+  /** Shelf bands `[y, y + h)` owned by this partition in the SharedAtlas canvas. */
+  readonly shelves: Array<{ y: number; h: number }> = [];
   shelfX = 0;
   shelfY = -1;
+  /** Active slot renderers retaining this metric partition (pruned on release to 0). */
+  refCount = 0;
 
   constructor(key: string, m: Metrics) {
     this.key = key;
@@ -478,26 +521,33 @@ export class MetricPartition {
     this.asciiIds.fill(0);
     this.packedIds.clear();
     this.graphemeIds.clear();
+    this.shelves.length = 0;
     this.shelfX = 0;
     this.shelfY = -1;
   }
 }
+
+const INITIAL_SLOT_CAP = 1024;
 
 /** Window-shared, metric-partitioned glyph atlas with numeric glyph IDs and
  * tight sub-rectangle dirty tracking for WebGL2 texSubImage2D uploads. */
 export class SharedAtlas {
   readonly canvas: HTMLCanvasElement | OffscreenCanvas;
   readonly ctx: Ctx2D;
+  private readonly initialSize: number;
   private readonly partitions = new Map<string, MetricPartition>();
+  /** Sorted, non-overlapping, coalesced free shelf bands below `nextShelfY`. */
+  private readonly freeShelves: Array<{ y: number; h: number }> = [];
+  private freeHeight = 0;
   private nextShelfY = 0;
   /** Number of allocated glyph IDs (valid IDs are 1..slotCount). */
   slotCount = 0;
-  private slotCap = 1024;
-  slotX = new Uint16Array(1024);
-  slotY = new Uint16Array(1024);
-  slotW = new Uint16Array(1024);
-  slotH = new Uint16Array(1024);
-  slotColored = new Uint8Array(1024);
+  private slotCap = INITIAL_SLOT_CAP;
+  slotX = new Uint16Array(INITIAL_SLOT_CAP);
+  slotY = new Uint16Array(INITIAL_SLOT_CAP);
+  slotW = new Uint16Array(INITIAL_SLOT_CAP);
+  slotH = new Uint16Array(INITIAL_SLOT_CAP);
+  slotColored = new Uint8Array(INITIAL_SLOT_CAP);
   /** Newly rasterized sub-rectangles packed as [x, y, w, h, ...] for texSubImage2D. */
   dirtyRects = new Int32Array(64 * 4);
   dirtyCount = 0;
@@ -505,6 +555,7 @@ export class SharedAtlas {
   generation = 0;
 
   constructor(size = 1024, doc?: Document) {
+    this.initialSize = size;
     this.canvas =
       typeof OffscreenCanvas !== 'undefined'
         ? new OffscreenCanvas(size, size)
@@ -537,10 +588,95 @@ export class SharedAtlas {
     return p;
   }
 
+  /** Retains a partition for a live slot renderer; pair with `releasePartition()`. */
+  acquirePartition(m: Metrics): MetricPartition {
+    const p = this.partition(m);
+    p.refCount++;
+    return p;
+  }
+
+  /** Releases a previously acquired partition and reclaims its shelves once no slot uses it. */
+  releasePartition(p: MetricPartition): void {
+    if (p.refCount > 0) p.refCount--;
+    if (p.refCount === 0 && this.partitions.get(p.key) === p) {
+      this.partitions.delete(p.key);
+      const released = p.shelves.slice();
+      p.clear();
+      if (this.partitions.size === 0) {
+        this.shrinkToInitial();
+      } else if (released.length > 0) {
+        this.reclaimShelves(released);
+      }
+    }
+  }
+
+  /** Resets the atlas back to `initialSize` and initial typed-array capacities when idle. */
+  private shrinkToInitial() {
+    const init = this.initialSize;
+    if (this.canvas.width !== init || this.canvas.height !== init) {
+      this.canvas.width = init;
+      this.canvas.height = init;
+    }
+    if (this.slotCap > INITIAL_SLOT_CAP) {
+      this.slotCap = INITIAL_SLOT_CAP;
+      this.slotX = new Uint16Array(INITIAL_SLOT_CAP);
+      this.slotY = new Uint16Array(INITIAL_SLOT_CAP);
+      this.slotW = new Uint16Array(INITIAL_SLOT_CAP);
+      this.slotH = new Uint16Array(INITIAL_SLOT_CAP);
+      this.slotColored = new Uint8Array(INITIAL_SLOT_CAP);
+    }
+    if (this.dirtyRects.length > 64 * 4) {
+      this.dirtyRects = new Int32Array(64 * 4);
+    }
+    this.nextShelfY = 0;
+    this.freeShelves.length = 0;
+    this.freeHeight = 0;
+    this.slotCount = 0;
+    this.dirtyCount = 0;
+    this.ctx?.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    this.generation++;
+  }
+
+  /** Inserts released shelf bands into `freeShelves`, coalesces adjacent bands,
+   * and lowers `nextShelfY` for any tail bands touching the high-water mark. */
+  private reclaimShelves(released: Array<{ y: number; h: number }>) {
+    for (let i = 0; i < released.length; i++) {
+      const b = released[i];
+      if (b.h > 0) this.freeShelves.push({ y: b.y, h: b.h });
+    }
+    if (this.freeShelves.length === 0) return;
+    this.freeShelves.sort((a, b) => a.y - b.y);
+    let write = 0;
+    for (let i = 1; i < this.freeShelves.length; i++) {
+      const cur = this.freeShelves[write];
+      const next = this.freeShelves[i];
+      if (cur.y + cur.h >= next.y) {
+        cur.h = Math.max(cur.y + cur.h, next.y + next.h) - cur.y;
+      } else {
+        this.freeShelves[++write] = next;
+      }
+    }
+    this.freeShelves.length = write + 1;
+    while (this.freeShelves.length > 0) {
+      const last = this.freeShelves[this.freeShelves.length - 1];
+      if (last.y + last.h >= this.nextShelfY) {
+        this.nextShelfY = Math.min(this.nextShelfY, last.y);
+        this.freeShelves.pop();
+      } else {
+        break;
+      }
+    }
+    let totalFree = 0;
+    for (let i = 0; i < this.freeShelves.length; i++) totalFree += this.freeShelves[i].h;
+    this.freeHeight = totalFree;
+  }
+
   /** Clears all cached glyphs across every partition and bumps generation. */
   reset() {
     for (const p of this.partitions.values()) p.clear();
     this.nextShelfY = 0;
+    this.freeShelves.length = 0;
+    this.freeHeight = 0;
     this.slotCount = 0;
     this.dirtyCount = 0;
     this.ctx?.clearRect(0, 0, this.canvas.width, this.canvas.height);
@@ -602,25 +738,59 @@ export class SharedAtlas {
     this.slotCap = cap;
   }
 
-  /** Allocates space on partition `p`'s shelf; grows or resets the atlas if full. */
+  /** Allocates space on partition `p`'s shelf; reuses free shelf bands (best-fit),
+   * compacts in place when fragmented, or grows/resets the atlas if full. */
   private allocBox(p: MetricPartition, w: number, h: number): number {
     const cw = this.canvas.width;
     const ch = this.canvas.height;
     const clampedW = Math.min(w, cw);
     const clampedH = Math.min(h, ch);
     if (p.shelfY < 0 || p.shelfX + clampedW > cw) {
-      if (this.nextShelfY + clampedH > ch) {
-        if (cw < 4096) {
-          const next = cw * 2;
-          this.canvas.width = next;
-          this.canvas.height = next;
+      let bestIdx = -1;
+      let bestH = Infinity;
+      for (let i = 0; i < this.freeShelves.length; i++) {
+        const b = this.freeShelves[i];
+        if (b.h >= clampedH && b.h < bestH) {
+          bestH = b.h;
+          bestIdx = i;
+          if (b.h === clampedH) break;
         }
-        this.reset();
+      }
+      if (bestIdx >= 0) {
+        const band = this.freeShelves[bestIdx];
+        const y = band.y;
+        if (band.h === clampedH) {
+          this.freeShelves.splice(bestIdx, 1);
+        } else {
+          band.y += clampedH;
+          band.h -= clampedH;
+        }
+        this.freeHeight -= clampedH;
+        // Clear reused shelf pixels so old glyphs from released partitions never bleed.
+        this.ctx?.clearRect(0, y, cw, clampedH);
+        p.shelfY = y;
+        p.shelfX = 0;
+        p.shelves.push({ y, h: clampedH });
+      } else if (this.nextShelfY + clampedH <= ch) {
+        const y = this.nextShelfY;
+        this.nextShelfY += clampedH;
+        p.shelfY = y;
+        p.shelfX = 0;
+        p.shelves.push({ y, h: clampedH });
+      } else {
+        if (this.freeHeight >= ch * 0.25) {
+          // Compact live partitions at the current size instead of growing the GPU texture.
+          this.reset();
+        } else {
+          if (cw < 4096) {
+            const next = cw * 2;
+            this.canvas.width = next;
+            this.canvas.height = next;
+          }
+          this.reset();
+        }
         return this.allocBox(p, w, h);
       }
-      p.shelfY = this.nextShelfY;
-      this.nextShelfY += clampedH;
-      p.shelfX = 0;
     }
     const x = p.shelfX;
     const y = p.shelfY;
@@ -636,7 +806,7 @@ export class SharedAtlas {
     return id;
   }
 
-  private rasterizeText(p: MetricPartition, text: string, span: number, bold: boolean, italic: boolean, ascii: boolean): number {
+  private rasterizeText(p: MetricPartition, text: string, span: number, bold: boolean, italic: boolean, checkColor: boolean): number {
     const m = p.m;
     const w = span * m.cw + textPad(m);
     const h = m.ch;
@@ -656,7 +826,7 @@ export class SharedAtlas {
       ctx.font = `${italic ? 'italic ' : ''}${bold ? 700 : m.weight} ${m.fontPx}px ${fontFamily}`;
       ctx.textBaseline = 'alphabetic';
       ctx.fillText(text, x, y + m.baseline);
-      if (!ascii && hasColor(ctx, x, y, rw, rh)) this.slotColored[id] = 1;
+      if (checkColor && hasColor(ctx, x, y, rw, rh)) this.slotColored[id] = 1;
       ctx.restore();
     }
     return id;
@@ -669,7 +839,7 @@ export class SharedAtlas {
       const idx = ((bold ? 2 : 0) | (italic ? 1 : 0)) * 128 + code;
       let id = p.asciiIds[idx];
       if (id) return id;
-      id = this.rasterizeText(p, String.fromCharCode(code), 1, bold, italic, true);
+      id = this.rasterizeText(p, String.fromCharCode(code), 1, bold, italic, false);
       p.asciiIds[idx] = id;
       return id;
     }
@@ -696,7 +866,7 @@ export class SharedAtlas {
         ctx.restore();
       }
     } else {
-      id = this.rasterizeText(p, text, span, bold, italic, isAscii);
+      id = this.rasterizeText(p, text, span, bold, italic, !isAscii && mayBeColorEmojiCode(code));
     }
     p.packedIds.set(key, id);
     return id;
@@ -707,7 +877,7 @@ export class SharedAtlas {
     const key = `${bold ? 1 : 0}${italic ? 1 : 0}${span}${text}`;
     let id = p.graphemeIds.get(key);
     if (id !== undefined) return id;
-    id = this.rasterizeText(p, text, span, bold, italic, false);
+    id = this.rasterizeText(p, text, span, bold, italic, mayBeColorEmojiText(text));
     p.graphemeIds.set(key, id);
     return id;
   }

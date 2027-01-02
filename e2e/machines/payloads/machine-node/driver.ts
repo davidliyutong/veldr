@@ -1,4 +1,4 @@
-// Drives the TypeScript machine side on a machine of the matrix as a hub
+// Drives the packaged machine side on a machine of the matrix as a hub
 // does over ssh: `node dial` of the machine executable (MACHINE_EXE: the
 // platform's compiled executable), a yamux session over its standard
 // input and output, the agent protocol on it. It checks that the node
@@ -8,14 +8,15 @@
 // the system calls the machine side makes (openat2's RESOLVE_NO_SYMLINKS,
 // falling back on old kernels; O_NOFOLLOW; renameat2 without replacing)
 // and by the files feature (a path through a link into the data directory
-// refused, a link removed rather than followed). build.sh bundles it into
-// driver.js; run.sh runs it with the machine executable acting as Bun
-// (BUN_BE_BUN=1), which the node does not get, as over ssh.
+// refused, a link removed rather than followed). run.sh gives the driver an isolated runtime and native addon.
+import { execFileSync } from 'node:child_process';
 import { constants, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ChunkWriter, Op, readLine, type Reply } from '../../../../backend/shared/proto/agentproto/index.ts';
 import { closeStream } from '../../../../backend/shared/proto/yamux.ts';
 import { call } from '../../../../backend/kernel/agent.ts';
+import { digest, readPackage } from '../../../../backend/shared/plugins/archive.ts';
+import { encodeCatalog } from '../../../../backend/shared/plugins/machine.ts';
 import { filesProtocol } from '../../../../plugins/files/protocol.ts';
 import { machineOf } from '../../../../backend/machine/testing.ts';
 import { linkGuard, openNoLinks, renameNoReplace } from '../../../../backend/machine/sys/fs.ts';
@@ -60,6 +61,15 @@ await step('hello', async () => {
   const rep = await session.request({ op: Op.Hello }, { timeoutMs: 60_000 });
   check(rep.ok && rep.info?.home === home && rep.info?.os === 'linux', `node answers: ${JSON.stringify(rep.info)}`);
   console.log(`INFO the machine build: ${exe}`);
+});
+
+await step('select the packaged file service', async () => {
+  const zip = join(home, 'files.zip');
+  execFileSync(exe, ['plugin', 'export', filesProtocol.id, '--out', zip], { env, cwd: home });
+  const files = await readPackage(readFileSync(zip));
+  const body = encodeCatalog(digest(Buffer.from(instance)), [files]);
+  session.packages.select({ body, code: new Map([[filesProtocol.id, files]]) }, console.error);
+  await session.packages.ready(filesProtocol.id, files.digest);
 });
 
 await step('a terminal of its terminal core', async () => {
@@ -164,6 +174,7 @@ await step('peer credentials', async () => {
 // The node and its terminal core end through the instance's own command.
 session.close();
 const stop = Bun.spawnSync(machine(['node', 'stop', '--instance', instance, '--terminal-core']), { env });
+if (stop.exitCode !== 0) process.stderr.write(stop.stderr);
 check(stop.exitCode === 0, `node stop --terminal-core: ${stop.stdout.toString().trim().replaceAll('\n', '; ')}`);
 
 console.log(failed ? `${failed} FAILED` : 'ALL PASS');

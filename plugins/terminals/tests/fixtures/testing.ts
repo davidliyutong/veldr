@@ -1,3 +1,4 @@
+import { agentsPlugin } from '../../../agents/hub/index.ts';
 import { defineHubPlugin } from '../../../../backend/kernel/plugins/plugin.ts';
 import { launchEnv, type LaunchEnvironment } from '../../hub/contract.ts';
 // Helpers of the terminals feature's tests, never used by the product: a
@@ -23,6 +24,7 @@ import {
   type Reply,
   type TermEnvStageParams,
 } from '../../../../backend/shared/proto/agentproto/index.ts';
+import { creditFrame, encodeFrame as terminalFrame } from '../../../../packages/hub-contract/src/terminal.ts';
 import { encodeFrame, Kind, readFrame } from '../../../../backend/shared/proto/hc/wire.ts';
 import { pairDuplex } from '../../../../backend/shared/proto/yamux.ts';
 import { channelPair, type Channel } from '../../../../backend/kernel/channel.ts';
@@ -80,7 +82,7 @@ export const liveRecord = (addr: string) => ({
 });
 
 /** A terminal core in memory. Unless snap is set, a subscription gets
- * terminal t1 and then a status event of it. terminal.get answers recs, or
+ * terminal t1. terminal.get answers recs, or
  * with anyTerminal any terminal but t404 (liveRecord); terminal.attach
  * answers the record of attachedRecs, else recs, else with anyTerminal a
  * t1 of 100x30, then a first paint ("paint"); an observer gets a resize
@@ -155,24 +157,8 @@ export class FakeHC {
         case 'events.subscribe': {
           const ch = ++next;
           this.subs.push((l) => write(encodeFrame(ch, Kind.Data, Buffer.from(l + '\n'))));
-          if (this.snap) {
-            write(reply({ result: { channel: ch, seq: 1, terminals: this.snap } }));
-            break;
-          }
-          write(
-            reply({ result: { channel: ch, seq: 1, terminals: [{ address: 't1', state: 'live', cols: 80, rows: 24, future_field: 7 }] } }),
-            encodeFrame(
-              ch,
-              Kind.Data,
-              Buffer.from(
-                JSON.stringify({
-                  jsonrpc: '2.0',
-                  method: 'event',
-                  params: { seq: 2, type: 'status', terminal: 't1', data: { status: { state: 'working' }, records: {}, reported: true } },
-                }) + '\n',
-              ),
-            ),
-          );
+          const terminals = this.snap ?? [{ address: 't1', state: 'live', cols: 80, rows: 24, future_field: 7 }];
+          write(reply({ result: { channel: ch, seq: 1, terminals } }));
           break;
         }
         case 'terminal.attach': {
@@ -280,7 +266,12 @@ export class AgentSim {
   running = true;
   version = '9.9.9';
   core: FakeHC | null = new FakeHC();
-  privacy: PrivacyStatus = { files: 'unknown', terminals: 'unknown', hc: '/home/u/.veldr/hc/herdr-core' };
+  privacy: PrivacyStatus = {
+    files: 'unknown',
+    terminals: 'unknown',
+    accessibility: { app: 'unknown', terminals: 'unknown' },
+    hc: '/home/u/.veldr/hc/herdr-core',
+  };
   /** The lines a detect stream starts with, for its header. */
   onDetect: (h: Header) => object[] = () => [];
   readonly detects: DetectStream[] = [];
@@ -453,11 +444,11 @@ export class TestClient {
 
   /** A binary frame of stream s. */
   bin(s: number, kind: number, payload: string): void {
-    const b = Buffer.alloc(5 + Buffer.byteLength(payload, 'latin1'));
-    b.writeUInt32LE(s, 0);
-    b[4] = kind;
-    b.write(payload, 5, 'latin1');
-    this.ch.send(b);
+    this.ch.send(terminalFrame(s, kind, Buffer.from(payload, 'latin1')));
+  }
+
+  credit(s: number, bytes: number): void {
+    this.ch.send(creditFrame(s, bytes));
   }
 
   close(): void {
@@ -588,7 +579,7 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
   );
   const feature = terminalsPlugin({ ...o.options, timing: { ...FAST, ...o.options?.timing } });
   const tc = testHub({
-    catalog: [feature, terminalEnv({ pane: o.options?.paneEnv, workspace: o.options?.workspaceEnv })],
+    catalog: [feature, agentsPlugin(), terminalEnv({ pane: o.options?.paneEnv, workspace: o.options?.workspaceEnv })],
     machines,
     settings: o.settings ?? { 'terminal.sshEnv': true, 'plugins.agents.enabled': true },
   });

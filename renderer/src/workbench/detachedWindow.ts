@@ -1,4 +1,4 @@
-import { commandWindow, mainWindow, trackWindow } from '@workspace/ui/window';
+import { commandWindow, isDomElement, mainWindow, trackWindow } from '@workspace/ui/window';
 import { registerAuxiliary, type HostPorts } from '../host';
 import { useDetachedTabs, type DetachedRecord } from '../state/tabWindows';
 export { useDetachedTabs, type DetachedRecord } from '../state/tabWindows';
@@ -32,6 +32,9 @@ export interface PortalTab extends DetachedRecord {
 const portals = new Map<string, PortalTab>();
 export function portalTabs() {
   return [...portals.values()];
+}
+export function portalById(winId: string): PortalTab | undefined {
+  return portals.get(winId);
 }
 export function portalFor(target: Window = commandWindow()) {
   return portalTabs().find((p) => p.target === target);
@@ -109,6 +112,30 @@ export function syncPortal(portal: PortalTab, panes: string[]) {
   publish();
 }
 
+/** Visual attributes on <html> synced incrementally from the main window to
+ * detached windows. Excludes transient interaction state (class / select-scoped)
+ * and main-window chrome geometry (data-titlebar, data-fullscreen). */
+const SYNCED_HTML_ATTRS = [
+  'data-theme',
+  'data-accent',
+  'data-color-theme',
+  'data-material',
+  'data-density',
+  'data-contrast',
+  'data-motion',
+  'style',
+  'lang',
+  'dir',
+] as const;
+
+function isSyncedSheet(node: Node): node is Element {
+  if (!isDomElement(node)) return false;
+  const tag = node.tagName;
+  if (tag === 'LINK') return node.getAttribute('rel') === 'stylesheet';
+  if (tag === 'STYLE') return !node.classList.contains('monaco-colors') && !node.classList.contains('monaco-tokens-styles');
+  return false;
+}
+
 function mount(target: Window, winId: string, m: string, panes: string[]) {
   const source = mainWindow().document;
   const doc = target.document;
@@ -119,39 +146,86 @@ function mount(target: Window, winId: string, m: string, panes: string[]) {
   const root = doc.createElement('div');
   root.id = 'root';
   doc.body.append(root);
-  const sync = () => {
-    for (const attr of Array.from(doc.documentElement.attributes)) doc.documentElement.removeAttribute(attr.name);
-    for (const attr of Array.from(source.documentElement.attributes)) doc.documentElement.setAttribute(attr.name, attr.value);
-    delete doc.documentElement.dataset.titlebar;
-    doc.body.className = source.body.className;
-  };
-  sync();
-  const sheets = new Map<Element, Element>();
-  const styles = () => {
-    const live = new Set(source.head.querySelectorAll('link[rel=stylesheet],style:not(.monaco-colors):not(.monaco-tokens-styles)'));
-    for (const [el, clone] of sheets)
-      if (!live.has(el)) {
-        clone.remove();
-        sheets.delete(el);
-      }
-    for (const el of live) {
-      let clone = sheets.get(el);
-      if (!clone) {
-        clone = doc.importNode(el, true);
-        sheets.set(el, clone);
-        doc.head.append(clone);
-      }
-      if (clone.textContent !== el.textContent) clone.textContent = el.textContent;
+  const syncAttr = (name: string) => {
+    const val = source.documentElement.getAttribute(name);
+    if (val === null) {
+      if (doc.documentElement.hasAttribute(name)) doc.documentElement.removeAttribute(name);
+    } else if (doc.documentElement.getAttribute(name) !== val) {
+      doc.documentElement.setAttribute(name, val);
     }
   };
-  styles();
-  const observer = new MutationObserver(() => {
-    sync();
-    styles();
+  for (const attr of SYNCED_HTML_ATTRS) syncAttr(attr);
+  const sheets = new Map<Element, Element>();
+  const addSheet = (el: Element) => {
+    if (sheets.has(el)) return;
+    const clone = doc.importNode(el, true);
+    sheets.set(el, clone);
+    doc.head.append(clone);
+  };
+  const removeSheet = (el: Element) => {
+    const clone = sheets.get(el);
+    if (!clone) return;
+    clone.remove();
+    sheets.delete(el);
+  };
+  const updateSheet = (el: Element) => {
+    const clone = sheets.get(el);
+    if (!clone) return;
+    if (el.tagName === 'LINK') {
+      const href = el.getAttribute('href');
+      if (href !== null && clone.getAttribute('href') !== href) clone.setAttribute('href', href);
+    } else if (clone.textContent !== el.textContent) {
+      clone.textContent = el.textContent;
+    }
+  };
+  for (const el of Array.from(source.head.children)) {
+    if (isSyncedSheet(el)) addSheet(el);
+  }
+  const htmlObserver = new MutationObserver((records) => {
+    const seen = new Set<string>();
+    for (const rec of records) {
+      if (rec.attributeName && !seen.has(rec.attributeName)) {
+        seen.add(rec.attributeName);
+        syncAttr(rec.attributeName);
+      }
+    }
   });
-  observer.observe(source.documentElement, { attributes: true });
-  observer.observe(source.body, { attributes: true, attributeFilter: ['class'] });
-  observer.observe(source.head, { childList: true, subtree: true, characterData: true });
+  htmlObserver.observe(source.documentElement, { attributes: true, attributeFilter: [...SYNCED_HTML_ATTRS] });
+  const headObserver = new MutationObserver((records) => {
+    for (const rec of records) {
+      if (rec.type === 'childList') {
+        if (rec.target === source.head) {
+          for (let i = 0; i < rec.removedNodes.length; i++) {
+            const n = rec.removedNodes[i]!;
+            if (isDomElement(n)) removeSheet(n);
+          }
+          for (let i = 0; i < rec.addedNodes.length; i++) {
+            const n = rec.addedNodes[i]!;
+            if (isSyncedSheet(n)) addSheet(n);
+          }
+        } else if (isDomElement(rec.target) && sheets.has(rec.target)) {
+          updateSheet(rec.target);
+        }
+      } else if (rec.type === 'characterData') {
+        const parent = rec.target.parentElement;
+        if (parent && sheets.has(parent)) updateSheet(parent);
+      } else if (rec.type === 'attributes' && isDomElement(rec.target)) {
+        if (sheets.has(rec.target)) {
+          if (!isSyncedSheet(rec.target)) removeSheet(rec.target);
+          else updateSheet(rec.target);
+        } else if (rec.target.parentElement === source.head && isSyncedSheet(rec.target)) {
+          addSheet(rec.target);
+        }
+      }
+    }
+  });
+  headObserver.observe(source.head, {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: ['href', 'rel', 'class'],
+  });
   const off = trackWindow(target);
   const ports = registerAuxiliary(target, winId);
   let editor: { dispose(): void } | undefined;
@@ -164,7 +238,8 @@ function mount(target: Window, winId: string, m: string, panes: string[]) {
     root,
     dispose() {
       if (!portals.delete(winId)) return;
-      observer.disconnect();
+      htmlObserver.disconnect();
+      headObserver.disconnect();
       off();
       editor?.dispose();
       clearInterval(check);
@@ -193,7 +268,9 @@ function mount(target: Window, winId: string, m: string, panes: string[]) {
     if (portals.has(winId)) editor = attachEditorWindow(target);
   });
   publish();
-  target.focus();
+  // Desktop detached windows stay hidden until DetachedTab signals windows.ready
+  // after stylesheet cloning and first paint; browser popups focus immediately.
+  if (!ports.window.detached) target.focus();
 }
 
 export async function openDetachedTab(

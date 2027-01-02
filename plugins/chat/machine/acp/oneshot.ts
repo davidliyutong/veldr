@@ -518,7 +518,7 @@ async function spawnInitializedWorker(o: {
   let holder: WarmAcpWorker | undefined;
 
   try {
-    proc = await o.procs.spawn([...o.argv], { cwd: sandbox.procCwd, env: sandbox.env });
+    proc = await o.procs.spawn([...o.argv], { cwd: sandbox.procCwd, env: sandbox.env, signal: o.signal, drain: ACP_ONESHOT_TIMING.drain });
     conn = new Conn(
       proc,
       {

@@ -60,16 +60,30 @@ export interface FrameColors {
   palette: number[];
 }
 
-/** The screen as the renderer draws it, updated in place. */
+/** The screen as the renderer draws it, updated in place.
+ * `lines`, `rowIds`, and `rowHashes` are allocated with fixed capacity `rows + 1`
+ * so toggling `overscanBelow` (`0 <-> 1`) never reallocates arrays; only rows
+ * `[0, activeRows(frame))` are populated. */
 export interface Frame {
   cols: number;
   rows: number;
+  /** Whether an extra overscan row below the viewport is populated in `lines[rows]`. */
+  overscanBelow: 0 | 1;
   lines: Row[];
   /** Rows changed since the renderer last drew them. */
   dirty: Set<number>;
+  /** Ghostty row IDs (4 u32s per row: pageSerialLo, pageSerialHi, rowYLo, rowYHi). */
+  rowIds: Uint32Array;
+  /** Per-row 64-bit content+selection hashes (2 u32s per row) for scroll-blit diffing. */
+  rowHashes: Uint32Array;
+  /** True once `rowIds` and `rowHashes` have been populated from Ghostty render state. */
+  hasRowIds: boolean;
   cursor: Cursor;
   colors: FrameColors;
 }
+
+/** Number of active rows currently populated in `frame.lines` (`rows + overscanBelow`). */
+export const activeRows = (f: Pick<Frame, 'rows' | 'overscanBelow'>): number => f.rows + f.overscanBelow;
 
 export function newRow(cols: number): Row {
   return {
@@ -87,11 +101,16 @@ export function newRow(cols: number): Row {
 }
 
 export function newFrame(cols: number, rows: number): Frame {
+  const cap = rows + 1;
   return {
     cols,
     rows,
-    lines: Array.from({ length: rows }, () => newRow(cols)),
+    overscanBelow: 0,
+    lines: Array.from({ length: cap }, () => newRow(cols)),
     dirty: new Set(Array.from({ length: rows }, (_, i) => i)),
+    rowIds: new Uint32Array(cap * 4),
+    rowHashes: new Uint32Array(cap * 2),
+    hasRowIds: false,
     cursor: { x: 0, y: 0, visible: false, blinking: false, style: 'block', wideTail: false },
     colors: { fg: 0xffffff, bg: 0, cursor: -1, palette: [] },
   };
@@ -222,4 +241,70 @@ export function bitsOf(lo: number, hi: number, lsb: number, width: number): numb
   else if (lsb + width <= 32) v = lo >>> lsb;
   else v = (lo >>> lsb) | (hi << (32 - lsb));
   return width >= 32 ? v >>> 0 : v & ((1 << width) - 1);
+}
+
+function eqRowId(a: Uint32Array, ai: number, b: Uint32Array, bi: number): boolean {
+  const ao = ai * 4;
+  const bo = bi * 4;
+  return a[ao] === b[bo] && a[ao + 1] === b[bo + 1] && a[ao + 2] === b[bo + 2] && a[ao + 3] === b[bo + 3];
+}
+
+/** Detects a vertical shift `delta` between `prevIds` (`prevRows` active rows)
+ * and `curIds` (`curRows` active rows, 4 u32s per row). `delta > 0` means
+ * content moved DOWN (viewport scrolled up); `delta < 0` means content moved UP
+ * (new lines / scroll down). Restricts comparisons strictly to overlap indices
+ * where both `oldY = y - delta` is in `[0, prevRows)` and `y` is in `[0, curRows)`,
+ * so `overscanBelow` transitions (`rows <-> rows + 1`) are detected as shifts.
+ * Returns 0 when unchanged or when no shift covers enough of its overlap region. */
+export function detectRowShift(prevIds: Uint32Array, curIds: Uint32Array, prevRows: number, curRows = prevRows): number {
+  if (prevRows <= 0 || curRows <= 0) return 0;
+  const minRows = Math.min(prevRows, curRows);
+  if (minRows <= 1 && prevRows === curRows) return 0;
+  if (prevIds.length < prevRows * 4 || curIds.length < curRows * 4) return 0;
+
+  let samePos = 0;
+  for (let y = 0; y < minRows; y++) {
+    if (eqRowId(curIds, y, prevIds, y)) samePos++;
+  }
+  if (samePos > 0 && samePos * 2 >= minRows) return 0;
+
+  const maxPos = curRows - 1;
+  const maxNeg = prevRows - 1;
+  const maxAbs = Math.max(maxPos, maxNeg);
+  let bestD = 0;
+  let bestMatched = samePos;
+
+  for (let absD = 1; absD <= maxAbs; absD++) {
+    if (absD <= maxPos) {
+      const yEnd = Math.min(curRows, prevRows + absD);
+      const overlap = yEnd - absD;
+      if (overlap > 0) {
+        let matched = 0;
+        for (let y = absD; y < yEnd; y++) {
+          if (eqRowId(curIds, y, prevIds, y - absD)) matched++;
+        }
+        if (matched === overlap && matched > samePos) return absD;
+        if (matched >= Math.min(2, overlap) && matched * 2 >= overlap && matched > bestMatched) {
+          bestMatched = matched;
+          bestD = absD;
+        }
+      }
+    }
+    if (absD <= maxNeg) {
+      const yEnd = Math.min(curRows, prevRows - absD);
+      const overlap = yEnd;
+      if (overlap > 0) {
+        let matched = 0;
+        for (let y = 0; y < yEnd; y++) {
+          if (eqRowId(curIds, y, prevIds, y + absD)) matched++;
+        }
+        if (matched === overlap && matched > samePos) return -absD;
+        if (matched >= Math.min(2, overlap) && matched * 2 >= overlap && matched > bestMatched) {
+          bestMatched = matched;
+          bestD = -absD;
+        }
+      }
+    }
+  }
+  return bestD;
 }

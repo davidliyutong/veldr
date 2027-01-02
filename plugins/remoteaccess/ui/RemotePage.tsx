@@ -17,7 +17,8 @@ import { PublishingTab } from './PublishingTab';
 import { fetchPairCodes, fetchRemoteStatus, PairCodeState, type PairCodesSnapshot, type RemoteStatus } from './remoteApi';
 import './remote.css';
 
-export const REMOTE_PAGE = 'remote';
+import { REMOTE_PAGE } from './pages';
+export { REMOTE_PAGE };
 
 export const RemoteTab = { Publishing: 'publishing', Pairing: 'pairing', Devices: 'devices' } as const;
 export type RemoteTab = (typeof RemoteTab)[keyof typeof RemoteTab];

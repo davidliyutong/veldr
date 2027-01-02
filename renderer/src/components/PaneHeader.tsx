@@ -23,16 +23,11 @@ import { PanelPanePlace } from '../plugin-host/panelHeader';
 import { leafView, paneView, pluginName, useActivePlugins, useDescribeView, useViewsOf, useViewStatus } from '../plugin-host/registry';
 import { moveToSidebar, panelOfView } from '../workbench/panelPanes';
 import { resetPaneZoom, usePaneZoomPercent } from '../core/zoom';
-import {
-  Badge,
-  copyWithFeedback,
-  PaneHeaderStatus,
-  PINNED,
-  Tooltip,
-  usePaneHeaderContent,
-  usePaneHeaderStore,
-  type ActionBarItem,
-} from '@workspace/ui';
+import { PINNED, type ActionBarItem } from '@workspace/ui/ActionBar';
+import { Badge } from '@workspace/ui/Badge';
+import { PaneHeaderStatus, usePaneHeaderContent, usePaneHeaderStore } from '@workspace/ui/PaneHeaderSlot';
+import { copyWithFeedback } from '@workspace/ui/toast';
+import { Tooltip } from '@workspace/ui/Tooltip';
 
 interface Props {
   m: string;
@@ -103,11 +98,12 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
   const machine = useStore((s) => s.machines[m]?.label ?? m);
   // The terminal's record, for its title, agent and folder.
   const record = useTerms((s) => (L.isTerminalLeaf(leaf) ? s.machines[m]?.terminals[pane] : undefined));
-  useActivePlugins();
+  const activePlugins = useActivePlugins(m);
   const adapted = leafView(leaf);
+  const activePlugin = adapted ? activePlugins.find((p) => p.id === adapted.plugin) : undefined;
   // A plugin's pane's title follows its plugin's state too (a chat renamed).
-  useViewsOf(() => (adapted ? paneTitle(m, leaf, pane) : ''));
-  const title = L.isTerminalLeaf(leaf) ? terminalTitle(record, pane) : paneTitle(m, leaf, pane);
+  const adaptedTitle = useViewsOf(() => (adapted ? paneTitle(m, leaf, pane) : ''));
+  const title = L.isTerminalLeaf(leaf) ? terminalTitle(record, pane) : adapted ? adaptedTitle : paneTitle(m, leaf, pane);
   // What a plugin pane's body says here: its state beside the title, its
   // actions before the pane's own (ui/PaneHeaderSlot.tsx).
   const content = usePaneHeaderContent(usePaneHeaderStore(adapted || L.isPreviewLeaf(leaf) ? paneHeaderKey(m, pane) : undefined));
@@ -122,7 +118,7 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
       : [...content.status, <PaneZoomLevel key="zoom" percent={zoomPercent} onReset={() => void resetPaneZoom(paneEl())} />];
   const onRename = L.isTerminalLeaf(leaf)
     ? () => startPaneRename(m, pane)
-    : adapted
+    : adapted && activePlugin
       ? (() => {
           const { def, on } = paneView(adapted.plugin, adapted.kind, m);
           return on && def?.startRename ? () => def.startRename!(m, adapted) : undefined;
@@ -140,7 +136,7 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
   }, []);
   // A panel shown as this pane draws the panel's header (panelHeader.tsx),
   // with the pane's menu, Move to Sidebar and Close in it.
-  const panel = adapted && paneView(adapted.plugin, adapted.kind, m).on ? panelOfView(adapted) : undefined;
+  const panel = adapted && activePlugin && paneView(adapted.plugin, adapted.kind, m).on ? panelOfView(adapted) : undefined;
   const place = useMemo<PanelPanePlace | undefined>(
     () =>
       panel && adapted
@@ -192,7 +188,7 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
         </>
       ) : adapted ? (
         <PanelPanePlace.Provider value={place ?? null}>
-          <PluginHeading m={m} pane={pane} view={adapted} home={home} contentStatus={status} />
+          <PluginHeading m={m} pane={pane} view={adapted} home={home} contentStatus={status} activePlugin={activePlugin} />
         </PanelPanePlace.Provider>
       ) : L.isPreviewLeaf(leaf) ? (
         <>
@@ -336,9 +332,9 @@ function TerminalHeading({
   viewStatus: readonly React.ReactNode[];
 }) {
   const record = useTerms((s) => s.machines[m]?.terminals[terminal]);
+  const cwd = useTerms(() => terms.directory(m, terminal));
   const agent = agentOf(record);
   const status = agentStatus(record);
-  const cwd = terms.directory(m, terminal);
   return (
     <>
       {status && <StatusDot status={status} />}
@@ -377,21 +373,23 @@ function PluginHeading({
   view,
   home,
   contentStatus = [],
+  activePlugin,
 }: {
   m: string;
   pane: string;
   view: L.PluginView;
   home?: string;
   contentStatus?: readonly React.ReactNode[];
+  activePlugin?: PluginDef;
 }) {
-  const { def, on } = paneView(view.plugin, view.kind, m);
+  const resolved = activePlugin ? paneView(activePlugin.id, view.kind, m) : undefined;
   const d = useDescribeView(m, view);
   const status = useViewStatus(m, view);
-  if (on && def?.header) {
-    const Header = def.header;
+  if (resolved?.on && resolved.def?.header) {
+    const Header = resolved.def.header;
     return (
       <>
-        <PluginBoundary plugin={pluginName(view.plugin)} pluginId={view.plugin} compact resetKey={JSON.stringify(view)}>
+        <PluginBoundary plugin={pluginName(activePlugin!.id)} pluginId={view.plugin} compact resetKey={JSON.stringify(view)}>
           <Header m={m} pane={pane} view={view} home={home} />
         </PluginBoundary>
         <PaneHeaderStatus status={contentStatus} />

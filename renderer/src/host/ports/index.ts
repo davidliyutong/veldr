@@ -6,7 +6,7 @@ import type { DownloadsPort } from './downloads';
 import type { ForwardsPort, HubsPort, ProfilesPort } from './extensions';
 import type { FileDropPort } from './fileDrop';
 import type { FolderQueuePort } from './folderQueue';
-import type { FullDiskAccessPort } from './fullDiskAccess';
+import type { PrivacyPort } from './privacy';
 import type { HapticsPort } from './haptics';
 import type { MaterialPort } from './material';
 import type { MenuPort } from './menu';
@@ -23,7 +23,7 @@ export type { DownloadsPort } from './downloads';
 export type { ForwardsPort, HubsPort, ProfilesPort } from './extensions';
 export type { FileDropPort } from './fileDrop';
 export type { FolderQueuePort } from './folderQueue';
-export type { FullDiskAccessPort } from './fullDiskAccess';
+export type { PrivacyPort } from './privacy';
 export type { HapticsPort } from './haptics';
 export type { MaterialPort } from './material';
 export type { MenuPort } from './menu';
@@ -46,7 +46,7 @@ export interface HostPorts {
   readonly haptics: HapticsPort;
   readonly fileDrop: FileDropPort;
   readonly folderQueue: FolderQueuePort;
-  readonly fullDiskAccess: FullDiskAccessPort;
+  readonly privacy: PrivacyPort;
   readonly vault: VaultPort;
   readonly speech: SpeechPort;
   /** Embedded browser pane host integration (native WebContentsView on desktop). */

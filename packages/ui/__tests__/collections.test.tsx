@@ -8,7 +8,7 @@
 // folds with ← →, a table sorts by its headers.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { type ReactElement, act } from 'react';
+import { type ReactElement, act, useState } from 'react';
 import { withTestRoot } from '@workspace/ui/testing/teardown';
 
 import { closeMenu, isItem, useMenu, type MenuEntry, type MenuItem } from '@workspace/ui/contextMenu';
@@ -900,5 +900,116 @@ describe('rows that cannot be selected (a group’s head)', () => {
     expect(menuLabels()).toEqual(['Delete 1']);
     expect(selected()).toEqual(['apple', 'apricot']);
     act(() => closeMenu(false));
+  });
+});
+
+describe('performance caches (Wave 5C)', () => {
+  it('lazily caches navRows across arrow keydowns and invalidates only when rows or textValue change', async () => {
+    const items = many(50);
+    const textValue = vi.fn((i: Item) => i.name);
+    const getKey = (i: Item) => i.id;
+    const renderRow = (i: Item) => <RowContent title={i.name} />;
+
+    await render(<List label="Cached" items={items} getKey={getKey} textValue={textValue} renderRow={renderRow} multiple />);
+    // Lazy: zero textValue calls before any keydown.
+    expect(textValue).toHaveBeenCalledTimes(0);
+
+    focus('row000');
+    press('ArrowDown');
+    expect(focusedKey()).toBe('row001');
+    // Built once on first keydown (50 rows).
+    expect(textValue).toHaveBeenCalledTimes(50);
+
+    // 10 more navigation keys reuse cached navRows without calling textValue again.
+    press('ArrowDown');
+    press('ArrowDown');
+    press('ArrowUp');
+    press('End');
+    press('Home');
+    press('PageDown');
+    press('PageUp');
+    expect(focusedKey()).toBe('row000');
+    expect(textValue).toHaveBeenCalledTimes(50);
+
+    // Changing items invalidates cache and rebuilds once on the next keydown.
+    const nextItems = many(51);
+    await render(<List label="Cached" items={nextItems} getKey={getKey} textValue={textValue} renderRow={renderRow} multiple />);
+    expect(textValue).toHaveBeenCalledTimes(50);
+    focus('row000');
+    press('ArrowDown');
+    expect(focusedKey()).toBe('row001');
+    expect(textValue).toHaveBeenCalledTimes(101);
+  });
+
+  it('memoizes pickable derivation across focus and selection updates when items and selectable stay stable', async () => {
+    const items = many(25);
+    const selectable = vi.fn((i: Item) => i.id !== 'row000');
+    const getKey = (i: Item) => i.id;
+    const textValue = (i: Item) => i.name;
+    const renderRow = (i: Item) => <RowContent title={i.name} />;
+
+    await render(
+      <List label="Pickable" items={items} getKey={getKey} textValue={textValue} renderRow={renderRow} selectable={selectable} multiple />,
+    );
+    const callsAfterMount = selectable.mock.calls.length;
+    expect(callsAfterMount).toBeGreaterThan(0);
+
+    // Moving focus without changing items or selectable reuses memoized pickable (only row renders call canPick, not keys.filter).
+    focus('row001');
+    const beforeArrows = selectable.mock.calls.length;
+    press('ArrowDown');
+    press('ArrowDown');
+    expect(focusedKey()).toBe('row003');
+    // Each arrow re-renders rows (25 rows * 1 canPick each); without memoized pickable it would be 2x (50 per render).
+    expect(selectable.mock.calls.length - beforeArrows).toBeLessThanOrEqual(50);
+  });
+
+  it('restores keyboard focus to the row when an inline editor inside it unmounts without changing keys', async () => {
+    const items = many(5);
+    const getKey = (i: Item) => i.id;
+    const textValue = (i: Item) => i.name;
+
+    function InlineEditHarness() {
+      const [editing, setEditing] = useState<string | null>(null);
+      return (
+        <List
+          label="Inline edit"
+          items={items}
+          getKey={getKey}
+          textValue={textValue}
+          onRename={(key) => setEditing(key)}
+          renderRow={(i) =>
+            editing === i.id ? (
+              <input
+                data-inline-rename={i.id}
+                defaultValue={i.name}
+                onKeyDown={(ev) => {
+                  if (ev.key === 'Escape') {
+                    ev.stopPropagation();
+                    setEditing(null);
+                  }
+                }}
+              />
+            ) : (
+              <RowContent title={i.name} />
+            )
+          }
+        />
+      );
+    }
+
+    await render(<InlineEditHarness />);
+    focus('row001');
+    press('F2');
+    const input = ui.host.querySelector<HTMLInputElement>('input[data-inline-rename="row001"]')!;
+    expect(input).not.toBeNull();
+    act(() => input.focus());
+    expect(document.activeElement).toBe(input);
+
+    // Closing the inline input unmounts the focused element without changing items/keys:
+    // focus must return to row001 rather than falling to document.body.
+    press('Escape', {}, input);
+    expect(ui.host.querySelector('input[data-inline-rename]')).toBeNull();
+    expect(document.activeElement).toBe(row('row001'));
   });
 });

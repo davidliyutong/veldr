@@ -422,3 +422,22 @@ it('ignores a stale layout reply within one session', async () => {
   hub.push({ t: 'res', rid: pending.at(-1), result: { version: 4, value: doc('latest') } });
   expect(await refreshed).toBe('latest');
 });
+
+it('reloads layout on hub doc events that omit msg.terminal (matching real hub wire format)', async () => {
+  const hub = new FakeHub();
+  const doc = (name: string) => L.sharedLayout(layoutOf(workspaceOf([tab('p1')], { id: 'w1w1w1w1', name })));
+  hub.machine('m', [FakeHub.term('p1')], doc('initial'));
+  const model = hub.install();
+  model.subscribe('m');
+  await settle();
+  expect(model.layout('m')?.workspaces[0].name).toBe('initial');
+
+  // Update the server layout out-of-band (another client) and push a real hub doc event without `terminal`.
+  const fm = hub.machines.get('m')!;
+  fm.version = 2;
+  fm.layout = doc('from-other-client');
+  hub.push({ t: 'event', m: 'm', type: 'doc', data: { name: 'layout', version: 2 } });
+  await settle();
+  expect(model.layout('m')?.workspaces[0].name).toBe('from-other-client');
+  expect(model.syncedVersion('m')).toBe(2);
+});

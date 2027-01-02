@@ -3,19 +3,35 @@
    dimensions and PTY cols/rows are ALWAYS preserved untouched.
 
    --tp-f on the layer is the fraction of the pane the curtain covers, written
-   each frame while it is dragged or springs (TerminalPreviewCurtain.tsx): the
-   curtain's height and the pull pill's place follow it, without transitions
-   (the spring is the motion). The pill's and the handle's own changes ease
-   over 0.2 s, as the app's other small transitions do. */
+   each frame while it is dragged or springs (TerminalPreviewCurtain.tsx).
+   During drag/spring the curtain keeps a fixed layout height (--tp-h) and moves
+   purely via GPU-composited transform (--tp-y) while the pull pill's track
+   translates by --tp-f, committing final layout height only on settle so the
+   embedded virtualized Conversation never reflows at 60/120Hz. */
 
 .tp-layer {
   --tp-f: 0;
-  --tp-ease: cubic-bezier(0.2, 0, 0, 1);
+  --tp-h: 1;
+  --tp-y: 0%;
   position: absolute;
   inset: 0;
   pointer-events: none;
   z-index: 10;
   overflow: hidden;
+}
+
+.tp-pill-track {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  transform: translateY(calc(var(--tp-f) * 100%));
+}
+
+.tp-layer[data-dragging='true'] .tp-curtain,
+.tp-layer[data-animating='true'] .tp-curtain,
+.tp-layer[data-dragging='true'] .tp-pill-track,
+.tp-layer[data-animating='true'] .tp-pill-track {
+  will-change: transform;
 }
 
 /* Hangs below the curtain's edge (the pane's top while folded) and rides it:
@@ -24,7 +40,7 @@
    curtain folds. */
 .tp-pull-pill {
   position: absolute;
-  top: calc(var(--tp-f) * 100% + 4px);
+  top: 4px;
   left: 50%;
   transform: translateX(-50%);
   pointer-events: auto;
@@ -47,8 +63,8 @@
   box-shadow: 0 2px 8px var(--shadow);
   transition:
     border-color 0.15s ease,
-    opacity 0.16s ease,
-    transform 0.2s var(--tp-ease);
+    opacity var(--ds-motion-enter) var(--ds-motion-easing-enter),
+    transform var(--ds-motion-enter) var(--ds-motion-easing-enter);
 }
 
 .tp-layer[data-dragging='true'] .tp-pull-pill {
@@ -80,7 +96,8 @@
   top: 0;
   left: 0;
   right: 0;
-  height: calc(var(--tp-f) * 100%);
+  height: calc(var(--tp-h) * 100%);
+  transform: translateY(var(--tp-y));
   padding-bottom: 12px;
   box-sizing: border-box;
   pointer-events: auto;
@@ -366,19 +383,20 @@
   height: 4px;
   border-radius: 999px;
   background: var(--line-2);
+  transform: scaleX(1);
   transition:
     background-color 0.12s ease,
-    width 0.2s var(--tp-ease);
+    transform var(--ds-motion-enter) var(--ds-motion-easing-enter);
 }
 
 .tp-handle[data-dragging='true'] .tp-handle-grip {
   background: var(--accent);
-  width: 56px;
+  transform: scaleX(1.4);
 }
 @media (hover: hover) {
   .tp-handle:hover .tp-handle-grip {
     background: var(--accent);
-    width: 56px;
+    transform: scaleX(1.4);
   }
 }
 

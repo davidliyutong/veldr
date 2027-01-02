@@ -1,5 +1,5 @@
 import { running, testHub, testMachines } from '../../../../../backend/kernel/testing.ts';
-import { builtins } from '../../../../../backend/hosts/common/builtins.ts';
+import { builtins } from '../../../../../backend/hosts/common/source-fixtures.ts';
 import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -825,7 +825,7 @@ test('one-shot execution survives a chat withdrawal and each AI activation drain
       verifyKey: '',
       oneShot: {
         scratchRoot: join(home, 'scratch'),
-        create() {
+        async create() {
           const fake = makeFakeRuntime();
           runners.push(fake);
           const drain = fake.runtime.drainProcesses;

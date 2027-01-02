@@ -40,14 +40,14 @@ The [screenshot gallery](../../README.md#screenshots) shows every user-facing fe
 | 39 | [Nodes](39-nodes.md) | One stateless program on every machine, shared by several hubs. |
 | 40 | [Homes several hosts share](40-shared-homes.md) | Hosts sharing one home keep their runtime files apart. |
 | 41 | [Project Search](41-project-search.md) | Text search in a machine's folders. |
-| 42 | [The backend in TypeScript](42-typescript-backend.md) | The hub and the machine side as one Bun executable per platform. |
+| 42 | [Native services and TypeScript hosts](42-typescript-backend.md) | A single executable for each platform, activation and build identity. |
 | 43 | [AI Assistant](43-ai-assistant.md) | Default-off AI helpers, each on the model its purpose names. |
 | 44 | [AI providers](44-ai-providers.md) | Every way to reach a model in one list, chosen per purpose. |
 | 45 | [Desktop Web Apps and identity pools](45-web-apps.md) | Browser panes and Web Apps of the desktop app, with sessions per profile. |
 | 46 | [Remote mode and hublink](46-remote-mode.md) | hublink: paired devices reaching a hub over SSH, WSS or WebRTC. |
 | 47 | [Agent collaboration](47-agent-collab.md) | Coding agents of a workspace working together through MCP, with approvals. |
 | 48 | [Agent browser extraction and CDP automation](48-agent-browser-cdp.md) | Coding agents reading and driving browser panes, each action approved. |
-| 49 | [The command in terminals](49-terminal-command.md) | `veldr open PATH` in a terminal shows files in the window that typed there last. |
+| 49 | [The command in terminals](49-terminal-command.md) | `veldr open PATH` in a terminal shows files and opens folders as workspaces in the window that typed there last. |
 | 50 | [Database viewer](50-database-viewer.md) | Database connections and SQLite files in tabs, read-only until asked. |
 | 51 | [Whiteboard](51-whiteboard.md) | Excalidraw boards the hub keeps, in tabs. |
 | 52 | [UI components and interaction rules](52-ui-components.md) | The UI kit and what each state means. |

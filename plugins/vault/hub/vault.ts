@@ -43,7 +43,7 @@ import {
 } from './ops/proof.ts';
 import { serveAgentRequest } from './ops/requests.ts';
 import { sshSecrets } from './ops/ssh.ts';
-import type { SSHSecrets } from './contract.ts';
+import type { SSHSecrets } from '../../machines/hub/contract.ts';
 import {
   LOCK_CHECK_EVERY,
   ProofError,
@@ -183,7 +183,13 @@ export class Vault {
   }
 
   accessLog(): WorkerAccessLog {
-    this.#alog ??= new WorkerAccessLog({ db: hubDBBeside(this.path()), logger: this.ctx.logger, ...this.o.accessLog });
+    this.#alog ??= new WorkerAccessLog({
+      db: hubDBBeside(this.path()),
+      logger: this.ctx.logger,
+      pool: this.ctx.host.stateWorkerPool,
+      openWorker: this.ctx.host.worker,
+      ...this.o.accessLog,
+    });
     return this.#alog;
   }
 

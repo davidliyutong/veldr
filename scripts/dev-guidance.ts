@@ -4,6 +4,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pluginClientSource, pluginScenario, rendererBuild } from './lib/workspace.mts';
 import { datasetDeclarations, datasetInputs } from '../backend/scripts/datasets.ts';
+import { databaseInput, grammarInput } from './test-inputs.ts';
 import { REPO_ROOT } from './lib/runner-utils.ts';
 
 function pluginId(path: string) {
@@ -103,16 +104,18 @@ export function guidance(files: string[], root = REPO_ROOT, plugins = pluginImpa
   };
   for (const file of files) {
     if (pluginScenario(file)) continue;
-    if (file.startsWith('native/pty-holder/') || file.startsWith('backend/machine/termcore/'))
+    if (grammarInput(file)) add(file, 'make test-grammars', 'Verify every grammar with the highlighter used by the clients.');
+    if (databaseInput(file)) add(file, 'make test-databases', 'Exercise the database drivers against disposable Docker servers.');
+    if (file.startsWith('native/veldr-holder/') || file.startsWith('native/termcore/') || file.startsWith('backend/machine/termcore/'))
       add(
         file,
         'cd backend && EXTENDED_TESTS=1 bun test machine/termcore',
         'Verify live adoption, holder HELLO and persistent exit records on Linux and macOS.',
       );
-    if (file === 'e2e/cloud-mobile.test.ts' || file.startsWith('native/rtc/'))
+    if (file === 'e2e/cloud-mobile.test.ts' || file.startsWith('native/rust/'))
       add(
         file,
-        'native/build.sh release rtc && bun test e2e/cloud-mobile.test.ts',
+        'native/build.sh release native && bun test e2e/cloud-mobile.test.ts',
         'Pairing, WebRTC and revocation are outside the unit suites.',
       );
     const snapshot = file === 'spec/hub-api/snapshot.json' || /^plugins\/[^/]+\/hub-api\.json$/.test(file);
@@ -229,14 +232,13 @@ export function guidance(files: string[], root = REPO_ROOT, plugins = pluginImpa
       file === 'renderer/playground.html' ||
       file.startsWith('e2e/harness/playground') ||
       file === 'e2e/inspect.ts' ||
-      file === 'e2e/tests/playground-inspection.spec.ts' ||
       file === 'packages/desktop-contract/src/contract/inspectionRpc.ts' ||
       file.startsWith('renderer/src/pages/playground')
     )
       add(
         file,
-        "make e2e E2E_ARGS='tests/playground-inspection.spec.ts'",
-        'Check isolated input and screenshot consent, stale targets and cancellation.',
+        'bun scripts/dev.ts playground --check',
+        'Check isolated playground geometry, input and screenshot consent, stale targets and cancellation.',
       );
     const matrix =
       playgroundSource(file) ||
@@ -287,6 +289,8 @@ export function guidance(files: string[], root = REPO_ROOT, plugins = pluginImpa
     for (const dataset of datasets) {
       if (datasetInputs(dataset).has(file)) add(file, 'bun scripts/dev.ts dataset ' + dataset.id, dataset.comparison);
     }
+    if (file.startsWith('backend/kernel/machines/transport/') || file === 'backend/scripts/build.ts')
+      add(file, 'make it', 'Check the packaged host over SSH, including takeover and launch environment isolation.');
     if (file.startsWith('backend/shared/artifacts/') || file.startsWith('plugins/ai/shared/models/') || file.startsWith('plugins/deps/'))
       add(
         file,
@@ -303,7 +307,9 @@ export function guidance(files: string[], root = REPO_ROOT, plugins = pluginImpa
         if (plugin.scenarios.includes(path)) addScenario(path, path);
         continue;
       }
-      if (plugin.integration && !pluginClientSource(path))
+      if (path === 'plugins/gui/hub/__tests__/latency.test.ts')
+        add(path, 'make test-gui-latency', 'Run the optional display latency scenarios in Docker.');
+      else if (plugin.integration && !databaseInput(plugin.integration) && !pluginClientSource(path))
         add(
           path,
           'make it',

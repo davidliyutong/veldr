@@ -101,6 +101,8 @@ export function keyInput(ev: KeyLike, o: KeyOptions = {}): KeyInput | undefined 
   const mac = o.mac ?? isMac;
   if (ev.isComposing || ev.keyCode === 229) return;
   if (ev.metaKey) return;
+  // Chromium emits paste only if keydown was not consumed by the encoder.
+  if (!mac && ev.ctrlKey && ev.shiftKey && !ev.altKey && ev.code === 'KeyV') return;
   if (ev.key === 'Dead' || ev.key === 'Process') return;
   const action = ev.type === 'keyup' ? 'release' : ev.repeat ? 'repeat' : 'press';
   // AltGr types characters (and reports Ctrl+Alt on Windows).

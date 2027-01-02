@@ -1,17 +1,8 @@
 import { describe, expect, test } from 'bun:test';
-import { EventEmitter } from 'node:events';
-import { duplexPair, PassThrough } from 'node:stream';
+import { duplexPair } from 'node:stream';
 import { Op, readLine, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
-import {
-  QuicFrameDecoder,
-  QuicFrameType,
-  QuicMux,
-  encodeQuicEvent,
-  encodeQuicFrame,
-  type QuicCommand,
-  type QuicHelperProcess,
-  type QuicStdioFrame,
-} from '#shared/proto/quicmux.ts';
+import type { StreamMux } from '#shared/proto/mux.ts';
+import { Session as Yamux } from '#shared/proto/yamux.ts';
 import { fakeAgent, localSpec, sshSpec, waitFor, type FakeAgent, type FakeAgentOptions } from '../testing.ts';
 
 const flush = () => new Promise<void>((r) => setTimeout(r, 0));
@@ -19,95 +10,30 @@ import { Machine, type Dialer, type StreamHandler } from './machine.ts';
 import type { State } from './spec.ts';
 import { closeStream, Session } from './transport/session.ts';
 
-/** Creates an in-memory connected pair of QuicMux instances (client + server)
- * wired over two cross-connected PassThrough helpers for deterministic tests. */
-async function quicMuxPair(): Promise<{ client: QuicMux; server: QuicMux; kill: () => void }> {
-  const clientStdin = new PassThrough();
-  const clientStdout = new PassThrough();
-  const serverStdin = new PassThrough();
-  const serverStdout = new PassThrough();
-  const clientEmitter = new EventEmitter();
-  const serverEmitter = new EventEmitter();
-
-  let dead = false;
-  let nextClientStreamId = 0;
-  let nextServerStreamId = 1;
-
-  const wireSide = (fromStdin: PassThrough, toOwnStdout: PassThrough, toPeerStdout: PassThrough, allocStreamId: () => number) => {
-    const dec = new QuicFrameDecoder();
-    fromStdin.on('data', (chunk: Buffer) => {
-      if (dead) return;
-      dec.push(chunk, (frame: QuicStdioFrame) => {
-        if (dead) return;
-        if (frame.type === QuicFrameType.Cmd) {
-          const cmd = JSON.parse(Buffer.from(frame.body).toString('utf8')) as QuicCommand;
-          if (cmd.op === 'listen') {
-            toOwnStdout.write(encodeQuicEvent({ event: 'listening', port: 40000, addr: '127.0.0.1:40000', spkiSha256: 'b'.repeat(64) }));
-          } else if (cmd.op === 'dial') {
-            toOwnStdout.write(encodeQuicEvent({ event: 'connected', remoteAddr: '127.0.0.1:40000' }));
-            toPeerStdout.write(encodeQuicEvent({ event: 'connected', remoteAddr: '127.0.0.1:50000' }));
-          } else if (cmd.op === 'openStream') {
-            const streamId = allocStreamId();
-            toOwnStdout.write(encodeQuicEvent({ event: 'streamOpened', reqId: cmd.reqId, streamId, initiator: 'local' }));
-            toPeerStdout.write(encodeQuicEvent({ event: 'streamOpened', streamId, initiator: 'remote' }));
-          } else if (cmd.op === 'shutdown' || cmd.op === 'close') {
-            dead = true;
-            toPeerStdout.write(encodeQuicEvent({ event: 'closed', reason: 'peer_closed' }));
-            toOwnStdout.end();
-            toPeerStdout.end();
-          }
-        } else {
-          // STREAM_DATA, STREAM_FIN, STREAM_RESET, STREAM_CREDIT forward directly to peer
-          toPeerStdout.write(encodeQuicFrame(frame));
-        }
-      });
-    });
-  };
-
-  wireSide(clientStdin, clientStdout, serverStdout, () => {
-    const id = nextClientStreamId;
-    nextClientStreamId += 4;
-    return id;
+/** Creates an in-memory connected pair of `StreamMux` instances tagged with
+ * `kind: 'quic'` for deterministic hitless transport-upgrade unit tests. */
+async function quicMuxPair(): Promise<{ client: StreamMux; server: StreamMux; kill: () => void }> {
+  const [a, b] = duplexPair();
+  const cYm = new Yamux(a, true, { keepAliveMs: 0 });
+  const sYm = new Yamux(b, false, { keepAliveMs: 0 });
+  const asQuic = (ym: Yamux): StreamMux => ({
+    kind: 'quic',
+    get closed() {
+      return ym.closed;
+    },
+    open: () => ym.open(),
+    accept: () => ym.accept(),
+    close: () => ym.close(),
+    onClose: (fn) => ym.onClose(fn),
   });
-  wireSide(serverStdin, serverStdout, clientStdout, () => {
-    const id = nextServerStreamId;
-    nextServerStreamId += 4;
-    return id;
-  });
-
-  const clientProc: QuicHelperProcess = {
-    stdin: clientStdin,
-    stdout: clientStdout,
-    kill: () => true,
-    on: (ev, fn) => clientEmitter.on(ev, fn as (...args: unknown[]) => void),
-  };
-  const serverProc: QuicHelperProcess = {
-    stdin: serverStdin,
-    stdout: serverStdout,
-    kill: () => true,
-    on: (ev, fn) => serverEmitter.on(ev, fn as (...args: unknown[]) => void),
-  };
-
-  const client = new QuicMux({ process: clientProc, shutdownGraceMs: 0 });
-  const server = new QuicMux({ process: serverProc, shutdownGraceMs: 0 });
-
-  clientStdout.write(encodeQuicEvent({ event: 'ready', version: 1, spkiSha256: 'a'.repeat(64) }));
-  serverStdout.write(encodeQuicEvent({ event: 'ready', version: 1, spkiSha256: 'b'.repeat(64) }));
-  await Promise.all([client.start(), server.start()]);
-
-  const listening = await server.listen({ peerSpkiSha256: 'a'.repeat(64), token: 'tok' });
-  await Promise.all([client.dial({ addr: listening.addr, peerSpkiSha256: 'b'.repeat(64), token: 'tok' }), listening.connected]);
-
   return {
-    client,
-    server,
+    client: asQuic(cYm),
+    server: asQuic(sYm),
     kill() {
-      if (dead) return;
-      dead = true;
-      clientStdout.write(encodeQuicEvent({ event: 'closed', reason: 'network_drop' }));
-      serverStdout.write(encodeQuicEvent({ event: 'closed', reason: 'network_drop' }));
-      clientStdout.end();
-      serverStdout.end();
+      cYm.close();
+      sYm.close();
+      a.destroy();
+      b.destroy();
     },
   };
 }
@@ -475,5 +401,108 @@ describe('Machine transport state & hitless upgradeSession', () => {
     await done;
     expect(quicAgent.session.closed).toBe(true);
     expect(firstAgent.session.closed).toBe(true);
+  });
+
+  test('serve exits ready immediately when current session dies during a move dial, and scheduleDrain marks draining', async () => {
+    const dialGate = Promise.withResolvers<void>();
+    let dialStarted = false;
+    let dialCount = 0;
+    let firstAgent!: FakeAgent;
+    let secondAgent!: FakeAgent;
+    let drainedMarked = 0;
+
+    const states: State[] = [];
+    const m = new Machine(sshSpec('move-drop'), {
+      dial: async () => {
+        dialCount++;
+        if (dialCount === 1) {
+          const [a, b] = duplexPair();
+          const cYm = new Yamux(a, true, { keepAliveMs: 0 });
+          const sYm = new Yamux(b, false, { keepAliveMs: 0 });
+          const trackedMux: StreamMux & { markDraining(): void } = {
+            kind: 'yamux',
+            get closed() {
+              return cYm.closed;
+            },
+            open: () => cYm.open(),
+            accept: () => cYm.accept(),
+            close: () => cYm.close(),
+            onClose: (fn) => cYm.onClose(fn),
+            markDraining: () => {
+              drainedMarked++;
+            },
+          };
+          firstAgent = await fakeAgent(
+            {},
+            {
+              client: trackedMux,
+              server: {
+                kind: 'yamux',
+                get closed() {
+                  return sYm.closed;
+                },
+                open: () => sYm.open(),
+                accept: () => sYm.accept(),
+                close: () => sYm.close(),
+                onClose: (fn) => sYm.onClose(fn),
+              },
+              kill() {
+                cYm.close();
+                sYm.close();
+                a.destroy();
+                b.destroy();
+              },
+            },
+          );
+          return { session: firstAgent.session, platform: 'linux/amd64' };
+        }
+        dialStarted = true;
+        await dialGate.promise;
+        secondAgent = await makeAgent('yamux');
+        return { session: secondAgent.session, platform: 'linux/amd64' };
+      },
+      logger: () => {},
+      publish: (st) => void states.push(st),
+      streams: () => undefined,
+      localSupported: true,
+      timing: { drainGraceMs: 50, sessionRetryMs: 15 },
+    });
+
+    const ac = new AbortController();
+    const done = m.run(ac.signal);
+    await waitFor('initial ready', () => m.ready);
+
+    // Trigger a manual reconnect move; hold the replacement dial pending.
+    expect(m.reconnect()).toBe(true);
+    await waitFor('replacement dial started', () => dialStarted);
+    expect(m.ready).toBe(true);
+
+    // Kill the predecessor while replacement dial is still blocked.
+    firstAgent.kill();
+    await waitFor(
+      'exited ready immediately while move dial is still pending',
+      () => !m.ready && m.state().status === 'connecting' && !m.connected,
+    );
+
+    // Complete replacement dial -> returns to ready seamlessly on secondAgent.
+    dialGate.resolve();
+    await waitFor('recovered to ready on replacement session', () => m.ready && m.live() === secondAgent.session);
+
+    // Upgrade marks the superseded session as draining.
+    const quic = await makeAgent('quic');
+    // Also verify markDraining fires on a session with markDraining() when upgraded.
+    const third = await makeAgent('yamux');
+    const spy = third.session;
+    let spyDrained = 0;
+    spy.markDraining = () => {
+      spyDrained++;
+    };
+    expect(m.upgradeSession(spy)).toBe(true);
+    expect(m.upgradeSession(quic.session)).toBe(true);
+    expect(spyDrained).toBe(1);
+    expect(drainedMarked).toBe(0); // firstAgent was already closed before adoption
+
+    ac.abort();
+    await done;
   });
 });

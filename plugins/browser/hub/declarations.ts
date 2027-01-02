@@ -12,6 +12,7 @@ export const declarations = declareHub(manifest, {
     { method: 'PUT', path: '/api/m/:id/p/browser/forwards/:port', guard: true, events: ['browser.forward_set'] },
     { method: 'DELETE', path: '/api/m/:id/p/browser/forwards/:port', guard: true, events: ['browser.forward_stop'] },
     { method: 'POST', path: '/api/m/:id/p/browser/forwards/:port/disable', guard: true, events: ['browser.forward_disable'] },
+    { method: 'GET', path: '/api/m/:id/p/browser/connect', kind: 'ws', guard: true },
     { method: 'GET', path: '/api/m/:id/p/browser/listening', guard: true },
     { method: 'POST', path: '/api/m/:id/p/browser/listening/:port/stop', guard: true, events: ['browser.listener_stop'] },
   ],

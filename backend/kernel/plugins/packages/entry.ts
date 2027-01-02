@@ -1,11 +1,12 @@
+import { hubWorker } from '#shared/lib/hub-worker.ts';
 import { z } from 'zod';
 import type { Distribution } from '#shared/plugins/archive.ts';
-import { packageHost } from '#shared/plugins/dependencies.ts';
+import { requirements, packageHost } from '#shared/plugins/dependencies.ts';
 import { sourceManifest } from '#shared/plugins/package.ts';
 import { defineProtocol } from '#shared/proto/protocol.ts';
 import { bool, number, text, validate, type Setting } from '../../config/settings/index.ts';
 import { declareHub, type Declarations } from '../declarations.ts';
-import type { CatalogEntry } from '../catalog.ts';
+import type { CorePlugin, CatalogEntry } from '../catalog.ts';
 
 // Generate the same pure declarations in the core and in the child. Only
 // the child imports the entry point. Device-only packages have no hub code.
@@ -83,6 +84,42 @@ export function declareWorkbench(input: unknown, codecs: Pick<Declarations, 'mac
   return { ...info, ...codecs };
 }
 
+// Prepare only approved bytes. Inspection and directory scans never evaluate modules.
+const services = new WeakMap<Uint8Array, CorePlugin>();
+export async function prepareService(distribution: Distribution, sdk: ReadonlyMap<string, unknown>) {
+  const { manifest: m, modules } = distribution;
+  if (!m.service) return;
+  const bytes = modules.hub!;
+  if (services.has(bytes)) return;
+  const { importModule } = await import('#shared/plugins/loader.ts');
+  const module = await importModule(bytes, m.integrity.hub, sdk);
+  const plugin: CorePlugin = module.createPlugin();
+  if (plugin.manifest.id !== m.id || plugin.declarations().id !== m.id || typeof plugin.load !== 'function')
+    throw Error('invalid service entry: ' + m.id);
+  services.set(bytes, plugin);
+}
 export function packageEntry(distribution: Distribution): CatalogEntry {
+  const m = distribution.manifest;
+  if (m.service) {
+    const plugin = services.get(distribution.modules.hub!);
+    if (!plugin) throw Error('service was not admitted: ' + m.id);
+    const manifest = {
+      ...plugin.manifest,
+      hub: { ...m.hub!, requires: Object.keys(requirements(m)).filter((id) => !m.hub?.uses?.includes(id)) },
+    };
+    const worker: typeof hubWorker = (config) => {
+      if (!m.hub?.stateWorker || config.kind !== m.id) throw Error('unknown plugin worker');
+      return hubWorker({ kind: 'package', config, bytes: distribution.modules.hub!, integrity: m.integrity.hub });
+    };
+    return {
+      manifest,
+      distribution,
+      declarations: () => plugin.declarations(),
+      async load() {
+        const instance = await plugin.load();
+        return { activate: (ctx) => instance.activate({ ...ctx, host: { ...ctx.host, worker, stateWorkerPool: undefined } }) };
+      },
+    };
+  }
   return { ...packageMetadata(distribution.manifest, distribution.digest), extension: distribution };
 }

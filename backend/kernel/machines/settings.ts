@@ -20,7 +20,7 @@ export const settings = defineModule({
       order: 10,
       flag: 'machine-download',
       usage:
-        "whether a machine downloads its build (the TypeScript machine executable of the hub's release) from the release itself, checked by its digest; else, and when it cannot, the hub uploads it",
+        "whether the machine downloads its verified build directly from the hub's release. The hub uploads it when disabled or unavailable",
     }),
     [TRANSPORT]: enumOf(TRANSPORT_MODES, {
       owner: 'backend',

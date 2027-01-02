@@ -8,12 +8,16 @@ import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { MessageChannel, type MessagePort } from 'node:worker_threads';
 import { nativeDevFile } from '../../backend/shared/lib/nativefile';
+import { resolveNativeAddonSync } from '../../backend/shared/native/index';
 import type { HubStart, ToHub } from '../../backend/hosts/desktop/control';
 import { muxChild } from '../../backend/hosts/desktop/mux';
 import {
+  batchedElectronPort,
   nodePort,
   serveHublinkChannel as serveChannel,
   serveHublinkRequest as serveRequest,
+  type Channel as HubChannel,
+  type ElectronPort,
   type NodePort,
   type Port,
 } from '../../backend/shared/proto/hublink/bridge';
@@ -28,7 +32,6 @@ import {
   DesktopError,
   isChannelId,
   nodeInstance,
-  resolveRtcBin,
   stdioChild,
   userHome,
   verifyKey,
@@ -204,6 +207,34 @@ test('the hub starts with what the main process holds for it, and answers the sh
   await host.stop();
 });
 
+test('only the current pause can restart the workspace, once and without replacing the hub', async () => {
+  const { s, children } = spawner(['ready']);
+  const actions: Array<(() => void) | undefined> = [];
+  const host = new HubHost({
+    spawner: s,
+    start: START,
+    lost: () => assert.fail('lost'),
+    workspaceChanged: (retry) => actions.push(retry),
+  });
+  await host.start();
+  const child = children[0];
+  child.emit('message', { t: 'workspacePaused', generation: 3 });
+  const stale = host.retryWorkspace;
+  assert.ok(stale);
+  child.emit('message', { t: 'ready' });
+  assert.equal(host.retryWorkspace, undefined);
+  child.emit('message', { t: 'workspacePaused', generation: 4 });
+  const restart = actions.at(-1);
+  assert.ok(restart);
+  stale();
+  restart();
+  restart();
+  assert.deepEqual(actions, [stale, undefined, restart, undefined]);
+  assert.deepEqual(child.got.slice(1), [{ t: 'restartWorkspace', generation: 4 }]);
+  assert.equal(children.length, 1);
+  await host.stop();
+});
+
 test("a window's request reaches the hub with the origin of the page that made it as its Origin, in place of its own", async () => {
   const { s } = spawner(['ready'], async (req) => Response.json({ origin: req.headers.get('origin') }));
   const host = new HubHost({ spawner: s, start: START, lost: () => assert.fail('lost') });
@@ -237,13 +268,105 @@ test('a hub that cannot start fails the start, and is not started again', async 
   const silent = spawner(['silent']);
   const slow = new HubHost({ spawner: silent.s, start: START, lost: () => {}, startMs: 30 });
   const starting = slow.start();
-  assert.equal((await slow.fetch('/api/ui/settings')).status, 503);
+  let uiSettled = false;
+  const uiReq = slow.fetch('/api/ui/settings').then((res) => {
+    uiSettled = true;
+    return res;
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(uiSettled, false, 'uiPath request waits on the initial boot gate');
   t.mock.timers.tick(30);
   await assert.rejects(starting, (e: unknown) => e instanceof DesktopError && e.key === 'desktop.hubTimeout');
+  assert.equal((await uiReq).status, 503);
   t.mock.timers.tick(500);
   await new Promise((r) => setImmediate(r));
   assert.equal(silent.children[0].killed, true);
   assert.equal(silent.children.length, 1);
+});
+
+test('uiPath requests and channels wait during initial boot and succeed on ready, but fail immediately on recovery or replacement', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { s, children } = spawner(['silent'], undefined, 'stay');
+  const host = new HubHost({ spawner: s, start: START, lost: () => assert.fail('lost'), maxRestarts: 3, restartWindowMs: 60_000 });
+
+  // 1. Initial boot: both HTTP (/api/ui/settings) and WS (/api/ui/ws) wait on the
+  //    initial boot gate and succeed as soon as the first hub emits ready.
+  const starting = host.start();
+  let settingsSettled = false;
+  const initialSettings = host.fetch('/api/ui/settings').then((res) => {
+    settingsSettled = true;
+    return res;
+  });
+  const initialWsOpen = Promise.withResolvers<string>();
+  const initialWsClosed = Promise.withResolvers<void>();
+  let wsOpened = false;
+  let wsClosed = false;
+  const ws = host.channel('/api/ui/ws', {
+    open: () => {
+      wsOpened = true;
+      ws.send('hello');
+    },
+    message: (d) => initialWsOpen.resolve(String(d)),
+    close: () => {
+      wsClosed = true;
+      initialWsClosed.resolve();
+    },
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(settingsSettled, false);
+  assert.equal(wsOpened, false);
+  assert.equal(wsClosed, false);
+
+  children[0].emit('message', { t: 'ready' });
+  await starting;
+  const settingsRes = await initialSettings;
+  assert.equal(settingsRes.status, 200);
+  assert.deepEqual(await settingsRes.json(), { url: `${APP_ORIGIN}/api/ui/settings`, host: APP_HOST });
+  assert.equal(await initialWsOpen.promise, 'hello');
+  ws.close();
+  await initialWsClosed.promise;
+
+  const expectUiRejected = async (label: string) => {
+    assert.equal((await host.fetch('/api/ui/settings')).status, 503, `${label}: /api/ui/settings`);
+    const closed = Promise.withResolvers<string>();
+    host.channel('/api/ui/ws', {
+      open: () => closed.reject(new Error(`${label}: /api/ui/ws opened unexpectedly`)),
+      message: () => {},
+      close: () => closed.resolve('closed'),
+    });
+    assert.equal(await closed.promise, 'closed', `${label}: /api/ui/ws`);
+    // Let the peer MessagePort close event clear refuseChannel's close-wait timer
+    // while this test's mock timers are still active.
+    await new Promise((r) => setImmediate(r));
+  };
+
+  // 2. Crash recovery: uiPath rejects immediately during both backoff and recovery boot,
+  //    while non-uiPath requests still wait for the recovered hub.
+  children[0].exit(9);
+  await expectUiRejected('recovery backoff');
+  t.mock.timers.tick(500);
+  assert.equal(children.length, 2, 'recovery child forked and currently booting');
+  await expectUiRejected('recovery booting');
+
+  const apiDuringRecovery = host.fetch('/api/machines');
+  children[1].emit('message', { t: 'ready' });
+  assert.equal((await apiDuringRecovery).status, 200);
+
+  // 3. Development replacement: uiPath rejects immediately while stopping the old child
+  //    (replacing) and while booting the replacement child (development).
+  const restarting = host.restart();
+  await expectUiRejected('development replacing');
+  children[1].exit(0);
+  assert.equal(children.length, 3, 'replacement child forked and currently booting');
+  await expectUiRejected('development booting');
+
+  children[2].emit('message', { t: 'ready' });
+  await restarting;
+  assert.equal((await host.fetch('/api/ui/settings')).status, 200);
+
+  const stopping = host.stop(30);
+  t.mock.timers.tick(30);
+  await stopping;
 });
 
 test('a crash restarts the hub, the requests meanwhile wait for it; crashing on and on gives up', async (t) => {
@@ -574,162 +697,156 @@ test('HubHost.restart cancels a pending crash-backoff retry without forking a du
   await host.stop();
 });
 
-test('resolveRtcBin follows ENV -> hub sibling -> dev dist/native priority across platforms and degrades gracefully', () => {
-  const rtcEnvKey = `${ENV_PREFIX}RTC_BIN`;
-  const envPath = `/custom/${SLUG}-rtc`;
+test('resolveNativeAddonSync follows ENV -> hub sibling -> dev dist/native priority for Electron Main', () => {
+  const nativeEnvKey = `${ENV_PREFIX}NATIVE_ADDON`;
+  const envPath = `/custom/${SLUG}-native.node`;
   const macHubBin = `/Applications/App.app/Contents/Helpers/${SLUG}`;
-  const macSibling = `/Applications/App.app/Contents/Helpers/${SLUG}-rtc`;
-  const devPath = '/repo/dist/native/rtc-darwin-arm64';
+  const macSibling = `/Applications/App.app/Contents/Helpers/${SLUG}-native.node`;
+  const devDir = '/repo/dist/native';
+  const devPath = '/repo/dist/native/native-darwin-arm64.node';
 
-  // 1. Explicit env var wins when present and existing.
+  // 1. Explicit env var wins when set.
   assert.equal(
-    resolveRtcBin({
-      env: { [rtcEnvKey]: `  ${envPath}  ` },
+    resolveNativeAddonSync({
+      env: { [nativeEnvKey]: `  ${envPath}  ` },
       hubBin: macHubBin,
-      repoRoot: '/repo',
-      isPackaged: false,
+      devDir,
+      standalone: false,
       platform: 'darwin',
       arch: 'arm64',
       exists: (p) => p === envPath || p === macSibling || p === devPath,
-    }),
+    })?.path,
     envPath,
   );
 
-  // 2. Missing or blank env var falls through to bundled sibling next to hub executable.
+  // 2. Blank env var falls through to bundled sibling next to hub executable.
   assert.equal(
-    resolveRtcBin({
-      env: { [rtcEnvKey]: '/missing/rtc' },
+    resolveNativeAddonSync({
+      env: { [nativeEnvKey]: '   ' },
       hubBin: macHubBin,
-      repoRoot: '/repo',
-      isPackaged: false,
+      devDir,
+      standalone: false,
       platform: 'darwin',
       arch: 'arm64',
       exists: (p) => p === macSibling || p === devPath,
-    }),
+    })?.path,
     macSibling,
   );
   assert.equal(
-    resolveRtcBin({
-      env: { [rtcEnvKey]: '   ' },
+    resolveNativeAddonSync({
+      env: { [nativeEnvKey]: '/untrusted/addon.node' },
       hubBin: `/opt/app/resources/bin/${SLUG}`,
-      repoRoot: '/repo',
-      isPackaged: true,
+      devDir: null,
+      standalone: true,
       platform: 'linux',
-      exists: (p) => p === `/opt/app/resources/bin/${SLUG}-rtc`,
-    }),
-    `/opt/app/resources/bin/${SLUG}-rtc`,
+      isMusl: false,
+      exists: (p) => p === `/opt/app/resources/bin/${SLUG}-native.node`,
+    })?.path,
+    `/opt/app/resources/bin/${SLUG}-native.node`,
   );
 
-  // 3. Windows uses .exe extension and win32 path semantics.
+  // 3. Windows uses win32 path semantics with .node extension.
   const winHubBin = `C:\\Program Files\\App\\resources\\bin\\${SLUG}.exe`;
-  const winSibling = `C:\\Program Files\\App\\resources\\bin\\${SLUG}-rtc.exe`;
-  const winDev = 'C:\\repo\\dist\\native\\rtc-windows-amd64.exe';
+  const winSibling = `C:\\Program Files\\App\\resources\\bin\\${SLUG}-native.node`;
+  const winDevDir = 'C:\\repo\\dist\\native';
+  const winDev = 'C:\\repo\\dist\\native\\native-windows-amd64.node';
   assert.equal(
-    resolveRtcBin({
+    resolveNativeAddonSync({
       env: {},
       hubBin: winHubBin,
-      repoRoot: 'C:\\repo',
-      isPackaged: true,
+      devDir: null,
+      standalone: true,
       platform: 'win32',
       arch: 'x64',
       exists: (p) => p === winSibling,
-    }),
+    })?.path,
     winSibling,
   );
   assert.equal(
-    resolveRtcBin({
+    resolveNativeAddonSync({
       env: {},
       hubBin: winHubBin,
-      repoRoot: 'C:\\repo',
-      isPackaged: false,
+      devDir: winDevDir,
+      standalone: false,
       platform: 'win32',
       arch: 'x64',
       exists: (p) => p === winDev,
-    }),
+    })?.path,
     winDev,
   );
 
   // 4. Dev fallback is used when unpackaged, but skipped when packaged.
   assert.equal(
-    resolveRtcBin({
+    resolveNativeAddonSync({
       env: {},
       hubBin: macHubBin,
-      repoRoot: '/repo',
-      isPackaged: false,
+      devDir,
+      standalone: false,
       platform: 'darwin',
       arch: 'arm64',
       exists: (p) => p === devPath,
-    }),
+    })?.path,
     devPath,
   );
   assert.equal(
-    resolveRtcBin({
+    resolveNativeAddonSync({
       env: {},
       hubBin: macHubBin,
-      repoRoot: '/repo',
-      isPackaged: true,
+      devDir: null,
+      standalone: true,
       platform: 'darwin',
       arch: 'arm64',
       exists: (p) => p === devPath,
     }),
-    undefined,
+    null,
   );
 
-  // 5. Returns undefined cleanly when absent everywhere.
+  // 5. Returns null cleanly when absent everywhere.
   assert.equal(
-    resolveRtcBin({
+    resolveNativeAddonSync({
       env: {},
       hubBin: macHubBin,
-      repoRoot: '/repo',
-      isPackaged: false,
+      devDir,
+      standalone: false,
       platform: 'darwin',
       arch: 'arm64',
       exists: () => false,
     }),
-    undefined,
+    null,
   );
 });
 
-test('resolveRtcBin checks real regular files on disk and HubHost forwards optional rtcBin in HubStart', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'hub-rtc-bin-'));
+test('resolveNativeAddonSync checks real regular files on disk', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hub-native-bin-'));
   try {
-    const binName = nativeDevFile('rtc');
-    const webrtcDir = join(dir, 'dist', 'native');
-    mkdirSync(webrtcDir, { recursive: true });
-    // A directory at the candidate path must not be mistaken for a binary.
-    const fakeDirAsEnv = join(dir, 'not-a-file');
-    mkdirSync(fakeDirAsEnv);
+    const binName = nativeDevFile('native');
+    const nativeDir = join(dir, 'dist', 'native');
+    mkdirSync(nativeDir, { recursive: true });
     assert.equal(
-      resolveRtcBin({
-        env: { [`${ENV_PREFIX}RTC_BIN`]: fakeDirAsEnv },
-        repoRoot: dir,
-        isPackaged: false,
+      resolveNativeAddonSync({
+        env: {},
+        execPath: join(dir, 'missing-exe'),
+        resourcesPath: null,
+        devDir: nativeDir,
+        standalone: false,
       }),
-      undefined,
+      null,
     );
 
-    const rtcPath = join(webrtcDir, binName);
-    writeFileSync(rtcPath, '#!/bin/sh\n');
-    const resolved = resolveRtcBin({ env: {}, repoRoot: dir, isPackaged: false });
-    assert.equal(resolved, rtcPath);
+    const nativePath = join(nativeDir, binName);
+    writeFileSync(nativePath, 'placeholder');
+    const resolved = resolveNativeAddonSync({
+      env: {},
+      execPath: join(dir, 'missing-exe'),
+      resourcesPath: null,
+      devDir: nativeDir,
+      standalone: false,
+    });
+    assert.equal(resolved?.path, nativePath);
 
-    // HubHost forwards rtcBin in HubStart when found.
-    const withRtc = spawner(['ready']);
-    const startWithRtc: HubStart = { ...START, ...(resolved ? { rtcBin: resolved } : {}) };
-    const hostA = new HubHost({ spawner: withRtc.s, start: startWithRtc, lost: () => assert.fail('lost') });
-    await hostA.start();
-    assert.deepEqual(withRtc.children[0].got[0], { t: 'start', start: { ...START, rtcBin: rtcPath } });
-    await hostA.stop();
-
-    // HubHost starts cleanly without rtcBin when absent (graceful degradation).
-    const absent = resolveRtcBin({ env: {}, repoRoot: join(dir, 'empty'), isPackaged: false });
-    assert.equal(absent, undefined);
-    const withoutRtc = spawner(['ready']);
-    const startWithoutRtc: HubStart = { ...START, ...(absent ? { rtcBin: absent } : {}) };
-    const hostB = new HubHost({ spawner: withoutRtc.s, start: startWithoutRtc, lost: () => assert.fail('lost') });
-    await hostB.start();
-    assert.deepEqual(withoutRtc.children[0].got[0], { t: 'start', start: START });
-    await hostB.stop();
+    const host = new HubHost({ spawner: spawner(['ready']).s, start: START, lost: () => assert.fail('lost') });
+    await host.start();
+    await host.stop();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -867,6 +984,149 @@ test('HubHost.request over stdioChild uses direct mux stream with zero MessageCh
   assert.equal(postRes.status, 200);
   assert.deepEqual(await postRes.json(), { method: 'POST', path: '/api/m/local/upload', bytes: payload.byteLength });
   assert.equal(pairCalls, 0, 'HubHost.request over stdioChild must not allocate any MessageChannel pair');
+
+  await host.stop();
+});
+
+test('HubHost.connect with batchedElectronPort streams raw batches over stdioChild while HubHost.channel stays decoded', async () => {
+  const toChild = new PassThrough();
+  const fromChild = new PassThrough();
+  const stderr = new PassThrough();
+  const ee = new EventEmitter();
+  const proc = Object.assign(ee, {
+    pid: 4243,
+    stdin: toChild,
+    stdout: fromChild,
+    stderr,
+    exitCode: null as number | null,
+    signalCode: null as NodeJS.Signals | null,
+    kill() {
+      this.exitCode = 0;
+      ee.emit('close', 0, null);
+      return true;
+    },
+  }) as unknown as ChildProcess;
+
+  let rendererHubChannel: HubChannel | undefined;
+  const rendererDrained = Promise.withResolvers<void>();
+  const childMux = muxChild(toChild, fromChild);
+  childMux.on('message', (e) => {
+    const m = e.data as ToHub;
+    if (m.t === 'start') {
+      childMux.postMessage({ t: 'ready' });
+    } else if (m.t === 'channel' && e.ports[0]) {
+      const pathname = new URL(m.head.url).pathname;
+      void serveChannel(e.ports[0], m.head, async (_req, upgrade) =>
+        upgrade((ch) => {
+          if (pathname === '/renderer') {
+            rendererHubChannel = ch;
+            ch.send('你好🚀');
+            ch.send(new Uint8Array([1, 2, 3]));
+          } else {
+            ch.send('shell-plain');
+          }
+          return {
+            message(d) {
+              ch.send(d);
+            },
+            drain() {
+              if (pathname === '/renderer' && ch.buffered === 0) rendererDrained.resolve();
+            },
+          };
+        }),
+      );
+    } else if (m.t === 'stop') {
+      (proc as unknown as { exitCode: number }).exitCode = 0;
+      proc.emit('close', 0, null);
+    }
+  });
+
+  let pairCalls = 0;
+  const host = new HubHost({
+    spawner: {
+      fork: () => stdioChild(proc, (end) => nodePort(end as NodePort)),
+      pair() {
+        pairCalls++;
+        const { port1, port2 } = new MessageChannel();
+        port1.unref();
+        port2.unref();
+        return [port1, port2];
+      },
+      port: (end) => nodePort(end as NodePort),
+    },
+    start: START,
+    lost: () => assert.fail('lost'),
+  });
+
+  await host.start();
+
+  // 1. Renderer channel via batchedElectronPort uses child.openChannel directly (0 pairCalls)
+  //    and delivers raw-packed frames without Main decoding.
+  const { port1, port2 } = new MessageChannel();
+  port1.unref();
+  port2.unref();
+  const electronEnd: ElectronPort = {
+    on(event: 'message' | 'close', fn: ((e: { data: unknown }) => void) | (() => void)) {
+      if (event === 'message') port1.on('message', (data) => (fn as (e: { data: unknown }) => void)({ data }));
+      else port1.on('close', fn as () => void);
+    },
+    start() {},
+    close() {
+      port1.close();
+    },
+    postMessage(msg: unknown) {
+      port1.postMessage(msg);
+    },
+  };
+  const rawMessages: unknown[] = [];
+  const gotRenderer = Promise.withResolvers<void>();
+  port2.on('message', (data) => {
+    rawMessages.push(data);
+    gotRenderer.resolve();
+  });
+
+  await host.connect({ url: `${APP_ORIGIN}/renderer`, headers: [] }, batchedElectronPort(electronEnd));
+  assert.equal(pairCalls, 0, 'batched renderer channel must not allocate spawner.pair()');
+  await gotRenderer.promise;
+
+  // Verify the initial open + multibyte text + binary frames arrived coalesced in { t: 'raw', b }.
+  const first = rawMessages[0] as { t?: string; b?: Uint8Array };
+  assert.equal(first?.t, 'raw');
+  assert.ok(first.b instanceof Uint8Array);
+  const view = new DataView(first.b.buffer, first.b.byteOffset, first.b.byteLength);
+  const dec = new TextDecoder('utf-8', { ignoreBOM: true });
+  const unpacked: Array<{ aux: number; payload: Uint8Array }> = [];
+  for (let off = 0; off + 5 <= first.b.byteLength;) {
+    const aux = first.b[off]!;
+    const len = view.getUint32(off + 1, true);
+    off += 5;
+    unpacked.push({ aux, payload: first.b.subarray(off, off + len) });
+    off += len;
+  }
+  assert.equal(unpacked.length, 3);
+  assert.deepEqual(JSON.parse(dec.decode(unpacked[0]!.payload)), { t: 'open', protocol: '' });
+  assert.equal(dec.decode(unpacked[1]!.payload), '你好🚀');
+  assert.deepEqual([...unpacked[2]!.payload], [1, 2, 3]);
+
+  // UTF-16 str.length ('你好🚀'.length === 4) + 3 binary bytes = 7 -> ack drains hub buffered to 0!
+  assert.equal(rendererHubChannel!.buffered, 7);
+  port2.postMessage({ t: 'ack', n: 7 });
+  await rendererDrained.promise;
+  assert.equal(rendererHubChannel!.buffered, 0);
+  port2.close();
+
+  // 2. Shell's own HubHost.channel STILL receives plain decoded messages (never { t: 'raw', b }).
+  const shellMessages: Array<string | Uint8Array> = [];
+  const gotShell = Promise.withResolvers<void>();
+  const shellCh = host.channel('/shell', {
+    message(d) {
+      shellMessages.push(d);
+      gotShell.resolve();
+    },
+  });
+  await gotShell.promise;
+  assert.deepEqual(shellMessages, ['shell-plain']);
+  shellCh.close();
 
   await host.stop();
 });

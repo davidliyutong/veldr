@@ -6,14 +6,17 @@
 // only confirmation while unlocked.
 import { SettingItem } from '@host/settingItem';
 import { IconButton, List, ListRow, Switch } from '@workspace/ui';
-import { useState, useEffect, type ReactNode } from 'react';
+import { useState, useEffect, useRef, type ReactNode } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 import { confirmDialog } from '@workspace/ui/dialogState';
 import { t } from '@host/i18n';
 import { noManager } from './fields';
-import { errorText, isVaultUnlocked, removeAuthenticator, unlockVault, useVault, VaultError, type Authenticator } from './api';
+import { isVaultUnlocked, removeAuthenticator, unlockVault, useVault, VaultError, type Authenticator } from './api';
 import { registerDesktop, registerWebAuthn, verifyUser, webauthnState } from './proof';
 import { useCanUnlock, wayName } from './useWay';
+import { confirmVaultWork, runVaultWork, useVaultWork } from './work';
+
+const BIOMETRICS_WORK = 'biometrics:action';
 
 const day = (iso?: string) => (iso ? new Date(iso).toLocaleDateString() : '');
 
@@ -83,23 +86,29 @@ export function BiometricsSettings() {
   const [label, setLabel] = useState('');
   const [pass, setPass] = useState('');
   const [err, setErr] = useState('');
-  const [busy, setBusy] = useState(false);
+  const bioState = useVaultWork(BIOMETRICS_WORK);
+  const busy = bioState?.kind === 'running';
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   if (!status || status.setup) return null;
   const off = busy;
 
   const run = async (fn: () => Promise<unknown>) => {
+    if (busy) return false;
     setErr('');
-    setBusy(true);
-    try {
+    const settled = await runVaultWork(BIOMETRICS_WORK, async () => {
       await fn();
-      return true;
-    } catch (e) {
-      setErr(errorText(e));
-      return false;
-    } finally {
-      setBusy(false);
+    });
+    if (mountedRef.current) {
       setPass('');
+      if (settled?.kind === 'failed') setErr(settled.error);
     }
+    return settled?.kind === 'done';
   };
 
   // While locked, the hub does not decrypt the authenticator list: unlock first.
@@ -176,15 +185,28 @@ export function BiometricsSettings() {
   };
 
   const remove = async (a: Authenticator) => {
-    const ok = await confirmDialog({
-      title: t('vault.guard.removeTitle'),
-      message: t('vault.guard.removeMessage', { label: a.label }),
-      confirm: t('vault.guard.remove'),
-      danger: true,
-    });
-    if (ok) {
+    if (busy) return;
+    const settled = await confirmVaultWork(
+      BIOMETRICS_WORK,
+      (signal) =>
+        confirmDialog(
+          {
+            title: t('vault.guard.removeTitle'),
+            message: t('vault.guard.removeMessage', { label: a.label }),
+            confirm: t('vault.guard.remove'),
+            danger: true,
+          },
+          signal,
+        ),
+      async () => {
+        await removeAuthenticator(a.id);
+      },
+    );
+    if (!settled || !mountedRef.current) return;
+    if (settled.kind === 'done') close();
+    else if (settled.kind === 'failed') {
       close();
-      void run(() => removeAuthenticator(a.id));
+      setErr(settled.error);
     }
   };
 

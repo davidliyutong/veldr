@@ -5,9 +5,10 @@ export const manifest = {
   messageNamespaces: ['code', 'codeServer'],
   build: true,
   ui: 'lazy',
-  hub: { reload: false, defaultOff: true, requires: ['deps'] },
+  hub: { reload: false, requires: ['deps'] },
   operation: 'vscode',
   machine: true,
+  machineSockets: ['bridge.sock'],
   machineOrder: 155,
   shortcutSection: { id: 'code', order: 70 },
   shortcuts: [
@@ -17,4 +18,10 @@ export const manifest = {
     { id: 'code.reload', section: 'code', order: 40 },
     { id: 'code.stop', section: 'code', order: 50 },
   ],
+  version: '1.0.1',
+  engines: { host: '^1.0.0' },
+  api: 'workbench',
+  category: 'development',
+  entrypoints: { hub: 'hub/package.ts', machine: 'machine/package.ts', ui: 'ui/package.ts' },
+  service: true,
 } as const;

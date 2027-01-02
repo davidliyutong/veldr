@@ -75,6 +75,32 @@ export interface ByteStreamTransportOptions {
   endWritableOnClose?: boolean;
 }
 
+/** Raw byte-stream handles transferred out of a `byteStreamTransport` into
+ * Rust `NativeHublinkByteStreamBridge` before JS framing begins. */
+export interface DetachedByteStream {
+  readonly kind: TransportKind;
+  readonly maxMessage: number;
+  readonly readable: NodeJS.ReadableStream;
+  readonly writable: NodeJS.WritableStream;
+  readonly initialBytes: Uint8Array;
+  close(reason?: string): void;
+  onClose(fn: (reason: string) => void): void;
+}
+
+const DETACH_RAW_BYTE_STREAM = Symbol('hublink.detachRawByteStream');
+
+type DetachableTransport = Transport & {
+  [DETACH_RAW_BYTE_STREAM]?: () => DetachedByteStream | null;
+};
+
+/** Detaches raw Node byte streams (plus any already-buffered unread bytes, such
+ * as post-`DIAL_RELAY_MAGIC` preamble bytes) from a `byteStreamTransport` before
+ * any JS message handler attaches, returning `null` if unavailable. */
+export function detachRawByteStream(transport: Transport): DetachedByteStream | null {
+  const fn = (transport as DetachableTransport)[DETACH_RAW_BYTE_STREAM];
+  return typeof fn === 'function' ? fn() : null;
+}
+
 /** Wraps a pair of Node byte streams as a single-pipe hublink L0 Transport
  * using u32be length-prefixed framing. */
 export function byteStreamTransport(
@@ -88,15 +114,11 @@ export function byteStreamTransport(
   let messageHandler: ((msg: Uint8Array) => void) | undefined;
   const chunks = new LaneReceiver(() => finish('pre_handler_overflow'), Math.max(DEFAULT_PENDING_BYTES, maxMessage + LENGTH_PREFIX_BYTES));
   let needsDrain = false;
+  let closed = false;
+  let detached = false;
   let closeReason = '';
 
-  const finish = (reason: string) => {
-    if (!framer) return;
-    closeReason = reason;
-    framer = undefined;
-    messageHandler = undefined;
-    chunks.close();
-    drainListeners.clear();
+  const detachStreamListeners = () => {
     readable.off('data', onData);
     readable.off('end', onEnd);
     readable.off('close', onReadClose);
@@ -104,6 +126,17 @@ export function byteStreamTransport(
     writable.off('drain', onWritableDrain);
     writable.off('close', onWriteClose);
     writable.off('error', onWriteError);
+  };
+
+  const finish = (reason: string) => {
+    if (closed) return;
+    closed = true;
+    closeReason = reason;
+    framer = undefined;
+    messageHandler = undefined;
+    chunks.close();
+    drainListeners.clear();
+    detachStreamListeners();
     if (endWritableOnClose && !writableClosed(writable)) {
       try {
         writable.end();
@@ -163,9 +196,38 @@ export function byteStreamTransport(
     if (framer) readable.on('data', onData);
   }
 
+  const detach = (): DetachedByteStream | null => {
+    if (closed || detached || !framer || messageHandler) return null;
+    detached = true;
+    framer = undefined;
+    drainListeners.clear();
+    detachStreamListeners();
+    const rawParts: Uint8Array[] = [];
+    chunks.onMessage((chunk) => rawParts.push(chunk));
+    chunks.close();
+    const buffered = rawParts.length === 0 ? new Uint8Array(0) : rawParts.length === 1 ? rawParts[0]! : Buffer.concat(rawParts);
+    return {
+      kind,
+      maxMessage,
+      readable,
+      writable,
+      initialBytes: buffered,
+      close(reason = 'closed') {
+        finish(reason);
+      },
+      onClose(fn: (reason: string) => void) {
+        if (closed) {
+          queueMicrotask(() => fn(closeReason));
+          return;
+        }
+        closeListeners.add(fn);
+      },
+    };
+  };
+
   const lane: Lane = {
     send(msg: Uint8Array): boolean {
-      if (!framer) return false;
+      if (!framer || detached) return false;
       const framed = encodeLengthPrefixed(msg, maxMessage);
       try {
         const ok = writable.write(framed);
@@ -177,10 +239,10 @@ export function byteStreamTransport(
       }
     },
     onDrain(fn: () => void): void {
-      if (framer) drainListeners.add(fn);
+      if (framer && !detached) drainListeners.add(fn);
     },
     onMessage(fn: (msg: Uint8Array) => void): void {
-      if (!framer) return;
+      if (!framer || detached) return;
       const first = !messageHandler;
       messageHandler = fn;
       if (!first) return;
@@ -197,11 +259,12 @@ export function byteStreamTransport(
       finish(reason);
     },
     onClose(fn: (reason: string) => void) {
-      if (!framer) {
+      if (closed) {
         queueMicrotask(() => fn(closeReason));
         return;
       }
       closeListeners.add(fn);
     },
-  };
+    [DETACH_RAW_BYTE_STREAM]: detach,
+  } as DetachableTransport;
 }

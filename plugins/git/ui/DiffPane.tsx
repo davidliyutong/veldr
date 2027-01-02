@@ -5,10 +5,11 @@ import { gitIndexCopyUri, indexBaseline, loadIndexCopy } from './indexCopy';
 // The index and worktree are independently editable. Commit and comparison
 // views have no working copy. Hunk commands use the displayed pair of blobs.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { saveHandlers } from '@host/saveKey';
 import { capturePlacement, withReviewedClose } from '@host/actionContext';
-import { captureMachine, captureWrite } from '@host/writeContext';
+import { captureWrite } from '@host/writeContext';
+import { useWork } from '@host/workOwner';
 import { ApiError } from '@host/http';
 import { APP_SLUG } from '@workspace/client-core/brand';
 import { ArrowDown, ArrowUp, Columns2, FileText, FoldVertical, Minus, Plus, RefreshCw, Rows2, Save, Undo2, WrapText } from 'lucide-react';
@@ -48,6 +49,7 @@ import { monacoFindKey, useMonacoFind } from '@host/editorFind';
 import { addEditorMenuItems, watchEditor } from '@host/editorMenu';
 import { FileExplorerService, serviceRegistry, type FileExplorerApi } from '@host/services';
 import { saveIndex, recoverIndex } from './indexSave';
+import { diffWorkKey, gitWork, gitWorkVisibility } from './gitWork';
 import { gitApi, errorText, isIndexConflict, type Blob, type StatusFile } from './api';
 import { baseName, diffIdentity, diffOf, discard, join, openFile, short, type DiffMode, type DiffView } from './ops';
 import { BinaryNote, MediaDiff, binaryKind, type Sides } from './BinaryDiff';
@@ -311,13 +313,22 @@ function savedSide(copy: WorkingCopy, worktree: boolean): Blob {
 // about what can be applied to an open working-tree editor.
 const editors = new WeakMap<WorkingCopy, Monaco>();
 export function registerIndexWriter() {
-  return workingCopies.registerSave(
-    'git-index',
-    async (copy, force) =>
-      !!copy.repo &&
-      !!(await saveStaged(copy, { repo: copy.repo, path: copy.path, mode: 'staged' }, force, editors.get(copy))) &&
-      !copy.dirty,
-  );
+  return workingCopies.registerSave('git-index', async (copy, force) => {
+    if (!copy.repo) return false;
+    try {
+      return !!(await saveStaged(copy, { repo: copy.repo, path: copy.path, mode: 'staged' }, force, editors.get(copy))) && !copy.dirty;
+    } catch (e) {
+      const key = diffWorkKey(copy.m, copy.repo, copy.path, 'staged');
+      if (!copy.holderCount || !gitWorkVisibility.isVisible(key)) {
+        if (isIndexConflict(e)) {
+          useStore.getState().toast(t('git.diff.stagedConflict.banner', { name: baseName(copy.path) }), undefined, undefined, 'error');
+        } else {
+          useStore.getState().toast(t('git.diff.saveFailed', { error: errorText(e) }), undefined, undefined, 'error');
+        }
+      }
+      throw e;
+    }
+  });
 }
 async function saveStaged(copy: WorkingCopy, { repo, path }: DiffView, force: boolean, monaco?: Monaco) {
   const { m, model, raw } = copy;
@@ -351,22 +362,24 @@ async function saveStaged(copy: WorkingCopy, { repo, path }: DiffView, force: bo
 }
 
 // A mounted diff and a detached close dialog submit the same model
-// snapshot. Only the mounted caller can offer actions on its editor.
+// snapshot. Write authority is bound to the target machine and WorkingCopy
+// identity (never foreground placement or editor mount state), so switching
+// machines or unmounting never aborts the write chain or swallows failures.
 async function saveWorktree(
   copy: WorkingCopy,
   { repo, path }: DiffView,
-  force: boolean | 'recreate',
-  view?: { current: () => boolean; conflict: (missing: boolean) => void; retry: () => void },
+  force: boolean,
+  view?: { mounted: () => boolean; conflict: (kind: 'changed' | 'saveAs') => void; retry: () => void },
 ) {
-  const { m, model } = copy;
+  const { m, model, uri } = copy;
   if (!model || copy.disposed) return false;
-  const permitted = captureMachine(m);
+  const permitted = captureWrite(m);
   const baseline = copy.fileVersion;
   const revision = copy.revision;
   const at = model.getAlternativeVersionId();
-  const same = () => !copy.disposed && copy.model === model && copy.fileVersion === baseline;
+  const same = () => !copy.disposed && copy.model === model && copy.fileVersion === baseline && workingCopies.get(uri) === copy;
   const binding = serviceRegistry.binding(FileExplorerService) ?? (await serviceRegistry.resolveBinding(FileExplorerService));
-  const authorized = () => binding === serviceRegistry.binding(FileExplorerService) && permitted() && (!view || view.current());
+  const authorized = () => binding === serviceRegistry.binding(FileExplorerService) && permitted();
   const current = () => same() && authorized();
   const unchanged = () => current() && copy.revision === revision && model.getAlternativeVersionId() === at;
   const explorer = binding?.impl;
@@ -381,16 +394,27 @@ async function saveWorktree(
     return authorized() && !copy.dirty;
   } catch (e) {
     if (!current()) return false;
-    if (view && explorer.isConflictError?.(e)) {
-      view.conflict(!e.current.exists);
+    const issue = explorer.saveIssue?.(e);
+    if (issue) {
+      if (view?.mounted()) view.conflict(issue.kind);
+      else {
+        useStore
+          .getState()
+          .toast(
+            t(issue.kind === 'saveAs' ? 'git.diff.unavailable' : 'git.diff.conflict', { name: baseName(path) }),
+            undefined,
+            undefined,
+            'error',
+          );
+      }
       return false;
     }
     const again =
-      view && explorer.isPartialWriteError?.(e)
+      view?.mounted() && explorer.isPartialWriteError?.(e)
         ? {
             label: t('git.saveAgain'),
             run: () => {
-              if (unchanged()) view.retry();
+              if (unchanged() && view.mounted()) view.retry();
             },
           }
         : undefined;
@@ -401,11 +425,12 @@ async function saveWorktree(
   }
 }
 
-export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
+export function DiffPane({ m, pane, view, focused, shown: paneShown = true }: PaneViewProps) {
   const d = diffOf(view);
 
   const eolMode = useMixedLineEndings();
-  const st = useRepo(m, d.repo);
+  const liveDiff = d.mode === 'worktree' || d.mode === 'staged';
+  const st = useRepo(liveDiff ? m : undefined, liveDiff ? d.repo : undefined, paneShown);
   const host = useRef<HTMLDivElement>(null);
   const ed = useRef<{ editor: DiffEditor; monaco: Monaco; viewport: ReturnType<typeof diffViewport> }>(undefined);
   const copyRef = useRef<WorkingCopy | undefined>(undefined);
@@ -415,7 +440,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   const originalShown = useRef(false);
   const modifiedShown = useRef(false);
   const [status, setStatus] = useState<Status>({ kind: 'loading' });
-  const [conflict, setConflict] = useState<{ kind: 'index' | 'worktree'; detail?: string; missing?: boolean } | undefined>(undefined);
+  const [conflict, setConflict] = useState<{ kind: 'index'; detail?: string } | { kind: 'changed' | 'saveAs' } | undefined>(undefined);
   const [syncNotice, setSyncNotice] = useState<'index_only_overlap' | 'index_only_changed' | undefined>(undefined);
   const [rightMode, setRightMode] = useState<Blob['mode']>(undefined);
   // How the diff is shown, as chosen for every diff (diffPrefs.ts); the
@@ -443,8 +468,10 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   // writable side; a submodule commit-pointer diff has neither.
   const held = L.isHeld(pane);
   const gutter = !held && !isSubmodule;
-  const shown = useRef({ inline, fold, diffWordWrap, gutter });
-  shown.current = { inline, fold, diffWordWrap, gutter };
+  const viewOpts = useRef({ inline, fold, diffWordWrap, gutter });
+  viewOpts.current = { inline, fold, diffWordWrap, gutter };
+  const paneShownRef = useRef(paneShown);
+  paneShownRef.current = paneShown;
   const statusFilesRef = useRef(st?.status?.files);
   statusFilesRef.current = st?.status?.files;
   const statusHeadRef = useRef(st?.status?.head);
@@ -461,6 +488,8 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
     !isSymlink &&
     !(d.mode === 'staged' && isConflicted);
   const key = diffIdentity(d);
+  const workKey = diffWorkKey(m, d.repo, d.path, d.mode);
+  useWork(gitWork, workKey, { visibility: gitWorkVisibility, shown: paneShown });
   const scrollKey = diffScrollKey(m, d);
   // The latest call of show and the file shown: an earlier call's answer
   // (another file's after a switch, an older version's) is dropped, and its
@@ -469,9 +498,9 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   const keyNow = useRef(key);
   keyNow.current = key;
 
-  // One pane may display another path or remount the same model. A
-  // confirmation describes the original editor and the edit it displayed.
-  const captureDiff = () => {
+  // View-bound capture for pane-local navigation (mode switch, reload UI):
+  // requires foreground placement and the same mounted editor instance.
+  const captureDiffView = () => {
     const owner = ed.current;
     const copy = copyRef.current;
     const revision = copy?.revision;
@@ -481,6 +510,34 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
     const current = () => placed() && keyNow.current === key && ed.current === owner && copyRef.current === copy && !copy?.disposed;
     const unchanged = () => current() && copy?.revision === revision && copy?.fileVersion === baseline && indexBaseline(copy) === index;
     return { current, unchanged };
+  };
+
+  // Write-authority capture for save and Git mutation chains (saveWorktree,
+  // saveStaged, applyPatch, wholeFile): bound to captureWrite(m) and
+  // WorkingCopy identity, never foreground placement or editor mount state.
+  const captureDiffWrite = () => {
+    const owner = ed.current;
+    const copy = copyRef.current;
+    const model = copy?.model;
+    const uri = copy?.uri;
+    const gen = uri ? workingCopies.generation(uri) : 0;
+    const revision = copy?.revision;
+    const baseline = copy?.fileVersion;
+    const index = indexBaseline(copy);
+    const permitted = captureWrite(m);
+    const copyValid = () => {
+      if (!copy) return true;
+      if (!copy.disposed) return copy.model === model && workingCopies.get(uri!) === copy;
+      // A detached dirty copy auto-disposes when its save succeeds cleanly
+      // (holderCount === 0 && !dirty) without bumping replacement generation.
+      return !copy.dirty && workingCopies.generation(uri!) === gen && !workingCopies.get(uri!);
+    };
+    const writeValid = () => permitted() && copyValid();
+    const writeUnchanged = () =>
+      writeValid() &&
+      (!copy || copy.disposed || (copy.revision === revision && copy.fileVersion === baseline && indexBaseline(copy) === index));
+    const viewMounted = () => permitted() && keyNow.current === key && ed.current === owner && copyRef.current === copy && !copy?.disposed;
+    return { permitted, copy, uri, writeValid, writeUnchanged, viewMounted };
   };
 
   const show = useCallback(
@@ -545,7 +602,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       loaded.current = { head: statusHeadRef.current };
       const kind = binaryKind(s);
       if (keepDirty && source?.dirty && (kind || s.left.tooLarge || s.right.tooLarge)) {
-        setConflict({ kind: d.mode === 'staged' ? 'index' : 'worktree' });
+        setConflict({ kind: d.mode === 'staged' ? 'index' : 'changed' });
         setStatus({ kind: 'ready' });
         return;
       }
@@ -633,41 +690,54 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       const at = model.getAlternativeVersionId();
       const copy = copyRef.current;
       if (!copy || copy.model !== model) return false;
-      const target = captureDiff();
+      const uri = copy.uri;
+      const target = captureDiffWrite();
+      if (!target.writeValid()) return false;
       if (d.mode === 'staged') {
         try {
           const res = await saveStaged(copy, d, force, c.monaco);
-          if (!res || !target.current() || copy.model !== model) return false;
-          setSyncNotice(
-            res.worktreeSync === 'index_only_overlap' || res.worktreeSync === 'index_only_changed' ? res.worktreeSync : undefined,
-          );
-          return !copy.dirty && model.getAlternativeVersionId() === at;
+          if (!res || !target.writeValid()) return false;
+          if (target.viewMounted()) {
+            setSyncNotice(
+              res.worktreeSync === 'index_only_overlap' || res.worktreeSync === 'index_only_changed' ? res.worktreeSync : undefined,
+            );
+          }
+          return !copy.dirty && (copy.disposed ? !workingCopies.get(uri) : copy.model === model && model.getAlternativeVersionId() === at);
         } catch (e) {
-          if (!target.current()) return false;
+          if (!target.writeValid()) return false;
           if (isIndexConflict(e)) {
-            setConflict({ kind: 'index', detail: e.detail });
+            if (target.viewMounted()) setConflict({ kind: 'index', detail: e.detail });
+            if (!target.viewMounted() || !gitWorkVisibility.isVisible(workKey)) {
+              useStore.getState().toast(t('git.diff.stagedConflict.banner', { name: baseName(d.path) }), undefined, undefined, 'error');
+            }
             return false;
           }
           useStore.getState().toast(t('git.diff.saveFailed', { error: errorText(e) }), undefined, undefined, 'error');
           return false;
         }
       }
-      return saveWorktree(copy, d, force && conflict?.missing ? 'recreate' : force, {
-        current: target.current,
-        conflict: (missing) => {
-          setConflict({ kind: 'worktree', missing });
-          useStore.getState().toast(t('git.diff.conflict', { name: baseName(d.path) }), {
-            label: t('git.diff.reload'),
-            run: () => {
-              if (target.unchanged()) void reloadRef.current(true);
+      return saveWorktree(copy, d, force, {
+        mounted: target.viewMounted,
+        conflict: (kind) => {
+          setConflict({ kind });
+          if (kind === 'saveAs') return;
+          useStore.getState().toast(
+            t('git.diff.conflict', { name: baseName(d.path) }),
+            {
+              label: t('git.diff.reload'),
+              run: () => {
+                if (target.viewMounted() && target.writeUnchanged()) void reloadRef.current(true);
+              },
             },
-          });
+            undefined,
+            !gitWorkVisibility.isVisible(workKey) ? 'error' : undefined,
+          );
         },
         retry: () => void saveRef.current(true),
       });
       // eslint-disable-next-line react-hooks/exhaustive-deps
     },
-    [m, key, editable, show, eolMode, conflict],
+    [m, key, workKey, editable, show, eolMode],
   );
   const saveRef = useRef(save);
   saveRef.current = save;
@@ -675,7 +745,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
    * asking (docs/features/28-file-explorer.md): it is saved first, given up
    * when the user says so, or the reload does not happen. */
   const reload = async (skipPrompt = false) => {
-    const target = captureDiff();
+    const target = captureDiffView();
     if ((copyRef.current?.dirty ?? dirty) && !skipPrompt) {
       const name = baseName(d.path);
       const answer = await saveChangesDialog({
@@ -733,7 +803,8 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
         if (disposed) return;
         if (ev.type === 'save-failed') {
           const explorer = serviceRegistry.binding(FileExplorerService)?.impl;
-          if (explorer?.isConflictError?.(ev.error)) setConflict({ kind: 'worktree', missing: !ev.error.current.exists });
+          const issue = explorer?.saveIssue?.(ev.error);
+          if (issue) setConflict({ kind: issue.kind });
           else if (isIndexConflict(ev.error)) setConflict({ kind: 'index', detail: ev.error.detail });
           return;
         }
@@ -759,7 +830,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
     (async () => {
       const el = host.current;
       if (!el) return;
-      created = await createDiffEditor(el, { readOnly: !editable, originalEditable: false, ...viewOptions(shown.current) });
+      created = await createDiffEditor(el, { readOnly: !editable, originalEditable: false, ...viewOptions(viewOpts.current) });
       if (disposed) return created.editor.dispose();
       void addDiffGutterActions(diffGutterActions());
       const { monaco, editor } = created;
@@ -808,7 +879,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       target = original.uri.toString();
       gutterTargets.set(target, onGutter);
       // A choice made while the editor was being made.
-      editor.updateOptions(viewOptions(shown.current));
+      editor.updateOptions(viewOptions(viewOpts.current));
       const chord = monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS;
       // The read-only left side saves the right side too.
       keys = [editor.getModifiedEditor(), editor.getOriginalEditor()].map((side) => side.onKeyDown((e) => saveKeys.editor(e, chord)));
@@ -857,7 +928,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       }
       if (disposed) return;
       viewport.ready();
-      if (focused) modEditor.focus();
+      if (focused && paneShownRef.current) modEditor.focus();
     })();
     return () => {
       disposed = true;
@@ -894,14 +965,23 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
     ed.current?.editor.getModifiedEditor().updateOptions({ readOnly: !editable });
   }, [editable]);
   useEffect(() => {
-    if (focused) ed.current?.editor.getModifiedEditor().focus();
-  }, [focused]);
+    if (focused && paneShown) ed.current?.editor.getModifiedEditor().focus();
+  }, [focused, paneShown]);
+
+  // Re-measure the diff editor when a kept hidden tab becomes visible again.
+  const wasShownRef = useRef(paneShown);
+  useLayoutEffect(() => {
+    const becameShown = paneShown && !wasShownRef.current;
+    wasShownRef.current = paneShown;
+    if (becameShown) ed.current?.editor.layout?.();
+  }, [paneShown]);
 
   // What the sides come from changed: the index or HEAD (the repository's
   // version) and, for the working tree's side, the file (its entry in the
   // status: letters, modification time and size, so an edit of a file
   // already listed counts). Both sides are read again; unsaved text stays.
-  // A commit's or a compare's sides never change.
+  // A commit's or a compare's sides never change. Hidden kept panes pause
+  // background blob fetches and perform a single stale refresh when shown again.
   const follows =
     d.mode === 'worktree' || d.mode === 'staged' ? (st?.status ? followed(st.version, d, st.status.files) : undefined) : 'fixed';
   const seen = useRef<{ key: string; follows?: string }>(undefined);
@@ -910,46 +990,54 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
     const stNow = useGit.getState().repos[repoKey(m, d.repo)];
     if (stNow?.status) seen.current = { key, follows: followed(stNow.version, d, stNow.status.files) };
   };
+  const prevShownRef = useRef(paneShown);
   useEffect(() => {
+    const becameShown = paneShown && !prevShownRef.current;
+    prevShownRef.current = paneShown;
     const prev = seen.current;
+    if (!paneShown) {
+      if (!prev || prev.key !== key || prev.follows === undefined) seen.current = { key, follows };
+      return;
+    }
     seen.current = { key, follows };
     // A new file is shown by the editor's own effect; an in-flight diff action
     // (applyPatch / wholeFile) refreshes the diff itself with side reuse once
-    // runGit settles.
-    if (
-      selfActions.current > 0 ||
-      !prev ||
-      prev.key !== key ||
-      prev.follows === undefined ||
-      follows === undefined ||
-      prev.follows === follows
-    )
-      return;
-    if (status.kind !== 'loading' && status.kind !== 'error') void show(dirty);
+    // runGit settles. On returning from hidden for worktree/staged diffs, run
+    // one lightweight revalidation so index-only changes (e.g. `git add`) made
+    // while watches were paused are caught immediately.
+    if (selfActions.current > 0 || status.kind === 'loading' || status.kind === 'error') return;
+    const followsChanged = !!prev && prev.key === key && prev.follows !== undefined && follows !== undefined && prev.follows !== follows;
+    const revalidateOnShow = becameShown && liveDiff && !!loaded.current;
+    if (!followsChanged && !revalidateOnShow) return;
+    void show(dirty, revalidateOnShow);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, follows]);
+  }, [key, follows, paneShown]);
 
   /** Whether the working tree's file is still the one the right side was
    * read from: staging or discarding ranges of an older version would act
    * on lines that are not there. Checks lightweight stat metadata first to
    * avoid re-downloading up-to-8-MiB blobs when unchanged; falls back to
    * reading the blob when stat metadata is unavailable. */
-  const current = async (valid: () => boolean, explorer?: FileExplorerApi): Promise<boolean> => {
+  const current = async (valid: () => boolean, viewMounted: () => boolean, r: Blob, explorer?: FileExplorerApi): Promise<boolean> => {
     if (d.mode !== 'worktree') return true;
-    const r = sides.current.right;
     if (r.binary || r.tooLarge) return false;
     const notifyChanged = async (prefetchedRight?: Blob) => {
       if (!valid()) return false;
       const name = baseName(d.path);
       if (dirty) {
-        useStore.getState().toast(t('git.diff.changedUnsaved', { name }), {
-          label: t('git.diff.reload'),
-          run: () => {
-            if (valid()) void reloadRef.current();
-          },
-        });
+        useStore.getState().toast(
+          t('git.diff.changedUnsaved', { name }),
+          viewMounted()
+            ? {
+                label: t('git.diff.reload'),
+                run: () => {
+                  if (valid() && viewMounted()) void reloadRef.current();
+                },
+              }
+            : undefined,
+        );
       } else {
-        await show(false, !prefetchedRight, prefetchedRight ? { right: prefetchedRight } : undefined);
+        if (viewMounted()) await show(false, !prefetchedRight, prefetchedRight ? { right: prefetchedRight } : undefined);
         useStore.getState().toast(t('git.diff.changedReloaded', { name }));
       }
       return false;
@@ -1020,40 +1108,55 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
 
   /** Stages, unstages or discards what a patch of the sides holds. */
   const applyPatch = async (what: 'stage' | 'unstage' | 'discard', patchOf: (direction: Direction) => string | undefined) => {
-    const owner = captureDiff();
-    const permitted = captureWrite();
-    if (!permitted()) return;
+    const owner = captureDiffWrite();
+    if (!owner.writeValid()) return;
     if (!rules.ranges) return useStore.getState().toast(t('git.diff.eol.noRanges'));
     if (what === 'discard' && dirty) return useStore.getState().toast(t('git.diff.saveFirst'));
+    // Compute the patch and snapshot the right-side blob before any await so
+    // unmounting the editor during save or confirmation cannot drop the patch.
+    const patch = patchOf(what === 'stage' ? 'forward' : 'backward');
+    if (!patch) return useStore.getState().toast(t('git.diff.noRanges'));
+    const right = sides.current.right;
     // In staged mode, save pending index edits first so the reverse patch
     // applies cleanly against the live index instead of failing on stale content.
     let stayedDirty = dirty;
     if (what === 'unstage' && d.mode === 'staged' && dirty) {
+      const preSaveRev = owner.copy?.revision;
       if (!(await saveRef.current())) return;
       stayedDirty = false;
+      if (!owner.writeValid()) return;
+      if (owner.copy && !owner.copy.disposed && owner.copy.revision !== preSaveRev) return;
     }
-    if (!owner.current() || !permitted()) return;
-    const edit = captureDiff();
+    if (!owner.writeValid()) return;
+    const postCopy = owner.copy;
+    const postRev = postCopy && !postCopy.disposed ? postCopy.revision : undefined;
+    const postBase = postCopy && !postCopy.disposed ? postCopy.fileVersion : undefined;
+    const postIndex = postCopy && !postCopy.disposed ? indexBaseline(postCopy) : undefined;
     // A stat result may authorize a patch. The files plugin publishes
     // the same API object again on activation, so retain its registration.
-    const right = sides.current.right;
     const needsStat = d.mode === 'worktree' && (!right.exists || right.mtime !== undefined);
     let binding = needsStat ? serviceRegistry.binding(FileExplorerService) : undefined;
-    const valid = () => permitted() && edit.unchanged() && (!binding || binding === serviceRegistry.binding(FileExplorerService));
-    const patch = patchOf(what === 'stage' ? 'forward' : 'backward');
-    if (!patch) return useStore.getState().toast(t('git.diff.noRanges'));
+    const valid = () =>
+      owner.writeValid() &&
+      (!postCopy ||
+        postCopy.disposed ||
+        (postCopy.revision === postRev && postCopy.fileVersion === postBase && indexBaseline(postCopy) === postIndex)) &&
+      (!binding || binding === serviceRegistry.binding(FileExplorerService));
     if (what === 'discard') {
-      const ok = await confirmDialog({
-        title: t('git.discard.title'),
-        message: t('git.diff.discardRanges'),
-        confirm: t('git.discard'),
-        danger: true,
-      });
+      const ok = await confirmDialog(
+        {
+          title: t('git.discard.title'),
+          message: t('git.diff.discardRanges'),
+          confirm: t('git.discard'),
+          danger: true,
+        },
+        gitWork.authoritySignal(workKey),
+      );
       if (!ok) return;
     }
     if (!valid()) return;
     if (needsStat && !binding) binding = await serviceRegistry.resolveBinding(FileExplorerService);
-    if (!valid() || !(await current(valid, binding?.impl)) || !valid()) return;
+    if (!valid() || !(await current(valid, owner.viewMounted, right, binding?.impl)) || !valid()) return;
     selfActions.current++;
     let ok = false;
     try {
@@ -1061,9 +1164,9 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       ok = what === 'discard' ? !!(await changeFiles(m, [], [join(d.repo, d.path)], async () => await apply())) : await apply();
     } finally {
       selfActions.current--;
-      if (ok && owner.current()) syncSeen();
+      if (ok && owner.viewMounted()) syncSeen();
     }
-    if (ok && owner.current()) {
+    if (ok && owner.viewMounted()) {
       const reuse =
         what === 'stage' && d.mode === 'worktree'
           ? { right: sides.current.right }
@@ -1082,14 +1185,14 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
     void (selection ? applyRanges(what, 'modified') : applyPatch(what, (dir) => changeFor(lineChangeOf(arg.mapping), dir)));
 
   const wholeFile = async (what: 'stage' | 'unstage') => {
-    const owner = captureDiff();
-    const permitted = captureWrite();
+    const owner = captureDiffWrite();
+    if (!owner.writeValid()) return;
     let stayedDirty = dirty;
     if (((what === 'stage' && d.mode === 'worktree') || (what === 'unstage' && d.mode === 'staged')) && dirty) {
       if (!(await save())) return;
       stayedDirty = false;
     }
-    if (!owner.current() || !permitted()) return;
+    if (!owner.writeValid()) return;
     // A rename is unstaged with its old path, or its deletion stays staged.
     const paths = what === 'unstage' && d.orig ? [d.path, d.orig] : [d.path];
     selfActions.current++;
@@ -1098,9 +1201,9 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       ok = await runGit(m, d.repo, what, { paths });
     } finally {
       selfActions.current--;
-      if (ok && owner.current()) syncSeen();
+      if (ok && owner.viewMounted()) syncSeen();
     }
-    if (ok && owner.current()) await show(stayedDirty, true);
+    if (ok && owner.viewMounted()) await show(stayedDirty, true);
   };
 
   /** Discards the working tree's changes of the whole file (a binary
@@ -1119,7 +1222,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       const c = ed.current;
       return c ? { monaco: c.monaco, editors: [c.editor.getModifiedEditor(), c.editor.getOriginalEditor()] } : undefined;
     },
-    active: status.kind === 'ready',
+    active: status.kind === 'ready' && paneShown,
   });
   const name = baseName(d.path);
   const canRanges = !held && status.kind === 'ready' && changes > 0 && rules.ranges && !isSubmodule;
@@ -1202,7 +1305,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   // ---- the pane's header (one row) ----
   const switchMode = async (mode: DiffMode) => {
     if (mode === d.mode) return;
-    const target = captureDiff();
+    const target = captureDiffView();
     if (L.isHeld(pane)) return;
     return withReviewedClose([[m, [pane]]], { bulk: false }, async () => {
       if (!target.current()) return;
@@ -1216,7 +1319,8 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
           diffIdentity(diffOf(leaf.view)) !== key
         )
           return l;
-        return L.setViewFields(l, pane, modeFields(mode, fileStatus, d));
+        const latestFileStatus = useGit.getState().repos[repoKey(m, d.repo)]?.status?.files?.find((x) => x.path === d.path) ?? fileStatus;
+        return L.setViewFields(l, pane, modeFields(mode, latestFileStatus, d));
       });
     });
   };
@@ -1384,44 +1488,52 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
           actions={[{ label: t('git.diff.reload'), onPress: () => void show(false, true) }]}
         />
       )}
-      {(status.kind === 'ready' || status.kind === 'draft') && conflict && (
-        <NoticeBar
-          tone="warning"
-          data-notice="conflict"
-          text={t(
-            conflict.kind === 'index' ? 'git.diff.stagedConflict.banner' : conflict.missing ? 'git.diff.removed' : 'git.diff.conflict',
-            { name },
-          )}
-          actions={[
-            { label: t('git.diff.stagedConflict.reload'), onPress: () => void reload(true), 'data-action': 'reload' },
-            ...(editable
-              ? [
-                  {
-                    label: t(conflict.missing ? 'git.diff.stagedConflict.recreate' : 'git.diff.stagedConflict.overwrite'),
-                    onPress: () => void save(true),
-                    'data-action': 'overwrite',
-                  },
-                  ...(conflict.missing
-                    ? [
-                        {
-                          label: t('git.diff.saveAs'),
-                          onPress: () => {
-                            const copy = copyRef.current;
-                            const files = serviceRegistry.binding(FileExplorerService)?.impl;
-                            if (copy && files) void files.saveAs(copy);
-                          },
-                          'data-action': 'save-as',
-                        },
-                      ]
-                    : []),
-                ]
-              : []),
-            { label: t('git.diff.stagedConflict.keep'), onPress: () => setConflict(undefined), 'data-action': 'keep' },
-          ]}
-          onDismiss={() => setConflict(undefined)}
-          dismissLabel={t('git.diff.stagedConflict.keep')}
-        />
-      )}
+      {(status.kind === 'ready' || status.kind === 'draft') &&
+        conflict &&
+        (conflict.kind === 'saveAs' ? (
+          <NoticeBar
+            tone="warning"
+            data-notice="conflict"
+            text={t('git.diff.unavailable', { name })}
+            actions={
+              editable
+                ? [
+                    {
+                      label: t('git.diff.saveAs'),
+                      onPress: () => {
+                        const copy = copyRef.current;
+                        if (copy) void serviceRegistry.binding(FileExplorerService)?.impl.saveAs(copy);
+                      },
+                      'data-action': 'save-as',
+                    },
+                  ]
+                : []
+            }
+            onDismiss={() => setConflict(undefined)}
+            dismissLabel={t('git.diff.stagedConflict.keep')}
+          />
+        ) : (
+          <NoticeBar
+            tone="warning"
+            data-notice="conflict"
+            text={t(conflict.kind === 'index' ? 'git.diff.stagedConflict.banner' : 'git.diff.conflict', { name })}
+            actions={[
+              { label: t('git.diff.stagedConflict.reload'), onPress: () => void reload(true), 'data-action': 'reload' },
+              ...(editable
+                ? [
+                    {
+                      label: t('git.diff.stagedConflict.overwrite'),
+                      onPress: () => void save(true),
+                      'data-action': 'overwrite',
+                    },
+                  ]
+                : []),
+              { label: t('git.diff.stagedConflict.keep'), onPress: () => setConflict(undefined), 'data-action': 'keep' },
+            ]}
+            onDismiss={() => setConflict(undefined)}
+            dismissLabel={t('git.diff.stagedConflict.keep')}
+          />
+        ))}
       {status.kind === 'ready' && syncNotice && (
         <NoticeBar
           tone="neutral"
@@ -1442,7 +1554,7 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       {status.kind === 'error' && <ErrorState onRetry={() => void show(false, true)}>{status.message}</ErrorState>}
       {status.kind === 'loading' && <LoadingState>{t('git.loading')}</LoadingState>}
       <div ref={host} className="git-diff-host" hidden={status.kind !== 'ready' && status.kind !== 'draft'} />
-      {focused && (
+      {focused && paneShown && (
         <HunkBar
           ed={ed}
           root={rootRef}
@@ -1469,6 +1581,7 @@ function HunkBar({
   moved,
   targetOf,
   actions,
+  version,
 }: {
   ed: { current: { editor: DiffEditor } | undefined };
   root: { current: HTMLDivElement | null };
@@ -1479,34 +1592,47 @@ function HunkBar({
   /** The diff's version: what changed under the cursor. */
   version: number;
 }) {
-  const [, setTick] = useState(0);
-  useEffect(() => {
-    const f = () => setTick((n) => n + 1);
-    moved.add(f);
-    return () => void moved.delete(f);
-  }, [moved]);
-  const target = targetOf(side.current);
-  const c = ed.current;
-  const at = root.current;
-  if (!target || !c || !at) return null;
-  const e = target.side === 'modified' ? c.editor.getModifiedEditor() : c.editor.getOriginalEditor();
-  const vis = e.getScrolledVisiblePosition?.({ lineNumber: target.line, column: 1 });
-  const dom = e.getDomNode?.();
-  if (!vis || !dom) return null;
-  const box = dom.getBoundingClientRect();
-  const pane = at.getBoundingClientRect();
-  if (vis.top < 0 || vis.top + vis.height > box.height) return null;
+  const [bar, setBar] = useState<{ target: HunkTarget; top: number; right: number } | null>(null);
+  useLayoutEffect(() => {
+    const update = () => {
+      const target = targetOf(side.current);
+      const c = ed.current;
+      const at = root.current;
+      if (!target || !c || !at) {
+        setBar(null);
+        return;
+      }
+      const e = target.side === 'modified' ? c.editor.getModifiedEditor() : c.editor.getOriginalEditor();
+      const vis = e.getScrolledVisiblePosition?.({ lineNumber: target.line, column: 1 });
+      const dom = e.getDomNode?.();
+      if (!vis || !dom) {
+        setBar(null);
+        return;
+      }
+      const box = dom.getBoundingClientRect();
+      const pane = at.getBoundingClientRect();
+      if (vis.top < 0 || vis.top + vis.height > box.height) {
+        setBar(null);
+        return;
+      }
+      setBar({ target, top: box.top - pane.top + vis.top, right: Math.max(0, pane.right - box.right) + 16 });
+    };
+    update();
+    moved.add(update);
+    return () => void moved.delete(update);
+  }, [ed, root, side, moved, targetOf, version]);
+  if (!bar) return null;
   return (
     <div
       className="git-hunk-bar"
       role="toolbar"
       aria-label={t('git.diff.hunk')}
       data-hunk-bar=""
-      style={{ top: box.top - pane.top + vis.top, right: Math.max(0, pane.right - box.right) + 16 }}
+      style={{ top: bar.top, right: bar.right }}
       // The editor keeps the keyboard and its selection.
       onMouseDown={(ev) => ev.preventDefault()}
     >
-      {actions(target).map((a) => (
+      {actions(bar.target).map((a) => (
         <button key={a.id} type="button" className={a.id === 'discard' ? 'sm danger' : 'sm'} data-hunk={a.id} onClick={a.run}>
           {a.label}
         </button>

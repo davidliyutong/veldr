@@ -9,7 +9,7 @@
 import { t } from '@host/i18n';
 import { uploadCancellation, useTransfers, type Transfer } from './uploads';
 import { cancelDownload, useDownloads, type Download } from './download';
-import { registerTask, type Task, type TaskHandle, type TaskInit } from '@workspace/ui';
+import { registerTask, type Task, type TaskHandle, type TaskInit } from '@workspace/ui/tasks';
 
 export const uploadTaskId = (id: string) => `upload:${id}`;
 export const downloadTaskId = (id: string) => `download:${id}`;
@@ -61,7 +61,14 @@ function sync<T extends { id: string }>(kept: Kept, active: readonly T[], task: 
     if (!had || had.cancel !== !!init.cancel) {
       had?.handle.remove();
       kept.set(id, { handle: registerTask(init), cancel: !!init.cancel });
-    } else had.handle.update({ title: init.title, detail: init.detail, done: init.done, total: init.total, speed: init.speed });
+    } else
+      had.handle.update({
+        title: init.title,
+        detail: init.detail,
+        done: init.done,
+        total: init.total,
+        speed: init.speed,
+      });
   }
   for (const [id, k] of kept) {
     if (seen.has(id)) continue;

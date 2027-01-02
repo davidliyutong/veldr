@@ -6,4 +6,10 @@ export const manifest = {
   ui: 'lazy',
   hub: { reload: false, provides: ['active'] },
   operation: 'pricing',
+  version: '1.0.0',
+  engines: { host: '^1.0.0' },
+  api: 'workbench',
+  category: 'ai',
+  entrypoints: { hub: 'hub/package.ts', ui: 'ui/package.ts' },
+  service: true,
 } as const;

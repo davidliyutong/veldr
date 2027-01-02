@@ -40,10 +40,6 @@ export interface OpOptions {
 
 const failed = (e: unknown): Reply => ({ ok: false, error: e instanceof Error ? e.message : String(e) });
 
-/** An upload that failed before its end is read on and dropped, so that the
- * hub, which reads the reply only after its last chunk, gets it. */
-const dropRest = (conn: Conn) => conn.reader.release().resume();
-
 /** Serves one code-server op on conn; the agent closes the stream after. */
 export async function serveCodeServer(cs: CodeServer, conn: Conn, h: Header, ctx: ActionContext, o: OpOptions): Promise<void> {
   const st = conn.stream;
@@ -83,13 +79,7 @@ export async function serveCodeServer(cs: CodeServer, conn: Conn, h: Header, ctx
       }
       case 'install': {
         await reply({ ok: true });
-        let tarball: Staged | null = null;
-        try {
-          tarball = await receive(l, new ChunkReader(conn.reader), limits.maxTarball);
-        } catch (e) {
-          dropRest(conn);
-          throw e;
-        }
+        const tarball = await receive(l, new ChunkReader(conn.reader), limits.maxTarball);
         try {
           await install(l, version, tarball, { expected: h.digest, env: ctx.environ(), logger: o.logger, limits, join, promote });
         } finally {
@@ -109,20 +99,14 @@ export async function serveCodeServer(cs: CodeServer, conn: Conn, h: Header, ctx
         return await ok();
       case 'install-ext': {
         await reply({ ok: true });
-        let out: string;
-        try {
-          const bin = await cs.binFor(h);
-          out = await installExtensions(l, bin, {
-            vsix: h.path ? new ChunkReader(conn.reader) : undefined,
-            ids: h.args ?? [],
-            env: ctx.environ(),
-            signal: ctx.signal,
-            timeoutMs: o.installExtMs,
-          });
-        } catch (e) {
-          dropRest(conn);
-          throw e;
-        }
+        const bin = await cs.binFor(h);
+        const out = await installExtensions(l, bin, {
+          vsix: h.path ? new ChunkReader(conn.reader) : undefined,
+          ids: h.args ?? [],
+          env: ctx.environ(),
+          signal: ctx.signal,
+          timeoutMs: o.installExtMs,
+        });
         return await reply({ ok: true, exec: { exit_code: 0, stdout: out, stderr: '' } });
       }
       case 'marker':

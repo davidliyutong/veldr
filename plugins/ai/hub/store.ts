@@ -27,6 +27,9 @@ import type { ClearCacheRequest, UsageRange } from '../protocol.ts';
 
 const FEATURE = 'ai';
 const LRU_EVICT_BATCH = 256;
+const PENDING_TOUCH_MAX = 4096;
+const PENDING_TOUCH_FLUSH_THRESHOLD = 512;
+const PENDING_TOUCH_FLUSH_MS = 30_000;
 
 export const REVIEW_CACHE_TTL_DAYS = 30;
 export const REVIEW_CACHE_TTL_MS = REVIEW_CACHE_TTL_DAYS * 24 * 60 * 60 * 1000;
@@ -146,6 +149,29 @@ const MIGRATIONS = [
     SELECT day,task,provider,model,requests,ok_count,error_count,cancel_count,cache_hits,input_tokens,output_tokens,audio_ms,duration_ms,cost_usd_micros FROM ai_usage_prior;
 	DROP TABLE ai_usage_prior;`,
   `CREATE TABLE ai_pending_prices(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, delta TEXT NOT NULL);`,
+  // Version 7: maintain exact ai_review_cache total_bytes in O(1) via triggers
+  // and add covering/ordered indexes for pending price expiry, dictation habits
+  // pruning, LRU eviction, and per-scope cache statistics.
+  `CREATE TABLE ai_review_cache_meta (
+		id INTEGER PRIMARY KEY CHECK (id = 1),
+		total_bytes INTEGER NOT NULL DEFAULT 0
+	);
+	INSERT INTO ai_review_cache_meta (id, total_bytes)
+		VALUES (1, COALESCE((SELECT SUM(bytes) FROM ai_review_cache), 0));
+	CREATE TRIGGER trg_ai_review_cache_ins AFTER INSERT ON ai_review_cache BEGIN
+		UPDATE ai_review_cache_meta SET total_bytes = total_bytes + NEW.bytes WHERE id = 1;
+	END;
+	CREATE TRIGGER trg_ai_review_cache_upd AFTER UPDATE OF bytes ON ai_review_cache BEGIN
+		UPDATE ai_review_cache_meta SET total_bytes = total_bytes - OLD.bytes + NEW.bytes WHERE id = 1;
+	END;
+	CREATE TRIGGER trg_ai_review_cache_del AFTER DELETE ON ai_review_cache BEGIN
+		UPDATE ai_review_cache_meta SET total_bytes = total_bytes - OLD.bytes WHERE id = 1;
+	END;
+	CREATE INDEX idx_ai_pending_prices_at ON ai_pending_prices(at);
+	CREATE INDEX idx_ai_dictation_habits_at ON ai_dictation_habits(at DESC, id DESC);
+	DROP INDEX IF EXISTS idx_ai_review_cache_lru;
+	CREATE INDEX idx_ai_review_cache_evict ON ai_review_cache(last_accessed_at ASC, created_at ASC, cache_key, bytes);
+	CREATE INDEX idx_ai_review_cache_scope_stats ON ai_review_cache(machine, repo, path, expires_at, bytes, last_accessed_at);`,
 ];
 
 /** The AI store's schema version (its feature version in store_features). */
@@ -435,10 +461,24 @@ function entryByteSize(e: ReviewCacheEntry): number {
 }
 
 interface RawHitRow {
+  cache_key: string;
+  machine: string;
+  repo: string;
+  path: string;
+  hunk_digest: string;
   explanation: string;
   model: string;
   created_at: number;
   expires_at: number;
+}
+
+interface PendingTouch {
+  at: number;
+  machine: string;
+  repo: string;
+  path: string;
+  hunkDigest: string;
+  expiresAt: number;
 }
 
 /** A per-file listing sorted by path, cut at CACHE_FILES_LIMIT. */
@@ -460,6 +500,9 @@ export class AiStore implements AiPersistence {
   private readonly ttlMs: number;
   private readonly readOnly: boolean;
   private newerTold = false;
+  private closed = false;
+  readonly #pendingTouches = new Map<string, PendingTouch>();
+  #touchTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(file: string, log: (line: string) => void, limits: AiStoreLimits = {}) {
     this.file = file;
@@ -469,8 +512,79 @@ export class AiStore implements AiPersistence {
     this.readOnly = Boolean(limits.readOnly);
   }
 
+  #recordPendingTouch(key: string, touch: PendingTouch): void {
+    const prev = this.#pendingTouches.get(key);
+    if (prev) {
+      this.#pendingTouches.delete(key);
+      this.#pendingTouches.set(key, prev.at > touch.at ? { ...touch, at: prev.at } : touch);
+      return;
+    }
+    while (this.#pendingTouches.size >= PENDING_TOUCH_MAX) {
+      const oldest = this.#pendingTouches.keys().next().value;
+      if (oldest === undefined) break;
+      this.#pendingTouches.delete(oldest);
+    }
+    this.#pendingTouches.set(key, touch);
+  }
+
+  #clearTouchTimer(): void {
+    if (this.#touchTimer !== undefined) {
+      clearTimeout(this.#touchTimer);
+      this.#touchTimer = undefined;
+    }
+  }
+
+  #scheduleTouchFlush(): void {
+    if (this.#touchTimer !== undefined || this.closed || this.readOnly) return;
+    const timer = setTimeout(() => {
+      this.#touchTimer = undefined;
+      this.#flushPendingTouches();
+    }, PENDING_TOUCH_FLUSH_MS);
+    timer.unref?.();
+    this.#touchTimer = timer;
+  }
+
+  #applyPendingTouches(db: DB): Array<[string, number]> {
+    const flushed: Array<[string, number]> = [];
+    for (const [key, touch] of this.#pendingTouches) {
+      db.run('UPDATE ai_review_cache SET last_accessed_at = MAX(last_accessed_at, ?) WHERE cache_key = ?', touch.at, key);
+      flushed.push([key, touch.at]);
+    }
+    return flushed;
+  }
+
+  #commitFlushedTouches(flushed: readonly [string, number][]): void {
+    for (const [key, at] of flushed) {
+      const cur = this.#pendingTouches.get(key);
+      if (cur && cur.at <= at) this.#pendingTouches.delete(key);
+    }
+    if (this.#pendingTouches.size === 0) this.#clearTouchTimer();
+  }
+
+  #flushPendingTouchesWithDB(db: DB): void {
+    if (this.#pendingTouches.size === 0) return;
+    let flushed: Array<[string, number]> = [];
+    db.update(() => {
+      flushed = this.#applyPendingTouches(db);
+    });
+    this.#commitFlushedTouches(flushed);
+  }
+
+  #flushPendingTouches(): void {
+    this.#clearTouchTimer();
+    if (this.#pendingTouches.size === 0 || this.readOnly || this.closed) return;
+    if (!this.file || !exists(this.file)) {
+      this.#pendingTouches.clear();
+      return;
+    }
+    this.use((db, writable) => {
+      if (!writable) return;
+      this.#flushPendingTouchesWithDB(db);
+    });
+  }
+
   private use<T>(fn: (db: DB, writable: boolean) => T): T | undefined {
-    if (!this.file || this.readOnly) return undefined;
+    if (!this.file || this.readOnly || this.closed) return undefined;
     let db: DB | undefined;
     try {
       const feature = openSharedFeature(this.file, FEATURE, MIGRATIONS);
@@ -496,6 +610,7 @@ export class AiStore implements AiPersistence {
    * DB failures or read-only/newer schemas into a 200 OK no-op. */
   private useStrict<T>(fn: (db: DB) => T): T {
     if (this.readOnly) throw new Fail('read_only', 403, 'AI database is read-only');
+    if (this.closed) throw new Fail('io', 500, 'AI database is closed');
     if (!this.file) throw new Fail('io', 500, 'AI database path is not configured');
     let db: DB | undefined;
     try {
@@ -521,7 +636,7 @@ export class AiStore implements AiPersistence {
   /** Opens an existing database purely read-only (PRAGMA query_only = 1),
    * never creating the file, running migrations, or touching metadata. */
   private useReadOnly<T>(fn: (db: ReadOnlyDB) => T): T | undefined {
-    if (!this.file || !exists(this.file)) return undefined;
+    if (!this.file || this.closed || !exists(this.file)) return undefined;
     let sqlite: DatabaseSync | undefined;
     try {
       if (!lstatSync(this.file).isFile()) return undefined;
@@ -688,26 +803,53 @@ export class AiStore implements AiPersistence {
   getReviewBatch(keys: readonly string[], nowMs = Date.now(), readOnly = false): Record<string, ReviewCacheHit> {
     if (keys.length === 0) return {};
     const skipTouch = this.readOnly || readOnly;
-    const read = (db: ReadOnlyDB) => {
-      const out: Record<string, ReviewCacheHit> = {};
-      for (const k of keys) {
-        const row = db.get<RawHitRow>('SELECT explanation, model, created_at, expires_at FROM ai_review_cache WHERE cache_key = ?', k);
-        if (!row || row.expires_at <= nowMs) continue;
-        out[k] = { explanation: row.explanation, model: row.model, createdAt: Number(row.created_at) || 0 };
-      }
-      return out;
-    };
-    if (this.readOnly) return this.useReadOnly(read) ?? {};
+    const encodedKeys = JSON.stringify(keys);
+    const queryHits = (db: ReadOnlyDB) =>
+      db.all<RawHitRow>(
+        `SELECT cache_key, machine, repo, path, hunk_digest, explanation, model, created_at, expires_at
+         FROM ai_review_cache
+         WHERE cache_key IN (SELECT value FROM json_each(?)) AND expires_at > ?`,
+        encodedKeys,
+        nowMs,
+      );
+    if (this.readOnly) {
+      return (
+        this.useReadOnly((db) => {
+          const out: Record<string, ReviewCacheHit> = {};
+          for (const row of queryHits(db)) {
+            out[row.cache_key] = { explanation: row.explanation, model: row.model, createdAt: Number(row.created_at) || 0 };
+          }
+          return out;
+        }) ?? {}
+      );
+    }
     return (
       this.use((db, writable) => {
-        const out = read(db);
-        const hitKeys = Object.keys(out);
-        if (writable && !skipTouch && hitKeys.length > 0) {
-          db.update(() => {
-            for (const k of hitKeys) {
-              db.run('UPDATE ai_review_cache SET last_accessed_at = ? WHERE cache_key = ?', nowMs, k);
+        const out: Record<string, ReviewCacheHit> = {};
+        for (const row of queryHits(db)) {
+          out[row.cache_key] = { explanation: row.explanation, model: row.model, createdAt: Number(row.created_at) || 0 };
+          if (writable && !skipTouch) {
+            this.#recordPendingTouch(row.cache_key, {
+              at: nowMs,
+              machine: row.machine,
+              repo: row.repo,
+              path: row.path,
+              hunkDigest: row.hunk_digest,
+              expiresAt: Number(row.expires_at) || 0,
+            });
+          }
+        }
+        if (writable && !skipTouch && this.#pendingTouches.size > 0) {
+          if (this.#pendingTouches.size >= PENDING_TOUCH_FLUSH_THRESHOLD) {
+            try {
+              this.#flushPendingTouchesWithDB(db);
+            } catch (e) {
+              this.log(`ai store: ${(e as Error).message}`);
+              this.#scheduleTouchFlush();
             }
-          });
+          } else {
+            this.#scheduleTouchFlush();
+          }
         }
         return out;
       }) ?? {}
@@ -719,7 +861,12 @@ export class AiStore implements AiPersistence {
     this.use((db, writable) => {
       if (!writable) return;
       let removed = 0;
+      let flushed: Array<[string, number]> = [];
       db.update(() => {
+        // Flush deferred read-path touches before selecting LRU eviction victims.
+        if (this.#pendingTouches.size > 0) {
+          flushed = this.#applyPendingTouches(db);
+        }
         const expiresAt = nowMs + this.ttlMs;
         for (const e of entries) {
           const bytes = entryByteSize(e);
@@ -755,7 +902,7 @@ export class AiStore implements AiPersistence {
         // Evict expired rows first, then oldest last_accessed_at in bounded batches.
         const expRes = db.run('DELETE FROM ai_review_cache WHERE expires_at <= ?', nowMs);
         removed += Number(expRes.changes) || 0;
-        const totRow = db.get<{ total: number }>('SELECT COALESCE(SUM(bytes), 0) AS total FROM ai_review_cache');
+        const totRow = db.get<{ total: number }>('SELECT total_bytes AS total FROM ai_review_cache_meta WHERE id = 1');
         let total = Number(totRow?.total) || 0;
         while (total > this.maxBytes) {
           const victims = db.all<{ cache_key: string; bytes: number }>(
@@ -771,6 +918,7 @@ export class AiStore implements AiPersistence {
           }
         }
       });
+      if (flushed.length > 0) this.#commitFlushedTouches(flushed);
       if (removed > 0) db.reclaim();
     });
   }
@@ -822,12 +970,21 @@ export class AiStore implements AiPersistence {
         ...paths,
         CACHE_FILES_LIMIT + 1,
       );
+      let pendingByPath: Map<string, number> | undefined;
+      if (this.#pendingTouches.size > 0 && rows.length > 0) {
+        for (const touch of this.#pendingTouches.values()) {
+          if (touch.machine !== machine || touch.repo !== repo || touch.expiresAt <= nowMs) continue;
+          pendingByPath ??= new Map();
+          const prev = pendingByPath.get(touch.path) ?? 0;
+          if (touch.at > prev) pendingByPath.set(touch.path, touch.at);
+        }
+      }
       return listing(
         rows.map((r) => ({
           path: r.path,
           entries: Number(r.entries) || 0,
           bytes: Number(r.bytes) || 0,
-          lastAccessedAt: Number(r.last) || 0,
+          lastAccessedAt: Math.max(Number(r.last) || 0, pendingByPath?.get(r.path) ?? 0),
         })),
       );
     };
@@ -918,6 +1075,25 @@ export class AiStore implements AiPersistence {
             ) || 0;
         }
       });
+      if (this.#pendingTouches.size > 0) {
+        if (req.scope === 'all') {
+          this.#pendingTouches.clear();
+        } else {
+          for (const [key, touch] of this.#pendingTouches) {
+            const match =
+              (req.scope === 'machine' && touch.machine === req.machine) ||
+              (req.scope === 'repo' && touch.machine === req.machine && touch.repo === req.repo) ||
+              (req.scope === 'file' && touch.machine === req.machine && touch.repo === req.repo && touch.path === req.path) ||
+              (req.scope === 'hunk' &&
+                touch.machine === req.machine &&
+                touch.repo === req.repo &&
+                touch.path === req.path &&
+                touch.hunkDigest === req.hunkDigest);
+            if (match) this.#pendingTouches.delete(key);
+          }
+        }
+        if (this.#pendingTouches.size === 0) this.#clearTouchTimer();
+      }
       if (removed > 0) {
         try {
           db.reclaim();
@@ -927,6 +1103,15 @@ export class AiStore implements AiPersistence {
       }
       return removed;
     });
+  }
+
+  dispose(): void {
+    this.#clearTouchTimer();
+    if (!this.closed && !this.readOnly && this.#pendingTouches.size > 0) {
+      this.#flushPendingTouches();
+    }
+    this.#pendingTouches.clear();
+    this.closed = true;
   }
 }
 

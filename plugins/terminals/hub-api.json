@@ -11,6 +11,26 @@
       "kind": "http"
     },
     {
+      "method": "DELETE",
+      "path": "/api/m/:id/p/terminals/history",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/terminals/history",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/terminals/history/adopt",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/terminals/history/read",
+      "kind": "http"
+    },
+    {
       "method": "GET",
       "path": "/api/m/:id/privacy",
       "kind": "http"
@@ -27,10 +47,17 @@
     "out": []
   },
   "errorCodes": [
+    "bad_params",
+    "bad_reply",
+    "bad_request",
+    "busy",
+    "io",
     "machine_offline",
     "not_found",
+    "not_running",
     "spawn_failed",
     "terminals_unavailable",
+    "timeout",
     "transport",
     "unknown_action",
     "unknown_machine",
@@ -43,7 +70,6 @@
     "term": {
       "path": "/api/v1/term",
       "inboundTypes": [
-        "ack",
         "attach",
         "call",
         "detach",
@@ -72,7 +98,6 @@
         "history",
         "m",
         "method",
-        "n",
         "observe",
         "params",
         "passive",
@@ -99,6 +124,7 @@
       ],
       "binaryFrameKinds": {
         "Automatic": 6,
+        "Credit": 1,
         "Data": 0,
         "Grid": 9,
         "Output": 8,

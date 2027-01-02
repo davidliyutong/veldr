@@ -1,3 +1,4 @@
+import { executable, buildDigest } from '#shared/host/executable.ts';
 // This process's build, named by a digest of its file, as nodes and their
 // clients tell it each other (agentproto.NodeInfo); and the command that
 // runs it again. A machine runs the machine side as the executable compiled
@@ -13,7 +14,7 @@ export const compiled = (): boolean => Bun.isStandaloneExecutable;
 
 /** The file of this build: the executable, or the entry module of a run
  * from the sources. */
-export const buildFile = (): string => (compiled() ? process.execPath : Bun.main);
+export const buildFile = (): string => (compiled() ? executable() : Bun.main);
 
 let info: NodeInfo | undefined;
 
@@ -24,7 +25,7 @@ let info: NodeInfo | undefined;
 export function selfInfo(): NodeInfo {
   if (!info) {
     const file = buildFile();
-    const build = createHash('sha256').update(readFileSync(file)).digest('hex').slice(0, 12);
+    const build = (buildDigest() ?? createHash('sha256').update(readFileSync(file)).digest('hex')).slice(0, 12);
     info = { build, version: VERSION, exe_time: Number(statSync(file, { bigint: true }).mtimeNs), pid: process.pid };
   }
   return info;
@@ -33,4 +34,4 @@ export function selfInfo(): NodeInfo {
 /** The command line that runs this build again: the executable alone (its
  * execArgv would be what BUN_OPTIONS gave, which the executable reads as
  * its own arguments), or bun with its flags and the entry module. */
-export const selfCommand = (): string[] => (compiled() ? [process.execPath] : [process.execPath, ...process.execArgv, buildFile()]);
+export const selfCommand = (): string[] => (compiled() ? [executable()] : [executable(), ...process.execArgv, buildFile()]);

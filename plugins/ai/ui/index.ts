@@ -8,6 +8,7 @@ import { disposeDictation, hasDictationSession, isDictationLive, useDictation } 
 import { BatchReviewButton } from './BatchReview';
 import { CommitButton } from './CommitButton';
 import { bindDiffReviews } from './diffReviews';
+import { bindRepoTasks } from './repoTasks';
 import { bindAiEvents } from './events';
 import { DiffHunkOverlay, DiffToolbarReview } from './DiffReview';
 import { bindService, GitAiHooksService } from '@host/services';
@@ -32,6 +33,7 @@ export const aiPlugin: PluginDef = {
     ctx.onDeactivate(bindAiEvents());
     bindService(ctx, GitAiHooksService, (git, owned) => {
       owned.addFn(bindDiffReviews());
+      owned.addFn(bindRepoTasks());
       owned.addFn(
         git.register({
           commitAction: CommitButton,

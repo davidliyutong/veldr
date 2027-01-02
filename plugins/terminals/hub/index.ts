@@ -9,12 +9,12 @@
 // layout, for the phones' notifications), and follows machines itself
 // (observe) so that their terminals' agents are detected while no client
 // follows them (the phones' notifications and home list).
+import { installHistory, type HistoryOptions } from './history.ts';
 import { declarations } from './declarations.ts';
 import { Op, type CoreChoice, type PrivacyStatus } from '../../../backend/plugin-api/agentproto.ts';
 import { machineReply } from '../../../backend/plugin-api/http.ts';
 import { manifest } from '../manifest.gen.ts';
-import { observation } from '../../agents/hub/contract.ts';
-import { launchEnv, cores, layouts, type Cores, type Layouts } from './contract.ts';
+import { observation, launchEnv, cores, layouts, type Cores, type Layouts } from './contract.ts';
 import { defineHubPlugin, type HubPlugin } from '../../../backend/plugin-api/plugin.ts';
 import { Fail } from '../../../backend/plugin-api/errors.ts';
 import type { Machine } from '../../../backend/plugin-api/machines.ts';
@@ -31,6 +31,7 @@ import { sshEnv } from './sshenv.ts';
 import { DEFAULT_TIMING, type Timing } from './timing.ts';
 
 export interface TerminalsOptions {
+  history?: HistoryOptions;
   /** herdr-core for a machine's platform (Payloads.hc); without it, or
    * when the build has none for the platform, the hub installs nothing
    * and uses the terminal core the machine has. */
@@ -65,6 +66,7 @@ export function terminalsPlugin(o: TerminalsOptions = {}): TerminalsPlugin {
   let board: Switchboard | undefined;
   let current: (Cores & Layouts) | undefined;
   const def = defineHubPlugin(manifest, declarations, (ctx) => {
+    installHistory(ctx, o.history);
     const docListeners = new Set<(machine: string, name?: string) => void>();
     let passiveDocNotify: ((machine: string, name?: string) => void) | undefined;
     const docChanged = (machine: string, name?: string) => {
@@ -78,9 +80,9 @@ export function terminalsPlugin(o: TerminalsOptions = {}): TerminalsPlugin {
       }
     };
     const timing: Timing = { ...DEFAULT_TIMING, ...o.timing };
-    const agents = ctx.optional(observation);
+    const observers = ctx.contributions(observation);
     const sessionsListeners = new Set<() => void>();
-    agents.subscribe(() => {
+    observers.subscribe(() => {
       for (const changed of sessionsListeners) changed();
     });
     const environment = ctx.contributions(launchEnv);
@@ -101,6 +103,12 @@ export function terminalsPlugin(o: TerminalsOptions = {}): TerminalsPlugin {
         return true;
       }
     };
+    const paneEnv: Cores['paneEnv'] = (m, options) => {
+      for (const entry of environment.current()) {
+        const value = entry.current()?.pane?.(m, options);
+        if (value) return value;
+      }
+    };
     const h = new Switchboard({
       signal: ctx.signal,
       machines: ctx.machines,
@@ -109,12 +117,7 @@ export function terminalsPlugin(o: TerminalsOptions = {}): TerminalsPlugin {
       presence: ctx.presence,
       hc: o.hc,
       embeddedHC: o.embeddedHC ?? ctx.host.payloads?.embeddedHC,
-      paneEnv: (m, options) => {
-        for (const entry of environment.current()) {
-          const value = entry.current()?.pane?.(m, options);
-          if (value) return value;
-        }
-      },
+      paneEnv,
       workspaceEnv: async (m, ws) => {
         const binding = environment.current().find((r) => r.current()?.workspace);
         return binding?.call((api, signal) => api.workspace!(m, ws, signal));
@@ -122,7 +125,7 @@ export function terminalsPlugin(o: TerminalsOptions = {}): TerminalsPlugin {
       // SSH_CONNECTION and SSH_CLIENT as the ssh session of the agent of
       // an ssh machine has them (sshenv.ts).
       sshEnv: (m) => (m.local || !setting(SSH_ENV, m.id) ? null : sshEnv(m.sshConnection)),
-      sessions: () => !ctx.signal.aborted && !!agents.current(),
+      sessions: () => !ctx.signal.aborted && observers.current().some((entry) => entry.current()),
       onSessionsChange: (changed) => {
         sessionsListeners.add(changed);
         return () => void sessionsListeners.delete(changed);
@@ -206,12 +209,12 @@ export function terminalsPlugin(o: TerminalsOptions = {}): TerminalsPlugin {
       });
     });
 
-    // What macOS's Full Disk Access lets the machine's processes do:
-    // files, for the agent's own process (on the local machine the
+    // What macOS's Full Disk Access (files and terminals) and
+    // Accessibility let the machine's processes do: files, for the agent's own process (on the local machine the
     // hub's), and terminals, for the terminal core's; each granted,
     // denied or unknown, with the terminal core's executable, which a
     // grant for terminals names. The agent only opens and closes
-    // protected folders, and in a terminal core that runs; it starts none.
+    // protected folders and asks the system, and in a terminal core that runs; it starts none.
     api.get('/m/:id/privacy', async (c) => {
       const m = c.var.machine;
       mustBeOnline(m);
@@ -282,6 +285,7 @@ export function terminalsPlugin(o: TerminalsOptions = {}): TerminalsPlugin {
       await h.close();
     });
     const terminalCores: Cores = {
+      paneEnv,
       control: createTerminalControl((machine) => h.existing(machine)),
       shells: (machine: string) => {
         const b = h.existing(machine);

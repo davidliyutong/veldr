@@ -1,11 +1,7 @@
-// The product's command on a machine: its link in <data dir>/bin, and
 // open.sock, on which `<slug> open` asks the hubs to show files.
 import { afterEach, describe, expect, test } from 'bun:test';
-import { execFileSync } from 'node:child_process';
-import { extendedDescribe } from '#shared/testdata/extended.ts';
-import { existsSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { connect } from 'node:net';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Bucket } from '#shared/lib/bucket.ts';
 import { discard } from '#shared/lib/log.ts';
@@ -21,9 +17,7 @@ import {
   type Reply,
 } from '#shared/proto/agentproto/index.ts';
 import type { Session } from '#kernel/machines/transport/session.ts';
-import { Agent } from './agent.ts';
-import { platformName } from './links.ts';
-import { CLI_NAME, CLI_SCRIPT, linkCLI, relayOpen, serveOpen } from './open.ts';
+import { relayOpen, serveOpen } from './open.ts';
 import { rig, tempHome, until, type Rig } from './testing.ts';
 
 let r: Rig | undefined;
@@ -142,63 +136,6 @@ describe('open.sock', () => {
     } finally {
       ac.abort();
       await served;
-      h.remove();
-    }
-  });
-});
-
-extendedDescribe("the command's link", () => {
-  const tmp = () => realpathSync(mkdtempSync(join(tmpdir(), 'clilink-')));
-  /** A program at dir/name that says its name and arguments. */
-  const programAt = (dir: string, name: string) => {
-    const p = join(dir, name);
-    writeFileSync(p, `#!/bin/sh\necho ${name} "$@"\n`, { mode: 0o700 });
-    return p;
-  };
-  const uname = (flag: string) => execFileSync('uname', [flag], { encoding: 'utf8' }).trim();
-
-  test('the command runs the link of this host, which a newer executable replaces', async () => {
-    const t = tmp();
-    try {
-      const dir = join(t, 'bin');
-      await Promise.all([linkCLI(dir, programAt(t, 'old')), linkCLI(dir, programAt(t, 'old'))]);
-      const newer = programAt(t, 'new');
-      await linkCLI(dir, newer);
-      expect(readlinkSync(join(dir, platformName(CLI_NAME, uname('-s'), uname('-m'))))).toBe(newer);
-      expect(execFileSync(join(dir, CLI_NAME), ['open', 'a b'], { encoding: 'utf8' })).toBe('new open a b\n');
-      expect(await Bun.file(join(dir, CLI_NAME)).text()).toBe(CLI_SCRIPT);
-      expect(statSync(join(dir, CLI_NAME)).mode & 0o777).toBe(0o700);
-    } finally {
-      rmSync(t, { recursive: true, force: true });
-    }
-  });
-
-  test('the agent links it when it starts, and its hello names the directory', async () => {
-    const t = tmp();
-    const dirs = { home: t, base: join(t, '.x'), host: join(t, '.x', 'hosts', 'h'), run: join(t, 'run') };
-    const agent = new Agent({ instance: '', dirs, logger: discard, features: [], socketWatchMs: 50, exe: programAt(t, 'agent') });
-    try {
-      await until(() => existsSync(join(dirs.base, 'bin', CLI_NAME)), 'the command');
-      await until(() => existsSync(join(dirs.base, 'bin', platformName(CLI_NAME, uname('-s'), uname('-m')))), 'its link');
-      expect(execFileSync(join(dirs.base, 'bin', CLI_NAME), ['x'], { encoding: 'utf8' })).toBe('agent x\n');
-      expect(agent.info().cli_dir).toBe(join(dirs.base, 'bin'));
-    } finally {
-      await agent.close();
-      rmSync(t, { recursive: true, force: true });
-    }
-    // A run from the sources links nothing and names no directory.
-    const h = tempHome();
-    const plain = new Agent({
-      instance: '',
-      dirs: { home: h.home, base: join(h.home, '.x'), host: join(h.home, '.x', 'h'), run: join(h.home, 'run') },
-      logger: discard,
-      features: [],
-      socketWatchMs: 50,
-    });
-    try {
-      expect(plain.info().cli_dir).toBeUndefined();
-    } finally {
-      await plain.close();
       h.remove();
     }
   });

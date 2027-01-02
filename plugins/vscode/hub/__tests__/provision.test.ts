@@ -2,6 +2,7 @@
 // uploads, extensions installed once, readiness per agent session, and a
 // forgotten machine.
 import { afterEach, expect, test } from 'bun:test';
+import { extended } from '../../../../backend/shared/testdata/extended.ts';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -394,7 +395,7 @@ test('ensure snapshots code-server pin once across concurrent pin changes mid-do
   expect(cs.ready(m)).toBe(true);
 });
 
-test.skipIf(process.platform === 'win32')(
+extended.skipIf(process.platform === 'win32')(
   'live managed code-server version switch against vscodeMachine replaces running process',
   async () => {
     const rr = await rig({

@@ -34,7 +34,8 @@
 
 /* The header's dropdowns (the boards, the workspaces): as compact as its
    buttons. */
-.whiteboard-boards {
+.whiteboard-boards,
+.whiteboard-workspaces {
   display: inline-flex;
 }
 .picker-button.whiteboard-picker {
@@ -141,7 +142,8 @@
 }
 
 .whiteboard-landing-new:hover:not(:disabled) {
-  filter: brightness(1.06);
+  background: color-mix(in srgb, var(--accent) 90%, var(--on-accent));
+  border-color: color-mix(in srgb, var(--accent) 90%, var(--on-accent));
 }
 
 .whiteboard-landing-new:disabled {
@@ -286,4 +288,8 @@
   color: var(--fg);
   font: inherit;
   outline: none;
+}
+html.select-scoped .excalidraw .Dialog:not([data-select-active], [data-select-active] *) {
+  -webkit-user-select: none;
+  user-select: none;
 }

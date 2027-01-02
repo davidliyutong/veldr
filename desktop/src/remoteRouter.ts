@@ -1,6 +1,7 @@
 // Each remote window routes UI settings to the built-in hub and backend
 // requests to the selected hub. Both expect the application's own origin.
 import {
+  isPort,
   openHublinkChannel as openBridgeChannel,
   openHublinkChannelPort,
   pipePort,
@@ -10,7 +11,12 @@ import {
   type Port,
 } from '../../backend/shared/proto/hublink/bridge';
 import { badPath, requestPath, windowPath } from './paths';
-import { HUBLINK_API_VERSION, SAVE_PRECONDITIONS_CAPABILITY, type HublinkSession } from '../../backend/shared/proto/hublink/index';
+import {
+  HUBLINK_API_VERSION,
+  SAVE_PRECONDITIONS_CAPABILITY,
+  SAVE_RECREATE_CAPABILITY,
+  type HublinkSession,
+} from '../../backend/shared/proto/hublink/index';
 import type { HubConnectionState } from '@workspace/desktop-contract';
 import { APP_HOST, APP_ORIGIN, remoteHubOrigin } from './origin';
 
@@ -39,15 +45,16 @@ export async function sendHublinkRequest(session: HublinkSession, req: Request):
   // Older hubs silently discard these preconditions. Check the actual
   // sending session before opening a stream. Index baselines live inside
   // the body, so protect that whole endpoint without buffering the draft.
+  const fileSave = /^\/api\/m\/[^/]+\/p\/files\/write\/?$/.test(u.pathname);
+  const guarded = /^\/api\/m\/[^/]+\/p\/git\/writeIndex\/?$/.test(u.pathname) || (fileSave && u.searchParams.has('sha256'));
   if (
     req.method === 'POST' &&
-    !session.caps.includes(SAVE_PRECONDITIONS_CAPABILITY) &&
-    (/^\/api\/m\/[^/]+\/p\/git\/writeIndex\/?$/.test(u.pathname) ||
-      (/^\/api\/m\/[^/]+\/p\/files\/write\/?$/.test(u.pathname) && u.searchParams.has('sha256')))
+    ((guarded && !session.caps.includes(SAVE_PRECONDITIONS_CAPABILITY)) ||
+      (fileSave && u.searchParams.has('recreate') && !session.caps.includes(SAVE_RECREATE_CAPABILITY)))
   ) {
     return Response.json({ error: 'hub_outdated' }, { status: 400 });
   }
-  return sendBridgeRequest(session, appRequest(req, u));
+  return sendBridgeRequest(session, appRequest(req, u), { browser: true });
 }
 
 /** Main-process channels supply their own WebSocket upgrade headers. */
@@ -146,6 +153,10 @@ export class RemoteWindowRouter {
     return await this.dispatchBackendRequest(req);
   }
 
+  private portOf(end: unknown): Port {
+    return isPort(end) ? end : this.opts.portOf(end);
+  }
+
   /** Routes a WebSocket channel request from this remote Hub's window. */
   async connectChannel(head: ChannelHead, end: unknown): Promise<void> {
     let pathname: string;
@@ -154,12 +165,12 @@ export class RemoteWindowRouter {
       if (url.origin !== this.expectedOrigin) throw new Error('origin');
       pathname = url.pathname;
     } catch {
-      refuseChannel(this.opts.portOf(end), 'bad_request');
+      refuseChannel(this.portOf(end), 'bad_request');
       return;
     }
     const owner = windowPath('GET', pathname, true);
     if (!owner) {
-      refuseChannel(this.opts.portOf(end), 'bad_request');
+      refuseChannel(this.portOf(end), 'bad_request');
       return;
     }
     if (owner === 'ui') {
@@ -219,7 +230,7 @@ export class RemoteWindowRouter {
 
   /** Opens a backend WebSocket channel over the remote Hub's hublink session. */
   async dispatchBackendChannel(head: ChannelHead, end: unknown): Promise<void> {
-    const port = this.opts.portOf(end);
+    const port = this.portOf(end);
     const link = await this.backendConnection();
     if ('status' in link) {
       refuseChannel(port, link.error);
@@ -230,6 +241,13 @@ export class RemoteWindowRouter {
     } catch (err) {
       refuseChannel(port, err instanceof Error ? err.message : 'channel_failed');
     }
+  }
+
+  /** The shell's own channel to this hub at path; rejects while it is out of reach. */
+  async channel(path: string, on: Parameters<typeof openBridgeChannel>[2]) {
+    const link = await this.backendConnection();
+    if ('status' in link) throw new Error(link.error);
+    return openHublinkChannel(link.session, path, on);
   }
 
   /** Endpoint view for `VscodeHost.getHub(hubId)`: isolated VS Code views

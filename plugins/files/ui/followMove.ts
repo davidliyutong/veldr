@@ -1,9 +1,17 @@
 import { within } from '@workspace/client-core/paths';
-import { documentOf, workingCopies, fileCopyUri, normalizePosix } from '@host/documents';
+import { documentOf, workingCopies, fileCopyUri, normalizePosix, workingCopyState, type WorkingCopy } from '@host/documents';
 import * as L from '@host/layout';
 import { terms } from '@host/terminals';
 import { paneView } from '@host/registry';
 import { FILES_PLUGIN, COMPARE_VIEW, EDITOR_VIEW } from './view';
+
+// The disk move succeeded, but a newer destination draft can prevent
+// this copy from following it. Only that binding loses its save target.
+const displaced = workingCopyState<{ uri: string; baseline: WorkingCopy['fileVersion'] }>();
+export function lostSaveTarget(copy: WorkingCopy) {
+  const prior = displaced.get(copy);
+  return prior?.uri === copy.uri && prior.baseline === copy.fileVersion;
+}
 
 /** Only the working tree moves. The index keeps its original entry. */
 export function moveFileCopies(m: string, from: string, to: string) {
@@ -12,7 +20,8 @@ export function moveFileCopies(m: string, from: string, to: string) {
   workingCopies.markUnavailable(m, root);
   for (const copy of workingCopies.filesUnder(m, [root])) {
     const path = normalizePosix(to) + copy.path.slice(root.length);
-    workingCopies.relocate(copy, fileCopyUri(m, path), path);
+    const moved = workingCopies.relocate(copy, fileCopyUri(m, path), path);
+    displaced.set(copy, moved ? undefined : { uri: copy.uri, baseline: copy.fileVersion });
   }
 }
 

@@ -3,7 +3,7 @@ import { useWindow } from '@workspace/ui/window';
 // @state-input effective-settings | A changed baseline requires an explicit choice
 // @state-input write-context | A replacement connection retires implicit commits
 import { createStore, useStore as useSnapshot } from 'zustand';
-import { Suspense, useEffect, useId, useRef, useState } from 'react';
+import { Suspense, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import { Copy, Ellipsis, FileJson, Info, Lock, Monitor, RotateCcw, TriangleAlert, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import type { MenuEntry } from '@workspace/ui/contextMenu';
@@ -152,19 +152,21 @@ export function SettingRow({
     return () => clearTimeout(id);
   }, [asked, d.key]);
   // What its requirements and its "inherit" option read, kept current.
-  useSettings(
-    useShallow((s) =>
-      [...(d.requires ?? []), ...Object.values(d.optionRequires ?? {}).flat()]
-        .map((r) => s.values[r.key])
-        .concat(d.inheritsFrom ? [s.values[d.inheritsFrom]] : []),
-    ),
+  const depValues = useSettings(
+    useShallow((s) => {
+      const out: Record<string, SettingState | undefined> = {};
+      for (const r of d.requires ?? []) out[r.key] = s.values[r.key];
+      for (const reqs of Object.values(d.optionRequires ?? {})) for (const r of reqs) out[r.key] = s.values[r.key];
+      if (d.inheritsFrom) out[d.inheritsFrom] = s.values[d.inheritsFrom];
+      return out;
+    }),
   );
   const own = machine ? state?.machines?.[machine.id] : undefined;
   const global = state?.value ?? d.default;
   const value = machine ? (own ?? global) : global;
   const inherited = !!machine && own === undefined;
   const modified = machine ? own !== undefined : state?.source === 'global';
-  const { locked, needs, changeReason, controlReason } = useSettingAvailability(d, state, machine?.id);
+  const { locked, needs, changeReason, controlReason } = useSettingAvailability(d, state, machine?.id, depValues);
   // A panel's button that sets it over in this browser (localOverrides.ts).
   const local = useLocalOverride(d.key, machine ? undefined : value);
   const otherMachines = useStore(
@@ -294,7 +296,7 @@ export function SettingRow({
   const description = desc(d.key);
   // The value chosen needs another setting it does not have ("Full access"
   // while full access is not allowed): it is not in effect.
-  const valueNeeds = d.type === 'enum' ? unmet(d.optionRequires?.[String(value)], machine?.id) : undefined;
+  const valueNeeds = d.type === 'enum' ? unmet(d.optionRequires?.[String(value)], machine?.id, depValues) : undefined;
   const wide = wideControl(d, !!machine);
   const control = (
     <Control
@@ -303,6 +305,7 @@ export function SettingRow({
       value={value}
       inherited={inherited}
       machine={machine?.id}
+      depValues={depValues}
       disabledReason={controlReason}
       onChange={save}
       onDiscard={clearError}
@@ -379,7 +382,10 @@ export function SettingRow({
         <div className="setting-note warning small" role="note">
           <TriangleAlert />
           <span>
-            {t('settings.notInEffect', { option: optionLabel(d.key, String(value), machine?.id), setting: settingLabel(valueNeeds.key) })}
+            {t('settings.notInEffect', {
+              option: optionLabel(d.key, String(value), machine?.id, depValues),
+              setting: settingLabel(valueNeeds.key),
+            })}
           </span>
           <button type="button" className="link" onClick={() => goTo(valueNeeds.key)}>
             {t('settings.goTo')}
@@ -498,6 +504,7 @@ function Control({
   value,
   inherited,
   machine,
+  depValues,
   disabledReason,
   onChange,
   onDiscard,
@@ -507,6 +514,7 @@ function Control({
   value: SettingValue;
   inherited: boolean;
   machine?: string;
+  depValues: Readonly<Record<string, SettingState | undefined>>;
   disabledReason?: DisabledReason;
   onChange(v: SettingValue): Promise<boolean>;
   onDiscard(): void;
@@ -551,8 +559,8 @@ function Control({
           />
         );
       const options = (d.enum ?? []).map((o) => {
-        const needs = unmet(d.optionRequires?.[o], machine);
-        return { value: o, label: optionLabel(d.key, o, machine), needs, ...optionDetail(d.key, o) };
+        const needs = unmet(d.optionRequires?.[o], machine, depValues);
+        return { value: o, label: optionLabel(d.key, o, machine, depValues), needs, ...optionDetail(d.key, o) };
       });
       if (enumControl(d) === 'segmented')
         return (
@@ -766,9 +774,9 @@ function NumberInput({
   // Limits between two settings (atMost): this one's value at most the
   // other's, and at least that of any setting at most this one.
   const defs = useSettings((s) => s.defs);
-  useSettings((s) => s.values);
-  const ceiling = d.atMost ? effectiveValue(d.atMost, machine) : undefined;
-  const floorOf = defs.filter((x) => x.atMost === d.key).map((x) => ({ key: x.key, value: effectiveValue(x.key, machine) }));
+  const values = useSettings((s) => s.values);
+  const ceiling = d.atMost ? effectiveValue(d.atMost, machine, values) : undefined;
+  const floorOf = defs.filter((x) => x.atMost === d.key).map((x) => ({ key: x.key, value: effectiveValue(x.key, machine, values) }));
   const floor = floorOf.find((f) => typeof f.value === 'number' && f.value > (d.min ?? -Infinity));
   const max = typeof ceiling === 'number' ? Math.min(ceiling, d.max ?? Infinity) : d.max;
   const min = floor ? Math.max(floor.value as number, d.min ?? -Infinity) : d.min;
@@ -896,9 +904,7 @@ function ListEditor({
 
 /** Shows the page's Notification permission status and an explicit grant action when needed. */
 function NotificationPermissionStatus({ enabled }: { enabled: boolean }) {
-  const [, setTick] = useState(0);
-  useEffect(() => onPermissionChange(() => setTick((n) => n + 1)), []);
-  const perm = notificationPermission();
+  const perm = useSyncExternalStore(onPermissionChange, notificationPermission);
   if (perm === 'desktop' || perm === 'granted') return null;
   if (perm === 'unsupported') return <div className="setting-desc">{t('settings.notifications.permission.unavailable')}</div>;
   if (perm === 'denied') return <div className="error small">{t('settings.notifications.permission.denied')}</div>;

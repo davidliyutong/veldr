@@ -326,12 +326,24 @@ export function inspectionOutput(request: InspectionRequest, result: unknown): r
 export const inspectionPipeRequest = z.strictObject({ id, request });
 export const inspectionJobSchema = z.nullable(inspectionPipeRequest);
 export const inspectionReplySchema = z.nullable(z.strictObject({ id, result: response }));
+export const inspectionGrantSchema = id;
+export const inspectionAllowResultSchema = z.union([
+  z.strictObject({ ok: z.literal(true), grant: inspectionGrantSchema }),
+  z.strictObject({ ok: z.literal(false) }),
+]);
+export const inspectionNextParamsSchema = z.strictObject({
+  grant: inspectionGrantSchema,
+  reply: inspectionReplySchema,
+});
+export const inspectionRevokeParamsSchema = z.optional(inspectionGrantSchema);
 export const layoutScopeSchema = z.strictObject({
   machine: symbol,
   workspace: symbol,
 });
 export type InspectionJob = NonNullable<z.output<typeof inspectionJobSchema>>;
 export type InspectionReply = NonNullable<z.output<typeof inspectionReplySchema>>;
+export type InspectionAllowResult = z.output<typeof inspectionAllowResultSchema>;
+export type InspectionNextParams = z.output<typeof inspectionNextParamsSchema>;
 export type LayoutScope = z.output<typeof layoutScopeSchema>;
 
 const pipeReply = z.strictObject({ id, result: z.unknown() });

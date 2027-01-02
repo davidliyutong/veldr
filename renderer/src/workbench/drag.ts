@@ -97,6 +97,22 @@ function scrollerAt(x: number, y: number) {
     }
 }
 
+/** The element under (x, y), looking past the fixed body::after cursor
+ * shield active during a pointer drag. */
+export function elementAtPoint(x: number, y: number, doc: Document | undefined = commandWindow()?.document): Element | null {
+  if (!doc) return null;
+  const hit = doc.elementFromPoint?.(x, y) ?? null;
+  if (hit && hit !== doc.body) return hit;
+  if (typeof doc.elementsFromPoint === 'function') {
+    const stack = doc.elementsFromPoint(x, y);
+    for (let i = 0; i < stack.length; i++) {
+      const el = stack[i]!;
+      if (el !== doc.body && el !== doc.documentElement) return el;
+    }
+  }
+  return hit;
+}
+
 /** Whether a viewport point lies outside the browser/app window bounds,
  * signalling a tear-off drag into a standalone window. */
 export function isOutsideWindow(x: number, y: number): boolean {
@@ -119,7 +135,24 @@ export function edgeBox(r: Box, zone: Exclude<DropZone, 'center'>): Box {
 
 type Drag<T> =
   | { kind: 'pressed' }
-  | { kind: 'dragging'; at: PointerEvent; ghost: HTMLDivElement; marker: HTMLDivElement; capture?: Element; target?: T; frame?: number }
+  | {
+      kind: 'dragging';
+      at: PointerEvent;
+      ghost: HTMLDivElement;
+      marker: HTMLDivElement;
+      capture?: Element;
+      target?: T;
+      frame?: number;
+      pending?: PointerEvent;
+      scrollPending: boolean;
+      ghostText: string;
+      ghostDetach: boolean;
+      ghostHeight: number;
+      ghostMeasured: boolean;
+      markerBox?: Box;
+      markerZone?: string;
+      markerAnim?: Animation;
+    }
   | { kind: 'ended' };
 
 function transition<T>(state: Drag<T>, next: Exclude<Drag<T>, { kind: 'pressed' }>): Drag<T> {
@@ -138,6 +171,7 @@ export function trackDrag<T>(ev: DragStart, ops: DragOps<T>) {
     ghost.textContent = ops.label;
     const marker = owner?.document.createElement('div');
     marker.className = 'drop-marker';
+    marker.hidden = true;
     owner?.document.body.classList.add(DragClass.Dragging);
     owner?.document.body.append(marker, ghost);
     let captured;
@@ -147,19 +181,45 @@ export function trackDrag<T>(ev: DragStart, ops: DragOps<T>) {
     } catch {
       // Synthetic events can decline capture.
     }
-    state = transition<T>(state, { kind: 'dragging', at, ghost, marker, capture: captured });
+    state = transition<T>(state, {
+      kind: 'dragging',
+      at,
+      ghost,
+      marker,
+      capture: captured,
+      scrollPending: false,
+      ghostText: ops.label,
+      ghostDetach: false,
+      ghostHeight: 0,
+      ghostMeasured: false,
+    });
     ops.begin?.();
   }
 
-  function update(e: PointerEvent, scroll = false) {
+  function scheduleFrame(drag: Extract<Drag<T>, { kind: 'dragging' }>) {
+    if (drag.frame !== undefined) return;
+    drag.frame = owner.requestAnimationFrame(() => {
+      drag.frame = undefined;
+      if (state !== drag) return;
+      const next = drag.pending;
+      const scrolling = drag.scrollPending;
+      drag.pending = undefined;
+      drag.scrollPending = false;
+      if (next) inWindow(owner, () => update(next, scrolling, true));
+      else if (scrolling) inWindow(owner, () => update(drag.at, true, false));
+    });
+  }
+
+  function update(e: PointerEvent, scroll = false, hasMove = true) {
     if (state.kind !== 'dragging') return;
     const drag = state;
     drag.at = e;
     const { ghost, marker } = drag;
     const { clientX: x, clientY: y, screenX, screenY } = e;
     const list = scrollerAt(x, y);
-    if (scroll && !list) return;
-    if (scroll && list) {
+    if (scroll && !list) {
+      if (!hasMove) return;
+    } else if (scroll && list) {
       const { by } = list;
       if (list.axis === 'y') list.el.scrollTop += by;
       else list.el.scrollLeft += by;
@@ -169,43 +229,104 @@ export function trackDrag<T>(ev: DragStart, ops: DragOps<T>) {
     drag.target = target;
     ghost.style.transform = `translate(${x + 12}px, ${y + 8}px)`;
     const m = target !== undefined ? ops.marker(target) : undefined;
-    marker.hidden = !m;
-    if (m) {
+    if (!m) {
+      if (!marker.hidden) {
+        marker.hidden = true;
+        drag.markerBox = undefined;
+        drag.markerZone = undefined;
+        drag.markerAnim?.cancel();
+        drag.markerAnim = undefined;
+      }
+    } else {
       const { left, top, width, height } = m.box;
-      Object.assign(marker.style, { left: `${left}px`, top: `${top}px`, width: `${width}px`, height: `${height}px` });
-      marker.dataset.zone = m.zone;
+      if (drag.markerZone !== m.zone) {
+        marker.dataset.zone = m.zone;
+        drag.markerZone = m.zone;
+      }
+      const prev = drag.markerBox;
+      const boxChanged = !prev || prev.left !== left || prev.top !== top || prev.width !== width || prev.height !== height;
+      if (boxChanged) {
+        marker.style.width = `${width}px`;
+        marker.style.height = `${height}px`;
+        marker.style.transform = `translate3d(${left}px, ${top}px, 0)`;
+        if (marker.hidden) marker.hidden = false;
+        else if (
+          prev &&
+          width > 0 &&
+          height > 0 &&
+          prev.width > 0 &&
+          prev.height > 0 &&
+          owner.document.documentElement.dataset.motion !== 'reduced' &&
+          typeof marker.animate === 'function'
+        ) {
+          drag.markerAnim?.cancel();
+          drag.markerAnim = marker.animate(
+            [
+              { transform: `translate3d(${prev.left}px, ${prev.top}px, 0) scale(${prev.width / width}, ${prev.height / height})` },
+              { transform: `translate3d(${left}px, ${top}px, 0) scale(1, 1)` },
+            ],
+            { duration: 80, easing: 'ease-out' },
+          );
+        }
+        drag.markerBox = { left, top, width, height };
+      }
     }
     if (ops.ghost) {
       const g = ops.ghost(target);
-      ghost.textContent = g.label;
-      ghost.classList.toggle('detach', !!g.detach);
+      const detach = !!g.detach;
+      if (g.label !== drag.ghostText) {
+        ghost.textContent = g.label;
+        drag.ghostText = g.label;
+        drag.ghostMeasured = false;
+      }
+      if (detach !== drag.ghostDetach) {
+        ghost.classList.toggle('detach', detach);
+        drag.ghostDetach = detach;
+        drag.ghostMeasured = false;
+      }
     }
     const hint = target !== undefined && ops.describe?.(target);
-    if (hint) showDropHint(hint, x + 12, y + 12 + ghost.offsetHeight, { at: true });
-    else hideDropHint();
-    if (list && drag.frame === undefined)
-      drag.frame = owner.requestAnimationFrame(() => {
-        drag.frame = undefined;
-        inWindow(owner, () => update(drag.at, true));
-      });
+    if (hint) {
+      if (!drag.ghostMeasured) {
+        drag.ghostHeight = ghost.offsetHeight;
+        drag.ghostMeasured = true;
+      }
+      showDropHint(hint, x + 12, y + 12 + drag.ghostHeight, { at: true });
+    } else hideDropHint();
+    if (list) {
+      drag.scrollPending = true;
+      scheduleFrame(drag);
+    }
   }
 
   function end(commit: boolean) {
     const prior = state;
-    state = transition<T>(prior, { kind: 'ended' });
+    if (prior.kind === 'dragging') {
+      if (prior.frame !== undefined) {
+        owner.cancelAnimationFrame(prior.frame);
+        prior.frame = undefined;
+      }
+      prior.scrollPending = false;
+      const pending = prior.pending;
+      prior.pending = undefined;
+      if (commit && pending) inWindow(owner, () => update(pending));
+    }
+    const settled = state;
+    state = transition<T>(settled, { kind: 'ended' });
     listeners.abort();
-    if (prior.kind !== 'dragging') return;
-    if (prior.frame !== undefined) owner.cancelAnimationFrame(prior.frame);
+    if (settled.kind !== 'dragging') return;
+    if (settled.frame !== undefined) owner.cancelAnimationFrame(settled.frame);
+    settled.markerAnim?.cancel();
     try {
-      prior.capture?.releasePointerCapture(ev.pointerId);
+      settled.capture?.releasePointerCapture(ev.pointerId);
     } catch {
       // Already released.
     }
-    const target = commit ? prior.target : undefined;
+    const target = commit ? settled.target : undefined;
     ops.end?.(target);
     hideDropHint();
-    prior.ghost.remove();
-    prior.marker.remove();
+    settled.ghost.remove();
+    settled.marker.remove();
     owner?.document.body.classList.remove(DragClass.Dragging);
     owner.addEventListener('click', swallow, true);
     setTimeout(() => owner.removeEventListener('click', swallow, true), 0);
@@ -224,13 +345,22 @@ export function trackDrag<T>(ev: DragStart, ops: DragOps<T>) {
     'pointermove',
     (e) => {
       if (e.pointerId !== ev.pointerId) return;
-      if (state.kind === 'pressed' && dragBegins(ev, e)) begin(e);
-      update(e);
+      if (state.kind === 'pressed') {
+        if (!dragBegins(ev, e)) return;
+        begin(e);
+        update(e);
+        return;
+      }
+      if (state.kind !== 'dragging') return;
+      state.pending = e;
+      scheduleFrame(state);
     },
     { signal },
   );
   owner.addEventListener('pointerup', (e) => e.pointerId === ev.pointerId && end(true), { signal });
-  owner.addEventListener('pointercancel', () => end(false), { signal });
+  owner.addEventListener('pointercancel', (e) => e.pointerId === ev.pointerId && end(false), { signal });
+  owner.addEventListener('blur', () => end(false), { signal });
+  owner.addEventListener('pagehide', () => end(false), { signal });
   owner.addEventListener(
     'keydown',
     (e) => {

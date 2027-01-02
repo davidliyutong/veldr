@@ -1,29 +1,10 @@
-// WSS Direct Endpoint client & dedicated server listener implementing hublink L0
-// `Transport` (`kind: 'wss'`, single-pipe) per PLAN.md §8.1.
-//
-// Security & resource guardrails:
-//   - Server listener is DISABLED unless explicitly enabled (`enabled: true`).
-//   - Client requires `wss://` (rejects plaintext `ws://`).
-//   - Client supports two explicit TLS verification modes:
-//       1. `system`: system/CA-trusted certificate + hostname check via
-//          `checkServerIdentity` (with optional belt-and-suspenders SPKI pin).
-//       2. `pinned`: QR-pinned self-signed certificate verified by SPKI SHA-256
-//          public key hash (`timingSafeEqual`) during TLS `secureConnect` BEFORE
-//          any HTTP Upgrade bytes are written to the socket.
-//   - Bounded server connections, maxPayload (`>= 65536`), binary-only frames,
-//     and clean teardown with no orphan sockets.
-
-import type { IncomingMessage } from 'node:http';
-import https from 'node:https';
-import type { AddressInfo } from 'node:net';
-import type { Duplex } from 'node:stream';
-import tls, { type ConnectionOptions, type PeerCertificate, type TLSSocket } from 'node:tls';
-import { URL } from 'node:url';
-
-import { WebSocket, WebSocketServer, type RawData } from 'ws';
-
-import { generateSelfSignedCert, verifyPeerCertSpki, type SelfSignedCertOptions } from './cert';
-import { DEFAULT_PENDING_BYTES, LaneReceiver, MIN_MAX_MESSAGE, type Lane, type Transport } from './transport';
+// The executable and Electron share one TLS/WebSocket implementation. The
+// Noise session takes the native connection before any lane callback starts.
+import tls from 'node:tls';
+import { getLoadedNativeAddonSync, type NativeLink, type NativeWireLimits, type NativeWssServer } from '../../native/index';
+import { generateSelfSignedCert, parseSpkiPin, type SelfSignedCertOptions } from './cert';
+import { nativeTransport } from './native';
+import { MIN_MAX_MESSAGE, type Transport } from './transport';
 
 export type WssErrorCode =
   | 'wss_disabled'
@@ -52,7 +33,7 @@ export type WssClientTlsConfig =
       readonly mode: 'system';
       readonly ca?: string | Buffer | ReadonlyArray<string | Buffer>;
       readonly servername?: string;
-      /** Optional additional SPKI SHA-256 pin checked inside checkServerIdentity. */
+      /** Optional additional SPKI pin checked after CA verification. */
       readonly pinnedSpkiSha256?: string | Uint8Array;
     }
   | {
@@ -108,7 +89,7 @@ export interface WssServerOptions {
   readonly handshakeTimeoutMs?: number;
   readonly highWaterMark?: number;
   readonly lowWaterMark?: number;
-  readonly onConnection?: (transport: Transport, req: IncomingMessage) => void;
+  readonly onConnection?: (transport: Transport, req: { socket: Pick<NativeLink, 'remoteAddress' | 'remotePort'> }) => void;
 }
 
 const DEFAULT_MAX_CONNECTIONS = 16;
@@ -117,534 +98,186 @@ const DEFAULT_HIGH_WATER_MARK = 1 << 20; // 1 MiB
 const DEFAULT_LOW_WATER_MARK = 256 << 10; // 256 KiB
 const DEFAULT_PATH = '/hublink';
 
-function rawDataToUint8Array(data: RawData): Uint8Array {
-  if (Buffer.isBuffer(data)) return data;
-  if (data instanceof ArrayBuffer) return new Uint8Array(data);
-  if (Array.isArray(data)) return Buffer.concat(data);
-  return Buffer.from(data as Uint8Array);
-}
+let systemTrustCache: string[] | null | undefined;
 
-interface WrapWsOptions {
-  readonly maxMessage: number;
-  readonly highWaterMark: number;
-  readonly lowWaterMark: number;
-  readonly onDestroy?: (reason: string) => void;
-}
-
-/** Wraps an open WebSocket as a single-pipe hublink L0 Transport (`kind: 'wss'`). */
-export function wrapWebSocketTransport(ws: WebSocket, opts: WrapWsOptions): Transport {
-  const { maxMessage, highWaterMark, lowWaterMark } = opts;
-  if (!Number.isInteger(maxMessage) || maxMessage < MIN_MAX_MESSAGE) {
-    throw new WssTransportError('invalid_config', `maxMessage must be >= ${MIN_MAX_MESSAGE}, got ${maxMessage}`);
-  }
-
-  const drainListeners = new Set<() => void>();
-  const closeListeners = new Set<(reason: string) => void>();
-  const inbox = new LaneReceiver(() => finish('pre_handler_overflow', 1008), Math.max(maxMessage * 16, DEFAULT_PENDING_BYTES));
-  let paused = false;
-  let closed = false;
-  let closeReason = '';
-
-  const finish = (reason: string, closeCode?: number) => {
-    if (closed) return;
-    closed = true;
-    closeReason = reason;
-    inbox.close();
-    drainListeners.clear();
-    if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-      try {
-        if (closeCode !== undefined) {
-          ws.close(closeCode, reason.slice(0, 120));
-        } else {
-          ws.close(1000, reason.slice(0, 120));
-        }
-      } catch {
-        try {
-          ws.terminate();
-        } catch {
-          // ignore
-        }
-      }
-    }
+/** Node's bundled roots and the operating system's trusted certificates
+ * (an operator's own CA), where this Node can read them; undefined leaves
+ * Node's default. Read once. */
+function systemTrust(): string[] | undefined {
+  if (systemTrustCache === undefined) {
+    const get = (tls as { getCACertificates?: (type?: string) => string[] }).getCACertificates;
     try {
-      opts.onDestroy?.(reason);
+      systemTrustCache = get ? [...new Set([...get('default'), ...get('system')])] : null;
     } catch {
-      // best effort
-    }
-    const listeners = [...closeListeners];
-    closeListeners.clear();
-    for (const fn of listeners) fn(reason);
-  };
-
-  const checkDrain = () => {
-    if (closed || !paused) return;
-    if (ws.bufferedAmount <= lowWaterMark) {
-      paused = false;
-      for (const fn of [...drainListeners]) {
-        if (closed) break;
-        fn();
-      }
-    }
-  };
-
-  ws.on('message', (data: RawData, isBinary: boolean) => {
-    if (closed) return;
-    if (!isBinary) {
-      finish('protocol_error:text_frame', 1003);
-      return;
-    }
-    const msg = rawDataToUint8Array(data);
-    if (msg.byteLength > maxMessage) {
-      finish('message_too_large', 1009);
-      return;
-    }
-    inbox.push(msg);
-  });
-
-  ws.on('close', (code, reasonBuf) => {
-    const text = reasonBuf?.length ? reasonBuf.toString('utf8') : '';
-    finish(text || `ws_closed:${code}`);
-  });
-
-  ws.on('error', (err) => {
-    finish(`ws_error:${err.message}`);
-  });
-
-  // Also observe underlying TCP/TLS socket drain events when available.
-  const rawSocket = (ws as unknown as { _socket?: Partial<Duplex> })._socket;
-  if (rawSocket && typeof rawSocket.on === 'function') {
-    rawSocket.on('drain', checkDrain);
-  }
-
-  const lane: Lane = {
-    send(msg: Uint8Array): boolean {
-      if (closed || ws.readyState !== WebSocket.OPEN) return false;
-      if (msg.byteLength > maxMessage) {
-        throw new WssTransportError('message_too_large', `wss message ${msg.byteLength} exceeds maxMessage ${maxMessage}`);
-      }
-      ws.send(msg, { binary: true }, (err) => {
-        if (err && !closed) {
-          finish(`ws_send_error:${err.message}`);
-          return;
-        }
-        checkDrain();
-      });
-      if (ws.bufferedAmount >= highWaterMark) {
-        paused = true;
-        return false;
-      }
-      return !paused && !closed;
-    },
-    onDrain(fn: () => void): void {
-      if (closed) return;
-      drainListeners.add(fn);
-    },
-    onMessage: inbox.onMessage,
-  };
-
-  return {
-    kind: 'wss',
-    maxMessage,
-    lanes: { control: lane, events: lane, bulk: lane },
-    close(reason = 'closed') {
-      finish(reason);
-    },
-    onClose(fn: (reason: string) => void) {
-      if (closed) {
-        const r = closeReason;
-        queueMicrotask(() => fn(r));
-        return;
-      }
-      closeListeners.add(fn);
-    },
-  };
-}
-
-/** Creates an https.Agent that performs SPKI public-key pin verification on TLS
- * `secureConnect` BEFORE handing the socket to HTTP Upgrade — guaranteeing zero
- * application or upgrade bytes are sent to an unpinned peer. */
-function createPinnedHttpsAgent(
-  pinnedSpkiSha256: string | Uint8Array,
-  opts: { readonly servername?: string; readonly ignoreDates?: boolean; readonly timeoutMs: number },
-): https.Agent {
-  class PinnedTlsAgent extends https.Agent {
-    override createConnection(
-      options: https.RequestOptions,
-      oncreate?: (err: Error | null, stream: Duplex) => void,
-    ): Duplex | null | undefined {
-      const host = String(options.host ?? options.hostname ?? '127.0.0.1');
-      const port = Number(options.port ?? 443);
-      const tlsOpts: ConnectionOptions = {
-        host,
-        port,
-        servername: opts.servername ?? (typeof options.servername === 'string' ? options.servername : undefined),
-        // Self-signed certs are authenticated strictly by SPKI pin below before any data flows.
-        rejectUnauthorized: false,
-      };
-      const socket = tls.connect(tlsOpts);
-      let done = false;
-      const finish = (err: Error | null) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        socket.off('secureConnect', onSecureConnect);
-        socket.off('error', onError);
-        if (err) {
-          // Swallow any late teardown error after rejecting via oncreate(err).
-          socket.on('error', () => {});
-          socket.destroy();
-        }
-        oncreate?.(err, socket);
-      };
-
-      const timer = setTimeout(() => {
-        finish(new WssTransportError('connect_failed', `TLS handshake timed out after ${opts.timeoutMs}ms`));
-      }, opts.timeoutMs);
-      timer.unref?.();
-
-      const onError = (err: Error) => {
-        finish(err);
-      };
-
-      const onSecureConnect = () => {
-        const peerCert = socket.getPeerCertificate(false);
-        const verdict = verifyPeerCertSpki(peerCert, pinnedSpkiSha256, { ignoreDates: opts.ignoreDates });
-        if (!verdict.ok) {
-          finish(new WssTransportError(verdict.code, verdict.reason));
-          return;
-        }
-        finish(null);
-      };
-
-      socket.once('secureConnect', onSecureConnect);
-      socket.once('error', onError);
-      return undefined;
+      systemTrustCache = null;
     }
   }
-
-  return new PinnedTlsAgent({ keepAlive: false });
+  return systemTrustCache ?? [...tls.rootCertificates];
 }
 
-/** Connects to a WSS direct endpoint (`wss://...`) with either system CA verification
- * or QR-pinned self-signed SPKI public-key verification, returning an L0 `Transport`. */
-export function connectWssTransport(opts: WssClientOptions): Promise<Transport> {
+function runtime() {
+  const addon = getLoadedNativeAddonSync();
+  if (!addon) throw new WssTransportError('invalid_config', 'native WSS unavailable');
+  return addon;
+}
+
+export function wssLimits(opts: WssClientOptions | WssServerOptions): NativeWireLimits {
+  const high = opts.highWaterMark ?? DEFAULT_HIGH_WATER_MARK;
+  const low = Math.min(opts.lowWaterMark ?? DEFAULT_LOW_WATER_MARK, high - 1);
+  const timeoutMs = opts.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
   const maxMessage = opts.maxMessage ?? MIN_MAX_MESSAGE;
-  if (!Number.isInteger(maxMessage) || maxMessage < MIN_MAX_MESSAGE) {
-    return Promise.reject(new WssTransportError('invalid_config', `maxMessage must be >= ${MIN_MAX_MESSAGE}, got ${maxMessage}`));
-  }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(opts.url);
-  } catch {
-    return Promise.reject(new WssTransportError('invalid_config', `invalid WSS endpoint URL: ${opts.url}`));
-  }
-  if (parsed.protocol !== 'wss:') {
-    return Promise.reject(new WssTransportError('insecure_scheme', `WSS direct endpoint requires wss://, got ${parsed.protocol}`));
-  }
-
-  const handshakeTimeoutMs = opts.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
-  const highWaterMark = opts.highWaterMark ?? DEFAULT_HIGH_WATER_MARK;
-  const lowWaterMark = Math.min(opts.lowWaterMark ?? DEFAULT_LOW_WATER_MARK, Math.max(0, highWaterMark - 1));
-
-  if (opts.signal?.aborted) {
-    return Promise.reject(new WssTransportError('connect_failed', 'aborted before connect'));
-  }
-
-  return new Promise<Transport>((resolve, reject) => {
-    let settled = false;
-    let agent: https.Agent | undefined;
-    let pinFailure: WssTransportError | undefined;
-
-    const cleanupAgent = () => {
-      if (agent) {
-        try {
-          agent.destroy();
-        } catch {
-          // ignore
-        }
-        agent = undefined;
-      }
-    };
-
-    const wsOptions: ConstructorParameters<typeof WebSocket>[2] = {
-      handshakeTimeout: handshakeTimeoutMs,
-      maxPayload: maxMessage,
-      headers: opts.headers ? { ...opts.headers } : undefined,
-      perMessageDeflate: false,
-    };
-
-    if (opts.tls.mode === 'pinned') {
-      agent = createPinnedHttpsAgent(opts.tls.pinnedSpkiSha256, {
-        servername: opts.tls.servername,
-        ignoreDates: opts.tls.ignoreDates,
-        timeoutMs: handshakeTimeoutMs,
-      });
-      wsOptions.agent = agent;
-    } else {
-      const sysTls = opts.tls;
-      const agentOpts: https.AgentOptions = {
-        keepAlive: false,
-        rejectUnauthorized: true,
-        ca: Array.isArray(sysTls.ca) ? [...sysTls.ca] : (sysTls.ca as string | Buffer | undefined),
-        servername: sysTls.servername,
-        checkServerIdentity: (host: string, cert: PeerCertificate) => {
-          const hostErr = tls.checkServerIdentity(host, cert);
-          if (hostErr) return hostErr;
-          if (sysTls.pinnedSpkiSha256 !== undefined) {
-            const verdict = verifyPeerCertSpki(cert, sysTls.pinnedSpkiSha256);
-            if (!verdict.ok) {
-              pinFailure = new WssTransportError(verdict.code, verdict.reason);
-              return pinFailure;
-            }
-          }
-          return undefined;
-        },
-      };
-      agent = new https.Agent(agentOpts);
-      wsOptions.agent = agent;
-    }
-
-    const ws = new WebSocket(parsed.toString(), wsOptions);
-
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      ws.terminate();
-      cleanupAgent();
-      reject(new WssTransportError('connect_failed', 'aborted during connect'));
-    };
-    opts.signal?.addEventListener('abort', onAbort, { once: true });
-
-    ws.once('open', () => {
-      if (settled) return;
-      // Defense-in-depth re-verification of SPKI pin on the live TLSSocket.
-      if (opts.tls.mode === 'pinned') {
-        const sock = (ws as unknown as { _socket?: TLSSocket })._socket;
-        const peerCert = sock && typeof sock.getPeerCertificate === 'function' ? sock.getPeerCertificate(false) : undefined;
-        const verdict = verifyPeerCertSpki(peerCert, opts.tls.pinnedSpkiSha256, { ignoreDates: opts.tls.ignoreDates });
-        if (!verdict.ok) {
-          settled = true;
-          opts.signal?.removeEventListener('abort', onAbort);
-          ws.terminate();
-          cleanupAgent();
-          reject(new WssTransportError(verdict.code, verdict.reason));
-          return;
-        }
-      }
-      settled = true;
-      opts.signal?.removeEventListener('abort', onAbort);
-      resolve(
-        wrapWebSocketTransport(ws, {
-          maxMessage,
-          highWaterMark,
-          lowWaterMark,
-          onDestroy: cleanupAgent,
-        }),
-      );
-    });
-
-    ws.once('error', (err) => {
-      if (settled) return;
-      settled = true;
-      opts.signal?.removeEventListener('abort', onAbort);
-      cleanupAgent();
-      if (err instanceof WssTransportError) {
-        reject(err);
-      } else if (pinFailure) {
-        reject(pinFailure);
-      } else {
-        reject(new WssTransportError('connect_failed', err.message, { cause: err }));
-      }
-    });
-
-    ws.once('unexpected-response', (_req, res) => {
-      if (settled) return;
-      settled = true;
-      opts.signal?.removeEventListener('abort', onAbort);
-      res.resume();
-      ws.terminate();
-      cleanupAgent();
-      reject(new WssTransportError('connect_failed', `unexpected HTTP status ${res.statusCode ?? 'unknown'}`));
-    });
-  });
+  if (
+    ![high, low, timeoutMs, maxMessage].every((v) => Number.isSafeInteger(v) && v >= 0 && v <= 0xffffffff) ||
+    !timeoutMs ||
+    maxMessage < MIN_MAX_MESSAGE
+  )
+    throw new WssTransportError('invalid_config', 'invalid WSS limits');
+  return { maxMessage, high, low, timeoutMs };
 }
 
-/** Dedicated HTTPS/WSS direct endpoint listener for a Hub (disabled unless enabled=true). */
-export class WssEndpointServer {
-  private readonly enabled: boolean;
-  private readonly host: string;
-  private readonly port: number;
-  private readonly path: string;
-  private readonly tlsConfig: WssServerTlsConfig;
-  private readonly maxConnections: number;
-  private readonly maxMessage: number;
-  private readonly handshakeTimeoutMs: number;
-  private readonly highWaterMark: number;
-  private readonly lowWaterMark: number;
-  private readonly onConnection?: (transport: Transport, req: IncomingMessage) => void;
+function failure(error: unknown) {
+  if (error instanceof WssTransportError) return error;
+  const message = error instanceof Error ? error.message : String(error);
+  const code = /^\[(tls_pin_mismatch|tls_cert_expired|tls_cert_invalid|tls_cert_missing|insecure_scheme|invalid_config)\]/.exec(
+    message,
+  )?.[1];
+  const cause = message.startsWith('[EADDRINUSE]') ? Object.assign(new Error(message), { code: 'EADDRINUSE' }) : error;
+  return new WssTransportError((code as WssErrorCode) ?? 'connect_failed', message, { cause });
+}
 
-  private server: https.Server | undefined;
-  private wss: WebSocketServer | undefined;
-  private _certPem: string | undefined;
-  private _spkiPin: string | undefined;
-  private _url: string | undefined;
+function wrap(link: NativeLink, maxMessage: number) {
+  return nativeTransport(link, 'wss', maxMessage, () => new WssTransportError('message_too_large', 'WSS message too large'));
+}
+
+export async function connectWssTransport(opts: WssClientOptions): Promise<Transport> {
+  let url: URL;
+  try {
+    url = new URL(opts.url);
+  } catch {
+    throw new WssTransportError('invalid_config', 'invalid WSS URL');
+  }
+  if (url.protocol !== 'wss:') throw new WssTransportError('insecure_scheme', 'expected wss://');
+  const policy = wssLimits(opts);
+  const tls = opts.tls;
+  const ca = tls.mode === 'system' ? (tls.ca ?? systemTrust()) : undefined;
+  const roots = ca === undefined ? undefined : (Array.isArray(ca) ? ca : [ca]).map((c) => c.toString());
+  const dial = new (runtime().NativeDial)();
+  const abort = () => dial.cancel();
+  opts.signal?.addEventListener('abort', abort, { once: true });
+  try {
+    opts.signal?.throwIfAborted();
+    const link = await dial.wss({
+      url: url.href,
+      limits: policy,
+      pinned: tls.mode === 'pinned',
+      roots,
+      pin: tls.pinnedSpkiSha256 === undefined ? undefined : parseSpkiPin(tls.pinnedSpkiSha256),
+      serverName: tls.servername,
+      ignoreDates: tls.mode === 'pinned' && tls.ignoreDates === true,
+      headers: opts.headers ?? {},
+    });
+    if (opts.signal?.aborted) {
+      link.close('cancelled');
+      opts.signal.throwIfAborted();
+    }
+    return wrap(link, policy.maxMessage);
+  } catch (err) {
+    throw failure(err);
+  } finally {
+    opts.signal?.removeEventListener('abort', abort);
+  }
+}
+
+export class WssEndpointServer {
+  private readonly opts: WssServerOptions;
+  private readonly policy: NativeWireLimits;
+  private listener?: NativeWssServer;
+  private endpoint?: { url: string; port: number; spkiPin?: string };
+  private cert?: string;
   private readonly active = new Set<Transport>();
 
   constructor(opts: WssServerOptions) {
-    this.enabled = opts.enabled ?? false;
-    this.host = opts.host ?? '127.0.0.1';
-    this.port = opts.port ?? 0;
-    this.path = opts.path ?? DEFAULT_PATH;
-    this.tlsConfig = opts.tls;
-    this.maxConnections = opts.maxConnections ?? DEFAULT_MAX_CONNECTIONS;
-    this.maxMessage = opts.maxMessage ?? MIN_MAX_MESSAGE;
-    this.handshakeTimeoutMs = opts.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
-    this.highWaterMark = opts.highWaterMark ?? DEFAULT_HIGH_WATER_MARK;
-    this.lowWaterMark = Math.min(opts.lowWaterMark ?? DEFAULT_LOW_WATER_MARK, Math.max(0, this.highWaterMark - 1));
-    this.onConnection = opts.onConnection;
-
-    if (!Number.isInteger(this.maxMessage) || this.maxMessage < MIN_MAX_MESSAGE) {
-      throw new WssTransportError('invalid_config', `maxMessage must be >= ${MIN_MAX_MESSAGE}, got ${this.maxMessage}`);
-    }
-    if (!Number.isInteger(this.maxConnections) || this.maxConnections < 1) {
-      throw new WssTransportError('invalid_config', `maxConnections must be >= 1, got ${this.maxConnections}`);
-    }
+    this.opts = opts;
+    this.policy = wssLimits(opts);
+    if (opts.maxConnections !== undefined && (!Number.isSafeInteger(opts.maxConnections) || opts.maxConnections < 1))
+      throw new WssTransportError('invalid_config', 'invalid WSS connection limit');
   }
-
-  get isEnabled(): boolean {
-    return this.enabled;
+  get isEnabled() {
+    return this.opts.enabled === true;
   }
-
-  get isListening(): boolean {
-    return this.server !== undefined && this.server.listening;
+  get isListening() {
+    return !!this.listener;
   }
-
-  get url(): string | undefined {
-    return this._url;
+  get url() {
+    return this.endpoint?.url;
   }
-
-  get spkiPin(): string | undefined {
-    return this._spkiPin;
+  get spkiPin() {
+    return this.endpoint?.spkiPin;
   }
-
-  get certPem(): string | undefined {
-    return this._certPem;
+  get certPem() {
+    return this.cert;
   }
-
-  get activeConnectionCount(): number {
+  get activeConnectionCount() {
     return this.active.size;
   }
 
-  async start(): Promise<{ readonly url: string; readonly port: number; readonly spkiPin?: string }> {
-    if (!this.enabled) {
-      throw new WssTransportError('wss_disabled', 'WSS direct endpoint listener is disabled');
-    }
-    if (this.server) {
-      const addr = this.server.address() as AddressInfo;
-      return { url: this._url!, port: addr.port, spkiPin: this._spkiPin };
-    }
-
-    let cert: string | Buffer;
-    let key: string | Buffer;
-    let ca: string | Buffer | undefined;
-
-    if (this.tlsConfig.mode === 'self-signed') {
-      const generated = generateSelfSignedCert(this.tlsConfig.certOptions);
-      cert = generated.certPem;
-      key = generated.keyPem;
-      this._certPem = generated.certPem;
-      this._spkiPin = generated.spkiPin;
-    } else {
-      cert = this.tlsConfig.cert;
-      key = this.tlsConfig.key;
-      ca = this.tlsConfig.ca;
-      this._certPem = Buffer.isBuffer(cert) ? cert.toString('utf8') : cert;
-    }
-
-    const server = https.createServer({ cert, key, ca, handshakeTimeout: this.handshakeTimeoutMs }, (_req, res) => {
-      res.writeHead(404, { 'content-type': 'text/plain' });
-      res.end('not found');
-    });
-
-    const wss = new WebSocketServer({
-      noServer: true,
-      maxPayload: this.maxMessage,
-      perMessageDeflate: false,
-    });
-
-    server.on('upgrade', (req, socket, head) => {
-      const reqPath = (req.url ?? '').split('?')[0];
-      if (reqPath !== this.path) {
-        socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
-        socket.destroy();
-        return;
-      }
-      if (this.active.size >= this.maxConnections) {
-        socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
-        socket.destroy();
-        return;
-      }
-      wss.handleUpgrade(req, socket, head, (ws) => {
-        const transport = wrapWebSocketTransport(ws, {
-          maxMessage: this.maxMessage,
-          highWaterMark: this.highWaterMark,
-          lowWaterMark: this.lowWaterMark,
-          onDestroy: () => {
-            this.active.delete(transport);
-          },
-        });
-        this.active.add(transport);
-        this.onConnection?.(transport, req);
+  async start() {
+    if (!this.isEnabled) throw new WssTransportError('wss_disabled', 'WSS is disabled');
+    if (this.endpoint) return this.endpoint;
+    const host = this.opts.host ?? '127.0.0.1',
+      path = this.opts.path ?? DEFAULT_PATH,
+      tls = this.opts.tls;
+    const { certPem, keyPem, spkiPin } =
+      tls.mode === 'self-signed'
+        ? generateSelfSignedCert(tls.certOptions)
+        : { certPem: tls.cert.toString(), keyPem: tls.key.toString(), spkiPin: undefined };
+    this.cert = certPem;
+    try {
+      const listener = await runtime().wssListen({
+        host,
+        port: this.opts.port ?? 0,
+        path,
+        cert: certPem,
+        key: keyPem,
+        maxConnections: this.opts.maxConnections ?? DEFAULT_MAX_CONNECTIONS,
+        limits: this.policy,
       });
-    });
-
-    await new Promise<void>((resolve, reject) => {
-      const onError = (err: Error) => {
-        server.off('listening', onListening);
-        reject(new WssTransportError('connect_failed', err.message, { cause: err }));
-      };
-      const onListening = () => {
-        server.off('error', onError);
-        resolve();
-      };
-      server.once('error', onError);
-      server.once('listening', onListening);
-      server.listen(this.port, this.host);
-    });
-
-    const addr = server.address() as AddressInfo;
-    const hostFormatted = addr.family === 'IPv6' ? `[${addr.address}]` : addr.address;
-    this.server = server;
-    this.wss = wss;
-    this._url = `wss://${hostFormatted}:${addr.port}${this.path}`;
-    return { url: this._url, port: addr.port, spkiPin: this._spkiPin };
+      this.listener = listener;
+      const port = listener.port;
+      const formatted = host.includes(':') ? '[' + host + ']' : host;
+      this.endpoint = { url: `wss://${formatted}:${port}${path}`, port, spkiPin };
+      void this.accept(listener);
+      return this.endpoint;
+    } catch (e) {
+      throw failure(e);
+    }
   }
 
-  async close(reason = 'server_closed'): Promise<void> {
-    for (const transport of [...this.active]) {
-      transport.close(reason);
-    }
-    this.active.clear();
-
-    const wss = this.wss;
-    const server = this.server;
-    this.wss = undefined;
-    this.server = undefined;
-    this._url = undefined;
-
-    if (wss) {
-      for (const client of wss.clients) {
-        try {
-          client.terminate();
-        } catch {
-          // ignore
-        }
+  private async accept(listener: NativeWssServer) {
+    while (this.listener === listener) {
+      const link = await listener.accept();
+      if (!link) return;
+      if (this.listener !== listener) {
+        link.close('server_closed');
+        return;
       }
-      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      const transport = wrap(link, this.policy.maxMessage);
+      this.active.add(transport);
+      transport.onClose(() => this.active.delete(transport));
+      try {
+        this.opts.onConnection?.(transport, { socket: link });
+      } catch {
+        transport.close('accept_failed');
+      }
     }
-    if (server) {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
+  }
+
+  async close(reason = 'server_closed') {
+    const listener = this.listener;
+    this.listener = undefined;
+    this.endpoint = undefined;
+    for (const transport of this.active) transport.close(reason);
+    this.active.clear();
+    await listener?.close();
   }
 }

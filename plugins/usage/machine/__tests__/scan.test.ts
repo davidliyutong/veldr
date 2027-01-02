@@ -7,6 +7,7 @@ import { lookupModelPriceEntry as modelPricing, pricingWith } from '../../../../
 // per host, the entries' JSON) and the ETag.
 import { afterAll, describe, expect, test } from 'bun:test';
 import {
+  chmodSync,
   readFileSync,
   renameSync,
   appendFileSync,
@@ -327,6 +328,27 @@ describe('the cache', () => {
     expect((await loadCache(e.base)).files.has(f)).toBe(false);
   });
 
+  test.skipIf(process.getuid?.() === 0)('the logs of a provider not looked through completely stay and count', async () => {
+    const { home, e, cost } = setup();
+    const whole = await cost();
+    const closed = join(home, '.claude/projects/-home-u-alpha');
+    const f = join(closed, 's1.jsonl');
+    chmodSync(closed, 0o000);
+    aged(e.base);
+    const rep = await cost();
+    chmodSync(closed, 0o700);
+    expect(rep.failed).toEqual(['claude:unreadable']);
+    expect(rowsBy(rep)).toEqual(rowsBy(whole));
+    expect((await loadCache(e.base)).files.has(f)).toBe(true);
+    // Looked through again, what is gone goes; a missing directory is no failure.
+    rmSync(join(home, '.claude'), { recursive: true });
+    aged(e.base);
+    const gone = await cost();
+    expect(gone.failed).toBeUndefined();
+    expect(gone.rows?.some((r) => r.provider === 'claude')).toBe(false);
+    expect((await loadCache(e.base)).files.has(f)).toBe(false);
+  });
+
   test('logs and records past the retention leave it', async () => {
     const home = tempHome();
     const e = { ...testEnv(home), now: () => Date.now() };
@@ -353,12 +375,13 @@ describe('the cache', () => {
     const { e, s } = setup();
     const ac = new AbortController();
     let checks = 0;
-    // The scan stops at its third look at its signal.
+    // The scan stops at its fourth look at its signal: one after its walks,
+    // then one before each log.
     const signal = new Proxy(ac.signal, {
       get(t, k) {
         if (k === 'throwIfAborted')
           return () => {
-            if (++checks > 2) throw new Error('cut short');
+            if (++checks > 3) throw new Error('cut short');
           };
         const v = Reflect.get(t, k, t);
         return typeof v === 'function' ? v.bind(t) : v;
@@ -709,4 +732,42 @@ test('charge retention starts with pricing and reads do not extend it', async ()
   expect(chargeBatch(base, { ...batch, save: [{ quote, key: 'a', version: 'version' }] })).toEqual([quote]);
   expect(chargeBatch(base, { ...batch, now: batch.now + 89 * 86400_000 })).toEqual([quote]);
   expect(chargeBatch(base, { ...batch, now: batch.now + 90 * 86400_000 })).toEqual([null]);
+});
+
+test('cacheOperations retains SQLite connection on worker thread and releases on dispose after finishLoad', async () => {
+  const { existsSync, writeFileSync } = await import('node:fs');
+  const { Worker } = await import('node:worker_threads');
+  const { StateWorker } = await import('../../../../backend/shared/lib/state-worker.ts');
+  const base = tempHome();
+  const dbPath = cacheDB(base);
+  const cacheUrl = new URL('../cache.ts', import.meta.url).href;
+  const workerLibUrl = new URL('../../../../backend/shared/lib/state-worker.ts', import.meta.url).href;
+  const script = join(base, 'cache-ret-worker.ts');
+  writeFileSync(
+    script,
+    `
+    import { workerData } from 'node:worker_threads';
+    import { serveStateWorker } from ${JSON.stringify(workerLibUrl)};
+    import { cacheOperations } from ${JSON.stringify(cacheUrl)};
+    serveStateWorker(cacheOperations(workerData.base));
+    `,
+  );
+  const w = new StateWorker<ReturnType<typeof import('../cache.ts').cacheOperations>>(() => new Worker(script, { workerData: { base } }));
+  try {
+    const sig = AbortSignal.timeout(5_000);
+    const quote = { priced: true, cost: 1, label: 'ok', basis: 'user' as const };
+    const batch = { scope: 's', keys: ['k1'], now: Date.UTC(2027, 0, 1) };
+    expect(await w.write('charges', sig, { ...batch, save: [{ quote, key: 'k1', version: 'v1' }] })).toEqual([quote]);
+    // Connection stays warm on the worker thread across calls.
+    expect(existsSync(dbPath + '-wal')).toBe(true);
+    expect(await w.request('charges', sig, batch)).toEqual([quote]);
+    expect(existsSync(dbPath + '-wal')).toBe(true);
+
+    // Start a load and then dispose(): finishes load and releases retained connection immediately.
+    await w.request('load', sig, 1, true);
+    await w.request('dispose', sig);
+    expect(existsSync(dbPath + '-wal')).toBe(false);
+  } finally {
+    await w.close();
+  }
 });

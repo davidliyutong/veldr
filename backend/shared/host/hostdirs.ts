@@ -18,9 +18,9 @@ import { createHash } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, realpathSync, type Stats } from 'node:fs';
 import { chmod, lstat, mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
-import * as brand from '#shared/lib/brand.ts';
-import { Fail } from '#shared/lib/fail.ts';
+import { basename, dirname, isAbsolute, join } from 'node:path';
+import * as brand from '../lib/brand.ts';
+import { Fail } from '../lib/fail.ts';
 import { resolveHostEntry } from './hostentry.ts';
 import * as hostid from './hostid.ts';
 
@@ -55,6 +55,7 @@ export function dirsFor(instance: string): Dirs {
 export function userHomeDir(): string {
   const [name, home] = process.platform === 'win32' ? ['%USERPROFILE%', process.env.USERPROFILE] : ['$HOME', process.env.HOME];
   if (!home) throw new Error(`${name} is not defined`);
+  if (!isAbsolute(home)) throw new Error(`${name} must be absolute`);
   return home;
 }
 
@@ -173,7 +174,7 @@ export function runDir(base: string): string {
   const dir = userRuntime();
   const run = dir === null ? join(base, 'run-' + hostid.id()) : join(dir, runName(base));
   if (process.platform === 'win32' || Buffer.byteLength(run) + 1 + SOCKET_NAME_BYTES <= UNIX_PATH_BYTES) return run;
-  return join('/tmp', `.${brand.SLUG}-${process.getuid!()}-${hostid.id()}-${baseHash(base).slice(0, 20)}`);
+  return join('/tmp', `.${brand.SLUG}-${effectiveUid()}-${hostid.id()}-${baseHash(base).slice(0, 20)}`);
 }
 
 /** The name of base's directory in the user's runtime directory: base's
@@ -190,7 +191,7 @@ function baseHash(base: string): string {
   try {
     real = join(realpathSync(dirname(base)), basename(base));
   } catch {
-    // base as it is
+    real = join(dirname(base), basename(base));
   }
   return createHash('sha256').update(real).digest('hex');
 }
@@ -208,13 +209,17 @@ export function setUserRuntimeRoot(root: string): string {
   return was;
 }
 
+function effectiveUid(): number {
+  return process.geteuid?.() ?? process.getuid!();
+}
+
 /** /run/user/<uid> when it is a directory of the user's with mode 0700;
  * null for none (always on Windows, where the agent does not run). The
  * directory is looked at rather than XDG_RUNTIME_DIR, which processes
  * started otherwise than by a login may lack. */
 function userRuntime(): string | null {
   if (process.platform === 'win32') return null;
-  const dir = userRuntimeRoot + '/' + process.getuid!();
+  const dir = userRuntimeRoot + '/' + effectiveUid();
   try {
     const fi = lstatSync(dir);
     if (!fi.isDirectory() || (fi.mode & 0o077) !== 0 || !ownDir(fi)) return null;
@@ -226,5 +231,5 @@ function userRuntime(): string | null {
 
 /** Whether fi is the user's (always on Windows). */
 function ownDir(fi: Stats): boolean {
-  return process.platform === 'win32' || fi.uid === process.getuid!();
+  return process.platform === 'win32' || fi.uid === effectiveUid();
 }

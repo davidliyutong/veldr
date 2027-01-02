@@ -58,7 +58,8 @@ interface FakeGLRecord {
   texturesDeleted: number;
   fbosCreated: number;
   fbosDeleted: number;
-  texSubUploads: Array<{ tex: unknown; x: number; y: number; w: number; h: number }>;
+  pixelStore: Record<number, unknown>;
+  texSubUploads: Array<{ tex: unknown; x: number; y: number; w: number; h: number; src: unknown }>;
   bufferSubUploads: Array<{ byteLength: number }>;
   compositeDraws: Array<{
     viewport: [number, number, number, number];
@@ -89,6 +90,7 @@ function makeFakeGL(contextOptions: unknown): FakeGLRecord {
     texturesDeleted: 0,
     fbosCreated: 0,
     fbosDeleted: 0,
+    pixelStore: {},
     texSubUploads: [],
     bufferSubUploads: [],
     compositeDraws: [],
@@ -118,7 +120,12 @@ function makeFakeGL(contextOptions: unknown): FakeGLRecord {
     RGBA: 0x1908,
     RGBA8: 0x8058,
     FRAMEBUFFER: 0x8d40,
+    READ_FRAMEBUFFER: 0x8ca8,
+    DRAW_FRAMEBUFFER: 0x8ca9,
     COLOR_ATTACHMENT0: 0x8ce0,
+    UNPACK_ROW_LENGTH: 0x0cf2,
+    UNPACK_SKIP_ROWS: 0x0cf3,
+    UNPACK_SKIP_PIXELS: 0x0cf4,
     UNPACK_ALIGNMENT: 0x0cf5,
     UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
     SCISSOR_TEST: 0x0c11,
@@ -157,10 +164,12 @@ function makeFakeGL(contextOptions: unknown): FakeGLRecord {
     },
     activeTexture: () => {},
     texParameteri: () => {},
-    pixelStorei: () => {},
+    pixelStorei: (pname: number, param: unknown) => {
+      rec.pixelStore[pname] = param;
+    },
     texImage2D: () => {},
-    texSubImage2D: (_t: number, _l: number, x: number, y: number, w: number, h: number) => {
-      rec.texSubUploads.push({ tex: rec.boundTex, x, y, w, h });
+    texSubImage2D: (_t: number, _l: number, x: number, y: number, w: number, h: number, _f: number, _ty: number, src?: unknown) => {
+      rec.texSubUploads.push({ tex: rec.boundTex, x, y, w, h, src });
     },
     createFramebuffer: () => {
       rec.fbosCreated++;
@@ -406,6 +415,9 @@ describe('P4 shared WebGL2 canvas & P1 terminal optimizations', () => {
     glRec.compositeDraws.length = 0;
     rB.render(fB, LOOK, OV);
     expect(rA.host.stats.atlasSubUploads).toBe(atlasUploadsAfterA);
+    // Compositing is rAF-batched (not synchronous inside render); flushing once composites both slots.
+    expect(glRec.compositeDraws).toHaveLength(0);
+    rA.host.flushFrame();
 
     // Final composite draws 1 quad per visible slot with exact per-slot viewport & scissor (bottom-up Y).
     expect(glRec.compositeDraws).toHaveLength(2);
@@ -426,17 +438,25 @@ describe('P4 shared WebGL2 canvas & P1 terminal optimizations', () => {
     expect(rA.host.atlas.partitionCount).toBe(2);
     expect(rA.host.atlas.generation).toBe(genBefore);
 
-    // Atlas uploads only newly added sub-rectangles (never the entire 1024x1024 atlas).
+    // Atlas uploads only newly added sub-rectangles directly from the 2D canvas
+    // (never the entire 1024x1024 atlas, 0 getImageData calls, and UNPACK_* reset to 0).
     const atlasSubBefore = glRec.texSubUploads.filter((u) => u.tex === rA.host.atlasTex).length;
+    const getImgSpy = vi.spyOn(rA.host.atlas.ctx, 'getImageData');
     tB.writeText('Z');
     tB.update(fB);
     rB.render(fB, LOOK, OV);
+    expect(getImgSpy).not.toHaveBeenCalled();
+    getImgSpy.mockRestore();
     const newAtlasSubs = glRec.texSubUploads.filter((u) => u.tex === rA.host.atlasTex).slice(atlasSubBefore);
     expect(newAtlasSubs.length).toBeGreaterThan(0);
     for (const sub of newAtlasSubs) {
       expect(sub.w).toBeLessThan(rA.host.atlas.size);
       expect(sub.h).toBe(METRICS_B.ch);
+      expect(sub.src).toBe(rA.host.atlas.canvas);
     }
+    expect(glRec.pixelStore[0x0cf2 /* UNPACK_ROW_LENGTH */]).toBe(0);
+    expect(glRec.pixelStore[0x0cf3 /* UNPACK_SKIP_ROWS */]).toBe(0);
+    expect(glRec.pixelStore[0x0cf4 /* UNPACK_SKIP_PIXELS */]).toBe(0);
 
     tA.dispose();
     tB.dispose();
@@ -455,6 +475,7 @@ describe('P4 shared WebGL2 canvas & P1 terminal optimizations', () => {
     const glRec = glContexts[0];
     glRec.compositeDraws.length = 0;
     r.render(frame, LOOK, OV);
+    r.host.flushFrame();
     // The canvas is 1200 device pixels high: the slot's 40..161 from the top.
     expect(glRec.compositeDraws.at(-1)).toMatchObject({ viewport: [200, 1200 - 161, 401, 121], scissor: [200, 1200 - 161, 401, 121] });
     term.dispose();
@@ -497,6 +518,7 @@ describe('P4 shared WebGL2 canvas & P1 terminal optimizations', () => {
 
     rA.render(fA, LOOK, OV);
     rB.render(fB, LOOK, OV);
+    rA.host.flushFrame();
 
     // Terminal A updated ONLY its dirty rows (not all 6 rows) with scissor enabled.
     expect(rA.fboDrawCount).toBe(fboDrawsABefore + 1);
@@ -563,7 +585,7 @@ describe('P4 shared WebGL2 canvas & P1 terminal optimizations', () => {
     expect(host.stats.fboDraws).toBe(fboDrawsBefore);
     expect(glRec.compositeDraws).toHaveLength(2);
 
-    // Hide slot B: releases its offscreen FBO texture immediately and recomposites only slot A.
+    // Hide slot B: releases its offscreen FBO texture immediately and recomposites only slot A on next frame.
     const releasesBefore = host.stats.fboReleases;
     const delFboBefore = glRec.fbosDeleted;
     const delTexBefore = glRec.texturesDeleted;
@@ -575,6 +597,8 @@ describe('P4 shared WebGL2 canvas & P1 terminal optimizations', () => {
     expect(host.stats.fboReleases).toBe(releasesBefore + 1);
     expect(glRec.fbosDeleted).toBeGreaterThan(delFboBefore);
     expect(glRec.texturesDeleted).toBeGreaterThan(delTexBefore);
+    expect(glRec.compositeDraws).toHaveLength(0); // Batched onto rAF, not synchronous!
+    host.flushFrame();
     expect(glRec.compositeDraws).toHaveLength(1);
     expect(glRec.compositeDraws[0].tex).toBe(rA.fboTex);
 
@@ -585,6 +609,7 @@ describe('P4 shared WebGL2 canvas & P1 terminal optimizations', () => {
     expect(fB.dirty.size).toBe(0); // Even with empty dirty set, re-show forces full redraw!
     glRec.compositeDraws.length = 0;
     rB.render(fB, LOOK, OV);
+    host.flushFrame();
 
     expect(rB.fbo).not.toBeNull();
     expect(rB.fboTex).not.toBeNull();
@@ -894,13 +919,17 @@ describe('P4 shared WebGL2 canvas & P1 terminal optimizations', () => {
     expect(link.resized).toEqual([]);
     expect(slotRenderer.fboDrawCount).toBe(fboDrawsBefore);
 
-    // 2. Hidden kept-alive terminal immediately returns stream credit WITHOUT scheduling a rAF.
+    // 2. Hidden kept-alive terminal defers ingestion & stream credit to its low-frequency drain tick WITHOUT scheduling a rAF.
     pane.setShown(false);
+    await vi.advanceTimersByTimeAsync(20);
     link.acked = 0;
     rafSpy.mockClear();
     const payload = new TextEncoder().encode('background build line\r\n');
     link.handler!.output(payload);
     link.handler!.output(payload);
+    expect(link.acked).toBe(0);
+    expect(rafSpy).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(200);
     expect(link.acked).toBe(payload.length * 2);
     expect(rafSpy).not.toHaveBeenCalled();
 
@@ -1005,6 +1034,7 @@ describe('P4 shared WebGL2 canvas & P1 terminal optimizations', () => {
     await vi.advanceTimersByTimeAsync(50);
     expect(pane.usage.renderer).toBe('webgl');
     const restoredRenderer = (pane as unknown as { renderer: SharedGLSlotRenderer }).renderer;
+    expect(restoredRenderer).toBe(slotRenderer);
     expect(restoredRenderer.fboTex).not.toBeNull();
     expect(restoredRenderer.fboDrawCount).toBeGreaterThan(0);
 

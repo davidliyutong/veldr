@@ -18,6 +18,7 @@ import { useActivePlugins } from '@host/registry';
 import { ProviderLogo } from '@workspace/session-views/components/AgentIcon';
 import { localMachine } from '@host/localMachine';
 import { useStore } from '@host/windowState';
+import { useWork } from '@host/workOwner';
 import {
   MODEL_ID_RE,
   projectModels,
@@ -33,6 +34,7 @@ import { useModelLists } from './discovery';
 import { discoveredModels, isModelsUnavailable, modelKey, providerErrorText, useProviders } from '@host/owned/providers';
 import { logoOf } from './labels';
 import { nameOf } from '@host/aiLabels';
+import { pickerWorkKey, providersVisibility, providersWork } from './work';
 
 /** The machine whose chat host lists an agent's models: the hub's own. */
 export const agentMachine = (): string | undefined => localMachine();
@@ -122,15 +124,19 @@ export function ModelPicker(p: ModelPickerProps) {
 
   const current = parsePurpose(p.value);
   const target = (current && entries.find((e) => e.id === current.provider)) ?? (entries.length === 1 ? entries[0] : undefined);
+  const pickerKey = pickerWorkKey(p.purpose.id, p['aria-label'] ?? p.offLabel ?? '');
+  useWork(providersWork, pickerKey, { visibility: providersVisibility });
 
-  // A pending addition can select its model only while this choice is still current.
-  const pending = useRef<symbol | undefined>(undefined);
-  useEffect(
-    () => () => {
-      pending.current = undefined;
-    },
-    [p.value, p.purpose.id, p.canAdd, target?.id],
-  );
+  // Supersede an in-flight manual addition when the mounted picker's own target
+  // or value changes, but NEVER on unmount so closing Settings finishes saving.
+  const prevChoice = useRef({ value: p.value, purpose: p.purpose.id, canAdd: p.canAdd, target: target?.id });
+  useEffect(() => {
+    const prev = prevChoice.current;
+    prevChoice.current = { value: p.value, purpose: p.purpose.id, canAdd: p.canAdd, target: target?.id };
+    if (prev.value !== p.value || prev.purpose !== p.purpose.id || prev.canAdd !== p.canAdd || prev.target !== target?.id) {
+      providersWork.cancel(pickerKey);
+    }
+  }, [p.value, p.purpose.id, p.canAdd, target?.id, pickerKey]);
 
   return (
     <Dropdown
@@ -153,26 +159,40 @@ export function ModelPicker(p: ModelPickerProps) {
                 : undefined
           : undefined
       }
-      onCreate={async (q) => {
+      onCreate={(q) => {
         if (!target) return;
         const model = q.trim();
-        const choice = (pending.current = Symbol());
-        if (p.canAdd && !target.manualModels.includes(model)) {
-          const manualModels = [...target.manualModels, model];
-          const visibleModels = target.visibleModels.length ? [...target.visibleModels, model] : [];
-          try {
-            const saved = await providerCommands.update(target, { manualModels, visibleModels });
-            if (pending.current !== choice || !sameProvider(saved)) return;
-          } catch (error) {
-            if (pending.current === choice && !isDomException(error, 'AbortError'))
-              useProviders.setState({ error: providerErrorText(error) });
-            return;
-          }
+        const entry = target;
+        const nextValue = purposeValue(entry.id, model);
+        const onChange = p.onChange;
+        if (!p.canAdd || entry.manualModels.includes(model)) {
+          providersWork.cancel(pickerKey);
+          onChange(nextValue);
+          return;
         }
-        p.onChange(purposeValue(target.id, model));
+        const manualModels = [...entry.manualModels, model];
+        const visibleModels = entry.visibleModels.length ? [...entry.visibleModels, model] : [];
+        void providersWork.run(
+          pickerKey,
+          async ({ permitted }) => {
+            try {
+              const saved = await providerCommands.update(entry, { manualModels, visibleModels });
+              if (!permitted() || !sameProvider(saved)) return undefined;
+              onChange(nextValue);
+              return undefined;
+            } catch (error) {
+              if (isDomException(error, 'AbortError')) return undefined;
+              if (permitted() && providersVisibility.isVisible(pickerKey)) {
+                useProviders.setState({ error: providerErrorText(error) });
+              }
+              throw error;
+            }
+          },
+          { mode: 'replace', retain: 'none' },
+        );
       }}
       onChange={(v) => {
-        pending.current = undefined;
+        providersWork.cancel(pickerKey);
         p.onChange(v);
       }}
     />

@@ -1,3 +1,6 @@
+import { network } from '#shared/host/network.ts';
+import { replacement } from './bootstrap.ts';
+import { claimNamespace, commandOutput } from './supervisor.ts';
 import { distributions } from './distributions.ts';
 import { checkModule } from './plugin-build.ts';
 import { builtins } from '#hosts/common/builtins.ts';
@@ -18,8 +21,9 @@ import { builtins } from '#hosts/common/builtins.ts';
 // runs via `<slug> desktop` (desktop.ts) instead.
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { env as brandEnv, HUB_BIN, NAME, SLUG, validInstance } from '#shared/lib/brand.ts';
+import { env as brandEnv, HUB_BIN, NAME, validInstance } from '#shared/lib/brand.ts';
 import { stderrLogger, type Logger } from '#shared/lib/log.ts';
+import { preloadNativeAddon } from '#shared/native/index.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { parseDuration } from '#shared/lib/times.ts';
 import { downloadURLRefusal } from '#shared/lib/urls.ts';
@@ -34,7 +38,6 @@ import { hubSSHFor } from '#kernel/machines/transport/hubssh.ts';
 import { composeHub } from '#hosts/common/compose.ts';
 import { openPayloads } from './payloads.ts';
 import { dirsFor } from '#shared/host/hostdirs.ts';
-import { installCarried } from '#machine/exefile.ts';
 import { auditFile } from './audit-file.ts';
 import { oneShotHost } from './ai-subscriptions.ts';
 import { bunPty } from './pty.ts';
@@ -47,7 +50,6 @@ export const OPTIONS = {
   'node-instance': { type: 'string' },
   'code-server-idle': { type: 'string', default: '20m' },
   'agent-dir': { type: 'string', default: '' },
-  'ext-dir': { type: 'string', default: '' },
   machine: { type: 'string', multiple: true, default: [] as string[] },
   ssh: { type: 'string', multiple: true, default: [] as string[] },
   'code-server-version': { type: 'string' },
@@ -142,7 +144,7 @@ export async function serve(
 
   const controlDir = process.platform === 'win32' ? '' : makeControlDir(instance);
   const hubSSH = hubSSHFor(nodeInstance, controlDir, logger);
-  const payloads = await openPayloads({ agentDir: f['agent-dir'], extDir: f['ext-dir'], offline: f.offline, logger });
+  const payloads = await openPayloads({ agentDir: f['agent-dir'], offline: f.offline, logger });
   let codeServerIdle: number;
   try {
     codeServerIdle = parseDuration(f['code-server-idle']);
@@ -193,18 +195,11 @@ export async function serve(
   if (badCloud) fatal(logger, badCloud);
 
   const audit = f['audit-log'] ? await auditFile(f['audit-log'], logger) : undefined;
-  // The helpers this executable carries, put beside the hub's state (its
-  // host's directory): the hub's side of the QUIC transport and the Cloud's
-  // WebRTC connections. <ENV_PREFIX>QUIC_BIN and RTC_BIN name others.
-  const hostDir = dirsFor(nodeInstance).host;
-  const [quicBin, rtcBin] = await Promise.all(
-    (['quic', 'rtc'] as const).map(
-      async (helper) =>
-        process.env[brandEnv(helper === 'quic' ? 'QUIC_BIN' : 'RTC_BIN')]?.trim() || (await carriedHelper(helper, hostDir, logger)),
-    ),
-  );
+  // Source runs use the addon. The packaged service links the same libraries.
+  if (!network && !(await preloadNativeAddon({ hostDir: dirsFor(nodeInstance).host }))) fatal(logger, 'native hub transport required');
   const guard = new Guard({ logger });
   const { hub, specs, identity, hublink, publisher, run } = composeHub({
+    namespaceLock: await claimNamespace(nodeInstance),
     checkModule,
     distributions,
     nodeInstance,
@@ -220,14 +215,12 @@ export async function serve(
     guard,
     audit: audit?.audit ?? noAudit,
     publish: { headless: true, strictFlags: true },
-    ...(rtcBin ? { rtcBin } : {}),
-    ...(quicBin ? { quicBin } : {}),
     logger,
   });
 
   const stop = new AbortController();
   for (const sig of ['SIGINT', 'SIGTERM'] as const) process.once(sig, () => stop.abort());
-  if (f['parent-stdio']) {
+  if (f['parent-stdio'] && !network) {
     // The pipe belongs to the launcher: its end, also a crash, stops us.
     process.stdin
       .on('end', () => stop.abort())
@@ -248,9 +241,10 @@ export async function serve(
 
   const running = run(stop.signal);
   await hub.ready;
+  await network?.ready();
   logger(`${NAME} ${VERSION} listening on ${clientSock || 'no local socket'} (${specs.length} machines)`);
-  if (f['parent-stdio']) {
-    process.stdout.write(
+  if (f['parent-stdio'] && !replacement) {
+    await commandOutput(
       JSON.stringify({
         event: 'ready',
         socket: clientSock,
@@ -265,17 +259,4 @@ export async function serve(
   await running;
   await audit?.close();
   process.exit(0);
-}
-
-/** A helper this executable carries, installed at <hostDir>/<slug>-<helper>-hub
- * (a name of the hub's own: the node's <slug>-quic may be another build's)
- * and checked by its SHA-256; undefined in a build without one, such as a run
- * from the sources, which uses dist/native. */
-async function carriedHelper(helper: 'quic' | 'rtc', hostDir: string, logger: Logger): Promise<string | undefined> {
-  try {
-    return (await installCarried(`${helper}.gz`, resolve(hostDir, `${SLUG}-${helper}-hub`))) ?? undefined;
-  } catch (e) {
-    logger(`${helper}: ${(e as Error).message}`);
-    return undefined;
-  }
 }

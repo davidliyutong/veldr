@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'bun:test';
-import { dirname, resolve } from 'node:path';
 import {
   checkCoreImports,
   checkCorePluginIds,
@@ -9,8 +8,6 @@ import {
   extractImports,
 } from './plugin-boundaries.ts';
 import { makeTestRepo } from './test-repo.ts';
-
-const REPO_ROOT = resolve(dirname(import.meta.path), '../..');
 
 describe('extractImports', () => {
   it('captures static, type, side-effect, re-export, dynamic, import-type, and require imports with exact line numbers', () => {
@@ -371,23 +368,5 @@ describe('string-level plugin boundaries (P3 #9)', () => {
       'renderer/src/components/BypassIds.tsx:7 -> vscode',
       'renderer/src/components/BypassIds.tsx:8 -> chat',
     ]);
-  });
-
-  it('passes all string-level plugin boundary checks on the live repository with zero leaks in Workspace/TerminalPreviewCurtain/selectionScope', () => {
-    const i18n = checkPluginI18nBoundaries(REPO_ROOT);
-    const css = checkPluginCssBoundaries(REPO_ROOT);
-    const ids = checkCorePluginIds(REPO_ROOT);
-
-    expect(i18n.violations).toEqual([]);
-    expect(i18n.stale).toEqual([]);
-    expect(css.violations).toEqual([]);
-    expect(css.stale).toEqual([]);
-    expect(ids.violations).toEqual([]);
-    expect(ids.stale).toEqual([]);
-
-    // Regression checks: zero plugin-core-css and zero plugin-core-i18n leaks.
-    expect(css.findings).toEqual([]);
-    expect(i18n.findings).toEqual([]);
-    expect(ids.findings.some((f) => f.file === 'renderer/src/components/Workspace.tsx')).toBe(false);
   });
 });

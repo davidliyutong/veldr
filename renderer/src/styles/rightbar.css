@@ -94,7 +94,7 @@
   box-shadow: 0 8px 24px var(--shadow);
   pointer-events: none;
   transform: translateY(-50%);
-  animation: panel-switcher-in 90ms ease-out;
+  animation: panel-switcher-in 90ms var(--ds-motion-easing-enter);
 }
 @keyframes panel-switcher-in {
   from {
@@ -164,6 +164,7 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
+  contain: layout style;
 }
 /* The kit's states in a panel (in the sidebar or a pane) keep off its edges. */
 :is(.panel-body, .panel-pane) .ui-error {
@@ -189,14 +190,32 @@
   left: 3px;
   width: 2px;
   background: transparent;
-  transition: background 0.12s 0.1s;
+  transition: background 0.12s;
 }
 .panel-resizer:hover::after,
-body.resizing .panel-resizer::after {
+.panel-resizer[data-dragging]::after {
   background: var(--accent);
+}
+.panel-resizer[data-dragging]::after {
+  transition: none;
 }
 .panel-backdrop {
   display: none;
+}
+/* A `keepMounted` panel retained while closed or behind another panel:
+   taken out of grid flow, skipped by layout/paint via content-visibility,
+   and animations paused. */
+.panel-kept[hidden] {
+  display: block;
+  position: fixed;
+  inset: 0;
+  content-visibility: hidden;
+  visibility: hidden;
+  pointer-events: none;
+  z-index: -1;
+}
+.panel-kept[hidden] * {
+  animation-play-state: paused !important;
 }
 .plugin-pane {
   position: relative;

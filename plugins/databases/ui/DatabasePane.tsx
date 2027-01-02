@@ -20,6 +20,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { Database, Lock, LockOpen, PanelLeftClose, PanelLeftOpen, Plus, RefreshCw, Table2, Unplug } from 'lucide-react';
 import { captureWrite } from '@host/writeContext';
 import { useAccess } from '@host/access';
+import { createWorkVisibility, toastUnhandledErrors, useWork, workOwner } from '@host/workOwner';
 import { confirmDialog } from '@workspace/ui/dialogState';
 import { t } from '@host/i18n';
 import { parentOf } from '@host/paths';
@@ -211,6 +212,14 @@ function keyText(key: Record<string, unknown>): string {
  * Row and the sidebar last, Disconnect first. */
 const PRIORITY = { addRow: 50, sidebar: 45, editing: 40, refresh: 20, disconnect: 10 } as const;
 
+export const dbWork = workOwner<string, void, string>({
+  formatError: dbErrorText,
+  maxSettled: 0,
+});
+const dbVisibility = createWorkVisibility<string>();
+const offDbToast = toastUnhandledErrors(dbWork, dbVisibility);
+if (import.meta.hot) import.meta.hot.dispose(offDbToast);
+
 export function DatabasePane(props: PaneViewProps) {
   // A layout update can reuse this pane for another source. SQLite editing
   // permission, query results and open dialogs belong to the old source.
@@ -218,7 +227,7 @@ export function DatabasePane(props: PaneViewProps) {
   return <DatabaseSource key={JSON.stringify([m, pane, sqlitePathOf(view), connIdOf(view)])} {...props} />;
 }
 
-function DatabaseSource({ m, pane, view }: PaneViewProps) {
+function DatabaseSource({ m, pane, view, shown: paneShown = true }: PaneViewProps) {
   const access = useAccess();
   const toast = useStore((s) => s.toast);
 
@@ -271,8 +280,20 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
 
   // Row editor & conflict state
   const [rowEditor, setRowEditor] = useState<RowEditorState | null>(null);
-  const [mutatingRow, setMutatingRow] = useState(false);
   const [conflict, setConflict] = useState<ConflictState | null>(null);
+  const hasSource = isSqlite || selectedConnId !== '';
+  const mutationKey = hasSource && selectedObj ? `${pane}\0${source}\0${qualifiedName(selectedObj)}` : undefined;
+  const mutationState = useWork(dbWork, mutationKey, { visibility: dbVisibility, shown: paneShown });
+  const mutatingRow = mutationState?.kind === 'running';
+  const mountedRef = useRef(true);
+  const activeMutationKeyRef = useRef(mutationKey);
+  activeMutationKeyRef.current = mutationKey;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const editor = useRef(rowEditor);
   const nextEditorId = useRef(0);
   const editorAbortRef = useRef<AbortController | null>(null);
@@ -323,7 +344,6 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
   const canDeleteMany = writeCaps.deleteMany.allowed;
   const hasTriggersWarning = Boolean(writeCaps.warnings?.includes(WriteWarning.Triggers));
   const isReadOnly = !canInsert && !canUpdate && !canDelete;
-  const hasSource = isSqlite || selectedConnId !== '';
 
   const reload = useCallback(() => {
     if (!isSqlite) void loadDatabaseConnections({ fresh: true }).catch(() => {});
@@ -373,9 +393,12 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
     void loadDatabaseConnections().catch(() => {});
   }, [isSqlite]);
 
-  // React to external SQLite file or WAL directory writes while open.
+  const staleWhileHiddenRef = useRef(false);
+  const wasPaneShownRef = useRef(paneShown);
+
+  // React to external SQLite file or WAL directory writes while visible.
   useEffect(() => {
-    if (!isSqlite || !sqlitePath || !watch) return;
+    if (!paneShown || !isSqlite || !sqlitePath || !watch) return;
     let firstFile = true;
     let firstDir = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -411,7 +434,19 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
       offFile();
       offDir();
     };
-  }, [isSqlite, m, sqlitePath, watch]);
+  }, [paneShown, isSqlite, m, sqlitePath, watch]);
+
+  // Refresh once when a kept hidden pane becomes visible again and either
+  // SQLite file watching was paused or a hub event arrived while hidden.
+  useEffect(() => {
+    const becameShown = paneShown && !wasPaneShownRef.current;
+    wasPaneShownRef.current = paneShown;
+    if (!becameShown) return;
+    if (staleWhileHiddenRef.current || (isSqlite && sqlitePath)) {
+      staleWhileHiddenRef.current = false;
+      if (hasSource) setReloadTick((n) => n + 1);
+    }
+  }, [paneShown, isSqlite, sqlitePath, hasSource]);
 
   // Refresh SQLite schema/rows when machine transitions back to ready.
   const prevMachineStatusRef = useRef(machineStatus);
@@ -419,9 +454,10 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
     const prev = prevMachineStatusRef.current;
     prevMachineStatusRef.current = machineStatus;
     if (isSqlite && prev !== undefined && prev !== 'ready' && machineStatus === 'ready') {
-      setReloadTick((n) => n + 1);
+      if (paneShown) setReloadTick((n) => n + 1);
+      else staleWhileHiddenRef.current = true;
     }
-  }, [isSqlite, machineStatus]);
+  }, [isSqlite, machineStatus, paneShown]);
 
   // React to /ws table/session/reconnect broadcasts from other tabs or hub.
   const prevEventSeqRef = useRef(lastDbEvent?.seq ?? 0);
@@ -429,16 +465,21 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
     if (!lastDbEvent || lastDbEvent.seq === prevEventSeqRef.current) return;
     prevEventSeqRef.current = lastDbEvent.seq;
     if (mutatingRow) return;
+    const triggerReload = () => {
+      if (!hasSource) return;
+      if (paneShown) setReloadTick((n) => n + 1);
+      else staleWhileHiddenRef.current = true;
+    };
     if (lastDbEvent.kind === 'reconnect') {
-      if (hasSource) setReloadTick((n) => n + 1);
+      triggerReload();
       return;
     }
     if (lastDbEvent.kind === 'table' || lastDbEvent.kind === 'sessions') {
       if (isSqlite ? !lastDbEvent.m || lastDbEvent.m === m : !lastDbEvent.sessionId || lastDbEvent.sessionId === selectedConnId) {
-        if (hasSource) setReloadTick((n) => n + 1);
+        triggerReload();
       }
     }
-  }, [lastDbEvent, mutatingRow, hasSource, isSqlite, m, selectedConnId]);
+  }, [lastDbEvent, mutatingRow, hasSource, isSqlite, m, selectedConnId, paneShown]);
 
   // Load schema whenever the active source (SQLite path or connId) changes.
   useEffect(() => {
@@ -682,63 +723,114 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
 
   const submitRowEditor = async (ev: React.FormEvent) => {
     ev.preventDefault();
-    if (!rowEditor || !selectedObj || mutatingRow || editor.current?.id !== rowEditor.id) return;
+    if (!rowEditor || !selectedObj || !mutationKey || mutatingRow || editor.current?.id !== rowEditor.id) return;
     if (rowEditor.mode === EditorMode.Insert ? !canInsert : !canUpdate) return;
     const openId = rowEditor.id;
-    resetEditorAbort();
-    setMutatingRow(true);
-    setConflict(null);
-    try {
-      if (rowEditor.mode === EditorMode.Insert) {
-        const values: Record<string, unknown> = {};
-        for (const c of activeColumns) {
-          if (isReadOnlyColumn(c)) continue;
-          const f = rowEditor.fields[c.name];
-          if (!f) continue;
-          if (f.isNull && c.primaryKey && !f.text) continue;
-          if (!f.isNull && f.text === '' && c.defaultValue != null && c.primaryKey) continue;
+    const targetObj = selectedObj;
+    const targetConnId = selectedConnId;
+    const targetSqlite = sqliteEdit;
+    const targetIsSqlite = isSqlite;
+    const workId = mutationKey;
+    let payload:
+      | { mode: 'insert'; values: Record<string, unknown> }
+      | { mode: 'edit'; key: Record<string, unknown>; original: Record<string, unknown>; changes: Record<string, unknown> };
+    if (rowEditor.mode === EditorMode.Insert) {
+      const values: Record<string, unknown> = {};
+      for (const c of activeColumns) {
+        if (isReadOnlyColumn(c)) continue;
+        const f = rowEditor.fields[c.name];
+        if (!f) continue;
+        if (f.isNull && c.primaryKey && !f.text) continue;
+        if (!f.isNull && f.text === '' && c.defaultValue != null && c.primaryKey) continue;
+        try {
           values[c.name] = parseCellInput(f.text, c.type, f.isNull, activeEngine);
-        }
-        if (isSqlite) {
-          await databasesApi.sqliteInsertRow(m, { ...sqliteEdit, table: selectedObj.name, values });
-        } else {
-          await databasesApi.insertRow(selectedConnId, {
-            ...(selectedObj.schema ? { schema: selectedObj.schema } : {}),
-            table: selectedObj.name,
-            values,
-          });
-        }
-      } else {
-        const { key, original } = rowEditor;
-        const changes = diffEditorChanges(rowEditor, activeColumns, activeEngine);
-        if (Object.keys(changes).length === 0) {
-          setRowEditor((prev) => (prev?.id === openId ? null : prev));
+        } catch (e) {
+          failed(e);
           return;
         }
-        if (isSqlite) {
-          await databasesApi.sqliteUpdateRow(m, { ...sqliteEdit, table: selectedObj.name, key, original, changes });
-        } else {
-          await databasesApi.updateRow(selectedConnId, {
-            ...(selectedObj.schema ? { schema: selectedObj.schema } : {}),
-            table: selectedObj.name,
-            key,
-            original,
-            changes,
-          });
-        }
       }
-      setRowEditor((prev) => (prev?.id === openId ? null : prev));
-      reload();
-    } catch (e) {
-      if (editor.current?.id === openId) changeFailed(e);
-      else failed(e);
-    } finally {
-      setMutatingRow(false);
+      payload = { mode: 'insert', values };
+    } else {
+      const { key, original } = rowEditor;
+      let changes: Record<string, unknown>;
+      try {
+        changes = diffEditorChanges(rowEditor, activeColumns, activeEngine);
+      } catch (e) {
+        failed(e);
+        return;
+      }
+      if (Object.keys(changes).length === 0) {
+        setRowEditor((prev) => (prev?.id === openId ? null : prev));
+        return;
+      }
+      payload = { mode: 'edit', key, original, changes };
+    }
+    resetEditorAbort();
+    setConflict(null);
+    let caught: unknown;
+    let wasVisible = false;
+    const settled = await dbWork.run(
+      workId,
+      async () => {
+        try {
+          if (payload.mode === 'insert') {
+            if (targetIsSqlite) {
+              await databasesApi.sqliteInsertRow(m, { ...targetSqlite, table: targetObj.name, values: payload.values });
+            } else {
+              await databasesApi.insertRow(targetConnId, {
+                ...(targetObj.schema ? { schema: targetObj.schema } : {}),
+                table: targetObj.name,
+                values: payload.values,
+              });
+            }
+          } else {
+            if (targetIsSqlite) {
+              await databasesApi.sqliteUpdateRow(m, {
+                ...targetSqlite,
+                table: targetObj.name,
+                key: payload.key,
+                original: payload.original,
+                changes: payload.changes,
+              });
+            } else {
+              await databasesApi.updateRow(targetConnId, {
+                ...(targetObj.schema ? { schema: targetObj.schema } : {}),
+                table: targetObj.name,
+                key: payload.key,
+                original: payload.original,
+                changes: payload.changes,
+              });
+            }
+          }
+          if (mountedRef.current) {
+            setRowEditor((prev) => (prev?.id === openId ? null : prev));
+            if (activeMutationKeyRef.current === workId) reload();
+          }
+        } catch (e) {
+          caught = e;
+          wasVisible = dbVisibility.isVisible(workId);
+          throw e;
+        }
+      },
+      { retain: 'none' },
+    );
+    if (settled?.kind !== 'failed') return;
+    if (wasVisible) {
+      if (editor.current?.id === openId) changeFailed(caught);
+      else failed(caught);
+    } else if (
+      mountedRef.current &&
+      activeMutationKeyRef.current === workId &&
+      editor.current?.id === openId &&
+      caught instanceof DatabaseError &&
+      caught.code === CONFLICT
+    ) {
+      setConflict({ current: caught.current ?? null });
     }
   };
 
   const handleDeleteRow = async (row: Record<string, unknown>) => {
-    if (!selectedObj || !rowsResult) return;
+    if (!selectedObj || !rowsResult || !mutationKey) return;
     if (hasTruncatedKey(row, rowsResult.primaryKeys)) {
       toast(t('databases.rows.truncatedKeyReadOnly'), undefined, undefined, 'error');
       return;
@@ -747,34 +839,57 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
     const original = toOriginalRef(row);
     const current = deletionGuard();
     if (!current) return;
+    const targetObj = selectedObj;
+    const targetConnId = selectedConnId;
+    const targetSqlite = sqliteEdit;
+    const targetIsSqlite = isSqlite;
+    const workId = mutationKey;
     const ok = await confirmDialog({
       title: t('databases.rows.delete'),
       message: t('databases.rows.deleteConfirmKey', {
         key: keyText(key),
-        table: qualifiedName(selectedObj),
+        table: qualifiedName(targetObj),
       }),
       confirm: t('databases.delete'),
       danger: true,
     });
     if (!ok || !current()) return;
-    setMutatingRow(true);
     setConflict(null);
-    try {
-      if (isSqlite) {
-        await databasesApi.sqliteDeleteRow(m, { ...sqliteEdit, table: selectedObj.name, key, original });
-      } else {
-        await databasesApi.deleteRow(selectedConnId, {
-          ...(selectedObj.schema ? { schema: selectedObj.schema } : {}),
-          table: selectedObj.name,
-          key,
-          original,
-        });
-      }
-      reload();
-    } catch (e) {
-      changeFailed(e);
-    } finally {
-      setMutatingRow(false);
+    let caught: unknown;
+    let wasVisible = false;
+    const settled = await dbWork.run(
+      workId,
+      async () => {
+        try {
+          if (targetIsSqlite) {
+            await databasesApi.sqliteDeleteRow(m, { ...targetSqlite, table: targetObj.name, key, original });
+          } else {
+            await databasesApi.deleteRow(targetConnId, {
+              ...(targetObj.schema ? { schema: targetObj.schema } : {}),
+              table: targetObj.name,
+              key,
+              original,
+            });
+          }
+          if (mountedRef.current && activeMutationKeyRef.current === workId) reload();
+        } catch (e) {
+          caught = e;
+          wasVisible = dbVisibility.isVisible(workId);
+          throw e;
+        }
+      },
+      { retain: 'none' },
+    );
+    if (settled?.kind !== 'failed') return;
+    if (wasVisible) {
+      changeFailed(caught);
+    } else if (
+      mountedRef.current &&
+      activeMutationKeyRef.current === workId &&
+      caught instanceof DatabaseError &&
+      caught.code === CONFLICT
+    ) {
+      setConflict({ current: caught.current ?? null });
     }
   };
 
@@ -782,7 +897,7 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
    * many, of which table, and names the first by their keys; the hub
    * deletes them in one transaction, all or none. */
   const handleDeleteRows = async (rows: Record<string, unknown>[]) => {
-    if (!selectedObj || !rowsResult || !rows.length) return;
+    if (!selectedObj || !rowsResult || !rows.length || !mutationKey) return;
     if (rows.length === 1) return handleDeleteRow(rows[0]!);
     if (!canDeleteMany) {
       if (!writeCaps.deleteMany.allowed) toast(writeDenyText(writeCaps.deleteMany.reason, 'deleteMany'), undefined, undefined, 'error');
@@ -794,7 +909,12 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
     }
     const refs = rows.map((row) => ({ key: extractKey(row, rowsResult.primaryKeys), original: toOriginalRef(row) }));
     const n = refs.length;
-    const table = qualifiedName(selectedObj);
+    const targetObj = selectedObj;
+    const targetConnId = selectedConnId;
+    const targetSqlite = sqliteEdit;
+    const targetIsSqlite = isSqlite;
+    const workId = mutationKey;
+    const table = qualifiedName(targetObj);
     const named = refs.slice(0, NAMED_KEYS).map((r) => keyText(r.key));
     const keys = n > NAMED_KEYS ? t('databases.rows.andMore', { list: named.join('; '), n: n - NAMED_KEYS }) : named.join('; ');
     const current = deletionGuard();
@@ -806,24 +926,44 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
       danger: true,
     });
     if (!ok || !current()) return;
-    setMutatingRow(true);
     setConflict(null);
-    try {
-      const res = isSqlite
-        ? await databasesApi.sqliteDeleteRows(m, { ...sqliteEdit, table: selectedObj.name, rows: refs })
-        : await databasesApi.deleteRows(selectedConnId, {
-            ...(selectedObj.schema ? { schema: selectedObj.schema } : {}),
-            table: selectedObj.name,
-            rows: refs,
-          });
-      // MongoDB keeps a document changed between its check and the delete.
-      toast(res.deleted < n ? t('databases.rows.deletedSome', { done: res.deleted, n }) : t('databases.rows.deletedN', { n: res.deleted }));
-      reload();
-    } catch (e) {
-      if (e instanceof DatabaseError && e.code === CONFLICT) setConflict({ current: e.current ?? null, rows: n });
-      else failed(e);
-    } finally {
-      setMutatingRow(false);
+    let caught: unknown;
+    let wasVisible = false;
+    const settled = await dbWork.run(
+      workId,
+      async () => {
+        try {
+          const res = targetIsSqlite
+            ? await databasesApi.sqliteDeleteRows(m, { ...targetSqlite, table: targetObj.name, rows: refs })
+            : await databasesApi.deleteRows(targetConnId, {
+                ...(targetObj.schema ? { schema: targetObj.schema } : {}),
+                table: targetObj.name,
+                rows: refs,
+              });
+          // MongoDB keeps a document changed between its check and the delete.
+          toast(
+            res.deleted < n ? t('databases.rows.deletedSome', { done: res.deleted, n }) : t('databases.rows.deletedN', { n: res.deleted }),
+          );
+          if (mountedRef.current && activeMutationKeyRef.current === workId) reload();
+        } catch (e) {
+          caught = e;
+          wasVisible = dbVisibility.isVisible(workId);
+          throw e;
+        }
+      },
+      { retain: 'none' },
+    );
+    if (settled?.kind !== 'failed') return;
+    if (wasVisible) {
+      if (caught instanceof DatabaseError && caught.code === CONFLICT) setConflict({ current: caught.current ?? null, rows: n });
+      else failed(caught);
+    } else if (
+      mountedRef.current &&
+      activeMutationKeyRef.current === workId &&
+      caught instanceof DatabaseError &&
+      caught.code === CONFLICT
+    ) {
+      setConflict({ current: caught.current ?? null, rows: n });
     }
   };
 
@@ -926,6 +1066,7 @@ function DatabaseSource({ m, pane, view }: PaneViewProps) {
       <div className="db-layout">
         <Navigator
           hidden={!sideOpen}
+          paneShown={paneShown}
           sqlitePath={sqlitePath}
           sqliteAllowWrite={sqliteAllowWrite}
           connections={connections}

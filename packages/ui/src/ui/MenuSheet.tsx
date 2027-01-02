@@ -106,7 +106,13 @@ export function MenuSheet({ title, items, onClose, children, className, listClas
   const done = () => shown.current && onClose();
   return (
     <div ref={overlay.ref} className="ui-sheet-backdrop" {...overlay.props} onClick={(e) => e.target === e.currentTarget && onClose()}>
-      <div className={['ui-sheet', className].filter(Boolean).join(' ')} role="dialog" aria-modal="true" aria-labelledby={titleId}>
+      <div
+        className={['ui-sheet', className].filter(Boolean).join(' ')}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        data-overlay-box=""
+      >
         <div id={titleId} className="ui-sheet-title ellipsis">
           {title}
         </div>

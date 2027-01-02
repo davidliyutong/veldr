@@ -1,4 +1,6 @@
 // Registration of all allowlisted desktopShell IPC endpoints via createIpcRouter.
+import type { ProxyRuleResult } from '@workspace/desktop-contract';
+import type { BrowserProxy } from '../browser/proxy';
 import { app, ipcMain, shell, type WebContents } from 'electron';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -15,6 +17,7 @@ import { createIpcRouter, type IpcContractRouter, type ResolvedIpcSender } from 
 import { parseDisabled } from '../menu';
 import { isTrustedTopFrame } from '../policy';
 import { bundleOf, privacyActions, terminalCoreExecutable } from '../privacy';
+import { showGrantPanel } from './grantPanel';
 import { syncMenuEnabled } from './menu';
 import {
   broadcastDiagnostic,
@@ -133,6 +136,15 @@ export function registerMainIpc(
     return pointInBounds(x, y, state.mainWindow.getBounds());
   });
 
+  ipc.on('windows.ready', (ctx) => {
+    if (ctx.detached) {
+      ctx.detached.revealPage?.();
+      return;
+    }
+    const entry = owner(ctx);
+    if (entry?.kind === 'main') entry.revealPage?.();
+  });
+
   ipc.on('presence.query', (ctx) => {
     const snap = state.presence?.snapshot() ?? { idleMs: 0, focused: false, screenLocked: false };
     (ctx.sender as WebContents).send(channels.presenceState, snap);
@@ -158,7 +170,7 @@ export function registerMainIpc(
     state.notifications.takenBy(wanted ? (target) => contents.send(channels.notifyClick, target) : undefined);
   });
 
-  // Full Disk Access (macOS): the page asks; what opens is the shell's own.
+  // macOS permissions: the page asks; what opens is the shell's own.
   const privacy = privacyActions(
     {
       platform: state.platform,
@@ -176,16 +188,15 @@ export function registerMainIpc(
     },
     {
       openExternal: (url) => void shell.openExternal(url).catch(console.error),
-      showItemInFolder: (path) => shell.showItemInFolder(path),
+      showPanel: (permission, paths) => void showGrantPanel(state, permission, paths).catch(console.error),
       exists: (path) => existsSync(path),
       spawnDetached: (file, args) => spawn(file, args, { detached: true, stdio: 'ignore' }).unref(),
       relaunch: () => app.relaunch(),
       quit: () => app.quit(),
     },
   );
-  ipc.on('fullDiskAccess.open', () => privacy.openFullDiskAccess());
-  ipc.on('fullDiskAccess.revealTerminalCore', (_ctx, kind) => privacy.revealTerminalCore(kind));
-  ipc.on('fullDiskAccess.relaunch', () => privacy.relaunch());
+  ipc.on('privacy.grant', (_ctx, request) => privacy.grant(request));
+  ipc.on('privacy.relaunch', () => privacy.relaunch());
 
   // macOS: a tick of the trackpad for each step of a swipe through the
   // sidebar's tools; the module is loaded at the first.
@@ -261,6 +272,24 @@ export function registerMainIpc(
   );
   // Detected Web App icons (webAppIcons.ts): raster data URLs of at most 32 KiB only.
   ipc.handle('profiles.appIcons', () => ({ icons: (state.webAppIcons?.list() ?? []).filter((u) => isWebAppIcon(u.icon)) }));
+
+  // The hosts browser pages reach through a node (browser/proxy.ts).
+  const noProxy = { ok: false, error: 'unavailable' } as const;
+  ipc.handle('browser.proxyRules', (ctx) => ({
+    ok: !!state.browserProxy,
+    hubId: hubIdOf(state, ctx),
+    rules: state.browserProxy?.list() ?? [],
+  }));
+  // Answered once the sessions have the routes: the page reloads then.
+  const changeProxy = async (change: (proxy: BrowserProxy) => ProxyRuleResult) => {
+    if (!state.browserProxy) return noProxy;
+    const result = change(state.browserProxy);
+    const applied = await state.browserProxy.settled();
+    return result.ok && !applied ? ({ ok: false, error: 'apply' } as const) : result;
+  };
+  ipc.handle('browser.setProxyRule', (ctx, rule) => changeProxy((p) => p.set(hubIdOf(state, ctx), rule)));
+  ipc.handle('browser.enableProxyRule', (_ctx, { pattern, enabled }) => changeProxy((p) => p.enable(pattern, enabled)));
+  ipc.handle('browser.removeProxyRule', (_ctx, pattern) => changeProxy((p) => p.remove(pattern)));
 
   // Isolated-origin VS Code WebContentsView endpoints (vscodeHost.ts)
   ipc.handle('vscode.open', (ctx, opts) =>

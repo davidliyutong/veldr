@@ -9,7 +9,12 @@ export interface EditorPreview {
   setting: string;
   labels: Record<'modes' | 'preview' | 'split' | 'source' | 'previewShort' | 'splitShort' | 'sourceShort', MessageKey>;
   matches(path: string): boolean;
-  Body: ComponentType<{ machine: string; directory: string; text: string; onOpenPath: (path: string) => void }>;
+  Body: ComponentType<{
+    machine: string;
+    directory: string;
+    text: string;
+    onOpenPath: (path: string, line?: number, col?: number) => void;
+  }>;
   ready(el: HTMLElement): boolean;
   anchors(el: HTMLElement): SyncAnchor[];
 }

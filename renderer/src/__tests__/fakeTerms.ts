@@ -173,7 +173,7 @@ export class FakeHub {
     const conn = new TermConnection(() => (this.socket = new FakeSocket(this)));
     this.model = new TermModel(conn);
     setTermModel(this.model);
-    useTerms.setState({ connected: false, machines: {} });
+    useTerms.setState({ connected: false, machines: {}, layouts: {} });
     this.model.start();
     return this.model;
   }
@@ -259,7 +259,7 @@ export class FakeHub {
             fm.version++;
             fm.layout = JSON.parse(JSON.stringify(params.value));
             res({ name: 'layout', version: fm.version });
-            return this.push({ t: 'event', m, type: 'doc', terminal: '', data: { name: 'layout', version: fm.version } });
+            return this.push({ t: 'event', m, type: 'doc', data: { name: 'layout', version: fm.version } });
           case 'terminal.run': {
             const rec = FakeHub.term(`t${this.next++}`, { cwd: params.cwd ?? '/home/u', argv: params.argv ?? ['/bin/zsh'] });
             fm.terminals.push(rec);
@@ -307,4 +307,10 @@ class FakeSocket implements Socket {
 }
 
 /** Resolves after pending promises and messages ran. */
-export const settle = () => new Promise((r) => setTimeout(r, 0));
+export const settle = () =>
+  new Promise((r) =>
+    setTimeout(() => {
+      terms.flushPublish();
+      r(undefined);
+    }, 0),
+  );

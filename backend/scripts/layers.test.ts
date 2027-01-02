@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { checkLayers } from './layers.ts';
+import { checkLayers, nativeLayerViolations } from './layers.ts';
 import { createTestRepo } from './test-repo.ts';
 
 describe('checkLayers', () => {
@@ -8,6 +8,22 @@ describe('checkLayers', () => {
     repo.writeFiles(files, 'backend');
     return repo.path('backend');
   };
+
+  it('rejects plugin and service internals reached by alias or target-specific dependencies', () => {
+    const repo = createTestRepo({
+      'host/Cargo.toml': `[dependencies]
+        machines = { path = "../machine-services" }
+        app = { path = "../../plugins/any" }
+        [target.'cfg(unix)'.dependencies]
+        alias = { path = "../terminal-service" }`,
+      'device-registry/Cargo.toml': '[dependencies]\nnet = { path = "../net-hublink" }',
+    });
+    expect(nativeLayerViolations(repo.path('.')).sort()).toEqual([
+      'device-registry -> ../net-hublink',
+      'host -> ../../plugins/any',
+      'host -> ../terminal-service',
+    ]);
+  });
 
   it('allows imports of earlier layers', () => {
     const root = makeBackend({

@@ -1,3 +1,4 @@
+import { localParts } from '../core/hubPlugins.gen';
 import { Puzzle } from 'lucide-react';
 import { localModulePath, type LocalPackage } from '@workspace/hub-contract/plugins';
 import type { WorkbenchContext } from '@workspace/services/plugin';
@@ -8,7 +9,7 @@ import { locale } from '../i18n';
 import { packageLabel } from '../i18n/runtime';
 import { useStore } from '../state/store';
 import type { PluginDef } from '../plugin-host/api';
-import { workbenchPackage } from './workbenchPackages';
+import { workbenchPackage, workbenchPanelPackage } from './workbenchPackages';
 import { mountResidents, type ResidentInstaller } from '../plugin-host/platform/resident';
 import { currentPlugin } from '../plugin-host/catalog';
 import { changePlugins } from '../plugin-host/registry';
@@ -136,7 +137,7 @@ export function followPackages(
   residents: ReadonlyMap<string, ResidentInstaller>,
   load: (path: string) => Promise<UiModule> = (path) => import(/* @vite-ignore */ path),
 ) {
-  type Entry = { plugin?: PluginDef; digest: string; dispose: () => void };
+  type Entry = { parts?: PluginDef[]; plugin?: PluginDef; digest: string; dispose: () => void };
   let disposed = false;
   const waiting = new Set<string>();
   const installed = new Map<string, Entry>();
@@ -169,6 +170,10 @@ export function followPackages(
       for (const [id, entry] of remove) {
         const plugin = entry.plugin && currentPlugin(id);
         if (plugin) owners.add(plugin);
+        for (const part of entry.parts ?? []) {
+          const owner = currentPlugin(part.id);
+          if (owner) owners.add(owner);
+        }
       }
       if (owners.size) changePlugins(owners, []);
       for (const [key, entry] of remove) {
@@ -191,7 +196,7 @@ export function followPackages(
         const entry = start();
         installed.set(id, entry);
         try {
-          if (entry.plugin) changePlugins(new Set(), [entry.plugin]);
+          if (entry.plugin) changePlugins(new Set(), [entry.plugin, ...(entry.parts ?? [])]);
           if (pending.get(id) === loading) {
             pending.delete(id);
             mounts.set(id, { digest, state: 'mounted' });
@@ -217,7 +222,10 @@ export function followPackages(
       const plugin = pack.workbench?.shipped ? sources.get(id) : undefined;
       const install = pack.workbench?.shipped ? residents.get(id) : undefined;
       try {
-        if (plugin || install) mount(() => ({ plugin, digest, dispose: install ? mountResidents(install) : () => {} }));
+        if (plugin || install) {
+          const parts = [...sources.values()].filter((part) => localParts.get(part.id) === id);
+          mount(() => ({ plugin, parts, digest, dispose: install ? mountResidents(install) : () => {} }));
+        } else if (pack.workbench?.panel) mount(() => workbenchPanelPackage(pack));
         else if (pack.workbench) void workbenchPackage(pack).then(mount).catch(failed);
         else mount(() => register(pack, load));
       } catch (err) {

@@ -1,7 +1,13 @@
 // Desktop IPC endpoint declarations owned by the inspection plugin.
 // Consumed by the desktop main process, sandboxed preload, and plugin UI.
 import { ALL_MODES, MAIN_ONLY, booleanSchema, voidSchema, type EndpointSpec } from '@workspace/desktop-contract/contract/schema';
-import { inspectionJobSchema, inspectionReplySchema, layoutScopeSchema } from '@workspace/desktop-contract/contract/inspection';
+import {
+  inspectionAllowResultSchema,
+  inspectionJobSchema,
+  inspectionNextParamsSchema,
+  inspectionRevokeParamsSchema,
+  layoutScopeSchema,
+} from '@workspace/desktop-contract/contract/inspection';
 
 const mainWindow = { windows: MAIN_ONLY, modes: ALL_MODES };
 
@@ -12,8 +18,8 @@ export const desktopEndpoints = {
     channel: 'desktop:plugin:inspection:allow',
     kind: 'call',
     params: layoutScopeSchema,
-    result: booleanSchema,
-    fallback: false,
+    result: inspectionAllowResultSchema,
+    fallback: { ok: false } as const,
   },
   offer: {
     ...mainWindow,
@@ -29,9 +35,16 @@ export const desktopEndpoints = {
     name: 'inspection.next',
     channel: 'desktop:plugin:inspection:next',
     kind: 'call',
-    params: inspectionReplySchema,
+    params: inspectionNextParamsSchema,
     result: inspectionJobSchema,
     fallback: null,
+  },
+  revoke: {
+    ...mainWindow,
+    name: 'inspection.revoke',
+    channel: 'desktop:plugin:inspection:revoke',
+    kind: 'send',
+    params: inspectionRevokeParamsSchema,
   },
   stop: {
     ...mainWindow,

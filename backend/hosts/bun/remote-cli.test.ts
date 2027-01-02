@@ -4,11 +4,11 @@ import { PassThrough } from 'node:stream';
 import { generateX25519KeyPair } from '#shared/proto/hublink/crypto.ts';
 import { HUBLINK_API_VERSION, HUBLINK_PROTO_VERSION, type Hello } from '#shared/proto/hublink/hello.ts';
 import { openClientSession } from '#shared/proto/hublink/session.ts';
-import { byteStreamTransport } from '#shared/proto/hublink/framing.ts';
+import { connectSocket } from '#shared/proto/hublink/socket.ts';
 import { sendHublinkRequest } from '#shared/proto/hublink/bridge.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { local, testHublink } from '#kernel/hublink/testing.ts';
-import { EXIT_HUB_NOT_RUNNING, EXIT_OK, EXIT_UNSUPPORTED, EXIT_USAGE, devicesCommand, dialCommand, pairCommand } from './remote-cli.ts';
+import { EXIT_HUB_NOT_RUNNING, EXIT_OK, EXIT_UNSUPPORTED, EXIT_USAGE, devicesCommand, pairCommand } from './remote-cli.ts';
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -45,7 +45,6 @@ describe('remote CLI: dial, pair, devices', () => {
     const pub = Buffer.from(kp.publicKey).toString('hex');
 
     for (const run of [
-      (io: ReturnType<typeof makeBuffers>) => dialCommand([], { ...io, socketPath: missing, stdin: new PassThrough() }),
       (io: ReturnType<typeof makeBuffers>) => pairCommand(['--pubkey', pub, '--name', 'Mac'], { ...io, socketPath: missing }),
       (io: ReturnType<typeof makeBuffers>) => devicesCommand(['list', '--json'], { ...io, socketPath: missing }),
     ]) {
@@ -58,11 +57,11 @@ describe('remote CLI: dial, pair, devices', () => {
 
   test('returns exit code 4 on win32 and exit code 2 on invalid flags', async () => {
     const io1 = makeBuffers();
-    expect(await dialCommand([], { ...io1, platform: 'win32' })).toBe(EXIT_UNSUPPORTED);
+    expect(await devicesCommand([], { ...io1, platform: 'win32' })).toBe(EXIT_UNSUPPORTED);
     expect(JSON.parse(io1.err()).error).toBe('unsupported_platform');
 
     const io2 = makeBuffers();
-    expect(await dialCommand(['--instance', 'BAD_NAME'], { ...io2, platform: 'linux' })).toBe(EXIT_USAGE);
+    expect(await devicesCommand(['--instance', 'BAD_NAME'], { ...io2, platform: 'linux' })).toBe(EXIT_USAGE);
     expect(JSON.parse(io2.err()).error).toBe('invalid_instance');
 
     const io3 = makeBuffers();
@@ -101,18 +100,8 @@ describe('remote CLI: dial, pair, devices', () => {
       expect(rig.devices.get(paired1.device.id)?.createdAt).toBe(rig.devices.get(paired2.device.id)?.createdAt);
       expect(listed.devices.map((d) => d.id)).toEqual([paired1.device.id, paired2.device.id].sort());
 
-      // 4. `dial` pipes stdio to client.sock with DIAL_RELAY_MAGIC and establishes a real Noise IK session!
-      const toDial = new PassThrough();
-      const fromDial = new PassThrough();
-      const dialErr = new PassThrough();
-      const dialPromise = dialCommand([], {
-        stdin: toDial,
-        stdout: fromDial,
-        stderr: dialErr,
-        socketPath: sockPath,
-      });
-
-      const clientTransport = byteStreamTransport(fromDial, toDial, { kind: 'ssh' });
+      const clientTransport = await connectSocket(sockPath, { relayed: true });
+      const disconnected = new Promise<void>((resolve) => clientTransport.onClose(() => resolve()));
       const hello: Hello = {
         proto: { min: HUBLINK_PROTO_VERSION, max: HUBLINK_PROTO_VERSION },
         api: { min: HUBLINK_API_VERSION, max: HUBLINK_API_VERSION },
@@ -143,8 +132,7 @@ describe('remote CLI: dial, pair, devices', () => {
       expect(revOut.revoked).toBe(paired1.device.id);
       expect(revOut.disconnected).toBe(1);
 
-      const dialExit = await dialPromise;
-      expect(dialExit).toBe(EXIT_OK);
+      await disconnected;
       expect(rig.server.activeSessionCount).toBe(0);
     },
   );

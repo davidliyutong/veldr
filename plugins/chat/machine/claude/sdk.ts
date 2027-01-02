@@ -131,6 +131,7 @@ function exitOf(status: string): { code: number | null; signal: NodeJS.Signals |
 
 /** What AgentSpawn needs besides the SDK's spawn options. */
 export interface SpawnParams {
+  signal?: AbortSignal;
   procs: AgentProcesses;
   /** The program, argv[0] absolute, and the arguments before the SDK's. */
   argv: string[];
@@ -202,7 +203,7 @@ export class AgentSpawn extends EventEmitter implements SpawnedProcess {
     const argv = [...p.argv, ...o.args];
     this.started =
       o.command === p.argv[0]
-        ? p.procs.spawn(argv, { cwd: o.cwd ?? '/', env })
+        ? p.procs.spawn(argv, { cwd: o.cwd ?? '/', env, signal: p.signal, drain: p.timing.drain })
         : Promise.reject(new Error(`the SDK runs ${o.command}, not ${p.argv[0]}`));
     this.started.then(
       (proc) => {

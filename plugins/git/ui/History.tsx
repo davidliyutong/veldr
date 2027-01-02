@@ -19,7 +19,7 @@ import type { ObjectRef } from '@workspace/ui/objects';
 
 import { pluginMenuEntries } from '@host/registry';
 import { gitApi, errorText, type Change, type Commit } from './api';
-import { layoutGraph } from './graph';
+import { layoutGraphIncremental, type Graph, type GraphCommit, type GraphState } from './graph';
 import { GraphCell, laneColor } from './GraphCell';
 import { HISTORY_MAX_BADGES, badgeSummary, menuAnchorOf, refOverflowEntries, splitBadges, useGitLog } from './logModel';
 import { ago, folderOf, leafName, letterColor, type Badge } from './shared';
@@ -37,6 +37,8 @@ import {
   Switch,
   Table,
   Tooltip,
+  usePanelShown,
+  useWhenShown,
   type CollectionTargets,
   type SelectionModeControl,
   type TableColumn,
@@ -44,6 +46,7 @@ import {
 
 /** The commits of a page. */
 export const PAGE = 200;
+const gitStore = useGit;
 /** A lane's width in pixels. */
 const LANE = 12;
 /** The most of a row the lanes take (many branches open at once): the
@@ -75,6 +78,36 @@ type Line =
   | { kind: 'note'; key: string; i: number; text: string }
   | { kind: 'more'; key: string };
 
+function visibleRangeForScroll(linesLength: number, top: number, height: number, rowH: number): [number, number] {
+  const first = Math.max(0, Math.floor(top / rowH) - 10);
+  const last = Math.min(linesLength, Math.ceil((top + (height || 600)) / rowH) + 10);
+  return [first, last];
+}
+
+function visibleLanesForRange(lines: readonly Line[], graphRows: readonly { width?: number }[], first: number, last: number): number {
+  let lanes = 1;
+  for (let k = first; k < last; k++) {
+    const l = lines[k];
+    if (l.kind === 'commit') lanes = Math.max(lanes, graphRows[l.i]?.width ?? 1);
+  }
+  return lanes;
+}
+
+function useIncrementalGraph(commits: readonly GraphCommit[], scopeKey: string): Graph {
+  'use no memo';
+  const prevGraphStateRef = useRef<{ scopeKey: string; state: GraphState } | undefined>(undefined);
+  const prev = prevGraphStateRef.current;
+  const nextState = useMemo(
+    () => layoutGraphIncremental(commits, prev && prev.scopeKey === scopeKey ? prev.state : undefined),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [commits, scopeKey],
+  );
+  useLayoutEffect(() => {
+    prevGraphStateRef.current = { scopeKey, state: nextState };
+  }, [scopeKey, nextState]);
+  return nextState.graph;
+}
+
 /** version is the repository's refs version (state.ts): the list is read
  * again when it moves. mode is the list's selection mode (the header's
  * Select). */
@@ -94,8 +127,9 @@ export function History({
   mode?: SelectionModeControl;
 }) {
   const rowH = useSize('row');
+  const shown = usePanelShown();
 
-  const remoteNames = useGit((s) => s.repos[repoKey(m, root)]?.info?.remotes);
+  const remoteNames = useWhenShown(gitStore, (s) => s.repos[repoKey(m, root)]?.info?.remotes, shown);
   const [scope, setScope] = useState<HistoryScope>(loadScope);
   const [remotes, setRemotes] = useState<boolean>(loadRemotes);
   const logScopeKey = `${m}\u0000${root}\u0000${scope}\u0000${scope === 'all' ? remotes : ''}`;
@@ -110,13 +144,13 @@ export function History({
   const box = useRef<HTMLDivElement>(null);
   /** The rows' scroller (the Table's). */
   const scroller = () => box.current?.querySelector<HTMLElement>('[data-collection-rows]') ?? null;
-  const [view, setView] = useState({ top: 0, height: 0 });
+  const scrollBandRef = useRef<{ first: number; last: number; lines?: Line[] }>({ first: -1, last: -1 });
 
   const log = useGitLog({
     m,
     repo: root,
     version,
-    enabled: true,
+    enabled: shown,
     pageSize: PAGE,
     scopeKey: logScopeKey,
     branches: scope === 'current' ? ['HEAD'] : undefined,
@@ -127,13 +161,14 @@ export function History({
     initial: mem.history?.scope === logScopeKey ? mem.history : undefined,
     onScopeChange: () => {
       panelMemory(m, root).historyScroll = 0;
+      scrollBandRef.current = { first: -1, last: -1 };
       const el = scroller();
       if (el) el.scrollTop = 0;
     },
     // On an unborn branch, HEAD points to no commit yet: show an empty list cleanly.
     onBadRef: () => (scope === 'current' ? 'empty' : undefined),
   });
-  const { commits, refs, more, loaded, error, badges, loadMore } = log;
+  const { commits, refs, more, loaded, loadingMore, error, badges, loadMore } = log;
 
   useEffect(() => {
     if (loaded) panelMemory(m, root).history = { scope: logScopeKey, commits, refs, more };
@@ -169,7 +204,7 @@ export function History({
     };
   }, [m, root, expanded]);
 
-  const graph = useMemo(() => layoutGraph(commits), [commits]);
+  const graph = useIncrementalGraph(commits, logScopeKey);
   const lines = useMemo(() => {
     const out: Line[] = [];
     commits.forEach((c, i) => {
@@ -186,27 +221,68 @@ export function History({
     return out;
   }, [commits, expanded, files, more]);
 
+  // The lanes as wide as the rows in view need, not the whole history.
+  const defaultLanes = useMemo(() => {
+    const [first, last] = visibleRangeForScroll(lines.length, panelMemory(m, root).historyScroll, 0, rowH);
+    return visibleLanesForRange(lines, graph.rows, first, last);
+  }, [lines, graph, m, root, rowH]);
+  const [scrolledLanes, setScrolledLanes] = useState<{ lines: Line[]; rowH: number; value: number } | undefined>(undefined);
+  const lanes = scrolledLanes && scrolledLanes.lines === lines && scrolledLanes.rowH === rowH ? scrolledLanes.value : defaultLanes;
+  const scrollMetaRef = useRef({ lines, graphRows: graph.rows, rowH, more, loadMore, lanes });
+  useLayoutEffect(() => {
+    scrollMetaRef.current = { lines, graphRows: graph.rows, rowH, more, loadMore, lanes };
+  }, [lines, graph, rowH, more, loadMore, lanes]);
+
   // Where the list was scrolled to when it was last shown.
   useLayoutEffect(() => {
     const el = scroller();
-    if (el) el.scrollTop = panelMemory(m, root).historyScroll;
+    const top = panelMemory(m, root).historyScroll;
+    if (el) {
+      el.scrollTop = top;
+      if (el.clientHeight > 0) {
+        const meta = scrollMetaRef.current;
+        const [first, last] = visibleRangeForScroll(meta.lines.length, top, el.clientHeight, meta.rowH);
+        scrollBandRef.current = { first, last, lines: meta.lines };
+        const nextLanes = visibleLanesForRange(meta.lines, meta.graphRows, first, last);
+        if (nextLanes !== meta.lanes) {
+          meta.lanes = nextLanes;
+          setScrolledLanes({ lines: meta.lines, rowH: meta.rowH, value: nextLanes });
+        }
+      }
+    }
     // Once, for the repository shown.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [m, root]);
-  // The Table's rows scroll: where they are is kept, the lanes are as wide
-  // as the rows in view need, and the next page is asked for near the end.
+  // The Table's rows scroll: quantized to row boundaries so sub-row scroll
+  // pixels trigger zero React renders; state updates only when integer lane
+  // width changes, and loadMore fires imperatively near the end.
   const onScroll = useCallback(
     (el: HTMLElement) => {
-      panelMemory(m, root).historyScroll = el.scrollTop;
-      setView((v) => (v.top === el.scrollTop && v.height === el.clientHeight ? v : { top: el.scrollTop, height: el.clientHeight }));
+      const top = el.scrollTop;
+      const height = el.clientHeight;
+      panelMemory(m, root).historyScroll = top;
+      const meta = scrollMetaRef.current;
+      if (meta.more && top + height > (meta.lines.length - MORE_AHEAD) * meta.rowH) void meta.loadMore();
+      const [first, last] = visibleRangeForScroll(meta.lines.length, top, height, meta.rowH);
+      const prevBand = scrollBandRef.current;
+      if (prevBand.first === first && prevBand.last === last && prevBand.lines === meta.lines) return;
+      scrollBandRef.current = { first, last, lines: meta.lines };
+      const nextLanes = visibleLanesForRange(meta.lines, meta.graphRows, first, last);
+      if (nextLanes !== meta.lanes) {
+        meta.lanes = nextLanes;
+        setScrolledLanes({ lines: meta.lines, rowH: meta.rowH, value: nextLanes });
+      }
     },
     [m, root],
   );
-  // The next page, near the end of what is loaded (loadMore asks once at a
-  // time, and not again soon after a failure).
+  // The next page, if the initial or newly loaded page still sits near the end.
   useEffect(() => {
-    if (more && view.top + view.height > (lines.length - MORE_AHEAD) * rowH) void loadMore();
-  });
+    if (!more || loadingMore) return;
+    const el = scroller();
+    const top = el?.scrollTop ?? panelMemory(m, root).historyScroll;
+    const height = el?.clientHeight ?? 0;
+    if (top + height > (lines.length - MORE_AHEAD) * rowH) void loadMore();
+  }, [more, lines, loadingMore, rowH, loadMore, m, root]);
 
   const refActions = (b: Badge): MenuEntry[] => {
     if (b.kind === 'branch') {
@@ -247,15 +323,6 @@ export function History({
     e.preventDefault();
     openMenu(menuAnchorOf(e), refOverflowEntries(all, { actionsFor: refActions, iconFor: refIcon }));
   };
-
-  // The lanes as wide as the rows in view need, not the whole history.
-  const first = Math.max(0, Math.floor(view.top / rowH) - 10);
-  const last = Math.min(lines.length, Math.ceil((view.top + (view.height || 600)) / rowH) + 10);
-  let lanes = 1;
-  for (let k = first; k < last; k++) {
-    const l = lines[k];
-    if (l.kind === 'commit') lanes = Math.max(lanes, graph.rows[l.i]?.width ?? 1);
-  }
 
   const openChanges = (l: Extract<Line, { kind: 'file' }>) =>
     void openDiff(m, { repo: root, path: l.f.path, orig: l.f.orig, mode: 'commit', rev: l.hash, parent: l.multi ? 1 : undefined });

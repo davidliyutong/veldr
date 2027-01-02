@@ -57,6 +57,8 @@ const text = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
 const BACKOFF_MIN_MS = 300;
 const MAX_OFFLINE_MESSAGES = 256;
 const MAX_OFFLINE_LENGTH = 256 << 10;
+const MAX_PRECONNECT_INCOMING = 512;
+const PRECONNECT_SNAPSHOT_TYPES: ReadonlySet<unknown> = new Set(['machines', 'plugins', 'settings', 'keybindings']);
 
 class Conn {
   private readonly channel = new SocketCycle(
@@ -95,9 +97,18 @@ class Conn {
     return this.channel.nextAttempt;
   }
 
+  /** Starts opening `/ws` before the window listener attaches. Frames that
+   * arrive in the meantime stay buffered until `start(listener)` drains them. */
+  preconnect() {
+    this.channel.start();
+  }
+
   start(listener: Listener) {
     this.listener = listener;
+    const alreadyConnected = this.connected;
     this.channel.start();
+    if (alreadyConnected && this.listener === listener) listener.onConnection(true);
+    if (this.listener === listener && this.incoming.length) this.flushIncoming();
     return () => {
       if (this.listener === listener) this.listener = undefined;
     };
@@ -131,14 +142,28 @@ class Conn {
       if (!attempt.current()) return;
       const message = eventMessage(event);
       if (!message) return;
+      if (!this.listener) {
+        if (PRECONNECT_SNAPSHOT_TYPES.has(message.t)) {
+          const prev = this.incoming.findIndex((m) => m.t === message.t);
+          if (prev >= 0) this.incoming.splice(prev, 1);
+        }
+        if (this.incoming.length >= MAX_PRECONNECT_INCOMING) {
+          const drop = this.incoming.findIndex((m) => !PRECONNECT_SNAPSHOT_TYPES.has(m.t));
+          this.incoming.splice(drop >= 0 ? drop : 0, 1);
+        }
+      }
       this.incoming.push(message);
-      this.scheduleFlush();
+      if (this.listener) this.scheduleFlush();
     };
     ws.onclose = (event?: CloseEvent) => {
       if (!attempt.current()) return;
       const wasOpen = this.connected;
       try {
-        this.flushIncoming();
+        if (this.listener) this.flushIncoming();
+        else {
+          this.cancelFlush();
+          this.incoming = [];
+        }
       } finally {
         if (attempt.dropped()) {
           if (wasOpen || !this.lastClose) this.lastClose = { code: event?.code ?? 1006, at: Date.now() };
@@ -173,7 +198,7 @@ class Conn {
 
   flushIncoming() {
     this.cancelFlush();
-    if (!this.incoming.length) return;
+    if (!this.listener || !this.incoming.length) return;
     const owner = this.incoming;
     for (const m of owner.splice(0)) {
       if (this.incoming !== owner) return;

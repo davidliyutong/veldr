@@ -94,6 +94,8 @@ export const CONTRACT_LIMITS = {
   maxDiagnosticDetailLen: 16_384,
 } as const;
 
+export type DecodeResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly reason: string };
+
 export interface EndpointSpec<P = unknown, R = unknown> {
   readonly name: string;
   readonly channel: string;
@@ -102,6 +104,7 @@ export interface EndpointSpec<P = unknown, R = unknown> {
   readonly modes: readonly HostMode[];
   readonly platforms?: readonly HostPlatform[];
   readonly params: z.ZodMiniType<P>;
+  readonly decode?: (raw: unknown) => DecodeResult<P>;
   readonly result?: z.ZodMiniType<R>;
   readonly fallback?: R;
 }
@@ -164,6 +167,60 @@ const rect = z.strictObject({ x: coordinate, y: coordinate, width: dimension, he
 export const viewPlaceSchema = z.strictObject({ viewId: viewIdSchema, rect: z.nullable(rect) });
 export type ViewRect = z.output<typeof rect>;
 export type ViewPlaceArgs = z.output<typeof viewPlaceSchema>;
+
+function checkFiniteRange(v: unknown, min: number, max: number): string | undefined {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return 'invalid_type';
+  if (v < min) return 'too_small';
+  if (v > max) return 'too_big';
+  return undefined;
+}
+
+/** Fast-path decoder equivalent to `viewPlaceSchema.safeParse` for high-frequency `*.place` IPC. */
+export function decodeViewPlace(raw: unknown): DecodeResult<ViewPlaceArgs> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return { ok: false, reason: 'invalid_type' };
+  }
+  const obj = raw as Record<string, unknown>;
+  const viewId = obj.viewId;
+  if (typeof viewId !== 'string') return { ok: false, reason: 'invalid_type' };
+  if (!VIEW_ID_RE.test(viewId)) return { ok: false, reason: 'invalid_format' };
+
+  const rawRect = obj.rect;
+  let parsedRect: ViewRect | null;
+  if (rawRect === null) {
+    parsedRect = null;
+  } else {
+    if (typeof rawRect !== 'object' || Array.isArray(rawRect)) {
+      return { ok: false, reason: 'invalid_type' };
+    }
+    const r = rawRect as Record<string, unknown>;
+    const x = r.x;
+    const xErr = checkFiniteRange(x, -CONTRACT_LIMITS.maxScreenCoord, CONTRACT_LIMITS.maxScreenCoord);
+    if (xErr) return { ok: false, reason: xErr };
+    const y = r.y;
+    const yErr = checkFiniteRange(y, -CONTRACT_LIMITS.maxScreenCoord, CONTRACT_LIMITS.maxScreenCoord);
+    if (yErr) return { ok: false, reason: yErr };
+    const width = r.width;
+    const wErr = checkFiniteRange(width, 0, CONTRACT_LIMITS.maxViewDim);
+    if (wErr) return { ok: false, reason: wErr };
+    const height = r.height;
+    const hErr = checkFiniteRange(height, 0, CONTRACT_LIMITS.maxViewDim);
+    if (hErr) return { ok: false, reason: hErr };
+    for (const k in r) {
+      if (k !== 'x' && k !== 'y' && k !== 'width' && k !== 'height') {
+        return { ok: false, reason: 'unrecognized_keys' };
+      }
+    }
+    parsedRect = { x: x as number, y: y as number, width: width as number, height: height as number };
+  }
+
+  for (const k in obj) {
+    if (k !== 'viewId' && k !== 'rect') {
+      return { ok: false, reason: 'unrecognized_keys' };
+    }
+  }
+  return { ok: true, value: { viewId, rect: parsedRect } };
+}
 
 // Shell snapshots can contain optional fields from another version.
 export const clippedText = (max: number) =>

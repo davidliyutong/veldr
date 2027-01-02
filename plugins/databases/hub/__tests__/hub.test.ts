@@ -107,11 +107,12 @@ function sqliteBridge() {
 }
 
 describe('database routes', () => {
-  test('defaults off, guards mutations from foreign origins and serves paired phones once enabled', async () => {
+  test('guards mutations from foreign origins and serves paired phones while enabled', async () => {
     const feature = databasesPlugin();
-    expect(feature.manifest.hub.defaultOff).toBe(true);
     expect(enableSetting(feature.declarations())).toBe(SWITCH);
     const h = testHub({ catalog: [feature] });
+    expect((await h.request('GET', connections)).status).toBe(200);
+    await h.setSetting(SWITCH, false);
     expect(await body(h.request('GET', connections), 404)).toMatchObject({ error: 'plugin_disabled' });
     await h.setSetting(SWITCH, true);
     expect((await h.request('GET', connections)).status).toBe(200);

@@ -129,6 +129,9 @@ export class HubOpsLink implements MobileOpLink {
             const m = /^refused (\d+)(?: (\S+))?/.exec(reason);
             if (m) reject(new HubOpError(m[2] ?? `http_${m[1]}`, reason, Number(m[1])));
             else reject(new LinkLostError(reason || `channel closed (${code})`));
+            // A workspace can still be starting at the first retry. Feed
+            // that cancellation back to the same channel owner's backoff.
+            if (code === 1012) onClose(reason);
             return;
           }
           onClose(reason || `channel closed (${code})`);

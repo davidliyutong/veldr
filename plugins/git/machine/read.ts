@@ -123,29 +123,37 @@ export async function repoInfo(ctx: GitContext, dir: string | undefined): Promis
     // not there
   }
   if (!isDir) throw new Fail('not_found', 404, `${abs} is not a directory`);
-  let root = await toplevel(ctx, abs);
+  const root = await toplevel(ctx, abs);
   if (root === '') throw new Fail('not_a_repo', 400, `${abs} is not in a repository`);
   const repo = new Repo(ctx, root, true);
-  const info = await infoOf(repo);
-  const parents: string[] = [];
-  for (let up = posix.dirname(root), i = 0; up !== root && i < 8; i++) {
-    let outer: string;
-    try {
-      outer = await toplevel(ctx, up);
-    } catch {
-      break;
+  const walkParents = async (start: string): Promise<string[]> => {
+    const parents: string[] = [];
+    let cur = start;
+    for (let up = posix.dirname(cur), i = 0; up !== cur && i < 8; i++) {
+      let outer: string;
+      try {
+        outer = await toplevel(ctx, up);
+      } catch {
+        break;
+      }
+      if (outer === '') break;
+      parents.push(outer);
+      cur = outer;
+      up = posix.dirname(outer);
     }
-    if (outer === '') break;
-    parents.push(outer);
-    root = outer;
-    up = posix.dirname(outer);
-  }
+    return parents;
+  };
+  // Run nestedRepos (pure fs) beside infoOf's first 4 git spawns, then run
+  // walkParents and listWorktrees beside infoOf's second batch so combined
+  // concurrent git spawns stay <= 4 (well below MAX_RUNS = 8).
+  const nestedP = nestedRepos(root);
+  const { info, parents, worktrees } = await infoOf(repo, () => Promise.all([walkParents(root), listWorktrees(repo)]));
+  const nested = await nestedP;
   info.parents = parents;
-  const nested = await nestedRepos(info.root as string);
   info.nested = nested.repos;
   info.nestedKinds = nested.kinds;
   info.nestedTruncated = nested.truncated;
-  info.worktrees = await listWorktrees(repo);
+  info.worktrees = worktrees;
   return omitEmpty(info, ['parents', 'nested', 'nestedKinds', 'nestedTruncated', 'worktrees']);
 }
 
@@ -226,58 +234,70 @@ async function listWorktrees(r: Repo): Promise<WorktreeInfo[]> {
 }
 
 /** The repository's branch, HEAD, upstream, operation in progress and
- * remotes. */
-async function infoOf(r: Repo): Promise<Obj> {
-  const res = await r.git({ args: ['rev-parse', '--absolute-git-dir', '--git-common-dir'] });
-  const lines = text(res.out).trim().split('\n');
+ * remotes. Runs `secondBatch` alongside its 2-spawn second batch so callers
+ * can bound combined concurrent git spawns to <= 4. */
+async function infoOf(
+  r: Repo,
+  secondBatch: () => Promise<[string[], WorktreeInfo[]]>,
+): Promise<{ info: Obj; parents: string[]; worktrees: WorktreeInfo[] }> {
+  const [dirsRes, sym, headLine, remoteRes] = await Promise.all([
+    r.git({ args: ['rev-parse', '--absolute-git-dir', '--git-common-dir'] }),
+    r.line(['symbolic-ref', '-q', 'HEAD'], [1]),
+    r.line(['rev-parse', '-q', '--verify', 'HEAD'], [1, 128]),
+    r.git({ args: ['remote'] }).catch(() => null),
+  ]);
+  const lines = text(dirsRes.out).trim().split('\n');
   let gitDir = '';
   let commonDir = '';
   if (lines.length >= 2) {
     gitDir = lines[0];
     commonDir = lines[1].startsWith('/') ? lines[1] : posix.join(r.root, lines[1]);
   }
-  const sym = await r.line(['symbolic-ref', '-q', 'HEAD'], [1]);
   const branch = sym === null ? '' : sym.replace(/^refs\/heads\//, '');
-  const head = (await r.line(['rev-parse', '-q', '--verify', 'HEAD'], [1, 128])) ?? '';
-  let upstream = '';
-  if (branch && head) upstream = (await r.line(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'], [128])) ?? '';
+  const head = headLine ?? '';
+  const remotes: string[] = [];
+  if (remoteRes) {
+    for (const l of text(remoteRes.out).split('\n')) if (l.trim()) remotes.push(l.trim());
+  }
+  const [state, upstreamLine, remoteUrls, [parents, worktrees]] = await Promise.all([
+    progress(gitDir),
+    branch && head ? r.line(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'], [128]) : Promise.resolve(null),
+    remotes.length > 0
+      ? r
+          .git({ args: ['remote', '-v'] })
+          .then((res) => remoteURLs(text(res.out)))
+          .catch(() => undefined)
+      : Promise.resolve(undefined),
+    secondBatch(),
+  ]);
+  const upstream = upstreamLine ?? '';
   let ahead = 0;
   let behind = 0;
   if (upstream) {
     const counts = await r.line(['rev-list', '--left-right', '--count', 'HEAD...@{upstream}'], [128]);
     if (counts !== null) [ahead, behind] = fields(counts).map(int);
   }
-  const remotes: string[] = [];
-  try {
-    for (const l of text((await r.git({ args: ['remote'] })).out).split('\n')) if (l.trim()) remotes.push(l.trim());
-  } catch {
-    // none listed
-  }
-  let remoteUrls: Record<string, string> | undefined;
-  if (remotes.length > 0) {
-    try {
-      remoteUrls = remoteURLs(text((await r.git({ args: ['remote', '-v'] })).out));
-    } catch {
-      // none
-    }
-  }
-  return omitEmpty(
-    {
-      root: r.root,
-      gitDir,
-      commonDir,
-      branch,
-      head,
-      detached: sym === null,
-      upstream,
-      ahead: ahead || 0,
-      behind: behind || 0,
-      state: await progress(gitDir),
-      remotes,
-      remoteUrls,
-    },
-    ['branch', 'head', 'detached', 'upstream', 'state', 'remoteUrls'],
-  );
+  return {
+    info: omitEmpty(
+      {
+        root: r.root,
+        gitDir,
+        commonDir,
+        branch,
+        head,
+        detached: sym === null,
+        upstream,
+        ahead: ahead || 0,
+        behind: behind || 0,
+        state,
+        remotes,
+        remoteUrls,
+      },
+      ['branch', 'head', 'detached', 'upstream', 'state', 'remoteUrls'],
+    ),
+    parents,
+    worktrees,
+  };
 }
 
 /** The repositories inside root (submodules and nested .git directories or
@@ -603,7 +623,25 @@ export async function log(r: Repo, p: LogParams): Promise<Obj> {
   args.push('--');
   // On a branch without commits yet (HEAD names none) the other branches
   // still have theirs; with no refs at all the log is empty.
-  let commits = parseLog(text((await r.git({ args })).out));
+  let logOut: Buffer;
+  let logRefs: Obj[] | undefined;
+  let logStashes: Obj[] | undefined;
+  let branch: string | undefined;
+  if (skip === 0) {
+    const [logRes, rs, ss, sym] = await Promise.all([
+      r.git({ args }),
+      refs(r),
+      stashes(r),
+      r.line(['symbolic-ref', '-q', '--short', 'HEAD'], [1]),
+    ]);
+    logOut = logRes.out;
+    logRefs = rs;
+    logStashes = ss;
+    branch = sym ?? '';
+  } else {
+    logOut = (await r.git({ args })).out;
+  }
+  let commits = parseLog(text(logOut));
   let more = false;
   if (commits.length > limit) {
     commits = commits.slice(0, limit);
@@ -611,9 +649,9 @@ export async function log(r: Repo, p: LogParams): Promise<Obj> {
   }
   const out: Obj = { commits, more, head };
   if (skip === 0) {
-    out.refs = await refs(r);
-    out.stashes = await stashes(r);
-    out.branch = (await r.line(['symbolic-ref', '-q', '--short', 'HEAD'], [1])) ?? '';
+    out.refs = logRefs;
+    out.stashes = logStashes;
+    out.branch = branch;
   }
   return omitEmpty(out, ['refs', 'stashes', 'head', 'branch']);
 }
@@ -712,8 +750,10 @@ async function emptyTree(r: Repo): Promise<string> {
  * submodule commit pointers (mode 160000). */
 async function changes(r: Repo, base: string, target: string): Promise<Obj[]> {
   const diff = ['diff', '--no-ext-diff', '--no-textconv', '-z', '-M'];
-  const raw = await r.git({ args: [...diff, '--raw', '--no-abbrev', base, target, '--'] });
-  const num = await r.git({ args: [...diff, '--numstat', base, target, '--'] });
+  const [raw, num] = await Promise.all([
+    r.git({ args: [...diff, '--raw', '--no-abbrev', base, target, '--'] }),
+    r.git({ args: [...diff, '--numstat', base, target, '--'] }),
+  ]);
   const counts = parseNumstat(text(num.out));
   return parseRawDiff(text(raw.out)).map((c) => {
     const n = counts.get(c.path as string);
@@ -1173,8 +1213,7 @@ export async function diffStat(r: Repo, p: { stagedOnly?: boolean } = {}): Promi
     }
     return { m, binary };
   };
-  const worktree = p.stagedOnly ? { m: {}, binary: [] } : await side(false);
-  const staged = await side(true);
+  const [worktree, staged] = p.stagedOnly ? [{ m: {}, binary: [] }, await side(true)] : await Promise.all([side(false), side(true)]);
   return {
     worktree: worktree.m,
     staged: staged.m,
@@ -1198,48 +1237,45 @@ function safeHeadRef(raw: string): string | null {
   return target;
 }
 
-/** A token that changes when the repository's index, HEAD, refs,
- * configuration or an operation in progress change; the panel polls it and
- * reads the status again when it changed. refs changes only with HEAD, the
- * refs (also in reftable) and the stashes: what the history shows; config
- * with the configuration (remotes). Critical refs, the current branch ref,
- * and ref directory mtimes are always included so >MAX_WATCHED-ref monorepos
- * remain responsive past the walk cap. */
-export async function watch(root: string, maxWatched = MAX_WATCHED): Promise<Obj> {
-  const { gitDir, common } = await gitDirs(root);
-  if (gitDir === '') throw new Fail('not_a_repo', 400, `${root} has no git directory`);
-  type Hash = ReturnType<typeof createHash>;
-  const stampOf = (st: BigIntStats) => `${st.dev} ${st.ino} ${st.mode} ${st.ctimeNs} ${st.mtimeNs} ${st.size}`;
-  const add = async (h: Hash, p: string) => {
-    try {
-      h.update(`${p} ${stampOf(await stat(p, { bigint: true }))}\n`);
-    } catch {
-      h.update(`${p} -\n`);
-    }
-  };
+type WatchHash = ReturnType<typeof createHash>;
+const watchStampOf = (st: BigIntStats): string => `${st.dev} ${st.ino} ${st.mode} ${st.ctimeNs} ${st.mtimeNs} ${st.size}`;
+const addWatchStat = async (h: WatchHash, p: string): Promise<void> => {
+  try {
+    h.update(`${p} ${watchStampOf(await stat(p, { bigint: true }))}\n`);
+  } catch {
+    h.update(`${p} -\n`);
+  }
+};
+
+/** Formats the first 12 bytes of a SHA-256 digest as 24 hex characters. */
+export const hex12 = (b: Buffer): string => b.subarray(0, 12).toString('hex');
+
+/** Hashes HEAD, critical ref metadata, reftable tables.list, and a bounded
+ * two-queue BFS of common/refs. */
+export async function hashRefs(gitDir: string, common: string, maxWatched = MAX_WATCHED): Promise<Buffer> {
   const refsHash = createHash('sha256');
   const headPath = posix.join(gitDir, 'HEAD');
-  await add(refsHash, headPath);
+  await addWatchStat(refsHash, headPath);
   const headBuf = await readSmall(headPath, 4096);
   if (headBuf) {
     refsHash.update(`HEAD:${text(headBuf)}\n`);
     const headRef = safeHeadRef(text(headBuf));
     if (headRef) {
       const refPath = posix.join(common, headRef);
-      await add(refsHash, refPath);
-      await add(refsHash, posix.dirname(refPath));
-      await add(refsHash, posix.join(common, 'logs', headRef));
+      await addWatchStat(refsHash, refPath);
+      await addWatchStat(refsHash, posix.dirname(refPath));
+      await addWatchStat(refsHash, posix.join(common, 'logs', headRef));
       if (gitDir !== common) {
-        await add(refsHash, posix.join(gitDir, headRef));
-        await add(refsHash, posix.join(gitDir, 'logs', headRef));
+        await addWatchStat(refsHash, posix.join(gitDir, headRef));
+        await addWatchStat(refsHash, posix.join(gitDir, 'logs', headRef));
       }
     }
   }
-  await add(refsHash, posix.join(gitDir, 'logs/HEAD'));
+  await addWatchStat(refsHash, posix.join(gitDir, 'logs/HEAD'));
   // Always watch packed-refs, stash ref/reflog, and top-level ref directories
   // before the capped scan so large monorepos never miss updates past MAX_WATCHED.
   for (const name of ['packed-refs', 'refs/stash', 'logs/refs/stash', 'refs', 'refs/heads', 'refs/remotes', 'refs/tags']) {
-    await add(refsHash, posix.join(common, name));
+    await addWatchStat(refsHash, posix.join(common, name));
   }
   // Refs in reftable: every update writes a table and names it in
   // tables.list.
@@ -1264,8 +1300,8 @@ export async function watch(root: string, maxWatched = MAX_WATCHED): Promise<Obj
         if (!cur.isRoot) refsHash.update(`${cur.path} -\n`);
         continue;
       }
-      if (st.isSymbolicLink()) await add(refsHash, cur.path);
-      else refsHash.update(`${cur.path} ${stampOf(st)}\n`);
+      if (st.isSymbolicLink()) await addWatchStat(refsHash, cur.path);
+      else refsHash.update(`${cur.path} ${watchStampOf(st)}\n`);
       if (!st.isDirectory()) continue;
       // No more names than the entries left to look at (Bun's readdir
       // holds a whole folder: #machine/sys/dirnames.ts).
@@ -1285,21 +1321,29 @@ export async function watch(root: string, maxWatched = MAX_WATCHED): Promise<Obj
       }
     }
   }
-  const refsSum = refsHash.digest();
+  return refsHash.digest();
+}
+
+/** Hashes repository configuration, .gitmodules, and linked worktree entries. */
+export async function hashConfig(root: string, gitDir: string, common: string): Promise<Buffer> {
   const configHash = createHash('sha256');
-  await add(configHash, posix.join(common, 'config'));
-  await add(configHash, posix.join(gitDir, 'config.worktree'));
-  await add(configHash, posix.join(root, '.gitmodules'));
+  await addWatchStat(configHash, posix.join(common, 'config'));
+  await addWatchStat(configHash, posix.join(gitDir, 'config.worktree'));
+  await addWatchStat(configHash, posix.join(root, '.gitmodules'));
   const worktreesDir = posix.join(common, 'worktrees');
-  await add(configHash, worktreesDir);
+  await addWatchStat(configHash, worktreesDir);
   try {
     const wtEntries = await folders.list(worktreesDir, 64);
     wtEntries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    for (const e of wtEntries) await add(configHash, posix.join(worktreesDir, e.name));
+    for (const e of wtEntries) await addWatchStat(configHash, posix.join(worktreesDir, e.name));
   } catch {
     // no linked worktrees directory
   }
-  const configSum = configHash.digest();
+  return configHash.digest();
+}
+
+/** Combines refs and config digests with index and in-progress operation markers. */
+export async function hashIndexState(gitDir: string, common: string, refsSum: Buffer, configSum: Buffer): Promise<string> {
   const all = createHash('sha256').update(refsSum).update(configSum);
   for (const name of [
     'index',
@@ -1312,8 +1356,22 @@ export async function watch(root: string, maxWatched = MAX_WATCHED): Promise<Obj
     'rebase-merge',
     'rebase-apply',
   ])
-    await add(all, posix.join(gitDir, name));
-  if (common !== gitDir) await add(all, posix.join(common, 'FETCH_HEAD'));
-  const hex12 = (b: Buffer) => b.subarray(0, 12).toString('hex');
-  return { token: hex12(all.digest()), refs: hex12(refsSum), config: hex12(configSum) };
+    await addWatchStat(all, posix.join(gitDir, name));
+  if (common !== gitDir) await addWatchStat(all, posix.join(common, 'FETCH_HEAD'));
+  return hex12(all.digest());
+}
+
+/** A token that changes when the repository's index, HEAD, refs,
+ * configuration or an operation in progress change; the panel polls it and
+ * reads the status again when it changed. refs changes only with HEAD, the
+ * refs (also in reftable) and the stashes: what the history shows; config
+ * with the configuration (remotes). Critical refs, the current branch ref,
+ * and ref directory mtimes are always included so >MAX_WATCHED-ref monorepos
+ * remain responsive past the walk cap. */
+export async function watch(root: string, maxWatched = MAX_WATCHED): Promise<{ token: string; refs: string; config: string }> {
+  const { gitDir, common } = await gitDirs(root);
+  if (gitDir === '') throw new Fail('not_a_repo', 400, `${root} has no git directory`);
+  const [refsSum, configSum] = await Promise.all([hashRefs(gitDir, common, maxWatched), hashConfig(root, gitDir, common)]);
+  const token = await hashIndexState(gitDir, common, refsSum, configSum);
+  return { token, refs: hex12(refsSum), config: hex12(configSum) };
 }

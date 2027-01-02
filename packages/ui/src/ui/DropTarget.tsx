@@ -23,6 +23,7 @@ import { commandWindow, isDomNode, windowLocal } from '../window';
 import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from 'react';
 import type { ObjectKind, ObjectRef } from '../objects';
 import { clearCut, clipboardObjects, dragOffer, droppedObjects, type DragOffer } from './objectTransfer';
+import { registerFloat } from './overlay';
 import { showToast } from './toast';
 
 /** What releasing here does: a line, the line with the drop's effect
@@ -116,7 +117,25 @@ export function takePastedObjects(
 
 // ---- the hint by the pointer ----
 
-const hints = windowLocal((): { el?: HTMLDivElement; owner?: Element; watching?: boolean } => ({}));
+interface HintState {
+  el?: HTMLDivElement;
+  owner?: Element;
+  watching?: boolean;
+  width: number;
+  height: number;
+  measured: boolean;
+  lastText: string;
+  lastTone: string;
+  offFloat?: () => void;
+}
+
+const hints = windowLocal((): HintState => ({
+  width: 0,
+  height: 0,
+  measured: false,
+  lastText: '',
+  lastTone: '',
+}));
 
 /** How far from the pointer the hint shows (below and right of it, clear
  * of the cursor). */
@@ -125,6 +144,11 @@ export const HINT_OFFSET = { x: 16, y: 20 };
 function hintElement(target: Window): HTMLDivElement {
   const state = hints(target);
   if (state.el?.isConnected) return state.el;
+  state.offFloat?.();
+  state.offFloat = undefined;
+  state.measured = false;
+  state.lastText = '';
+  state.lastTone = '';
   const hintEl = (state.el = target.document.createElement('div'));
   hintEl.className = 'ui-drop-hint';
   hintEl.setAttribute('role', 'status');
@@ -160,16 +184,37 @@ export function showDropHint(text: string, x: number, y: number, o: { refused?: 
   const target = o.owner?.ownerDocument.defaultView ?? commandWindow();
   if (!target?.document) return;
   const el = hintElement(target);
-  hints(target).owner = o.owner;
-  if (el.textContent !== text) el.textContent = text;
-  el.dataset.tone = o.refused ? 'refuse' : 'accept';
-  el.hidden = false;
+  const state = hints(target);
+  state.owner = o.owner;
+  const tone = o.refused ? 'refuse' : 'accept';
+  const wasHidden = el.hidden;
+  let dirty = !state.measured || wasHidden;
+  if (state.lastText !== text) {
+    el.textContent = text;
+    state.lastText = text;
+    dirty = true;
+  }
+  if (state.lastTone !== tone) {
+    el.dataset.tone = tone;
+    state.lastTone = tone;
+    dirty = true;
+  }
+  if (wasHidden) {
+    el.hidden = false;
+    state.offFloat?.();
+    state.offFloat = registerFloat(el);
+  }
+  if (dirty) {
+    state.width = el.offsetWidth;
+    state.height = el.offsetHeight;
+    state.measured = true;
+  }
   let left = o.at ? x : x + HINT_OFFSET.x;
   let top = o.at ? y : y + HINT_OFFSET.y;
   // Kept in the window: left of the pointer near the right edge, above it
   // near the bottom.
-  const w = el.offsetWidth;
-  const h = el.offsetHeight;
+  const w = state.width;
+  const h = state.height;
   if (left + w > target.innerWidth - 4) left = Math.max(4, (o.at ? x : x - HINT_OFFSET.x) - w);
   if (top + h > target.innerHeight - 4) top = Math.max(4, y - h - (o.at ? 0 : 8));
   el.style.transform = `translate(${Math.round(left)}px, ${Math.round(top)}px)`;
@@ -183,8 +228,16 @@ function hideHint(target: Window, owner?: Element) {
   const state = hints(target);
   const hintEl = state.el;
   if (!hintEl || (owner && state.owner && owner !== state.owner)) return;
-  hintEl.hidden = true;
-  hintEl.textContent = '';
+  if (!hintEl.hidden) {
+    hintEl.hidden = true;
+    state.offFloat?.();
+    state.offFloat = undefined;
+  }
+  if (state.lastText !== '') {
+    hintEl.textContent = '';
+    state.lastText = '';
+  }
+  state.measured = false;
   state.owner = undefined;
 }
 

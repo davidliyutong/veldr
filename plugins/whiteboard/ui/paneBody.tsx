@@ -1,3 +1,5 @@
+// @state whiteboard-pane-bind | Empty whiteboard landing pane initial binding | access or hub change | keep in-flight board creation binding its landing pane across tab switches | dedupe per pane and discard stale bindings on authority loss | Whiteboard layout binding
+// @state-input write-context | Window access changes retire pending landing-pane bindings
 import { useWindow } from '@workspace/ui/window';
 // Whiteboard tab pane ({view: {id, plugin: 'whiteboard', kind: 'board', boardId}}):
 // a view of the window's connection to the board's live session on the hub
@@ -12,7 +14,7 @@ import { useWindow } from '@workspace/ui/window';
 // Delete. Once bound to a boardId, a pane stays on that board until closed;
 // only an empty landing pane binds a board in place (bindWhiteboardPane).
 // Its title is renamed in the header (Header.tsx).
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { CloudOff, FolderKanban, PenTool, Plus, Trash2 } from 'lucide-react';
 import { useAccess } from '@host/access';
 import { useThemeKind } from '@host/appearance';
@@ -24,6 +26,7 @@ import { saveHandlers } from '@host/saveKey';
 import { terms, useTerms } from '@host/terminals';
 import { useStore } from '@host/windowState';
 import { captureWrite } from '@host/writeContext';
+import { workOwner } from '@host/workOwner';
 import type { PairedDevicesSnapshot } from '@workspace/hub-contract/remote';
 import {
   Dropdown,
@@ -81,6 +84,124 @@ const PRIORITY = {
 
 const EMPTY_SNAPSHOT: BoardSnapshot = Object.freeze<BoardSnapshot>({ status: { kind: 'loading' } });
 const NOOP_UNSUB = () => {};
+const EMPTY_ITEMS: readonly DropdownItem[] = [];
+const whiteboardBindWork = workOwner<string, void, string>({ maxSettled: 0 });
+
+type TermMachines = ReturnType<typeof useTerms.getState>['machines'];
+type StoreMachines = ReturnType<typeof useStore.getState>['machines'];
+
+/** Builds dropdown items for every workspace across machines, plus any
+ * bindings on offline/unloaded machines so they can still be unbound. */
+function buildWorkspaceItems(
+  termMachines: TermMachines,
+  machines: StoreMachines,
+  m: string,
+  currentWorkspaceId: string,
+  bindings: readonly WorkspaceRef[],
+): DropdownItem[] {
+  const options: WorkspaceOption[] = [];
+  for (const [mid, mt] of Object.entries(termMachines)) {
+    const mLabel = machines[mid]?.label || mid;
+    const workspaces = mt.layout?.workspaces ?? [];
+    for (const ws of workspaces) {
+      options.push({
+        machine: mid,
+        machineLabel: mLabel,
+        workspace: ws.id,
+        workspaceLabel: ws.name || ws.cwd || ws.id,
+        current: mid === m && ws.id === currentWorkspaceId,
+      });
+    }
+  }
+  if (currentWorkspaceId && !options.some((o) => o.machine === m && o.workspace === currentWorkspaceId)) {
+    options.push({
+      machine: m,
+      machineLabel: machines[m]?.label || m,
+      workspace: currentWorkspaceId,
+      workspaceLabel: currentWorkspaceId,
+      current: true,
+    });
+  }
+  const shown: DropdownItem[] = options.map((o) => ({
+    value: bindingKey(o),
+    label: o.workspaceLabel,
+    description: o.current ? t('whiteboard.workspacesCurrent') : undefined,
+    group: o.machineLabel,
+  }));
+  const others: DropdownItem[] = bindings
+    .filter((b) => !options.some((o) => o.machine === b.machine && o.workspace === b.workspace))
+    .map((b) => ({
+      value: bindingKey(b),
+      label: b.workspace,
+      group: machines[b.machine]?.label || b.machine,
+    }));
+  return [...shown, ...others];
+}
+
+/** Lazily populates workspace dropdown options only when the user opens the
+ * picker, avoiding subscribing BoardPaneView to the entire machines maps. */
+const WorkspacePicker = memo(function WorkspacePicker({
+  m,
+  currentWorkspaceId,
+  bindings,
+  bindingsLabel,
+  summary,
+  pending,
+  user,
+}: {
+  m: string;
+  currentWorkspaceId: string;
+  bindings: readonly WorkspaceRef[];
+  bindingsLabel: string;
+  summary: WhiteboardSummary | undefined;
+  pending: boolean;
+  user: string | null;
+}) {
+  const [snapshot, setSnapshot] = useState<{ termMachines: TermMachines; machines: StoreMachines }>();
+  const capture = useCallback(() => {
+    setSnapshot({
+      termMachines: useTerms.getState().machines,
+      machines: useStore.getState().machines,
+    });
+  }, []);
+  const items = useMemo<readonly DropdownItem[]>(() => {
+    if (!snapshot) return EMPTY_ITEMS;
+    return buildWorkspaceItems(snapshot.termMachines, snapshot.machines, m, currentWorkspaceId, bindings);
+  }, [snapshot, m, currentWorkspaceId, bindings]);
+  const value = useMemo(() => bindings.map(bindingKey), [bindings]);
+  const display = useMemo(() => ({ label: bindingsLabel, icon: <FolderKanban /> }), [bindingsLabel]);
+  return (
+    <span
+      className="whiteboard-workspaces"
+      onClickCapture={capture}
+      onKeyDownCapture={(e) => {
+        if (
+          e.key === 'ArrowDown' ||
+          e.key === 'ArrowUp' ||
+          (e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey && e.key !== ' ')
+        ) {
+          capture();
+        }
+      }}
+    >
+      <Dropdown
+        multiple
+        aria-label={t('whiteboard.workspacesTitle')}
+        label={t('whiteboard.workspacesTitle')}
+        className="whiteboard-picker"
+        items={items}
+        value={value}
+        keepOrder
+        display={display}
+        emptyText={t('whiteboard.workspacesEmpty')}
+        disabledReason={pending || !summary ? 'running' : undefined}
+        onChange={(keys) => {
+          if (summary && !pending) void bindBoard(summary, keys.map(bindingOf), user);
+        }}
+      />
+    </span>
+  );
+});
 
 /** Whether this window has the focus and is visible. */
 function useWindowFocus() {
@@ -149,48 +270,19 @@ function BoardPaneView({ m, pane, view, focused, shown, user }: PaneViewProps & 
   const boardId = boardIdOf(view);
   const theme = useThemeKind();
 
-  const machines = useStore((s) => s.machines);
-  const termMachines = useTerms((s) => s.machines);
   const boardsMap = useWhiteboards((s) => s.boards);
   const boardOrder = useWhiteboards((s) => s.order);
   const boardsLoaded = useWhiteboards((s) => s.loaded);
   const boardsLoading = useWhiteboards((s) => s.loading);
   const boardsError = useWhiteboards((s) => s.listError);
 
-  const currentWorkspaceId = useMemo(() => {
-    const layout = termMachines[m]?.layout;
+  const currentWorkspaceId = useTerms((s) => {
+    const layout = s.machines[m]?.layout;
     if (!layout) return '';
     const loc = L.locate(layout, pane);
     if (loc) return layout.workspaces[loc.workspace]?.id ?? '';
     return L.selectedWorkspace(layout)?.id ?? '';
-  }, [termMachines, m, pane]);
-
-  const workspaceOptions = useMemo<WorkspaceOption[]>(() => {
-    const out: WorkspaceOption[] = [];
-    for (const [mid, mt] of Object.entries(termMachines)) {
-      const mLabel = machines[mid]?.label || mid;
-      const workspaces = mt.layout?.workspaces ?? [];
-      for (const ws of workspaces) {
-        out.push({
-          machine: mid,
-          machineLabel: mLabel,
-          workspace: ws.id,
-          workspaceLabel: ws.name || ws.cwd || ws.id,
-          current: mid === m && ws.id === currentWorkspaceId,
-        });
-      }
-    }
-    if (currentWorkspaceId && !out.some((o) => o.machine === m && o.workspace === currentWorkspaceId)) {
-      out.push({
-        machine: m,
-        machineLabel: machines[m]?.label || m,
-        workspace: currentWorkspaceId,
-        workspaceLabel: currentWorkspaceId,
-        current: true,
-      });
-    }
-    return out;
-  }, [termMachines, machines, m, currentWorkspaceId]);
+  });
 
   const summary = boardId ? boardsMap[boardId] : undefined;
   const pending = useWhiteboards((s) => (boardId ? s.bindingWrites[boardId] : undefined));
@@ -230,15 +322,6 @@ function BoardPaneView({ m, pane, view, focused, shown, user }: PaneViewProps & 
     else if (!initial) setInitial(board.scene());
   }, [board, status.kind, initial]);
 
-  const mountedRef = useRef(true);
-  const bindingRef = useRef(false);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
   // Cmd/Ctrl+S sends what is drawn at once; boards need no saving.
   const flush = useCallback(() => boardRef.current?.flush(), []);
   const [rootKeys] = useState(() => saveHandlers(() => flush()));
@@ -251,20 +334,23 @@ function BoardPaneView({ m, pane, view, focused, shown, user }: PaneViewProps & 
   );
   const handleApiReady = useCallback((canvas: CanvasHandle | undefined) => boardRef.current?.attach(canvas), []);
 
-  /** Binds a board to this empty landing pane (never switches a bound pane). */
+  /** Binds a board to this empty landing pane (never switches a bound pane).
+   * Survives tab switches / unmounts while creation is in flight so a newly
+   * created board still binds its landing pane instead of being orphaned. */
   const bindInitialBoard = useCallback(
     async (next: () => string | undefined | Promise<string | undefined>) => {
-      if (boardId || bindingRef.current) return;
-      bindingRef.current = true;
+      if (boardId) return;
       const writable = captureWrite();
-      try {
-        if (!writable() || !mountedRef.current) return;
-        const id = await next();
-        if (!id || !writable() || !mountedRef.current) return;
-        terms.mutate(m, (l) => bindWhiteboardPane(l, pane, id));
-      } finally {
-        bindingRef.current = false;
-      }
+      if (!writable()) return;
+      await whiteboardBindWork.run(
+        `${m}\0${pane}`,
+        async ({ permitted }) => {
+          const id = await next();
+          if (!id || !permitted()) return;
+          terms.mutate(m, (l) => bindWhiteboardPane(l, pane, id));
+        },
+        { authority: writable, retain: 'none' },
+      );
     },
     [m, pane, boardId],
   );
@@ -313,25 +399,6 @@ function BoardPaneView({ m, pane, view, focused, shown, user }: PaneViewProps & 
       ...allBoards.filter((b) => !here(b)).map((b) => item(b, t('whiteboard.boardsOther'))),
     ];
   }, [allBoards, m, currentWorkspaceId]);
-
-  // Every workspace, by machine, and those it is bound to on machines not
-  // shown here (offline, not loaded), so they can still be unbound.
-  const workspaceItems = useMemo<DropdownItem[]>(() => {
-    const shown: DropdownItem[] = workspaceOptions.map((o) => ({
-      value: bindingKey(o),
-      label: o.workspaceLabel,
-      description: o.current ? t('whiteboard.workspacesCurrent') : undefined,
-      group: o.machineLabel,
-    }));
-    const others: DropdownItem[] = bindings
-      .filter((b) => !workspaceOptions.some((o) => o.machine === b.machine && o.workspace === b.workspace))
-      .map((b) => ({
-        value: bindingKey(b),
-        label: b.workspace,
-        group: machines[b.machine]?.label || b.machine,
-      }));
-    return [...shown, ...others];
-  }, [workspaceOptions, bindings, machines]);
 
   const bindingsLabel =
     bindings.length === 0
@@ -418,20 +485,14 @@ function BoardPaneView({ m, pane, view, focused, shown, user }: PaneViewProps & 
       label: t('whiteboard.workspaces'),
       priority: PRIORITY.workspaces,
       render: () => (
-        <Dropdown
-          multiple
-          aria-label={t('whiteboard.workspacesTitle')}
-          label={t('whiteboard.workspacesTitle')}
-          className="whiteboard-picker"
-          items={workspaceItems}
-          value={bindings.map(bindingKey)}
-          keepOrder
-          display={{ label: bindingsLabel, icon: <FolderKanban /> }}
-          emptyText={t('whiteboard.workspacesEmpty')}
-          disabledReason={pending || !summary ? 'running' : undefined}
-          onChange={(keys) => {
-            if (summary && !pending) void bindBoard(summary, keys.map(bindingOf), user);
-          }}
+        <WorkspacePicker
+          m={m}
+          currentWorkspaceId={currentWorkspaceId}
+          bindings={bindings}
+          bindingsLabel={bindingsLabel}
+          summary={summary}
+          pending={!!pending}
+          user={user}
         />
       ),
     });

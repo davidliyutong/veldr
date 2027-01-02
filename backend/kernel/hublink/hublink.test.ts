@@ -22,6 +22,7 @@ import {
   type PairRequestMessage,
 } from '#shared/proto/pairing/request.ts';
 import { openClientSession, type HublinkSession } from '#shared/proto/hublink/session.ts';
+import { ownerFrame } from './socket-client.ts';
 import { connectSocket } from '#shared/proto/hublink/socket.ts';
 import type { Transport } from '#shared/proto/hublink/transport.ts';
 import { DEFAULT_MAX_PAIRING_SESSIONS, MAX_PENDING_PAIR_REQUESTS, PAIR_CODE_APPROVAL_MS } from '../access/index.ts';
@@ -127,7 +128,7 @@ describe.skipIf(process.platform === 'win32')('client.sock, socket-owner scope, 
       JSON.stringify({ op: 'pair', pubkey: Buffer.from(generateX25519KeyPair().publicKey).toString('hex'), name: 'Attacker' }),
       'utf8',
     );
-    transport.lanes.control.send(new Uint8Array(rogue.buffer, rogue.byteOffset, rogue.byteLength));
+    transport.lanes.control.send(ownerFrame(rogue));
     await closed;
     expect(rig.devices.list()).toHaveLength(0);
   });
@@ -704,7 +705,7 @@ describe('Hublink policy: relays, pairing by transport, the pairing session cap,
 
       await rig.server.listen(sockPath);
       const session = await connect();
-      rig.server.stopListening();
+      await rig.server.stopListening();
       expect(rig.server.socketPath).toBeUndefined();
       expect(existsSync(sockPath)).toBe(false);
       await expect(connectSocket(sockPath, { relayed: true })).rejects.toThrow();

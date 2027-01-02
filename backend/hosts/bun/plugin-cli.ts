@@ -1,5 +1,5 @@
 import api from '../../../packages/services/src/plugin.ts' with { type: 'text' };
-import { mkdirSync, realpathSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { HUB_BIN, validInstance } from '#shared/lib/brand.ts';
@@ -8,18 +8,19 @@ import { readRegular } from '#shared/host/regular.ts';
 import { write } from '#shared/host/userfile.ts';
 import { digest, MAX_ZIP, readPackage } from '#shared/plugins/archive.ts';
 import { compatible, HOST_API, sourceManifest } from '#shared/plugins/package.ts';
-import { HubLocked, lockHub } from '#kernel/config/hublock.ts';
+import { claimNamespace, commandOutput } from './supervisor.ts';
+import { HubLocked } from '#kernel/config/hublock.ts';
 import { settingsPath } from '#kernel/config/paths.ts';
 import { distributions, shippedArchive } from './distributions.ts';
 import { builtins } from '../common/builtins.ts';
 import { PluginPackages, packageAction } from '../common/plugin-packages.ts';
-import { directoryId } from '../common/plugin-sources.ts';
+import { selectSource } from '../common/plugin-sources.ts';
 import { requestPackages } from '../common/plugin-control.ts';
 import { packPlugin, checkModule, generateSigningKey, openSigningKey } from './plugin-build.ts';
 
 const usage = `usage: ${HUB_BIN} plugin init DIR [--id ID]
        ${HUB_BIN} plugin keygen FILE.pem
-       ${HUB_BIN} plugin pack DIR [--key FILE.pem] [--out FILE.zip]
+       ${HUB_BIN} plugin pack DIR [--key FILE.pem] [--native DIR] [--out FILE.zip]
        ${HUB_BIN} plugin export ID [--out FILE.zip]\n       ${HUB_BIN} plugin inspect FILE.zip
        ${HUB_BIN} plugin sources [--instance NAME]
        ${HUB_BIN} plugin source add DIR [--instance NAME]
@@ -109,6 +110,7 @@ async function command(argv: string[]) {
     allowPositionals: true,
     options: {
       key: { type: 'string' },
+      native: { type: 'string' },
       'allow-unsigned': { type: 'string' },
       approve: { type: 'string' },
       source: { type: 'string' },
@@ -127,6 +129,7 @@ async function command(argv: string[]) {
     (values.out !== undefined && action !== 'pack' && action !== 'export') ||
     (values.id !== undefined && action !== 'init') ||
     (values.key !== undefined && (action !== 'pack' || !values.key)) ||
+    (values.native !== undefined && (action !== 'pack' || !values.native)) ||
     (!installing && (values['allow-unsigned'] !== undefined || values.approve !== undefined || values.source !== undefined)) ||
     (values.instance !== undefined && ['init', 'keygen', 'pack', 'export', 'inspect'].includes(action))
   )
@@ -135,7 +138,8 @@ async function command(argv: string[]) {
   if (action === 'init') return initPlugin(resolve(arg), values.id);
   if (action === 'pack' || action === 'export') {
     const key = values.key ? await openSigningKey(resolve(values.key)) : undefined;
-    const bytes = action === 'pack' ? (await packPlugin(arg, key)).bytes : await shippedArchive(arg);
+    const packOpts = { ...(values.native ? { nativeDir: resolve(values.native) } : {}), requireNative: true };
+    const bytes = action === 'pack' ? (await packPlugin(arg, key, packOpts)).bytes : await shippedArchive(arg);
     const { manifest, signer } = await readPackage(bytes, checkModule);
     const output = resolve(values.out ?? manifest.id + '-' + manifest.version + '.zip');
     if (!output.endsWith('.zip')) throw Error('output must end in .zip');
@@ -163,19 +167,11 @@ async function command(argv: string[]) {
       compatible: compatible(pack.manifest),
     };
   }
-  function selectSource(value: string) {
-    if (value === 'builtin' || /^[0-9a-f]{64}$/.test(value)) return value;
-    try {
-      return directoryId(realpathSync(value));
-    } catch {
-      return directoryId(resolve(value));
-    }
-  }
   const request = packageAction.parse(
     action === 'source'
       ? arg === 'add'
         ? { action: 'addSource', directory: resolve(path) }
-        : { action: 'removeSource', source: selectSource(path) }
+        : { action: 'removeSource', source: await selectSource(path) }
       : action === 'uninstall'
         ? { action, id: arg }
         : installing
@@ -183,9 +179,11 @@ async function command(argv: string[]) {
               action,
               unsigned: values['allow-unsigned'],
               approval: values.approve,
-              ...(selection && { id: selection[1], version: selection[2], source: values.source && selectSource(values.source) }),
+              ...(selection && { id: selection[1], version: selection[2], source: values.source && (await selectSource(values.source)) }),
             }
-          : { action },
+          : action === 'sources'
+            ? { action, registry: true }
+            : { action },
   );
   const instance = values.instance ?? '';
   if (!validInstance(instance)) throw Error('invalid instance');
@@ -193,7 +191,7 @@ async function command(argv: string[]) {
   const base = dirname(file);
   let lock;
   try {
-    lock = lockHub(file);
+    lock = await claimNamespace(instance);
   } catch (error) {
     if (!(error instanceof HubLocked)) throw error;
     return requestPackages(base, request, archive);
@@ -208,7 +206,7 @@ async function command(argv: string[]) {
 export async function pluginCommand(argv: string[]) {
   try {
     const result = await command(argv);
-    console.log(typeof result === 'string' ? result : JSON.stringify(result, null, 2));
+    await commandOutput((typeof result === 'string' ? result : JSON.stringify(result, null, 2)) + '\n');
     return 0;
   } catch (error) {
     console.error(HUB_BIN + ' plugin: ' + (error instanceof Error ? error.message : String(error)));

@@ -8,7 +8,8 @@ import { isIP } from 'node:net';
 import { read as readPrivate, write as writePrivate, type Sig } from '#shared/host/userfile.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { computeSpkiSha256, formatSpkiPin, generateSelfSignedCert } from '#shared/proto/hublink-transports/cert.ts';
-import { WssEndpointServer, WssTransportError } from '#shared/proto/hublink-transports/wss.ts';
+import { network } from '#shared/host/network.ts';
+import { WssEndpointServer, WssTransportError, wssLimits, type WssServerOptions } from '#shared/proto/hublink-transports/wss.ts';
 import { isWildcardHost, parseListenAddress, WSS_PATH } from './listen.ts';
 import { RemoteErrorCode } from './remote-types.ts';
 import type { HublinkServer } from './server.ts';
@@ -236,7 +237,7 @@ export interface WssEndpoint {
   readonly cert: WssCertInfo;
   /** Reads the certificate again (the operator's files, or the self-signed
    * one certified again when due) and says whether it differs from the one
-   * served. Bun's TLS server cannot swap its certificate while it listens,
+   * served. The TLS server cannot swap its certificate while it listens,
    * so the publisher starts the endpoint again to serve a changed one.
    * Throws WssEndpointError; the certificate served stays. */
   certChanged(): boolean;
@@ -249,7 +250,7 @@ function listenFailure(e: unknown): WssEndpointError {
   const cause = e instanceof WssTransportError ? e.cause : e;
   const errno = (cause as NodeJS.ErrnoException | undefined)?.code;
   const message = (e as Error).message;
-  return errno === 'EADDRINUSE'
+  return errno === 'EADDRINUSE' || message === 'EADDRINUSE'
     ? new WssEndpointError(RemoteErrorCode.WssAddressInUse, message)
     : new WssEndpointError(RemoteErrorCode.WssListenDenied, message);
 }
@@ -267,7 +268,7 @@ export async function startWssEndpoint(hublink: HublinkServer, o: WssEndpointOpt
   const source: WssTlsSource = { certFile: o.certFile, keyFile: o.keyFile, selfSignedFile: o.selfSignedFile, host };
   let tls = loadWssTls(source);
   if (tls.renewed) o.logger(`wss: self-signed certificate renewed (same key, same pin)`);
-  const server = new WssEndpointServer({
+  const options: WssServerOptions = {
     enabled: true,
     host,
     port,
@@ -279,10 +280,33 @@ export async function startWssEndpoint(hublink: HublinkServer, o: WssEndpointOpt
       const remote = addr ? `${addr.includes(':') ? `[${addr}]` : addr}:${req.socket.remotePort ?? 0}` : undefined;
       void hublink.acceptTransport(transport, remote ? { remote } : {});
     },
-  });
+  };
   let started: { url: string; port: number };
+  let close: () => Promise<void>;
   try {
-    started = await server.start();
+    if (network) {
+      const server = await network.listen(
+        {
+          op: 'wss',
+          host,
+          port,
+          path: WSS_PATH,
+          cert: tls.cert,
+          key: tls.key,
+          maxConnections: MAX_WSS_CONNECTIONS,
+          limits: wssLimits(options),
+        },
+        {
+          accept: (connection, _relay, remote) => hublink.acceptCore(connection, 'network', remote),
+        },
+      );
+      started = { url: `wss://${host.includes(':') ? '[' + host + ']' : host}:${server.port}${WSS_PATH}`, port: server.port };
+      close = server.close;
+    } else {
+      const server = new WssEndpointServer(options);
+      started = await server.start();
+      close = () => server.close('server_shutdown');
+    }
   } catch (e) {
     throw listenFailure(e);
   }
@@ -304,6 +328,6 @@ export async function startWssEndpoint(hublink: HublinkServer, o: WssEndpointOpt
       if (next.renewed) o.logger(`wss: self-signed certificate renewed (same key, same pin)`);
       return next.cert !== tls.cert || next.key !== tls.key;
     },
-    close: () => server.close('server_shutdown'),
+    close,
   };
 }

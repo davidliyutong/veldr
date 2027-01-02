@@ -440,6 +440,24 @@ function loadZoomed(): PaneRef | undefined {
   return z && typeof z.m === 'string' && typeof z.pane === 'string' ? { m: z.m, pane: z.pane } : undefined;
 }
 
+function sameMachineValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    const ba = b as unknown[];
+    if (a.length !== ba.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sameMachineValue(a[i], ba[i])) return false;
+    return true;
+  }
+  const oa = a as Record<string, unknown>;
+  const ob = b as Record<string, unknown>;
+  const ka = Object.keys(oa);
+  if (ka.length !== Object.keys(ob).length) return false;
+  for (const k of ka) if (!Object.hasOwn(ob, k) || !sameMachineValue(oa[k], ob[k])) return false;
+  return true;
+}
+
 export const useStore = create<UIState>((set, get) => ({
   connected: false,
   order: [],
@@ -463,12 +481,27 @@ export const useStore = create<UIState>((set, get) => ({
   hiddenRailPanels: loadIds('hiddenRailPanels'),
   toasts: [],
 
-  setConnected: (connected) => set({ connected }),
+  setConnected: (connected) => set((s) => (s.connected === connected ? s : { connected })),
   setMachines: (list) => {
+    const s = get();
     const machines: Record<string, MachineState> = {};
-    for (const m of list) machines[m.id] = m;
-    const order = list.map((m) => m.id);
-    set({ machines, order, machinesLoaded: true, ...selectionFor(get().machinesLoaded ? get().machineId : undefined, machines, order) });
+    let sameMachines = Object.keys(s.machines).length === list.length;
+    for (const m of list) {
+      const prev = s.machines[m.id];
+      if (prev && sameMachineValue(prev, m)) {
+        machines[m.id] = prev;
+      } else {
+        machines[m.id] = m;
+        sameMachines = false;
+      }
+    }
+    const nextOrder = list.map((m) => m.id);
+    const sameOrder = s.order.length === nextOrder.length && s.order.every((id, i) => id === nextOrder[i]);
+    const order = sameOrder ? s.order : nextOrder;
+    const finalMachines = sameMachines ? s.machines : machines;
+    const sel = selectionFor(s.machinesLoaded ? s.machineId : undefined, finalMachines, order);
+    if (sameMachines && sameOrder && s.machinesLoaded && (!('machineId' in sel) || sel.machineId === s.machineId)) return;
+    set({ machines: finalMachines, order, machinesLoaded: true, ...sel });
   },
   stageMachineOrder: (next) => {
     const order = [...next];
@@ -487,6 +520,8 @@ export const useStore = create<UIState>((set, get) => ({
   },
   upsertMachine: (st) => {
     set((s) => {
+      const prev = s.machines[st.id];
+      if (prev && sameMachineValue(prev, st) && s.order.includes(st.id)) return s;
       const machines = { ...s.machines, [st.id]: st };
       const order = s.order.includes(st.id) ? s.order : [...s.order, st.id];
       return { machines, order, ...selectionFor(s.machineId, machines, order) };

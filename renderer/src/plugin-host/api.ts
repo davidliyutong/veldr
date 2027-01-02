@@ -55,6 +55,11 @@ export interface PanelDef {
    * holds (a selection, a query, the tab shown) the body draws with
    * PanelActions (packages/ui/src/ui) into the same place, after these. */
   actions?: ComponentType;
+  /** Whether the panel stays mounted (hidden/inert) when closed or while
+   * another panel is shown in the same place, so returning to it is instant.
+   * Panels that opt in should gate polling, watches, timers and find targets
+   * on `usePanelShown()` from `@workspace/ui`. */
+  keepMounted?: boolean;
 }
 
 export interface PaneViewProps {
@@ -106,6 +111,11 @@ export interface PaneViewDef {
   /** Whether the pane is a preview, which the next one replaces (its title
    * is in italics, as VS Code's preview editors). */
   preview?(m: string, view: PluginView): boolean;
+  /** Whether unpinned preview path transitions record on the window's single
+   * pane-history stack and restore by rewriting `path` (clearing line/col/
+   * reveal). Leave unset for views whose identity depends on extra fields
+   * besides `path` (e.g. a diff's mode/rev/repo). */
+  pathHistory?: boolean;
   /** Calls fn whenever what iconFor, title, path, directory or preview give
    * may have changed for a reason other than the view (the plugin's state
    * they read, as a chat's title); returns an unsubscribe. Every place the

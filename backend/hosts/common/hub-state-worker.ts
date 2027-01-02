@@ -3,12 +3,29 @@
 // kind names, which the store's feature defines beside the store.
 import { sdk } from './workbench-sdk.ts';
 import { importModule } from '#shared/plugins/loader.ts';
+import { bindStore } from '#shared/store/service.ts';
 import { workerData } from 'node:worker_threads';
-import { serveStateWorker, stateLog } from '#shared/lib/state-worker.ts';
+import { serveStateWorker, stateLog, type Operations } from '#shared/lib/state-worker.ts';
+import { WORKER_POOL_IDLE_MS, serveHubPool } from './hub-state-pool.ts';
 import { tidyHubDBs } from '#shared/store/hubdb.ts';
+import { configureSharedPoolRetention, type SharedPoolRetention } from '#shared/store/shared.ts';
 import { forgetStored } from '#kernel/plugins/machines.ts';
 import { machineEntries } from './machine-state.ts';
 import { pluginOperations, type PluginWorkerData } from './state-workers.ts';
+
+function withRetentionRelease<T extends Operations>(ops: T, retention: SharedPoolRetention): T {
+  const dispose = ops.dispose;
+  return {
+    ...ops,
+    async dispose(signal: AbortSignal) {
+      try {
+        await dispose?.(signal);
+      } finally {
+        retention.release();
+      }
+    },
+  };
+}
 
 export const maintenance = {
   forget(signal: AbortSignal, settingsFile: string, machine: string) {
@@ -25,8 +42,24 @@ export const maintenance = {
   },
 };
 
+if (workerData.store) bindStore(workerData.store);
 const data = workerData as
-  PluginWorkerData | { kind: 'maintenance' } | { kind: 'package'; bytes: Uint8Array; integrity: string; config: unknown };
-if (data.kind === 'package') {
-  void importModule(data.bytes, data.integrity, sdk).then(({ operations }) => serveStateWorker(operations(data.config)));
-} else serveStateWorker(data.kind === 'maintenance' ? maintenance : pluginOperations(data));
+  | PluginWorkerData
+  | { kind: 'pool' }
+  | { kind: 'maintenance' }
+  | { kind: 'package'; bytes: Uint8Array; integrity: string; config: unknown };
+if (data.kind === 'pool') {
+  serveHubPool();
+} else if (data.kind === 'package') {
+  void importModule(data.bytes, data.integrity, sdk).then(({ operations }) => {
+    const ops = operations(data.config);
+    const retention = configureSharedPoolRetention({ idleMs: WORKER_POOL_IDLE_MS });
+    serveStateWorker(withRetentionRelease(ops, retention));
+  });
+} else if (data.kind === 'maintenance') {
+  // Maintenance tasks (forget/tidy) are one-shot and must close DB handles immediately.
+  serveStateWorker(maintenance);
+} else {
+  const retention = configureSharedPoolRetention({ idleMs: WORKER_POOL_IDLE_MS });
+  serveStateWorker(withRetentionRelease(pluginOperations(data), retention));
+}

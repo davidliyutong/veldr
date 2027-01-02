@@ -24,7 +24,7 @@ Commands:
   winvm.py bootstrap --iso WIN.iso [--virtio VIRTIO.iso] [--out BASE.qcow2] [--arch amd64|arm64]
   winvm.py up (--base BASE.qcow2 | --dockur) [--arch amd64|arm64] [--rdp] [--display]
   winvm.py ssh [--host ALIAS] [-- CMD...]
-  winvm.py test [--base BASE.qcow2 | --dockur | --host ALIAS] [--suite all|hub|web|desktop|app] [--dist] [--keep]
+  winvm.py test [--base BASE.qcow2 | --dockur | --host ALIAS] [--suite all|hub|web|desktop|app] [--dist] [--stage1] [--keep]
   winvm.py gce create|check|start|stop|status|update-script|delete
   winvm.py status
   winvm.py down
@@ -34,7 +34,9 @@ import argparse
 import atexit
 import base64
 from contextlib import ExitStack
+import hashlib
 import importlib.util
+from pathlib import Path
 import json
 import os
 import platform
@@ -46,6 +48,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from xml.sax.saxutils import escape as xml_escape
@@ -308,11 +311,11 @@ if (-not (Get-Command pnpm -ErrorAction SilentlyContinue)) {
   corepack prepare pnpm@12.8.1 --activate
 }
 if (-not (Get-Command bun -ErrorAction SilentlyContinue)) {
-  $bunZip = "$env:TEMP\bun-windows-x64-baseline.zip"
-  Invoke-WebRequest -UseBasicParsing "https://github.com/oven-sh/bun/releases/download/bun-vPLACEHOLDER_BUN/bun-windows-x64-baseline.zip" -OutFile $bunZip
+  $bunZip = "$env:TEMP\PLACEHOLDER_BUN_PKG.zip"
+  Invoke-WebRequest -UseBasicParsing "https://github.com/oven-sh/bun/releases/download/bun-vPLACEHOLDER_BUN/PLACEHOLDER_BUN_PKG.zip" -OutFile $bunZip
   Expand-Archive -Force $bunZip "$env:USERPROFILE\.bun"
   New-Item -ItemType Directory -Force "$env:USERPROFILE\.bun\bin" | Out-Null
-  Copy-Item -Force "$env:USERPROFILE\.bun\bun-windows-x64-baseline\bun.exe" "$env:USERPROFILE\.bun\bin\bun.exe"
+  Copy-Item -Force "$env:USERPROFILE\.bun\PLACEHOLDER_BUN_PKG\bun.exe" "$env:USERPROFILE\.bun\bin\bun.exe"
 }
 # Make Git Bash + Bun + Node available to non-interactive SSH sessions
 $sysPath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
@@ -405,8 +408,10 @@ def write_oem_dir(oem_dir, arch, pub_key_text, password):
     os.makedirs(oem_dir, mode=0o700, exist_ok=True)
     with open(os.path.join(oem_dir, 'authorized_key.pub'), 'w') as f:
         f.write(pub_key_text.strip() + '\n')
+    bun_pkg = 'bun-windows-aarch64' if norm_arch(arch) == 'arm64' else 'bun-windows-x64-baseline'
     ps1 = (PROVISION_PS1
            .replace('PLACEHOLDER_KEY_PATH', r'${PSScriptRoot}\authorized_key.pub')
+           .replace('PLACEHOLDER_BUN_PKG', bun_pkg)
            .replace('PLACEHOLDER_BUN', BUN_VERSION))
     with open(os.path.join(oem_dir, 'provision.ps1'), 'w') as f:
         f.write(ps1)
@@ -654,26 +659,40 @@ def tar_create_cmd():
     return ['tar', '--no-xattrs', '--no-mac-metadata'] if HOST_OS == 'darwin' else ['tar']
 
 
-def run_windows_tests(ssh_base, suite, dist):
+def detect_remote_win_arch(ssh_base):
+    r = subprocess.run(
+        ssh_base + ['cmd /c "echo %PROCESSOR_ARCHITECTURE% %PROCESSOR_ARCHITEW6432%"'],
+        stdin=DEVNULL, stdout=subprocess.PIPE, stderr=DEVNULL, text=True, env=ENV,
+    )
+    return 'arm64' if r.returncode == 0 and 'ARM64' in r.stdout.upper() else 'amd64'
+
+
+def run_windows_tests(ssh_base, suite, dist, stage1=False, arch=None):
     """Archives the working tree, uploads it to Windows over SSH, runs the
     selected tests in Git Bash, and removes the remote temp directory."""
     run_id = secrets.token_hex(4)
     rdir = f'{PREFIX}-test-{run_id}'
+    guest_arch = norm_arch(arch) if arch else (detect_remote_win_arch(ssh_base) if stage1 else 'amd64')
     log(f'uploading repository snapshot to Windows ({rdir})')
     subprocess.run(ssh_base + [f'cmd /c "mkdir %USERPROFILE%\\{rdir}"'], stdin=DEVNULL, check=True)
     try:
-        return run_windows_snapshot(ssh_base, suite, dist, rdir)
+        return run_windows_snapshot(ssh_base, suite, dist, rdir, stage1, guest_arch)
     finally:
         log(f'cleaning remote Windows dir {rdir}')
         subprocess.run(ssh_base + [f'cmd /c "rmdir /s /q %USERPROFILE%\\{rdir}"'], stdout=DEVNULL, stderr=DEVNULL)
 
 
-def windows_test_script(suite, dist):
+def windows_test_script(suite, dist, stage1=False):
     """One snapshot and installation for the selected suites. Only a failed
     prerequisite blocks a suite. Each child keeps its own errexit semantics."""
     steps = [r'''#!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
+# Reuse SHA-256-verified pinned Zig/Rust toolchains and Cargo crate cache across
+# ephemeral snapshot runs on the same Windows host while keeping compiled build
+# targets inside the per-run snapshot so disk usage stays bounded.
+export NATIVE_TOOLCHAINS="${NATIVE_TOOLCHAINS:-$HOME/.cache/winvm-toolchains}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/.toolchains/rust-target}"
 declare -A result
 summary=()
 failed=0
@@ -708,13 +727,24 @@ step() {
     elif suite in ('all', 'web', 'desktop'):
         step('client-deps', '', 'bash scripts/install-client-packages.sh' + (' desktop' if suite == 'desktop' else ''))
     if suite in ('all', 'hub'):
-        # Keep the cold Go toolchain download outside the loopback deadline.
-        step('rtc', '', 'rtc_arch=$(bun -p \'process.arch === "x64" ? "amd64" : process.arch\')\n'
-             'bash native/build.sh host rtc "$PWD/dist/native/rtc-windows-$rtc_arch.exe"')
-        step('hub', 'client-deps vt rtc', 'EXTENDED_TESTS=1 pnpm -C backend test:hub')
+        # Keep the cold Rust toolchain download outside the loopback deadline.
+        step('native', '', 'native_arch=$(bun -p \'process.arch === "x64" ? "amd64" : process.arch\')\n'
+             'bash native/build.sh host native "$PWD/dist/native/native-windows-$native_arch.node"')
+        step('core', 'backend-deps client-deps native', r'''
+slug=$(bun -p "require('./backend/shared/lib/brand.ts').SLUG")
+native_arch=$(bun -p 'process.arch === "x64" ? "amd64" : process.arch')
+cp "dist/native/native-windows-$native_arch.node" "dist/$slug-native.node"
+bun backend/scripts/build.ts --out "dist/$slug.exe"
+bun backend/scripts/desktop-smoke.ts "dist/$slug.exe"
+''')
+        # Bun's default 5s per-test timeout is too tight on a 4-vCPU Windows VM
+        # running 230+ extended test files in one process (GC pauses reach ~2-4s).
+        step('hub', 'client-deps vt native', 'EXTENDED_TESTS=1 pnpm -C backend test:hub --timeout 15000')
     if suite in ('all', 'web'):
         step('renderer-deps', 'client-deps', 'pnpm -C renderer install --frozen-lockfile')
-        step('packages', 'vt renderer-deps', 'EXTENDED_TESTS=1 pnpm -C renderer test:packages')
+        # The extended syntax highlighter eviction fixture processes 19k
+        # lines. Match the VM's allowance for extended backend work.
+        step('packages', 'vt renderer-deps', 'EXTENDED_TESTS=1 pnpm -C renderer test:packages --testTimeout=15000')
         step('renderer', 'vt renderer-deps', 'EXTENDED_TESTS=1 pnpm -C renderer test')
     if suite in ('all', 'desktop'):
         step('desktop-deps', 'client-deps', 'pnpm -C desktop install --frozen-lockfile')
@@ -722,12 +752,57 @@ step() {
     if suite in ('all', 'app'):
         # Packaging also supports a standalone build from an empty snapshot.
         needs = 'backend-deps renderer-deps desktop-deps vt' if suite == 'all' else ''
-        step('app', needs, 'bash scripts/desktop.sh ' + ('dist' if dist else 'app'))
+        setup = ''
+        if stage1:
+            setup = r'''
+(cd stage1 && sha256sum --quiet -c verified.sha256)
+slug=$(bun -p "require('./backend/shared/lib/brand.ts').SLUG")
+win_arch=$(bun -p 'process.arch === "x64" ? "amd64" : process.arch')
+export STAGE1_ARCHIVES=stage1/release STAGE1_UI=stage1/ui STAGE1_NATIVE=stage1/native
+export STAGE1_HUB_EXE="stage1/$slug-windows-$win_arch.exe"
+VERSION=$("$STAGE1_HUB_EXE" version | awk '{print $NF}')
+test -n "$VERSION"
+export VERSION
+'''
+        step('app', needs, setup + 'bash scripts/desktop.sh ' + ('dist' if dist else 'app'))
     steps.extend(['echo "==> Windows summary"', 'printf "%s\\n" "${summary[@]}"', 'exit "$failed"'])
     return '\n'.join(steps) + '\n'
 
 
-def run_windows_snapshot(ssh_base, suite, dist, rdir):
+def collect_stage1(dest, arch='amd64'):
+    """Use the same host binary and six archives as release.yml's Windows job.
+    Keep this input separate from the Windows host's independent build."""
+    arch = norm_arch(arch)
+    root = Path(REPO_ROOT)
+    out = root / 'dist'
+    slug = re.search(r"^export const SLUG = '(.*)';$", (root / 'backend/shared/lib/brand.ts').read_text(), re.M)[1]
+    inputs = [out / f'{slug}-windows-{arch}.exe', out / 'release/SHA256SUMS',
+              out / 'native/SHA256SUMS', out / f'native/native-windows-{arch}.node']
+    for key in ('darwin-amd64', 'darwin-arm64', 'linux-amd64', 'linux-amd64-musl', 'linux-arm64', 'linux-arm64-musl'):
+        inputs.append(out / 'release' / f'{slug}-{key}.tar.gz')
+    runtime = out / 'release' / f'{slug}-ai-runtime-windows-{arch}.zip'
+    if runtime.exists():
+        inputs.append(runtime)
+    ui = root / 'renderer/dist'
+    if not (ui / 'index.html').is_file():
+        raise Fail('build renderer/dist first')
+    ui_files = [(f, Path('ui') / f.relative_to(ui)) for f in sorted(ui.rglob('*')) if f.is_file() and f.suffix != '.map']
+    inventory = []
+    for src, rel in [(f, f.relative_to(out)) for f in inputs] + ui_files:
+        if src.is_symlink() or not src.is_file():
+            raise Fail(f'missing or unsafe Stage 1 file: {src}')
+        dst = dest / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+        digest = hashlib.sha256()
+        with dst.open('rb') as data:
+            while chunk := data.read(1 << 20):
+                digest.update(chunk)
+        inventory.append(f'{digest.hexdigest()}  {rel.as_posix()}\n')
+    (dest / 'verified.sha256').write_text(''.join(inventory))
+
+
+def run_windows_snapshot(ssh_base, suite, dist, rdir, stage1=False, arch='amd64'):
     # Package tracked + untracked non-ignored files cleanly without node_modules/dist.
     files = subprocess.run(
         ['git', '-C', REPO_ROOT, 'ls-files', '-co', '--exclude-standard', '-z'],
@@ -754,9 +829,12 @@ def run_windows_snapshot(ssh_base, suite, dist, rdir):
     finally:
         os.remove(flist_path)
 
-    script_body = windows_test_script(suite, dist)
+    script_body = windows_test_script(suite, dist, stage1)
     with tempfile.TemporaryDirectory() as sdir:
         payload = ['.winvm-run.sh']
+        if stage1 and suite in ('all', 'app'):
+            collect_stage1(Path(sdir) / 'stage1', arch)
+            payload.append('stage1')
         spath = os.path.join(sdir, '.winvm-run.sh')
         with open(spath, 'w', newline='\n') as sf:
             sf.write(script_body)
@@ -774,9 +852,50 @@ def run_windows_snapshot(ssh_base, suite, dist, rdir):
             raise Fail(f'failed to upload runner script to Windows (tar={tar2.returncode}, ssh={r_put.returncode})')
 
     log(f'running Windows suite={suite} (dist={dist})')
-    return subprocess.run(
+    result = subprocess.run(
         ssh_base + [f'cmd /c "cd /d %USERPROFILE%\\{rdir} && "%ProgramFiles%\\Git\\bin\\bash.exe" -l .winvm-run.sh"'],
     ).returncode
+
+    if result == 0 and stage1 and dist and suite in ('all', 'app'):
+        collect_installer(ssh_base, rdir)
+    return result
+
+
+def collect_installer(ssh_base, rdir):
+    """Keep the verified NSIS and its platform receipt after the VM goes away."""
+    folder = Path(REPO_ROOT) / 'dist/winvm'
+    (folder / 'evidence').mkdir(parents=True, exist_ok=True)
+    cmd = (f'cmd /c "cd /d %USERPROFILE%\\{rdir} && "%ProgramFiles%\\Git\\bin\\bash.exe" '
+           '-lc "tar -cf - dist/desktop/*.exe dist/desktop/evidence/*.exe.json""')
+    with tempfile.TemporaryDirectory(dir=folder) as scratch:
+        with subprocess.Popen(ssh_base + [cmd], stdout=subprocess.PIPE) as child:
+            try:
+                with tarfile.open(fileobj=child.stdout, mode='r|') as archive:
+                    for item in archive:
+                        if (not item.isfile() or item.size > 2 << 30 or
+                                not re.fullmatch(r'dist/desktop/(evidence/)?[\w.+-]+-win-(?:x64|arm64)\.exe(\.json)?', item.name)):
+                            raise Fail('unexpected installer artifact')
+                        with (Path(scratch) / Path(item.name).name).open('xb') as out:
+                            shutil.copyfileobj(archive.extractfile(item), out)
+            finally:
+                child.stdout.close()
+        files = list(Path(scratch).glob('*.exe'))
+        if child.returncode or len(files) != 1:
+            raise Fail('failed to retrieve verified NSIS installer')
+        installer = files[0]
+        receipt = installer.with_suffix('.exe.json')
+        if not receipt.exists() or receipt.stat().st_size > 4096:
+            raise Fail('missing NSIS verification receipt')
+        evidence = json.loads(receipt.read_text())
+        digest = hashlib.sha256()
+        with installer.open('rb') as data:
+            while chunk := data.read(1 << 20):
+                digest.update(chunk)
+        if evidence['file'] != installer.name or evidence['sha256'] != digest.hexdigest():
+            raise Fail('NSIS did not match its verification receipt')
+        log(f'{installer.name}: {installer.stat().st_size} bytes, sha256={digest.hexdigest()}')
+        installer.replace(folder / installer.name)
+        receipt.replace(folder / 'evidence' / receipt.name)
 
 
 # ---------------------------------------------------------------- GCE Windows host
@@ -1186,6 +1305,7 @@ def main():
     p.add_argument('--dockur', action='store_true', help='Linux KVM ephemeral dockurr/windows container')
     p.add_argument('--host', default=os.environ.get('WIN_TEST_HOST'), help='existing SSH Windows host alias')
     p.add_argument('--suite', choices=['all', 'hub', 'web', 'desktop', 'app'], default='all')
+    p.add_argument('--stage1', action='store_true', help='package the verified local Stage 1 build and UI in Windows')
     p.add_argument('--dist', action='store_true', help='build NSIS installer (scripts/desktop.sh dist) instead of unpacked app')
     p.add_argument('--keep', action='store_true', help='leave disposable VM running after tests')
     p.add_argument('--arch', default=HOST_ARCH)
@@ -1241,7 +1361,7 @@ def main():
                 if a.host == GCE_INSTANCE:
                     gce_start(a.timeout, None if a.keep else cleanup)
                     gce_check()
-                return run_windows_tests(win_ssh_prefix(host=a.host), a.suite, a.dist)
+                return run_windows_tests(win_ssh_prefix(host=a.host), a.suite, a.dist, a.stage1)
         st = None
         if a.dockur:
             st = up_dockur(a.memory, a.cpus, a.rdp, a.version, a.timeout)
@@ -1254,7 +1374,7 @@ def main():
             else:
                 raise Fail('specify --base <windows.qcow2>, --dockur (Linux KVM), or --host <ssh-alias> / WIN_TEST_HOST')
         try:
-            return run_windows_tests(win_ssh_prefix(state=st), a.suite, a.dist)
+            return run_windows_tests(win_ssh_prefix(state=st), a.suite, a.dist, a.stage1, arch=st.get('arch'))
         finally:
             if a.keep:
                 _started_kind = None

@@ -336,6 +336,71 @@ describe('detached tab windows', () => {
     }
   });
 
+  it('reveals a desktop detached window via windows.ready after pending stylesheet load and double-rAF without premature focus', async () => {
+    const baseStyle = document.createElement('style');
+    baseStyle.textContent = '.detached-ready { color: green; }';
+    document.head.append(baseStyle);
+    const linkStyle = document.createElement('link');
+    linkStyle.rel = 'stylesheet';
+    linkStyle.href = 'https://example.invalid/app.css';
+    document.head.append(linkStyle);
+
+    const frame = document.body.appendChild(document.createElement('iframe'));
+    const child = frame.contentWindow!;
+    const focusSpy = vi.spyOn(child, 'focus').mockImplementation(() => {});
+    const pendingRafs: FrameRequestCallback[] = [];
+    vi.spyOn(child, 'requestAnimationFrame').mockImplementation((cb) => {
+      pendingRafs.push(cb);
+      return pendingRafs.length;
+    });
+    vi.spyOn(child, 'cancelAnimationFrame').mockImplementation(() => {});
+    vi.spyOn(window, 'open').mockReturnValue(child);
+
+    const readySpy = vi.fn();
+    const childShell = {
+      detached: true,
+      windows: { dock: vi.fn().mockResolvedValue(true), isOverMain: vi.fn().mockResolvedValue(false), ready: readySpy },
+      setUnsaved: vi.fn(),
+      onCloseRequest: () => () => {},
+      answerClose: vi.fn(),
+    };
+    shellRef.current = { windows: { openTab: async () => 'ready-tok', auxiliary: () => childShell } };
+
+    try {
+      expect(await openDetachedTab('local', 'ws1', 0)).toBe(true);
+      // Desktop detached mount clones stylesheets without calling target.focus() prematurely.
+      expect([...child.document.head.querySelectorAll('style')].map((s) => s.textContent)).toEqual(['.detached-ready { color: green; }']);
+      const clonedLink = child.document.head.querySelector<HTMLLinkElement>('link[rel="stylesheet"]');
+      expect(clonedLink).toBeTruthy();
+      expect(clonedLink!.sheet).toBeNull();
+      expect(focusSpy).not.toHaveBeenCalled();
+      expect(readySpy).not.toHaveBeenCalled();
+
+      await act(async () => root.render(createElement(DetachedTabs)));
+      // Portal committed, waiting for pending <link rel="stylesheet"> to finish loading before rAF.
+      expect(child.document.querySelector('.detached-app')).toBeTruthy();
+      expect(pendingRafs).toHaveLength(0);
+      expect(readySpy).not.toHaveBeenCalled();
+
+      // Once stylesheet finishes loading, double-rAF gates windows.ready.
+      await act(async () => void clonedLink!.dispatchEvent(new Event('load')));
+      expect(pendingRafs).toHaveLength(1);
+      expect(readySpy).not.toHaveBeenCalled();
+
+      await act(async () => pendingRafs.shift()!(16));
+      expect(pendingRafs).toHaveLength(1);
+      expect(readySpy).not.toHaveBeenCalled();
+
+      await act(async () => pendingRafs.shift()!(32));
+      expect(readySpy).toHaveBeenCalledOnce();
+    } finally {
+      act(() => portalTabs().forEach((p) => p.dispose()));
+      frame.remove();
+      baseStyle.remove();
+      linkStyle.remove();
+    }
+  });
+
   it('hides detached tabs from the main tab bar and shows Bring All Back when all are detached', async () => {
     const layout = tabLayout();
     expect(detachedRecordForTab('local', layout.workspaces[0].tabs[0])).toBeUndefined();
@@ -456,6 +521,96 @@ describe('detached tab windows', () => {
       expect(document.title).toBe(APP_NAME);
     } finally {
       offRoute();
+    }
+  });
+
+  it('syncs allowlisted html attributes and head stylesheets incrementally, ignoring body.resizing and html.select-scoped', async () => {
+    const baseStyle = document.createElement('style');
+    baseStyle.textContent = '.base { color: red; }';
+    const monacoStyle = document.createElement('style');
+    monacoStyle.className = 'monaco-colors';
+    monacoStyle.textContent = '.mtk1 { color: blue; }';
+    document.head.append(baseStyle, monacoStyle);
+    document.documentElement.dataset.theme = 'dark';
+    document.documentElement.dataset.accent = 'teal';
+    document.documentElement.dataset.titlebar = 'mac';
+    document.documentElement.classList.add('select-scoped');
+    document.body.classList.add('resizing', 'dragging');
+
+    const frame = document.body.appendChild(document.createElement('iframe'));
+    const child = frame.contentWindow!;
+    vi.spyOn(child, 'focus').mockImplementation(() => {});
+    vi.spyOn(window, 'open').mockReturnValue(child);
+    try {
+      expect(await openDetachedTab('local', 'ws1', 0)).toBe(true);
+      const childHtml = child.document.documentElement;
+      const childBody = child.document.body;
+
+      // Initial sync copies allowlisted visual attributes and non-monaco sheets,
+      // never data-titlebar, html.select-scoped, or body drag/resize classes.
+      expect(childHtml.dataset.theme).toBe('dark');
+      expect(childHtml.dataset.accent).toBe('teal');
+      expect(childHtml.dataset.titlebar).toBeUndefined();
+      expect(childHtml.classList.contains('select-scoped')).toBe(false);
+      expect(childBody.className).toBe('');
+      expect([...child.document.head.querySelectorAll('style')].map((s) => s.textContent)).toEqual(['.base { color: red; }']);
+
+      const removeAttrSpy = vi.spyOn(childHtml, 'removeAttribute');
+      const setAttrSpy = vi.spyOn(childHtml, 'setAttribute');
+
+      // Transient body/html interaction classes never propagate or touch detached attributes.
+      document.body.classList.remove('resizing', 'dragging');
+      document.body.classList.add('resizing-row');
+      document.documentElement.classList.remove('select-scoped');
+      document.documentElement.classList.add('select-scoped');
+      document.documentElement.dataset.fullscreen = 'true';
+      await Promise.resolve();
+      expect(childBody.className).toBe('');
+      expect(childHtml.classList.contains('select-scoped')).toBe(false);
+      expect(childHtml.dataset.fullscreen).toBeUndefined();
+      expect(removeAttrSpy).not.toHaveBeenCalled();
+      expect(setAttrSpy).not.toHaveBeenCalled();
+
+      // Changing data-theme updates ONLY data-theme without wiping untouched attributes.
+      document.documentElement.dataset.theme = 'light';
+      await Promise.resolve();
+      expect(childHtml.dataset.theme).toBe('light');
+      expect(childHtml.dataset.accent).toBe('teal');
+      expect(removeAttrSpy).not.toHaveBeenCalled();
+      expect(setAttrSpy).toHaveBeenCalledTimes(1);
+      expect(setAttrSpy).toHaveBeenCalledWith('data-theme', 'light');
+
+      // Incremental <head> sync: adding, updating, and removing a <style> touches only that sheet.
+      const extraStyle = document.createElement('style');
+      extraStyle.textContent = '.extra { display: block; }';
+      document.head.append(extraStyle);
+      await Promise.resolve();
+      expect([...child.document.head.querySelectorAll('style')].map((s) => s.textContent)).toEqual([
+        '.base { color: red; }',
+        '.extra { display: block; }',
+      ]);
+
+      extraStyle.textContent = '.extra { display: flex; }';
+      await Promise.resolve();
+      expect([...child.document.head.querySelectorAll('style')].map((s) => s.textContent)).toEqual([
+        '.base { color: red; }',
+        '.extra { display: flex; }',
+      ]);
+
+      extraStyle.remove();
+      await Promise.resolve();
+      expect([...child.document.head.querySelectorAll('style')].map((s) => s.textContent)).toEqual(['.base { color: red; }']);
+    } finally {
+      act(() => portalTabs().forEach((p) => p.dispose()));
+      frame.remove();
+      baseStyle.remove();
+      monacoStyle.remove();
+      delete document.documentElement.dataset.theme;
+      delete document.documentElement.dataset.accent;
+      delete document.documentElement.dataset.titlebar;
+      delete document.documentElement.dataset.fullscreen;
+      document.documentElement.classList.remove('select-scoped');
+      document.body.classList.remove('resizing', 'resizing-row', 'dragging');
     }
   });
 });

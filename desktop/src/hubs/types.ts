@@ -1,4 +1,5 @@
 // Shared types, constants, and key/address validation helpers for desktop remote Hubs.
+import type { LoadNativeAddonOptions } from '../../../backend/shared/native/index';
 import type { ChannelClient } from '../../../backend/shared/proto/hublink/bridge';
 import type { RemoteSessionSnapshot } from '../remoteRouter';
 import {
@@ -7,6 +8,7 @@ import {
   PAIRING_REQUEST_CAPABILITY,
   VAULT_PROOF_CAPABILITY,
   SAVE_PRECONDITIONS_CAPABILITY,
+  SAVE_RECREATE_CAPABILITY,
   type HublinkSession,
   type Transport,
 } from '../../../backend/shared/proto/hublink/index';
@@ -32,6 +34,7 @@ export const CLIENT_HUBLINK_CAPS = [
   VAULT_PROOF_CAPABILITY,
   BROWSER_CONTROL_CAPABILITY,
   SAVE_PRECONDITIONS_CAPABILITY,
+  SAVE_RECREATE_CAPABILITY,
 ] as const;
 
 const HEX64_RE = /^[0-9a-fA-F]{64}$/;
@@ -143,7 +146,7 @@ export interface RemoteHubManagerOptions {
   readonly platform?: string;
   readonly controlDir?: string;
   readonly defaultDeviceName?: string;
-  readonly rtcBin?: string;
+  readonly nativeAddon?: LoadNativeAddonOptions;
   readonly cloudNetwork?: Parameters<typeof import('../../../backend/shared/cloud/http').cloudNetwork>[0];
   readonly localHub?: (path: string, init?: RequestInit) => Promise<Response>;
   readonly prepareKeychain?: () => Promise<Prepared>;
@@ -192,7 +195,7 @@ export interface HubAttempt {
   readonly controller: AbortController;
   readonly task: Promise<RemoteSessionSnapshot>;
   readonly finish: (result: RemoteSessionSnapshot) => void;
-  transport?: Transport;
+  transport?: { close(reason?: string): void };
   stderr?: string;
 }
 
@@ -206,10 +209,14 @@ export interface HubLink {
 
 export type HubConnection = HubOffline | HubAttempt | HubLink | { readonly state: 'removing'; readonly session?: HublinkSession };
 
+export type RemoteHubActivityKind = 'forward' | 'download';
+
 export interface HubRuntime {
   readonly id: string;
   connection: HubConnection;
   backoffMs: number;
   /** Windows currently attached to this hub (keeps session connected even if notifications=false). */
   readonly attachedWindows: Set<string>;
+  /** Active background activity leases (forwards, downloads) keeping the session connected. */
+  readonly activities: Set<symbol>;
 }

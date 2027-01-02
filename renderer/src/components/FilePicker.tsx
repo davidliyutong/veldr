@@ -19,6 +19,7 @@ import { FileWatchService, useService } from '../plugin-host/platform';
 import { PathBar, folderKey } from './PathBar';
 import { TreeRow } from './tree/TreeRow';
 import { IconButton, IconButtonSize } from '@workspace/ui/IconButton';
+import './filePicker.css';
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 

@@ -5,6 +5,7 @@ node_modules/
 renderer/dist/
 plugins/vscode/bridge/dist/
 plugins/vscode/bridge/*.vsix
+plugins/chat/machine/chat-host.bin
 .DS_Store
 /bundle/
 coverage/
@@ -40,3 +41,6 @@ wrangler.local.jsonc
 .dev.vars
 .dev.vars.*
 /.toolchains/
+.zig-cache/
+zig-pkg/
+/native/rust/target/

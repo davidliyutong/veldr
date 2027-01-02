@@ -1,6 +1,38 @@
 // Shared asset and source map handling for desktop and mobile.
 import type { Plugin } from 'vite';
 
+// Preloads the terminal emulator WebAssembly binary in index.html so the
+// browser fetches it in parallel with the entry script rather than waiting
+// until TerminalView mounts and evaluates the wasm URL.
+export function preloadWasm(): Plugin {
+  return {
+    name: 'preload-wasm',
+    transformIndexHtml: {
+      order: 'post',
+      handler(html, ctx) {
+        if (!ctx.bundle) return html;
+        const wasm = Object.keys(ctx.bundle).find((name) => /(?:^|\/)ghostty-vt-[^/]+\.wasm$/.test(name));
+        if (!wasm) return html;
+        return {
+          html,
+          tags: [
+            {
+              tag: 'link',
+              attrs: {
+                rel: 'preload',
+                href: `/${wasm}`,
+                as: 'fetch',
+                crossorigin: '',
+              },
+              injectTo: 'head',
+            },
+          ],
+        };
+      },
+    },
+  };
+}
+
 // KaTeX's stylesheet offers each font as woff2, woff and ttf. Every browser
 // the UI runs in reads woff2, so the others stay out of the bundle (and the
 // binary that embeds it). Runs before Vite resolves the stylesheet's URLs.

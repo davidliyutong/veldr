@@ -191,7 +191,7 @@ function makeScratch(root?: string): { scratchRoot: string; workCwd: string } {
  * lockdown flags. Always refuses to spawn if isolated CODEX_HOME cannot be
  * staged from a verified regular-file auth.json. */
 function spawnIsolated(
-  req: Pick<CodexOneshotRequest, 'argv' | 'spec' | 'userEnv' | 'procs'>,
+  req: Pick<CodexOneshotRequest, 'argv' | 'spec' | 'userEnv' | 'procs' | 'signal'>,
   scratchRoot: string,
   workCwd: string,
 ): Promise<AgentProcess> {
@@ -202,7 +202,7 @@ function spawnIsolated(
   if (argv.includes('app-server')) {
     argv.push(...CODEX_ISOLATION_FLAGS);
   }
-  return req.procs.spawn(argv, { cwd: workCwd, env });
+  return req.procs.spawn(argv, { cwd: workCwd, env, signal: req.signal, drain: CODEX_ONESHOT_TIMING.drain });
 }
 
 export async function runCodexOneshot(req: CodexOneshotRequest): Promise<CodexOneshotResult> {

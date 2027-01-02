@@ -21,6 +21,7 @@ import { existsSync, readdirSync, readFileSync, mkdtempSync, rmSync, writeFileSy
 import { join, posix, relative, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { clientPackages } from './client-boundaries.mts';
+import { grammarInput, grammarTest } from './test-inputs.ts';
 import { SUITES } from './test-all.ts';
 import { pluginDesktopTestFiles, pluginTestFiles, pluginUiTestFiles } from '../backend/scripts/hubtests.ts';
 import {
@@ -63,6 +64,7 @@ export interface SuiteSelection {
   relatedInputs?: string[];
   /** Extra test files to run alongside `vitest related` (e.g. fs-read tests like cssOwnership/vectors). */
   extraTests?: string[];
+  allGrammars?: boolean;
 }
 
 export interface ChangedPlan {
@@ -71,6 +73,149 @@ export interface ChangedPlan {
   plugins: ReturnType<typeof pluginImpact>;
   checks: ReturnType<typeof guidance>;
   selections: SuiteSelection[];
+}
+
+export interface ChangedE2EPlan {
+  source: string;
+  changedFiles: string[];
+  mode: 'none' | 'targeted' | 'full';
+  reason: string;
+  specs: string[];
+  headless: string[];
+  plugins: ReturnType<typeof pluginImpact>;
+}
+
+function listHeadlessTests(root: string): string[] {
+  const dir = resolve(root, 'e2e/headless');
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true })
+    .filter((e) => e.isFile() && e.name.endsWith('.test.ts'))
+    .map((e) => `e2e/headless/${e.name}`)
+    .sort();
+}
+
+function readCoveredPlugins(root: string, relPath: string): string[] {
+  const full = resolve(root, relPath);
+  if (!existsSync(full)) return [];
+  const header = readFileSync(full, 'utf8').split('\n', 1)[0]?.trim() ?? '';
+  const declared = /^\/\/ @covers-plugin ([a-z][a-z0-9]*(?: [a-z][a-z0-9]*)*)$/.exec(header)?.[1];
+  return declared ? [...new Set(declared.split(' '))] : [];
+}
+
+// All other shared runtime inputs affect both suites. Keep each exception
+// next to its target so a new package can never silently select nothing.
+const packageScenarios: Record<string, string> = {
+  terminal: 'plugins/terminals/tests/terminal.spec.ts',
+  conversation: 'plugins/chat/tests/chat.spec.ts',
+  'session-views': 'plugins/chat/tests/chat.spec.ts',
+  ui: 'e2e/tests/core-interactions.spec.ts',
+};
+
+function isSharedRuntime(file: string): boolean {
+  if (/(?:^|\/)(?:__tests__|testdata)\/|\.(?:test|spec)\.[cm]?[jt]sx?$|\.md$/.test(file)) return false;
+  if (file.startsWith('packages/')) return !Object.hasOwn(packageScenarios, file.split('/')[1]!);
+  return file.startsWith('renderer/src/') || (file.startsWith('backend/') && !file.startsWith('backend/scripts/'));
+}
+
+/** Computes the impacted Playwright `.spec.ts` and headless Bun `.test.ts`
+ * E2E subset for `changedFiles`, reusing `dev-guidance.ts`'s `pluginImpact()`
+ * and `@covers-plugin` mappings. */
+export function planChangedE2E(changedFiles: string[], root = REPO_ROOT): ChangedE2EPlan {
+  const existing = (rel: string) => existsSync(resolve(root, rel));
+  const plugins = pluginImpact(changedFiles, root);
+  if (changedFiles.length === 0) {
+    return { source: '', changedFiles, mode: 'none', reason: 'no changed files', specs: [], headless: [], plugins };
+  }
+
+  const fullTrigger = changedFiles.find(
+    (f) =>
+      f === 'scripts/e2e.sh' ||
+      f === 'scripts/e2e-stamp.ts' ||
+      f === 'e2e/playwright.config.ts' ||
+      f === 'e2e/sshd/Dockerfile' ||
+      f.startsWith('e2e/sshd/') ||
+      f.startsWith('e2e/fakes/') ||
+      (f.startsWith('e2e/harness/') && !f.startsWith('e2e/harness/playground')) ||
+      f === 'backend/scripts/build.ts' ||
+      f === 'backend/scripts/host-package.ts' ||
+      f === 'native/build.sh' ||
+      f.startsWith('native/rust/') ||
+      f.startsWith('native/termcore/') ||
+      f.startsWith('native/veldr-holder/') ||
+      f.startsWith('desktop/src/') ||
+      isSharedRuntime(f),
+  );
+  if (fullTrigger) {
+    return {
+      source: '',
+      changedFiles,
+      mode: 'full',
+      reason: `shared E2E/runtime infrastructure changed (${fullTrigger})`,
+      specs: [],
+      headless: listHeadlessTests(root),
+      plugins,
+    };
+  }
+
+  const specs = new Set<string>();
+  const headless = new Set<string>();
+  const pluginIds = new Set(plugins.map((p) => p.id));
+
+  for (const plugin of plugins) {
+    for (const s of plugin.scenarios) {
+      if (existing(s)) specs.add(s);
+    }
+  }
+
+  const allHeadless = listHeadlessTests(root);
+  for (const h of allHeadless) {
+    const covers = readCoveredPlugins(root, h);
+    if (covers.some((id) => pluginIds.has(id))) headless.add(h);
+    if (h === 'e2e/headless/nodes.test.ts' && pluginIds.has('machines')) headless.add(h);
+    if (h === 'e2e/headless/quic.test.ts' && pluginIds.has('machines')) headless.add(h);
+  }
+
+  for (const file of changedFiles) {
+    if (/^(?:e2e\/tests\/|plugins\/[^/]+\/tests\/)[^/]+\.spec\.ts$/.test(file) && existing(file)) {
+      specs.add(file);
+    }
+    if (/^e2e\/headless\/[^/]+\.test\.ts$/.test(file) && existing(file)) {
+      headless.add(file);
+    }
+    if (file === 'e2e/headless/harness.ts') {
+      for (const h of allHeadless) headless.add(h);
+    }
+    if (file.startsWith('mobile/') && existing('e2e/tests/paired-mobile.spec.ts')) {
+      specs.add('e2e/tests/paired-mobile.spec.ts');
+    }
+    if (file.startsWith('packages/')) {
+      const spec = packageScenarios[file.split('/')[1]!];
+      if (spec && existing(spec)) specs.add(spec);
+    }
+  }
+
+  const specList = [...specs].sort();
+  const headlessList = [...headless].sort();
+  if (specList.length === 0 && headlessList.length === 0) {
+    return {
+      source: '',
+      changedFiles,
+      mode: 'none',
+      reason: 'no impacted E2E specs',
+      specs: [],
+      headless: [],
+      plugins,
+    };
+  }
+  return {
+    source: '',
+    changedFiles,
+    mode: 'targeted',
+    reason: `impacted ${specList.length} Playwright spec(s) and ${headlessList.length} headless test(s)`,
+    specs: specList,
+    headless: headlessList,
+    plugins,
+  };
 }
 
 function runGit(args: string[], root: string): { ok: boolean; stdout: string } {
@@ -433,6 +578,7 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
   }
 
   // --- 2. Packages ---
+  const allGrammars = changedFiles.some(grammarInput);
   const changedPackageFiles = changedFiles.filter((f) => f.startsWith('packages/'));
   const packagesFullTrigger =
     setupChange('packages/test-setup.ts') ??
@@ -462,6 +608,7 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
   } else {
     const relatedInputs = new Set<string>();
     const extraPackageTests = new Set<string>(vectorTests('packages'));
+    if (allGrammars && existing(grammarTest)) extraPackageTests.add(grammarTest);
     for (const file of seeds) {
       if (!file.endsWith('.json')) continue;
       for (const importer of snapshot().importers.get(file) ?? []) {
@@ -496,6 +643,12 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
         extraTests: [...extraPackageTests].sort(),
       });
     }
+  }
+
+  const packages = selections.find((s) => s.suite === 'packages');
+  if (packages && allGrammars) {
+    packages.allGrammars = true;
+    packages.reason += ' and all highlighting grammars';
   }
 
   // --- 3. Web ---
@@ -791,6 +944,7 @@ function selectTests(changedFiles: string[], root: string, snapshot: () => Impor
   const changedOrchestration = changedFiles.filter(
     (f) =>
       f === 'scripts/dev-guidance.ts' ||
+      f === 'scripts/test-inputs.ts' ||
       f === 'backend/scripts/datasets.ts' ||
       f === 'backend/scripts/external-sources-inputs.ts' ||
       f === 'scripts/lib/runner-utils.ts' ||
@@ -855,6 +1009,7 @@ async function executeSelection(
   withReport: boolean,
 ) {
   const env = buildTestEnv(extended);
+  if (sel.allGrammars) env.ALL_GRAMMARS = '1';
 
   const spec = SUITES[sel.suite];
   const pkgDir = resolve(root, spec.dir);
@@ -965,6 +1120,7 @@ if (import.meta.main) {
       'dry-run': { type: 'boolean', default: false },
       list: { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
+      e2e: { type: 'boolean', default: false },
       extended: { type: 'boolean', default: false },
       'backend-parallel': { type: 'string' },
       evidence: { type: 'string' },
@@ -974,12 +1130,13 @@ if (import.meta.main) {
 Options:
   --base <ref>         Diff against git ref (combines branch commits + working tree)
   --files <a,b,...>    Explicit comma-separated changed files (repo-relative)
-  --list, --dry-run    Show unit suites and separate verification steps without running them
-  --json                   Print selection plan as JSON (implies --dry-run)
-  --evidence <file>        Save a new JSON record of selections and observed counts
-  --extended               Run selected tests with EXTENDED_TESTS=1
+  --e2e                Select and run impacted E2E specs (and headless SSH tests) via scripts/e2e.sh
+  --list, --dry-run    Show selected suites/specs and separate verification steps without running them
+  --json               Print selection plan as JSON (implies --dry-run)
+  --evidence <file>    Save a new JSON record of selections and observed counts
+  --extended           Run selected tests with EXTENDED_TESTS=1
   --backend-parallel <n>   File-level worker count for backend bun test (default: 2 locally, 1 in CI/extended)
-  -h, --help               Show help`,
+  -h, --help           Show help`,
   );
 
   const explicitFiles = values.files ? parseCsvList(values.files) : undefined;
@@ -987,6 +1144,55 @@ Options:
     base: values.base,
     explicitFiles,
   });
+
+  if (values.e2e) {
+    const e2ePlan = planChangedE2E(detected.files, REPO_ROOT);
+    e2ePlan.source = detected.source;
+    if (values.json) {
+      console.log(JSON.stringify(e2ePlan, null, 2));
+      process.exit(0);
+    }
+    console.log(`Changed files (${e2ePlan.source}): ${e2ePlan.changedFiles.length}`);
+    console.log(`E2E selection (${e2ePlan.mode}): ${e2ePlan.reason}`);
+    if (e2ePlan.mode === 'full') {
+      console.log('  [e2e] full Playwright suite');
+      if (e2ePlan.headless.length) {
+        console.log('  [e2e-headless] full headless SSH suite');
+        for (const h of e2ePlan.headless) console.log(`    - ${h}`);
+      }
+    } else {
+      if (e2ePlan.specs.length) {
+        console.log(`  [e2e] ${e2ePlan.specs.length} Playwright spec(s)`);
+        for (const s of e2ePlan.specs) console.log(`    - ${s}`);
+      }
+      if (e2ePlan.headless.length) {
+        console.log(`  [e2e-headless] ${e2ePlan.headless.length} headless test(s)`);
+        for (const h of e2ePlan.headless) console.log(`    - ${h}`);
+      }
+    }
+    if (values.list || values['dry-run'] || e2ePlan.mode === 'none') {
+      process.exit(0);
+    }
+    const runE2eScript = async (args: string[]) => {
+      const proc = Bun.spawn(['bash', 'scripts/e2e.sh', ...args], {
+        cwd: REPO_ROOT,
+        stdout: 'inherit',
+        stderr: 'inherit',
+        env: values.extended ? { ...process.env, EXTENDED_TESTS: '1' } : process.env,
+      });
+      return await proc.exited;
+    };
+    let exitCode = 0;
+    if (e2ePlan.headless.length > 0) {
+      const code = await runE2eScript(['--headless', ...(e2ePlan.mode === 'full' ? [] : e2ePlan.headless)]);
+      if (code !== 0) exitCode = code;
+    }
+    if (e2ePlan.mode === 'full' || e2ePlan.specs.length > 0) {
+      const code = await runE2eScript(e2ePlan.mode === 'full' ? [] : e2ePlan.specs);
+      if (code !== 0) exitCode = code;
+    }
+    process.exit(exitCode);
+  }
   const plan = planChangedTests(detected.files, REPO_ROOT);
   plan.source = detected.source;
 

@@ -5,7 +5,7 @@
     "host": "^1.0.0"
   },
   "api": "workbench",
-  "defaultInstall": true,
+  "category": "development",
   "entrypoints": {
     "hub": "hub/index.ts",
     "machine": "machine/index.ts",
@@ -15,8 +15,7 @@
   "ui": "lazy",
   "hub": {
     "host": "extension",
-    "reload": false,
-    "defaultOff": true
+    "reload": false
   },
   "operation": "databases",
   "machine": true,

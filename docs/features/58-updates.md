@@ -16,7 +16,7 @@ A hub and its clients speak one [Hub API version](46-remote-mode.md), so an upda
 ### The command line
 
 - **The new executable runs before it is installed.** A digest proves that the file is the release's, not that this system can run it (C library, processor). The staged executable must state the release's version first.
-- **One file.** The executable carries its helpers, QUIC's and WebRTC's alike, so an update is one rename in its directory, which is atomic: no version of one part can meet another's. A helper beside the executable was rejected: an installer that did not know of it left hubs without Cloud connections.
+- **One file.** The Rust executable embeds a single host program and its assets. Verify the archive, target and executable, run the staged version check and complete a private `verify-host` handshake before atomically replacing the installation. The active process can relaunch its own [leased host](42-typescript-backend.md#one-executable-per-platform) after that rename.
 - **No downgrade**, also when a version is named: the older hub could not open the migrated databases.
 - **Someone else's copy is refused**: a machine's build belongs to the hub, the desktop app's to the app, whose signature a replaced file would break.
 - **A running hub is not restarted unasked.** It keeps running the old file, and a restart ends VS Code's terminals ([05](05-vscode-panes.md)). `--restart` restarts the systemd and launchd services whose main process is this executable. They are found by the process, because the user names the service. A hub started by hand is left alone: nothing would start it again.

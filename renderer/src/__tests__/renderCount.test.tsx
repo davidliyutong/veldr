@@ -36,15 +36,20 @@ vi.mock('../components/PaneHeader', async (orig) => {
   };
 });
 
-import { Workspace } from '../components/Workspace';
+import { TabView, Workspace } from '../components/Workspace';
 import { Sidebar } from '../components/Sidebar';
 import { RightBar } from '../components/RightBar';
+import { Dock } from '../components/Dock';
+import { Inbox } from '../../../plugins/agents/ui/Inbox';
+import { Files, GitBranch } from 'lucide-react';
 import { Markdown } from '@workspace/session-views/markdown/Markdown';
 import { useScrollView } from '@workspace/ui/windowed';
 import { recordFrameDuration, recordLongTask, renderMetrics, resetPerfMetrics } from '../platform/perf';
 import { useStore } from '../state/store';
+import { useTerms } from '../state/terms';
 import { useSettings } from '../core/settings';
 import { definePlugins } from '../plugin-host/registry';
+import type { PluginDef } from '../plugin-host/api';
 import * as L from '../core/layout';
 import * as actionsMod from '../actions';
 import { FakeHub, machineMap, readyMachine, settle } from './fakeTerms';
@@ -172,38 +177,53 @@ describe('P0 render-count isolation', () => {
     const resizer = ui.host.querySelector<HTMLElement>('.sidebar-resizer')!;
     expect(resizer).not.toBeNull();
 
-    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
-    counters.clear();
-    setItemSpy.mockClear();
+    vi.useFakeTimers();
+    try {
+      const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+      const setPropSpy = vi.spyOn(appEl.style, 'setProperty');
+      counters.clear();
+      setItemSpy.mockClear();
 
-    await act(async () => {
-      resizer.dispatchEvent(pointerEvent('pointerdown', { clientX: 260 }));
-      for (let i = 1; i <= 20; i++) {
-        window.dispatchEvent(pointerEvent('pointermove', { clientX: 260 + i * 4 }));
-      }
-    });
+      await act(async () => {
+        resizer.dispatchEvent(pointerEvent('pointerdown', { clientX: 260 }));
+        for (let i = 1; i <= 20; i++) {
+          window.dispatchEvent(pointerEvent('pointermove', { clientX: 260 + i * 4 }));
+        }
+      });
 
-    // During pointermove: CSS variable moved directly on DOM, zero store commits,
-    // zero localStorage writes, and zero Workspace/pane renders.
-    expect(appEl.style.getPropertyValue('--sidebar-w')).toBe('340px');
-    expect(useStore.getState().sidebarWidth).toBe(260);
-    expect(setItemSpy).not.toHaveBeenCalled();
-    expect(countOf('workspace')).toBe(0);
-    expect(countOf('header:t1')).toBe(0);
-    expect(countOf('header:t2')).toBe(0);
-    expect(countOf('term:t1')).toBe(0);
-    expect(countOf('term:t2')).toBe(0);
+      expect(resizer.hasAttribute('data-dragging')).toBe(true);
+      // All 20 pointermove events within a frame coalesce into a single rAF DOM write.
+      expect(setPropSpy).toHaveBeenCalledTimes(0);
+      await act(async () => {
+        vi.advanceTimersToNextFrame();
+      });
+      expect(setPropSpy).toHaveBeenCalledTimes(1);
 
-    // On pointerup: width commits once to the store while panes still experience zero re-renders.
-    await act(async () => {
-      window.dispatchEvent(pointerEvent('pointerup', { clientX: 340 }));
-    });
-    expect(useStore.getState().sidebarWidth).toBe(340);
-    expect(countOf('workspace')).toBe(0);
-    expect(countOf('header:t1')).toBe(0);
-    expect(countOf('header:t2')).toBe(0);
-    expect(countOf('term:t1')).toBe(0);
-    expect(countOf('term:t2')).toBe(0);
+      // During pointermove: CSS variable moved directly on DOM, zero store commits,
+      // zero localStorage writes, and zero Workspace/pane renders.
+      expect(appEl.style.getPropertyValue('--sidebar-w')).toBe('340px');
+      expect(useStore.getState().sidebarWidth).toBe(260);
+      expect(setItemSpy).not.toHaveBeenCalled();
+      expect(countOf('workspace')).toBe(0);
+      expect(countOf('header:t1')).toBe(0);
+      expect(countOf('header:t2')).toBe(0);
+      expect(countOf('term:t1')).toBe(0);
+      expect(countOf('term:t2')).toBe(0);
+
+      // On pointerup: width commits once to the store while panes still experience zero re-renders.
+      await act(async () => {
+        window.dispatchEvent(pointerEvent('pointerup', { clientX: 340 }));
+      });
+      expect(resizer.hasAttribute('data-dragging')).toBe(false);
+      expect(useStore.getState().sidebarWidth).toBe(340);
+      expect(countOf('workspace')).toBe(0);
+      expect(countOf('header:t1')).toBe(0);
+      expect(countOf('header:t2')).toBe(0);
+      expect(countOf('term:t1')).toBe(0);
+      expect(countOf('term:t2')).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('dragging a split divider updates --split-pos without re-rendering panes during pointermove', async () => {
@@ -323,5 +343,149 @@ describe('P0 perf.ts metrics', () => {
     const after = renderMetrics();
     expect(after.longTasks.count).toBe(0);
     expect(after.frames.count).toBe(0);
+  });
+});
+
+describe('Wave 2A state narrowing & rAF batching', () => {
+  it('triggers zero Workspace, RightBar, and Dock renders on unrelated setting edits', async () => {
+    const plugin = (id: string, icon: PluginDef['icon']): PluginDef => ({
+      id,
+      title: 'plugins.gui.title',
+      icon,
+      panels: [{ id, title: 'plugins.gui.title', icon, component: () => createElement('div', null, id) }],
+    });
+    const noPanelPlugin: PluginDef = { id: 'nopanel', title: 'plugins.gui.title', icon: Files };
+    definePlugins([plugin('files', Files), plugin('git', GitBranch), noPanelPlugin]);
+    useStore.getState().setPanelPlace('git', 'bottom');
+    useStore.getState().setPanel('files');
+    useStore.getState().setDock('git');
+
+    await act(async () => {
+      hub.model.subscribe('m');
+      await settle();
+    });
+    await act(async () => {
+      ui.draw(
+        createElement(
+          'div',
+          { className: 'app' },
+          createElement(Profiler, { id: 'workspace', onRender: () => bump('workspace') }, createElement(Workspace)),
+          createElement(Profiler, { id: 'rightbar', onRender: () => bump('rightbar') }, createElement(RightBar)),
+          createElement(Profiler, { id: 'dock', onRender: () => bump('dock') }, createElement(Dock)),
+        ),
+      );
+    });
+    await act(async () => settle());
+    const wsBodySpy = vi.spyOn(L, 'selectedWorkspace');
+    counters.clear();
+    wsBodySpy.mockClear();
+
+    for (const [key, value] of [
+      ['terminal.fontSize', 15],
+      ['notifications.sound', false],
+      ['editor.wordWrap', true],
+      ['git.autoFetch', 5],
+    ] as const) {
+      await act(async () => {
+        useSettings.setState((st) => ({ values: { ...st.values, [key]: { value, source: 'global' } } }));
+      });
+    }
+
+    expect(countOf('workspace')).toBe(0);
+    expect(wsBodySpy).not.toHaveBeenCalled();
+    expect(countOf('rightbar')).toBe(0);
+    expect(countOf('dock')).toBe(0);
+
+    // Toggling a non-panel plugin leaves Workspace body, RightBar, and Dock untouched.
+    await act(async () => {
+      useSettings.setState((st) => ({
+        values: { ...st.values, 'plugins.nopanel.enabled': { value: false, source: 'global' } },
+      }));
+    });
+    expect(wsBodySpy).not.toHaveBeenCalled();
+    expect(countOf('rightbar')).toBe(0);
+    expect(countOf('dock')).toBe(0);
+
+    // Turning off a panel plugin's enable switch updates RightBar cleanly without re-rendering Workspace.
+    await act(async () => {
+      useSettings.setState((st) => ({
+        values: { ...st.values, 'plugins.files.enabled': { value: false, source: 'global' } },
+      }));
+    });
+    expect(countOf('rightbar')).toBeGreaterThanOrEqual(1);
+    expect(wsBodySpy).not.toHaveBeenCalled();
+  });
+
+  it('coalesces rapid /api/v1/term metadata bursts per frame and triggers zero TabView/Inbox renders when status is unchanged', async () => {
+    await act(async () => {
+      hub.model.subscribe('m');
+      await settle();
+    });
+    const layout = useTerms.getState().layouts.m!;
+    const ws = layout.workspaces[0];
+    const tab = ws.tabs[0];
+    await act(async () => {
+      ui.draw(
+        createElement(
+          'div',
+          null,
+          createElement(Profiler, { id: 'tabview', onRender: () => bump('tabview') }, createElement(TabView, { m: 'm', ws: ws.id, tab })),
+          createElement(Profiler, { id: 'inbox', onRender: () => bump('inbox') }, createElement(Inbox)),
+        ),
+      );
+    });
+    await act(async () => settle());
+
+    vi.useFakeTimers();
+    let storePublishes = 0;
+    const unsub = useTerms.subscribe(() => {
+      storePublishes++;
+    });
+    const tabPanesSpy = vi.spyOn(L, 'tabPanes');
+    try {
+      const layoutsBefore = useTerms.getState().layouts;
+      counters.clear();
+      tabPanesSpy.mockClear();
+
+      // Burst of 10 metadata updates across foreground, title, cwd, labels, and turn in one frame.
+      await act(async () => {
+        for (let i = 0; i < 5; i++) {
+          hub.event('m', 'foreground', 't1', { pid: 600 + i, argv: ['node', `step-${i}.js`], cwd: `/home/u/dir-${i}` });
+          hub.event('m', 'title', 't1', { title: `Build ${i}` });
+        }
+      });
+
+      // Deferred until next animation frame (zero synchronous storm).
+      expect(storePublishes).toBe(0);
+      await act(async () => {
+        vi.advanceTimersToNextFrame();
+      });
+
+      // All 10 updates coalesced into a single publish; layouts identity preserved;
+      // TabView itself and Inbox do not re-render (only t1's PaneHeader updates once).
+      expect(storePublishes).toBe(1);
+      expect(useTerms.getState().layouts).toBe(layoutsBefore);
+      expect(useTerms.getState().machines.m.terminals.t1.title).toBe('Build 4');
+      expect(tabPanesSpy).not.toHaveBeenCalled();
+      expect(countOf('header:t1')).toBe(1);
+      expect(countOf('header:t2')).toBe(0);
+      expect(countOf('inbox')).toBe(0);
+
+      // Duplicate metadata event with identical payload triggers zero publishes even after a frame.
+      storePublishes = 0;
+      counters.clear();
+      tabPanesSpy.mockClear();
+      await act(async () => {
+        hub.event('m', 'title', 't1', { title: 'Build 4' });
+        vi.advanceTimersToNextFrame();
+      });
+      expect(storePublishes).toBe(0);
+      expect(tabPanesSpy).not.toHaveBeenCalled();
+      expect(countOf('header:t1')).toBe(0);
+      expect(countOf('inbox')).toBe(0);
+    } finally {
+      unsub();
+      vi.useRealTimers();
+    }
   });
 });

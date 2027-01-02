@@ -1,13 +1,6 @@
 #!/bin/sh
-# Runs the program windows of the TypeScript machine side on this machine:
-# the driver (driver.js, built with build.sh) with the executable of this
-# machine's architecture and C library (exe/) acting as Bun (BUN_BE_BUN=1),
-# which drives that executable's node as a hub does: the display (the
-# distribution's Xvfb, installed here first when it is missing: the machines
-# are throwaway), a program's window through the GUI helper, input, the
-# keeper; the GPU display too where the machine has Xwayland and a render
-# node it may open. The run has a home of its own, removed after. Exit
-# status: 0 if it passed.
+# The test driver and its native addon are separate from the machine
+# executable. Only the fixture may interpret an external script.
 cd "$(dirname "$0")" || exit 2
 libc=glibc
 getconf GNU_LIBC_VERSION >/dev/null 2>&1 || { ls /lib/ld-musl-* >/dev/null 2>&1 && libc=musl; }
@@ -19,6 +12,7 @@ esac
 echo "machine ${MACHINE_NAME:-?} arch $arch kernel $(uname -r) libc $libc"
 suffix=
 [ $libc = musl ] && suffix=-musl
+driver=$PWD/exe/driver-$arch$suffix
 own=$(ls exe/*-linux-$arch$suffix 2>/dev/null | head -1)
 [ -x "$own" ] || { echo "FAIL no machine executable for linux-$arch$suffix in exe/ (build.sh)"; exit 1; }
 sudo=
@@ -39,10 +33,8 @@ if [ "${MACHINE_KIND:-}" != local ] && ! command -v Xvfb >/dev/null 2>&1; then
   fi
 fi
 home=$(mktemp -d /tmp/hmg-XXXXXX)
-# The X program (bin/xclient.js) run by this machine's executable acting as
-# Bun.
 cp bin/xclient.js "$home/"
-printf '#!/bin/sh\nBUN_BE_BUN=1 exec "%s" --no-env-file --no-install --config=/dev/null "%s" "$@"\n' "$PWD/$own" "$home/xclient.js" >"$home/e2e-xclient"
+printf '#!/bin/sh\nBUN_BE_BUN=1 exec "%s" --no-env-file --no-install --config=/dev/null "%s" "$@"\n' "$driver" "$home/xclient.js" >"$home/e2e-xclient"
 chmod 755 "$home/e2e-xclient"
 echo "=== $(basename "$own") (Xvfb: $(command -v Xvfb || echo none))"
 enc=
@@ -51,7 +43,7 @@ if [ -f "enc/encoder-linux-$arch.gz" ]; then
 elif [ -f enc/encoder.gz ]; then
   enc=$PWD/enc/encoder.gz
 fi
-HOME=$home MACHINE_EXE=$PWD/$own XCLIENT=$home/e2e-xclient ENCODER=$enc BUN_BE_BUN=1 "./$own" --no-env-file --no-install --config=/dev/null ./driver.js 2>&1
+env "$(cat exe/addon-var)=$driver.node" HOME="$home" MACHINE_EXE=$PWD/$own XCLIENT=$home/e2e-xclient ENCODER=$enc BUN_BE_BUN=1 "$driver" --no-env-file --no-install --config=/dev/null ./driver.js 2>&1
 e=$?
 rm -rf "$home"
 echo "=== exit $e"

@@ -8,13 +8,12 @@ import { join } from 'node:path';
 import { Session } from '../../../../backend/kernel/machines/transport/session.ts';
 import { hcSession } from '../../../../backend/machine/core.ts';
 import { withDrainedNodes } from '../../../../backend/machine/corelease.ts';
-import { runHidden } from '../../../../backend/machine/hidden.ts';
 import { dialUnix } from '../../../../backend/machine/sockets.ts';
 import { peerCred, socketFd, startToken } from '../../../../backend/machine/sys/proc.ts';
 import { tempHome, until } from '../../../../backend/machine/testing.ts';
 import { dirsOf } from '../../../../backend/shared/host/hostdirs.ts';
 import { dataDir } from '../../../../backend/shared/lib/brand.ts';
-import { CHAT_HOST_NAME, Op } from '../../../../backend/shared/proto/agentproto/index.ts';
+import { CHAT_HOST_NAME, HIDDEN_LABEL, HIDDEN_CHAT_HOST, Op } from '../../../../backend/shared/proto/agentproto/index.ts';
 import { Conn, type Terminal } from '../../../../backend/shared/proto/hc/index.ts';
 import { pairDuplex } from '../../../../backend/shared/proto/yamux.ts';
 
@@ -108,7 +107,7 @@ export async function transition(executable: string) {
       }
     }, 'all nodes to drain');
   };
-  const inventory = async () => (await session!.request({ op: Op.HC, action: 'status', hc_inventory: true })).hc?.inventory;
+  const inventory = async () => (await session!.request({ op: Op.HC, action: 'status', hc_inventory: 'layout' })).hc?.inventory;
   let owned = false;
   try {
     mkdirSync(dirs.base, { mode: 0o700 });
@@ -174,9 +173,23 @@ export async function transition(executable: string) {
     await until(async () => (await inventory())?.state === 'legacy-empty', 'visible terminal exit');
     console.log('PASS occupied migration refused and the original program resumed', { address, pid });
 
-    await runHidden(CHAT_HOST_NAME, ['/bin/sh', '-c', 'read finish'], { sock: socket, home, environ: env, logger: () => {} });
+    // Simulate a hidden host left by an older release.
+    await second.call(
+      'terminal.run',
+      {
+        name: CHAT_HOST_NAME,
+        labels: { [HIDDEN_LABEL]: HIDDEN_CHAT_HOST },
+        argv: ['/bin/sh', '-c', 'read finish'],
+        cwd: home,
+        size,
+        rm: true,
+        no_parent: true,
+        no_notify: true,
+      },
+      deadline(),
+    );
     const hidden = await inventory();
-    assert(hidden?.live === 0 && hidden.chatHosts === 1 && hidden.chatActivity === 'unknown');
+    assert(hidden?.state === 'legacy-occupied' && hidden.live === 0);
     await refused();
     const last = await connect('draining-hub');
     const helper = await last.attach({ terminal: CHAT_HOST_NAME, ...size }, deadline());
@@ -187,7 +200,8 @@ export async function transition(executable: string) {
     await offline();
     node('migrate-terminal-core');
     assert.equal(existsSync(socket), false);
-    assert.notEqual(startToken(old.pid), old.token);
+    // The init process may reap the retired daemon after its socket closes.
+    await until(async () => startToken(old.pid) !== old.token, 'retired terminal core reaped');
     session = dial(exe, instance, env, 'legacy-preference');
     assert.equal((await session.request({ op: Op.HC, action: 'status' })).hc?.running, false);
     const { hc: next } = await session.request({ op: Op.HC, action: 'ensure', core: 'herdr-core', digest });

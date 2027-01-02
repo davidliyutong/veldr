@@ -12,6 +12,8 @@ export interface ShownMath {
   tex: string;
   display: boolean;
   html: string;
+  /** Sub-row vertical scroll offset in CSS pixels at the time of capture. */
+  scrollOffset?: number;
 }
 
 /** How long the pointer rests on a formula before it is rendered (the hover
@@ -58,6 +60,28 @@ export const SEND_QUEUE_MAX = 64 * 1024;
 // After a pane resizes (or recovers from a collapsed width), re-verify once
 // that the remote terminal core received and applied the settled size.
 export const RESIZE_SETTLE_MS = 120;
+// Trailing debounce for PTY resize RPCs during active layout drags or rapid
+// consecutive resize bursts (prevents termcore from serializing full Snapshots
+// on every intermediate column/row step).
+export const RESIZE_DEBOUNCE_MS = 80;
+export const RESIZE_BURST_MS = 100;
+// Low-frequency, bounded drain budget for kept-alive hidden terminals so
+// background output floods never starve visible 60fps panes (ack credit is
+// deferred until bytes are actually drained, applying natural backpressure).
+export const HIDDEN_DRAIN_INTERVAL_MS = 150;
+export const HIDDEN_DRAIN_BUDGET_MS = 3;
+export const HIDDEN_DRAIN_MAX_BYTES = 16 * 1024;
+// Frame-budgeted visible VT parsing: small bursts under INLINE_FAST_MAX_*
+// parse inline for 0-frame echo latency; larger bursts queue and drain at the
+// top of TermPane.draw() under VISIBLE_PARSE_* while withholding credit.
+export const INLINE_FAST_MAX_BYTES = 32 * 1024;
+export const INLINE_FAST_MAX_MS = 4;
+export const VISIBLE_PARSE_BUDGET_MS = 6;
+export const VISIBLE_PARSE_MAX_BYTES = 128 * 1024;
+// Synchronous catch-up budget when revealing a hidden pane; any excess moves
+// to visibleQueue and drains within VISIBLE_PARSE_* per frame.
+export const SHOW_SYNC_BUDGET_MS = 8;
+export const SHOW_SYNC_MAX_BYTES = 64 * 1024;
 
 /** Where a terminal's stream comes from: the hub's terminal protocol
  * (@workspace/terminal/connection), or a PTY of the hub host (plugins/machines/ui/AuthDialog.tsx). */
@@ -189,15 +213,26 @@ export function rowCols(r: Row | undefined): RowText {
   return { text, colOf, wrap: r.wrap, writtenEnd };
 }
 
-/** The cell under a client position and the position in device pixels. */
-export function cellAtClient(host: HTMLElement, metrics: Metrics | undefined, dpr: number, clientX: number, clientY: number) {
+/** The cell under a client position and the position in device pixels.
+ * `py` includes `scrollOffsetPx` for selection/links/math hit-testing;
+ * `rawPy` is the unshifted viewport pixel Y for TUI mouse reporting. */
+export function cellAtClient(
+  host: HTMLElement,
+  metrics: Metrics | undefined,
+  dpr: number,
+  clientX: number,
+  clientY: number,
+  scrollOffsetPx = 0,
+) {
   const r = host.getBoundingClientRect();
   const m = metrics ?? { cw: 8, ch: 16 };
   const px = (clientX - r.left) * dpr;
-  const py = (clientY - r.top) * dpr;
-  return { col: Math.floor(px / m.cw), row: Math.floor(py / m.ch), px, py };
+  const rawPy = (clientY - r.top) * dpr;
+  const py = rawPy + scrollOffsetPx;
+  return { col: Math.floor(px / m.cw), row: Math.floor(py / m.ch), px, py, rawPy };
 }
 
-export function clampCellCoord(c: { col: number; row: number }, term: Terminal | undefined) {
-  return { col: Math.max(0, Math.min(c.col, (term?.cols ?? 1) - 1)), row: Math.max(0, Math.min(c.row, (term?.rows ?? 1) - 1)) };
+export function clampCellCoord(c: { col: number; row: number }, term: Terminal | undefined, maxRows?: number) {
+  const rows = Math.max(1, maxRows ?? term?.rows ?? 1);
+  return { col: Math.max(0, Math.min(c.col, (term?.cols ?? 1) - 1)), row: Math.max(0, Math.min(c.row, rows - 1)) };
 }

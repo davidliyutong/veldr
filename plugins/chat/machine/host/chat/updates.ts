@@ -166,7 +166,8 @@ export class ChatUpdates {
     }
     const title = clip(typeof cp.title === 'string' ? cp.title : '', AGENT_TITLE_RUNES).trim();
     if (title !== '' && !h.row.renamed) h.row.chat.title = title;
-    if (cp.sessionId !== h.row.chat.sessionId && typeof cp.sessionId === 'string' && SESSION_ID.test(cp.sessionId))
+    // Startup publishes the id only after the process ledger has it.
+    if (!h.lifecycle.starting && cp.sessionId !== h.row.chat.sessionId && typeof cp.sessionId === 'string' && SESSION_ID.test(cp.sessionId))
       h.row.chat.sessionId = cp.sessionId;
     if (takes(cp.config)) {
       if (cp.config) h.row.chat.config = cp.config;

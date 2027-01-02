@@ -4,6 +4,12 @@ import type { UiCapabilities } from '@workspace/hub-contract/plugins';
 
 const positive = z.int().check(z.positive());
 const localized = z.object({ en: z.string(), 'zh-CN': z.optional(z.string()) });
+const panelIconSchema = z.object({
+  name: z.string(),
+  size: positive,
+  node: z.array(z.tuple([z.string(), z.record(z.string(), z.string())])),
+  aliases: z.optional(z.array(z.string())),
+});
 const schema = z.object({
   packages: z.optional(
     z.array(
@@ -11,6 +17,7 @@ const schema = z.object({
         id: z.string().check(z.regex(/^[a-z][a-z0-9]{0,63}$/)),
         digest: z.string().check(z.regex(/^[0-9a-f]{64}$/)),
         title: z.optional(localized),
+        description: z.optional(localized),
         version: z.string(),
         requires: z.optional(z.array(z.string())),
         workbench: z.optional(
@@ -19,8 +26,11 @@ const schema = z.object({
             order: z.optional(z.int()),
             uiRequires: z.optional(z.array(z.string())),
             imports: z.array(z.string()),
+            manifestImports: z.optional(z.array(z.string())),
             mode: z.optional(z.enum(['startup', 'resident', 'settings', 'lazy'])),
             panel: z.optional(z.string()),
+            panelIcon: z.optional(panelIconSchema),
+            panelLabel: z.optional(localized),
             editorExtensions: z.optional(z.array(z.string())),
           }),
         ),

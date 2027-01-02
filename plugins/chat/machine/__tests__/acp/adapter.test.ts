@@ -8,9 +8,8 @@ import { waitFor } from '../../../../../backend/kernel/testing.ts';
 import * as chat from '../../../../../backend/shared/proto/chatproto/index.ts';
 import { ChatProtoError } from '../../../../../backend/shared/proto/chatproto/index.ts';
 import { noticeMethod, Notice } from '../../../../../backend/shared/proto/agentproto/index.ts';
-import { COLLAB_MCP_SERVER_NAME } from '../../../../collab/protocol.ts';
+import { COLLAB_MCP_SERVER_NAME } from '../../../../../backend/shared/contracts/managedMcp.ts';
 import { extended } from '../../../../../backend/shared/testdata/extended.ts';
-import { AgentProcesses } from '../../agentproc.ts';
 import type { Adapter, PromptParams, Session } from '../../adapter.ts';
 import { acpAdapter } from '../../acp/adapter.ts';
 import type { AcpSession } from '../../acp/session.ts';
@@ -49,7 +48,6 @@ afterEach(async () => {
 class Harness {
   readonly dir = tempDir();
   readonly host = new Host(this.dir);
-  readonly procs = new AgentProcesses();
   readonly log = logs();
   a: Adapter;
 
@@ -73,7 +71,7 @@ class Harness {
 
   params(steps: Step[], env: Record<string, string> = {}) {
     this.host.answers = answers(steps);
-    return fakeParams(this.dir, steps, this.procs, this.log.logger, env);
+    return fakeParams(this.dir, steps, this.log.logger, env);
   }
 
   async start(p: ReturnType<Harness['params']>): Promise<AcpSession> {
@@ -207,8 +205,6 @@ describe('the ACP adapter', () => {
     const image = h.rec('kimi', '08-image');
     const s = await h.start(h.params(h.session('kimi').concat(...prompts, mode, interrupted, image)));
     expect(s.id).toBe(SID);
-    // A process group of its own.
-    if (process.platform === 'linux') expect(pgidOf(s.pid)).toBe(s.pid);
     for (const steps of prompts) {
       const ev = await h.turn(s, promptOf(steps));
       expect([ev.state, ev.stopReason]).toEqual([chat.TurnState.End, 'end_turn']);
@@ -414,8 +410,10 @@ describe('the ACP adapter', () => {
     const text = JSON.stringify(h.host.recs);
     for (const x of ['not ours', 'an echo', 'brand_new_kind']) expect(text).not.toContain(x);
     const log = h.log.lines.join('\n');
-    expect(log).toContain('passed over update brand_new_kind');
-    expect(log).toContain('passed over request fs/write_text_file');
+    expect(log).toContain('passed over update');
+    expect(log).toContain('passed over request');
+    expect(log).not.toContain('brand_new_kind');
+    expect(log).not.toContain('fs/write_text_file');
     expect(log).toContain('an answer to a call this client did not make');
   });
 
@@ -734,6 +732,7 @@ describe('the ACP adapter', () => {
       5000,
     );
     expect(child).toBeGreaterThan(0);
+    if (process.platform === 'linux') expect(pgidOf(s.pid)).toBe(s.pid);
     await h.close(s);
     expect(s.proc.status()).toBe('signal: SIGKILL');
     const alive = () => {

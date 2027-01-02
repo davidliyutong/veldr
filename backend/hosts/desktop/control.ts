@@ -35,19 +35,24 @@ export interface HubStart {
   seedDirs?: string[];
   /** Optional directory containing Hub-only native AI runtime executables. */
   aiRuntimeDir?: string;
-  /** Optional path to the Go/Pion WebRTC L0 transport helper binary (`<slug>-rtc`). */
-  rtcBin?: string;
 }
 
 /** The main process's messages to the hub; request and channel carry a
  * bridged stream port. */
 export type ToHub =
+  | ToSupervisor
   | { t: 'start'; start: HubStart }
   | { t: 'request'; head: RequestHead }
   | { t: 'channel'; head: ChannelHead }
   | { t: 'rpc_res'; res: DesktopRpcResponse }
-  | { t: 'rpc_event'; event: DesktopRpcEvent }
-  | { t: 'stop' };
+  | { t: 'rpc_event'; event: DesktopRpcEvent };
+
+export type ToSupervisor = { t: 'workspace'; details?: boolean } | { t: 'restartWorkspace'; generation: number } | { t: 'stop' };
 
 /** The hub process's: started, or why not, plus hub->desktop RPC calls. */
-export type FromHub = { t: 'ready' } | { t: 'failed'; message: string } | { t: 'rpc'; req: DesktopRpcRequest };
+export type { WorkspaceReport } from '../../shared/host/report.ts';
+import type { WorkspaceReport } from '../../shared/host/report.ts';
+export type FromSupervisor =
+  { t: 'workspaceBusy' } | { t: 'workspacePaused'; generation: number } | { t: 'workspace'; report: WorkspaceReport };
+
+export type FromHub = FromSupervisor | { t: 'ready' } | { t: 'failed'; message: string } | { t: 'rpc'; req: DesktopRpcRequest };

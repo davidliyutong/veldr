@@ -62,6 +62,8 @@ export interface LazyPanelStub {
   defaultPlace?: PanelDef['defaultPlace'];
   /** Checked without loading the plugin (PanelDef.available). */
   available?(): boolean;
+  /** PanelDef.keepMounted, known before the plugin loads. */
+  keepMounted?: boolean;
 }
 
 export interface LazyPaneViewStub {
@@ -347,6 +349,7 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
       places: p.places,
       defaultPlace: p.defaultPlace,
       available: p.available,
+      keepMounted: p.keepMounted,
       component: LazyPanel,
     };
   });

@@ -355,10 +355,15 @@ const TabBar = memo(function TabBar({
   );
 });
 
+function hasNewTabKinds(m: string, _active: readonly unknown[]): boolean {
+  return newTabGroups(m).length > 0;
+}
+
 /** New Tab of workspace ws (a ⌘/Ctrl-click or a right click offers the
  * kinds of tab) and the kinds' menu. */
-function NewTab({ m, ws }: { m: string; ws: string }) {
-  const kinds = newTabGroups(m).length > 0;
+const NewTab = memo(function NewTab({ m, ws }: { m: string; ws: string }) {
+  const active = useActivePlugins(m);
+  const kinds = hasNewTabKinds(m, active);
   return (
     <span className="tabbar-new" onContextMenu={(e) => openMenu(e, newTabMenu(m, ws))}>
       <IconButton
@@ -372,7 +377,7 @@ function NewTab({ m, ws }: { m: string; ws: string }) {
       {kinds && <MenuButton icon={ChevronDown} label={t('tab.newMenu')} data-new-tab-kinds="" entries={() => newTabMenu(m, ws)} />}
     </span>
   );
-}
+});
 
 /** All Tabs at the tab bar's end: every tab of workspace ws by the name its
  * tab shows (the strip scrolls; this finds a tab out of sight). */
@@ -456,24 +461,38 @@ const TabItem = memo(function TabItem({
   editing: ReturnType<typeof useStore.getState>['renaming'];
 }) {
   const focusedLeaf = L.leafOf(tb.root, tb.focused);
-  const st = useTerms((s) => tabStatus(m, tb, wsMuted, s.machines[m]?.terminals));
-  useViewStatusOf(() => tabStatus(m, tb, wsMuted) ?? '');
-  const name = useTerms((s) => tabName(m, tb, s.machines[m]?.terminals));
-  const title = useTerms((s) => paneAbout(m, focusedLeaf, tb.focused, s.machines[m]?.terminals[tb.focused]));
+  const hasPlugin = L.leavesOf(tb.root).some(L.isPluginLeaf);
   // A plugin or adapted legacy pane's title follows its plugin's state too (a chat renamed).
   const focusedAdapted = focusedLeaf ? leafView(focusedLeaf) : undefined;
-  useViewsOf(() => (focusedAdapted ? paneAbout(m, focusedLeaf, tb.focused, undefined) : ''));
   const key = tb.id;
   const count = L.tabPanes(tb).length;
   const nonTermLeaf = !L.tabTerminals(tb).length && focusedLeaf && !L.isTerminalLeaf(focusedLeaf) ? focusedLeaf : undefined;
   const nonTermView = nonTermLeaf ? leafView(nonTermLeaf) : undefined;
   const view = !tb.name ? nonTermLeaf : undefined;
   const viewAdapted = view ? leafView(view) : undefined;
+  const { termSt, termName, termTitle, hasCaption, captionNum, captionText } = useTerms(
+    useShallow((s) => {
+      const terminals = s.machines[m]?.terminals;
+      const cap = tb.name || nonTermLeaf ? undefined : tabCaptionParts(m, tb, index, terminals);
+      return {
+        termSt: tabStatus(m, tb, wsMuted, terminals),
+        termName: focusedAdapted ? '' : tabName(m, tb, terminals),
+        termTitle: focusedAdapted ? '' : paneAbout(m, focusedLeaf, tb.focused, terminals?.[tb.focused]),
+        hasCaption: cap !== undefined,
+        captionNum: cap?.num,
+        captionText: cap?.text,
+      };
+    }),
+  );
+  const viewSt = useViewStatusOf(() => (hasPlugin ? (tabStatus(m, tb, wsMuted) ?? '') : ''));
+  const st = hasPlugin ? ((viewSt || undefined) as typeof termSt) : termSt;
+  const viewTabName = useViewsOf(() => (focusedAdapted ? tabName(m, tb) : ''));
+  const viewTitle = useViewsOf(() => (focusedAdapted ? paneAbout(m, focusedLeaf, tb.focused, undefined) : ''));
+  const name = focusedAdapted ? viewTabName : termName;
+  const title = focusedAdapted ? viewTitle : termTitle;
   // An unnamed tab of terminals: its number and the program in front,
   // following it as it changes ("1 zsh").
-  const caption = useTerms(
-    useShallow((s) => (tb.name || nonTermLeaf ? undefined : tabCaptionParts(m, tb, index, s.machines[m]?.terminals))),
-  );
+  const caption = hasCaption ? { num: captionNum, text: captionText ?? '' } : undefined;
   // Its accessible name says the program, then the title its hint shows.
   const spoken = caption?.text && caption.text !== title ? `${caption.text} · ${title}` : title;
   const closeLabel = t('command.tab.close');
@@ -565,7 +584,7 @@ const TabItem = memo(function TabItem({
             <LeafIcon m={m} leaf={view} className="tab-kind" />
             {viewAdapted ? (
               <ViewTitle m={m} view={viewAdapted} className="tab-label ellipsis" tooltip={(gone) => (gone ? `${about} · ${gone}` : about)}>
-                {paneTitle(m, view, tb.focused)}
+                {viewTabName}
               </ViewTitle>
             ) : L.isPreviewLeaf(view) ? (
               <FileTitle
@@ -629,26 +648,32 @@ const TabItem = memo(function TabItem({
   );
 });
 
+const EMPTY_STRINGS: readonly string[] = [];
+const EMPTY_RECTS = new Map<string, L.Rect>();
+
 export const Workspace = memo(function Workspace() {
   const document = useWindow()?.document;
 
   const m = useStore((s) => s.machineId);
   const machine = useStore((s) => (s.machineId ? s.machines[s.machineId] : undefined));
-  const layout = useTerms((s) => (m ? s.machines[m]?.layout : undefined));
+  const layout = useTerms((s) => (m ? s.layouts[m] : undefined));
   const backend = useTerms((s) => (m ? s.machines[m]?.backend : undefined));
   const renaming = useStore((s) => (s.renaming?.kind === 'tab' ? s.renaming : undefined));
   // The settings tab shown: no tab of the layout is (ws.selected stays as it is).
   const settingsShown = useStore((s) => !!s.settingsTab?.active);
+  const hasSettingsTab = useStore((s) => !!s.settingsTab);
   const ws = layout ? L.selectedWorkspace(layout) : undefined;
-  const sel = useMulti((s) => s.sel);
+  const wsId = ws?.id;
+  const pickedKey = useMulti((s) => {
+    if (!m || !wsId || !s.sel || s.sel.kind !== 'tab' || s.sel.m !== m || s.sel.ws !== wsId) return '';
+    return selectedIds(tabScope(m, wsId), s.sel).join('\0');
+  });
+  const pickedList = useMemo(() => (pickedKey ? pickedKey.split('\0') : []), [pickedKey]);
+  const picked = useMemo(() => new Set(pickedList), [pickedList]);
   const detachedRecords = useDetachedTabs((s) => s.records);
   // The tab a swipe under way picked (swipe.ts), marked until it is shown.
   const swipeTab = useSwipe((s) => (s.target === 'tab' ? s.ids[s.index] : undefined));
-  // The new-tab menu follows the plugins that are on.
-  useActivePlugins();
   const tabsRef = useRef<HTMLDivElement>(null);
-  // One tab is the bar's tab stop: the one focused last, else the one shown.
-  useEffect(() => ensureTabStop(tabsRef.current, '.tab.active'));
   // The layout's tab shown again in place of the settings tab gives the
   // keyboard to its focused pane, when the settings had it.
   const settingsWas = useRef(settingsShown);
@@ -666,143 +691,154 @@ export const Workspace = memo(function Workspace() {
   const body = useRef<HTMLDivElement>(null);
   const region = useRegion(body, { label: t('region.panes'), role: 'main', initialFocus: focusShownPane });
 
-  if (m && machine && layout && !ws) {
-    // Every workspace of the machine was closed.
-    return (
-      <div className="workspace">
-        <TabBar tabsRef={tabsRef} m={m} />
-        <RemoteHubNotice />
-        <div ref={body} {...region} className="workspace-body">
-          {settingsShown ? (
-            <SettingsPanel />
-          ) : (
-            <div className="workspace-empty" data-empty="workspaces">
-              <EmptyState
-                title={t('workspace.none', { machine: machine.label })}
-                action={{ label: withKey(t('command.workspace.new'), 'workspace.new'), onPress: () => void actions.newWorkspace(m) }}
+  const hasWs = !!(m && machine && layout && ws);
+  const noWorkspaces = !!(m && machine && layout && !ws);
+  const machineEmpty = !hasWs && !noWorkspaces;
+
+  const visibleTabs = useMemo(
+    () => (hasWs ? ws.tabs.map((tb, i) => ({ tb, i })).filter(({ tb }) => !detachedRecordForTab(m, tb, detachedRecords)) : []),
+    [hasWs, ws?.tabs, m, detachedRecords],
+  );
+  const detachedCount = hasWs ? ws.tabs.length - visibleTabs.length : 0;
+  const selectedEntry = hasWs ? (visibleTabs.find((x) => x.i === ws.selected) ?? visibleTabs[0]) : undefined;
+  const tab = selectedEntry?.tb;
+  const activeTabIndex = settingsShown ? -1 : (selectedEntry?.i ?? -1);
+  const tabStopKey = useMemo(
+    () =>
+      `${m ?? ''}\0${wsId ?? ''}\0${activeTabIndex}\0${settingsShown ? 1 : 0}\0${hasSettingsTab ? 1 : 0}\0${visibleTabs.map(({ tb }) => tb.id).join('\0')}`,
+    [m, wsId, activeTabIndex, settingsShown, hasSettingsTab, visibleTabs],
+  );
+  // One tab is the bar's tab stop: the one focused last, else the one shown.
+  useEffect(() => ensureTabStop(tabsRef.current, '.tab.active'), [tabStopKey]);
+  const multiSelected = pickedList.length > 1;
+  const wsSelected = ws?.selected ?? 0;
+  const wsMuted = !!ws?.muted;
+
+  const tabItems = useMemo(
+    () =>
+      hasWs
+        ? visibleTabs.map(({ tb, i }) => {
+            const key = tb.id;
+            return (
+              <TabItem
+                key={JSON.stringify([m, ws.id, key])}
+                m={m}
+                wsId={ws.id}
+                wsSelected={wsSelected}
+                wsMuted={wsMuted}
+                tb={tb}
+                index={i}
+                active={i === activeTabIndex}
+                picked={picked.has(key)}
+                swipePicked={key === swipeTab}
+                editing={renaming?.m === m && renaming.ws === ws.id && renaming.id === key ? renaming : undefined}
               />
-            </div>
-          )}
-        </div>
-      </div>
-    );
-  }
-  if (!m || !machine || !layout || !ws) {
-    const status = !machine
+            );
+          })
+        : undefined,
+    [hasWs, visibleTabs, m, ws?.id, wsSelected, wsMuted, activeTabIndex, picked, swipeTab, renaming],
+  );
+  const newTabEl = useMemo(() => (hasWs && !multiSelected ? <NewTab m={m} ws={ws.id} /> : undefined), [hasWs, multiSelected, m, ws?.id]);
+  const endEl = useMemo(
+    () =>
+      hasWs ? (
+        multiSelected ? (
+          <TabSelection m={m} ws={ws.id} keys={pickedList} total={visibleTabs.length} />
+        ) : (
+          <AllTabs m={m} ws={ws.id} shown={activeTabIndex} />
+        )
+      ) : undefined,
+    [hasWs, multiSelected, m, ws?.id, pickedList, visibleTabs.length, activeTabIndex],
+  );
+
+  const machineStatusText = machineEmpty
+    ? !machine
       ? t('workspace.waiting')
       : machine.status !== 'ready'
         ? t('workspace.machineStatus', { machine: machine.label, status: machineStatusLabel(machine) })
         : backend?.phase === 'error'
           ? t('workspace.hcError', { machine: machine.label, error: backendText(backend.code) })
-          : t('workspace.hcStarting', { machine: machine.label });
-    return (
-      <div className="workspace">
-        <TabBar tabsRef={tabsRef} m={m} />
-        <RemoteHubNotice />
-        <div ref={body} {...region} className={settingsShown ? 'workspace-body' : 'workspace-body empty'}>
-          {settingsShown ? (
-            <SettingsPanel />
-          ) : (
-            <div className="workspace-empty" data-empty="machine">
-              <EmptyState
-                // Still connecting or starting: it moves on by itself.
-                icon={
-                  !machine ||
-                  (!machine.code && (machine.status === 'connecting' || (machine.status === 'ready' && backend?.phase !== 'error'))) ? (
-                    <Spinner />
-                  ) : undefined
-                }
-                title={status}
-                // Stuck (a failure, signed out, turned off): where to look at it.
-                action={
-                  machine && (machine.code || backend?.phase === 'error' || (machine.status !== 'ready' && machine.status !== 'connecting'))
-                    ? {
-                        label: t('workspace.machineSettings'),
-                        onPress: () => useStore.getState().openSettings({ machine: machine.id, page: MACHINE_PAGE }),
-                      }
-                    : undefined
-                }
-              >
-                {machine?.code && <div className="small">{machineCodeText(machine.code)}</div>}
-                {backend?.phase === 'error' && backend.detail && (
-                  <div className="small muted" data-hc-detail="">
-                    {backend.detail}
-                  </div>
-                )}
-                <div className="small">{t('workspace.pick')}</div>
-              </EmptyState>
-            </div>
-          )}
-        </div>
-      </div>
-    );
-  }
-  const visibleTabs = ws.tabs.map((tb, i) => ({ tb, i })).filter(({ tb }) => !detachedRecordForTab(m, tb, detachedRecords));
-  const detachedCount = ws.tabs.length - visibleTabs.length;
-  const selectedEntry = visibleTabs.find((x) => x.i === ws.selected) ?? visibleTabs[0];
-  const tab = selectedEntry?.tb;
-  const activeTabIndex = settingsShown ? -1 : (selectedEntry?.i ?? -1);
-  const picked = new Set(selectedIds(tabScope(m, ws.id), sel));
+          : t('workspace.hcStarting', { machine: machine.label })
+    : undefined;
 
   return (
     <div className="workspace">
       <TabBar
         tabsRef={tabsRef}
         m={m}
-        ws={ws.id}
-        shown={settingsShown ? SETTINGS_NAV : tab?.id}
-        tabs={visibleTabs.map(({ tb, i }) => {
-          const key = tb.id;
-          return (
-            <TabItem
-              key={JSON.stringify([m, ws.id, key])}
-              m={m}
-              wsId={ws.id}
-              wsSelected={ws.selected}
-              wsMuted={!!ws.muted}
-              tb={tb}
-              index={i}
-              active={i === activeTabIndex}
-              picked={picked.has(key)}
-              swipePicked={key === swipeTab}
-              editing={renaming?.m === m && renaming.ws === ws.id && renaming.id === key ? renaming : undefined}
-            />
-          );
-        })}
-        newTab={picked.size > 1 ? undefined : <NewTab m={m} ws={ws.id} />}
-        end={
-          picked.size > 1 ? (
-            <TabSelection m={m} ws={ws.id} keys={[...picked]} total={visibleTabs.length} />
-          ) : (
-            <AllTabs m={m} ws={ws.id} shown={activeTabIndex} />
-          )
-        }
+        ws={hasWs ? ws.id : undefined}
+        shown={hasWs ? (settingsShown ? SETTINGS_NAV : tab?.id) : undefined}
+        tabs={tabItems}
+        newTab={newTabEl}
+        end={endEl}
       />
       <RemoteHubNotice />
-      <WorkspaceBanners />
-      <TabSwitcher m={m} ws={ws} />
-      <div ref={body} {...region} className="workspace-body">
-        {/* The settings tab lies over the layout's tab, which stays mounted
-            (its terminals attached), hidden. */}
+      {hasWs && <WorkspaceBanners />}
+      {hasWs && <TabSwitcher m={m} ws={ws} />}
+      <div ref={body} {...region} className={machineEmpty && !settingsShown ? 'workspace-body empty' : 'workspace-body'}>
+        {/* The settings tab lies over the layout's tab, and TabView stays
+            mounted across empty workspaces and offline machines so kept
+            terminals, editors and chats survive without remounting. */}
         {settingsShown && <SettingsPanel />}
-        {tab ? (
-          <TabView m={m} ws={ws.id} tab={tab} hidden={settingsShown} />
-        ) : settingsShown ? null : detachedCount > 0 ? (
-          <div className="workspace-empty" data-empty="detached">
+        <TabView m={hasWs ? m : undefined} ws={hasWs ? ws.id : undefined} tab={hasWs ? tab : undefined} hidden={settingsShown || !tab} />
+        {!settingsShown && noWorkspaces && (
+          <div className="workspace-empty" data-empty="workspaces">
             <EmptyState
-              title={t('window.detachedCount', { n: detachedCount })}
-              action={{ label: t('window.bringAllBack'), onPress: () => requestDockAll(m, ws.id) }}
-              secondary={{ label: withKey(t('command.tab.new'), 'tab.new'), onPress: () => void actions.newTab(m, ws.id) }}
-            />
-          </div>
-        ) : (
-          <div className="workspace-empty" data-empty="tabs">
-            <EmptyState
-              title={t('workspace.noTabs')}
-              action={{ label: withKey(t('command.tab.new'), 'tab.new'), onPress: () => void actions.newTab(m, ws.id) }}
+              title={t('workspace.none', { machine: machine.label })}
+              action={{ label: withKey(t('command.workspace.new'), 'workspace.new'), onPress: () => void actions.newWorkspace(m) }}
             />
           </div>
         )}
+        {!settingsShown && machineEmpty && (
+          <div className="workspace-empty" data-empty="machine">
+            <EmptyState
+              // Still connecting or starting: it moves on by itself.
+              icon={
+                !machine ||
+                (!machine.code && (machine.status === 'connecting' || (machine.status === 'ready' && backend?.phase !== 'error'))) ? (
+                  <Spinner />
+                ) : undefined
+              }
+              title={machineStatusText!}
+              // Stuck (a failure, signed out, turned off): where to look at it.
+              action={
+                machine && (machine.code || backend?.phase === 'error' || (machine.status !== 'ready' && machine.status !== 'connecting'))
+                  ? {
+                      label: t('workspace.machineSettings'),
+                      onPress: () => useStore.getState().openSettings({ machine: machine.id, page: MACHINE_PAGE }),
+                    }
+                  : undefined
+              }
+            >
+              {machine?.code && <div className="small">{machineCodeText(machine.code)}</div>}
+              {backend?.phase === 'error' && backend.detail && (
+                <div className="small muted" data-hc-detail="">
+                  {backend.detail}
+                </div>
+              )}
+              <div className="small">{t('workspace.pick')}</div>
+            </EmptyState>
+          </div>
+        )}
+        {!settingsShown &&
+          hasWs &&
+          !tab &&
+          (detachedCount > 0 ? (
+            <div className="workspace-empty" data-empty="detached">
+              <EmptyState
+                title={t('window.detachedCount', { n: detachedCount })}
+                action={{ label: t('window.bringAllBack'), onPress: () => requestDockAll(m, ws.id) }}
+                secondary={{ label: withKey(t('command.tab.new'), 'tab.new'), onPress: () => void actions.newTab(m, ws.id) }}
+              />
+            </div>
+          ) : (
+            <div className="workspace-empty" data-empty="tabs">
+              <EmptyState
+                title={t('workspace.noTabs')}
+                action={{ label: withKey(t('command.tab.new'), 'tab.new'), onPress: () => void actions.newTab(m, ws.id) }}
+              />
+            </div>
+          ))}
       </div>
     </div>
   );
@@ -881,7 +917,9 @@ const PaneSlot = memo(function PaneSlot(
   const shown = !kept && props.shown;
   const slotRef = useRef<HTMLDivElement>(null);
   const focusedRef = useRef(focused);
-  focusedRef.current = focused;
+  useLayoutEffect(() => {
+    focusedRef.current = focused;
+  }, [focused]);
   const onActivate = useCallback(() => {
     if (!focusedRef.current) terms.navigate(m, { pane });
   }, [m, pane]);
@@ -933,29 +971,45 @@ type HandleTarget = { kind: 'px'; divider: PixelDivider } | { kind: 'pct'; bar: 
 /** A tab's panes, each placed by its share of the split tree; the panes
  * keep their terminals (and VS Code its window) while the tree around them
  * changes. */
-export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m: string; ws: string; tab: L.Tab; hidden?: boolean }) {
+export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m?: string; ws?: string; tab?: L.Tab; hidden?: boolean }) {
+  'use no memo';
   const window = useWindow();
   const document = window?.document;
 
-  const zoomed = useWindowUI((s) => (s.zoomed?.m === m ? s.zoomed.pane : undefined));
+  const zoomed = useWindowUI((s) => (m && s.zoomed?.m === m ? s.zoomed.pane : undefined));
   const detachedRecords = useDetachedTabs((s) => s.records);
   const detachedWin = isDetachedWindow(window);
   const isDetachedElsewhere = (km: string, kpane: string) => !detachedWin && !!detachedRecordForPane(km, kpane, detachedRecords);
-  const panes = L.tabPanes(tab);
+  const panes = tab ? L.tabPanes(tab) : EMPTY_STRINGS;
   const zoom = zoomed && panes.includes(zoomed) ? zoomed : undefined;
-  const rects = zoom ? new Map([[zoom, { x: 0, y: 0, w: 1, h: 1 }]]) : paneRects(tab.root);
+  const rects = !tab ? EMPTY_RECTS : zoom ? new Map([[zoom, { x: 0, y: 0, w: 1, h: 1 }]]) : paneRects(tab.root);
   const keptLimit = usePrefs((s) => s.prefs.keptTerminals);
-  const shown = [...rects].flatMap(([pane, rect]) => {
-    const leaf = L.leafOf(tab.root, pane);
-    return leaf ? [{ m, pane, rect, leaf }] : [];
-  });
+  const shown =
+    tab && m
+      ? [...rects].flatMap(([pane, rect]) => {
+          const leaf = L.leafOf(tab.root, pane);
+          return leaf ? [{ m, pane, rect, leaf }] : [];
+        })
+      : [];
   const committed = useRef<readonly RecentPane[]>([]);
-  // A hidden pane can close on any machine without changing the visible tab.
-  const layouts = useTerms(useShallow((s) => new Map(Object.entries(s.machines).map(([id, machine]) => [id, machine.layout]))));
-  const mounted = planMountedPanes(committed.current, shown, keptLimit, ({ m, pane }) => {
-    if (isDetachedElsewhere(m, pane)) return null;
-    const layout = layouts.get(m);
-    return layout ? L.findLeaf(layout, pane) : null;
+  const visibleKeys = new Set(shown.map(slotKey));
+  const hiddenCandidates = committed.current.filter((k) => !visibleKeys.has(slotKey(k)));
+  // Narrowly resolve only kept hidden panes so layout churn on unrelated
+  // machines or tabs never re-renders TabView.
+  const hiddenLeaves = useTerms(
+    useShallow((s) => {
+      const out: Record<string, L.Leaf | null> = {};
+      for (const k of hiddenCandidates) {
+        const key = slotKey(k);
+        const layout = s.layouts[k.m];
+        out[key] = layout ? L.findLeaf(layout, k.pane) : null;
+      }
+      return out;
+    }),
+  );
+  const mounted = planMountedPanes(committed.current, shown, keptLimit, (k) => {
+    if (isDetachedElsewhere(k.m, k.pane)) return null;
+    return hiddenLeaves[slotKey(k)] ?? null;
   });
   // A speculative render must not evict panes from the visible window.
   useLayoutEffect(() => {
@@ -1012,18 +1066,23 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
 
   const measured = containerSize.width > 0 && containerSize.height > 0;
   const pixelLayout = useMemo(
-    () => (measured && !zoom ? computePixelLayout(tab.root, containerSize.width, containerSize.height, DEFAULT_DIVIDER_PX) : null),
-    [measured, zoom, tab.root, containerSize.width, containerSize.height],
+    () => (tab && measured && !zoom ? computePixelLayout(tab.root, containerSize.width, containerSize.height, DEFAULT_DIVIDER_PX) : null),
+    [tab, measured, zoom, containerSize.width, containerSize.height],
   );
-  const fallbackBars = useMemo(() => (zoom || pixelLayout ? [] : splitBars(tab.root)), [zoom, pixelLayout, tab.root]);
+  const fallbackBars = useMemo(() => (!tab || zoom || pixelLayout ? [] : splitBars(tab.root)), [tab, zoom, pixelLayout]);
 
   // A zoomed pane that left the tab is no longer zoomed.
   useEffect(() => {
-    if (zoomed && !panes.includes(zoomed)) useWindowUI.forWindow(window).getState().setZoomed();
-  }, [zoomed, panes.join()]);
+    if (tab && zoomed && !panes.includes(zoomed)) useWindowUI.forWindow(window).getState().setZoomed();
+  }, [tab, zoomed, panes.join()]);
+
+  const cancelSplitDragRef = useRef<(() => void) | undefined>(undefined);
+  useEffect(() => () => cancelSplitDragRef.current?.(), []);
 
   const dragBar = (e: React.PointerEvent<HTMLDivElement>, target: HandleTarget) => {
     e.preventDefault();
+    cancelSplitDragRef.current?.();
+    const pointerId = e.pointerId;
     const handleEl = e.currentTarget;
     const box = body.current!.getBoundingClientRect();
     const axis = target.kind === 'px' ? target.divider.axis : target.bar.axis;
@@ -1048,8 +1107,10 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
       return pct(bar.axis === 'horizontal' ? bar.area.x + bar.area.w * ratio : bar.area.y + bar.area.h * ratio);
     };
     let moved = false;
+    let ended = false;
     const cls = axis === 'horizontal' ? DragClass.Resizing : DragClass.ResizingRow;
     const move = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
       if (!moved) {
         document.body.classList.add(cls);
         handleEl.classList.add('dragging');
@@ -1057,27 +1118,42 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
       moved = true;
       handleEl.style.setProperty('--split-pos', posOf(ratioAt(ev)));
     };
-    const finish = (ev: PointerEvent, commit: boolean) => {
+    const finish = (ev: PointerEvent | undefined, commit: boolean) => {
+      if (ended) return;
+      ended = true;
+      if (cancelSplitDragRef.current === abortDrag) cancelSplitDragRef.current = undefined;
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', cancel);
+      window.removeEventListener('blur', abortDrag);
+      window.removeEventListener('pagehide', abortDrag);
       document.body.classList.remove(cls);
       handleEl.classList.remove('dragging');
       // A press without a move (the first click of a double click) leaves the ratio.
       if (!moved) return;
-      if (!commit) {
+      if (!commit || !ev) {
         handleEl.style.setProperty('--split-pos', posOf(initialRatio));
         return;
       }
       const ratio = ratioAt(ev);
       handleEl.style.setProperty('--split-pos', posOf(ratio));
-      terms.navigate(m, { split, ratio });
+      if (m) terms.navigate(m, { split, ratio });
     };
-    const up = (ev: PointerEvent) => finish(ev, true);
-    const cancel = (ev: PointerEvent) => finish(ev, false);
+    const up = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      finish(ev, true);
+    };
+    const cancel = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      finish(ev, false);
+    };
+    const abortDrag = () => finish(undefined, false);
+    cancelSplitDragRef.current = abortDrag;
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
     window.addEventListener('pointercancel', cancel);
+    window.addEventListener('blur', abortDrag);
+    window.addEventListener('pagehide', abortDrag);
   };
 
   return (
@@ -1097,15 +1173,15 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
           return (
             <PaneSlot
               key={slotKey(slot)}
-              m={m}
+              m={m!}
               pane={key}
               leaf={leaf}
-              ws={ws}
+              ws={ws!}
               left={pos.left}
               top={pos.top}
               width={pos.width}
               height={pos.height}
-              focused={key === tab.focused}
+              focused={key === tab!.focused}
               alone={alone}
               zoomed={!!zoom}
               shown={!hidden}
@@ -1152,7 +1228,7 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
                 : { left: pct(b.area.x), top: pct(b.area.y + b.area.h * b.ratio), width: pct(b.area.w), height: `${DEFAULT_DIVIDER_PX}px` };
             return <div key={`div:${b.id}`} className="split-divider" style={style} aria-hidden="true" />;
           })}
-      {L.hasHeld(tab)
+      {!tab || !m || L.hasHeld(tab)
         ? null
         : pixelLayout
           ? pixelLayout.dividers.map((d) => {

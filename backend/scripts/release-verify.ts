@@ -2,14 +2,14 @@
 // SHA256SUMS, and macOS Developer ID signing & notarization
 // (RELEASING.md#terminal-core-transition).
 //
-// Zero npm dependencies so it runs directly in minimal CI publish jobs as well
-// as locally via `bun backend/scripts/release-verify.ts`.
+// Use the same package reader as installation, including in publish jobs.
 //
 // Usage:
 //   bun backend/scripts/release-verify.ts --check-repo [--root DIR]
 //   bun backend/scripts/release-verify.ts --release-dir dist/release [--expect-desktop]
 //   bun backend/scripts/release-verify.ts --macos-target path/to/App.app [--require-developer-id] [--require-notarized]
 //   bun backend/scripts/release-verify.ts ... [--json]
+import { packageIds } from '../hosts/common/distributions.ts';
 import { spawnSync } from 'node:child_process';
 import { createHash, type Hash } from 'node:crypto';
 import { createReadStream, existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
@@ -17,8 +17,9 @@ import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createGunzip } from 'node:zlib';
 import { MACHINE_KEYS } from '../kernel/machines/transport/builds.ts';
-import { NAME, SLUG } from '../shared/lib/brand.ts';
+import { NAME, HOLDER_BIN, SLUG } from '../shared/lib/brand.ts';
 import { forPlatform as hcForPlatform, PLATFORMS as HC_PLATFORMS } from './hcdist.ts';
+import { verifyHost } from './host-package.ts';
 import { checkNative, NATIVE_PLATFORMS, REPO } from './native.ts';
 
 const HEX_64 = /^[0-9a-f]{64}$/;
@@ -35,10 +36,10 @@ interface DesktopTargetSpec {
   readonly artifacts: readonly DesktopArtifactSpec[];
 }
 
-// Single source of truth for the 5 desktop CI targets and their 9 electron-builder
+// Single source of truth for the 6 desktop CI targets and their 10 electron-builder
 // installers (`${productName}-${version}-${platform}-${archToken}.${ext}`, matching
 // desktop/electron-builder.cjs artifactName and electron-builder's Linux arch tokens).
-const REQUIRED_DESKTOP_MATRIX: readonly DesktopTargetSpec[] = [
+export const REQUIRED_DESKTOP_MATRIX: readonly DesktopTargetSpec[] = [
   {
     platform: 'mac',
     arch: 'arm64',
@@ -59,6 +60,11 @@ const REQUIRED_DESKTOP_MATRIX: readonly DesktopTargetSpec[] = [
     platform: 'win',
     arch: 'x64',
     artifacts: [{ archToken: 'x64', ext: 'exe' }],
+  },
+  {
+    platform: 'win',
+    arch: 'arm64',
+    artifacts: [{ archToken: 'arm64', ext: 'exe' }],
   },
   {
     platform: 'linux',
@@ -130,16 +136,20 @@ export interface MacSigningResult {
   };
 }
 
-/** Verifies transition-release repository invariants: pty-holder target coverage,
+/** Verifies transition-release repository invariants: veldr-holder target coverage,
  * pinned herdr-core archives, native helper pins, and release workflow wiring. */
 export function checkTransitionRepo(root = REPO): RepoCheckResult {
   const errors: string[] = [];
 
-  // 1. All POSIX machine targets have a pty-holder entry in NATIVE_PLATFORMS.
-  const holderPlatforms = new Set(NATIVE_PLATFORMS['pty-holder']);
+  // 1. All POSIX machine targets have veldr-holder and termcore entries in NATIVE_PLATFORMS.
+  const holderPlatforms = new Set(NATIVE_PLATFORMS[HOLDER_BIN]);
+  const corePlatforms = new Set(NATIVE_PLATFORMS.termcore);
   for (const key of MACHINE_KEYS) {
     if (!holderPlatforms.has(key)) {
-      errors.push(`NATIVE_PLATFORMS['pty-holder'] is missing machine target ${key}`);
+      errors.push(`NATIVE_PLATFORMS[HOLDER_BIN] is missing machine target ${key}`);
+    }
+    if (!corePlatforms.has(key)) {
+      errors.push(`NATIVE_PLATFORMS['termcore'] is missing machine target ${key}`);
     }
   }
 
@@ -156,14 +166,14 @@ export function checkTransitionRepo(root = REPO): RepoCheckResult {
     }
   }
 
-  // 3. Native toolchain pins, go.mod notices, and built dist/native (if present).
+  // 3. Native toolchain pins, Rust crate notices, and built dist/native (if present).
   try {
     errors.push(...checkNative(root));
   } catch (e) {
     errors.push(`checkNative failed: ${(e as Error).message}`);
   }
 
-  // 4. Release workflow desktop matrix covers all 5 targets.
+  // 4. Release workflow desktop matrix covers all 6 targets.
   const wfPath = join(root, '.github', 'workflows', 'release.yml');
   if (!existsSync(wfPath)) {
     errors.push('.github/workflows/release.yml is missing');
@@ -295,6 +305,7 @@ function normalizeTarPath(p: string): string {
 async function hashTarGzMembers(
   archivePath: string,
   wanted: ReadonlySet<string>,
+  slug: string,
 ): Promise<{ digests: Map<string, string>; errors: string[] }> {
   const digests = new Map<string, string>();
   const errors: string[] = [];
@@ -311,6 +322,7 @@ async function hashTarGzMembers(
   let zeroBlocks = 0;
   let activeHash: Hash | null = null;
   let activePath = '';
+  let core: Buffer | undefined;
   let activeMetaKind: 'pax' | 'gnu-longname' | null = null;
   let metaChunks: Buffer[] = [];
   let nextPaxPath: string | undefined;
@@ -322,8 +334,12 @@ async function hashTarGzMembers(
     return true;
   };
 
-  const finishBody = () => {
+  const finishBody = async () => {
     if (activeHash) {
+      if (core) {
+        await verifyHost(core, slug, activePath.slice(slug.length + 1, -slug.length - 1), true);
+        core = undefined;
+      }
       digests.set(activePath, activeHash.digest('hex'));
       activeHash = null;
       activePath = '';
@@ -416,6 +432,11 @@ async function hashTarGzMembers(
             } else {
               activeHash = createHash('sha256');
               activePath = effectivePath;
+              if (MACHINE_KEYS.some((key) => effectivePath === `${slug}-${key}/${slug}`)) {
+                if (effectiveSize > 512 << 20 || !(readTarSize(blockBuf, 100, 8) & 0o100))
+                  throw new Error('invalid executable size or mode');
+                core = Buffer.allocUnsafe(effectiveSize);
+              }
             }
             seen.add(effectivePath);
           }
@@ -423,15 +444,16 @@ async function hashTarGzMembers(
           remaining = effectiveSize;
           padRemaining = (512 - (effectiveSize % 512)) % 512;
           if (remaining > 0) state = 'body';
-          else finishBody();
+          else await finishBody();
         } else if (state === 'body') {
           const take = Math.min(remaining, chunk.length - off);
           const slice = chunk.subarray(off, off + take);
+          if (core) slice.copy(core, core.length - remaining);
           if (activeHash) activeHash.update(slice);
           else if (activeMetaKind) metaChunks.push(Buffer.from(slice));
           remaining -= take;
           off += take;
-          if (remaining === 0) finishBody();
+          if (remaining === 0) await finishBody();
         } else {
           const take = Math.min(padRemaining, chunk.length - off);
           padRemaining -= take;
@@ -451,7 +473,11 @@ async function hashTarGzMembers(
 }
 
 function isDesktopInstaller(name: string, slug: string): boolean {
-  if (name.startsWith(`${slug}-ai-runtime-`)) return false;
+  if (
+    name.startsWith(`${slug}-ai-runtime-`) ||
+    (packageIds.includes(name.split('-')[0]!) && /^[a-z][a-z0-9]*-\d+\.\d+\.\d+(?:[-+][\w.+-]+)?\.zip$/.test(name))
+  )
+    return false;
   return name.endsWith('.dmg') || name.endsWith('.exe') || name.endsWith('.deb') || name.endsWith('.AppImage') || name.endsWith('.zip');
 }
 
@@ -468,8 +494,21 @@ function parseDesktopInstallerVersion(filename: string, productName: string, slu
   return null;
 }
 
+/** A platform runner writes this only after extracting and running the
+ * installer payload. Bind it to the final installer and the same set of
+ * machine archives in the publish job. Other release assets can change. */
+export function desktopReceipt(file: string, installer: string, entries: ReadonlyMap<string, string>, slug = SLUG) {
+  const archives = MACHINE_KEYS.map((key) => {
+    const name = `${slug}-${key}.tar.gz`;
+    const sha256 = entries.get(name);
+    if (!sha256 || !HEX_64.test(sha256)) throw Error('missing archive digest for ' + name);
+    return { name, sha256 };
+  });
+  return JSON.stringify({ v: 1, file, sha256: installer, archives }) + '\n';
+}
+
 /** Verifies a release directory's SHA256SUMS, all 6 POSIX machine archives and
- * their executables, and optionally all 9 desktop installers. */
+ * their executables, and optionally all 10 desktop installers. */
 export async function verifyReleaseDir(
   releaseDir: string,
   opts: { slug?: string; productName?: string; expectDesktop?: boolean } = {},
@@ -544,7 +583,7 @@ export async function verifyReleaseDir(
       errors.push(`${archiveFile}: archive missing for SHA256SUMS member(s) ${[...wantedMap.keys()].join(', ')}`);
       continue;
     }
-    const res = await hashTarGzMembers(full, new Set(wantedMap.keys()));
+    const res = await hashTarGzMembers(full, new Set(wantedMap.keys()), slug);
     errors.push(...res.errors);
     for (const [memberPath, want] of wantedMap) {
       const got = res.digests.get(memberPath);
@@ -571,7 +610,7 @@ export async function verifyReleaseDir(
   }
 
   // 4. When publishing desktop installers, ensure every on-disk release file is checksummed,
-  // exactly one desktop version is present, and all 9 expected per-target installers pass verification.
+  // exactly one desktop version is present, and all 10 expected per-target installers pass verification.
   if (opts.expectDesktop) {
     const versions = new Set<string>();
     for (const file of readdirSync(releaseDir)) {
@@ -606,6 +645,20 @@ export async function verifyReleaseDir(
           errors.push(`SHA256SUMS is missing desktop installer ${expected}`);
         } else if (!verifiedSet.has(expected)) {
           errors.push(`desktop installer ${expected} failed verification`);
+        } else {
+          try {
+            const receipt = join(releaseDir, 'evidence', expected + '.json');
+            const stat = lstatSync(receipt);
+            if (
+              !stat.isFile() ||
+              stat.size > 4096 ||
+              readFileSync(receipt, 'utf8') !== desktopReceipt(expected, entries.get(expected)!, entries, slug)
+            ) {
+              errors.push(`desktop installer ${expected} does not match its verification evidence`);
+            }
+          } catch {
+            errors.push(`desktop installer ${expected} has no valid verification evidence`);
+          }
         }
       }
     }
@@ -672,7 +725,8 @@ export function inspectMacSigning(targetPath: string, opts: MacSigningOptions = 
   const authority = authorities[0];
 
   const codesignVerifyOk = verifyRes.exitCode === 0;
-  const gatekeeperOk = spctlRes.exitCode === 0;
+  // spctl returns success when assessment is disabled on the builder.
+  const gatekeeperOk = spctlRes.exitCode === 0 && !/^override=/im.test(spctlOut);
   const stapled = staplerRes.exitCode === 0;
 
   let signature: MacSignatureKind;
@@ -723,10 +777,10 @@ export function inspectMacSigning(targetPath: string, opts: MacSigningOptions = 
 const USAGE = `usage: bun backend/scripts/release-verify.ts [options]
 
 Options:
-  --check-repo               Verify repository transition invariants (pty-holder matrix, hcdist pins, native checks, desktop matrix)
+  --check-repo               Verify repository transition invariants (veldr-holder matrix, hcdist pins, native checks, desktop matrix)
   --root DIR                 Repository root for --check-repo (default: repository root)
   --release-dir DIR          Verify SHA256SUMS, all 6 POSIX machine archives and embedded executables
-  --expect-desktop           With --release-dir, also require all 9 verified desktop installers across the 5 targets
+  --expect-desktop           With --release-dir, require all 10 installers and their platform verification evidence
   --macos-target PATH        Verify macOS target has a valid ad-hoc or Developer ID signature (codesign, spctl, stapler)
   --require-developer-id     With --macos-target, fail unless signed with Developer ID
   --require-notarized        With --macos-target, fail unless Developer ID signed, Gatekeeper accepted and stapled

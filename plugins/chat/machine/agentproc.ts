@@ -1,16 +1,10 @@
-// The agents' processes: every program the chat host runs (an agent of a
-// chat, an agent asked for its sessions, the login shell) starts here, in a
-// process group of its own (a session of its own: detached), with pipes to
-// its standard input and output and the end of its standard error kept.
-// The host keeps every live one (AgentProcesses), so that it can signal
-// their groups as it stops, and each is ended gracefully: its input closes,
-// SIGTERM goes to its group after a grace period, SIGKILL after another,
-// and what the program left running in its group goes once it is gone.
-// The chat host also puts each group on record (groups.ts), so that the
-// next host ends what one that was killed left.
 import { spawn, type ChildProcess } from 'node:child_process';
 import { Readable, Writable } from 'node:stream';
-import type { GroupLedger } from './groups.ts';
+import { createInterface } from 'node:readline';
+import { constants } from 'node:os';
+import { waitForResult } from '../../../backend/shared/lib/wait.ts';
+import { developmentHolder } from '../../../backend/shared/lib/holder.ts';
+import { groupMembers, groupThere, sessionKey, type SessionScope, type GroupLedger } from './groups.ts';
 
 /** How much of the end of a program's standard error is kept. */
 export const STDERR_KEEP = 16 << 10;
@@ -23,7 +17,7 @@ export interface StopTiming {
   /** How long after SIGTERM before SIGKILL; also how long what is left of
    * the group after the program exited has after SIGTERM. */
   term: number;
-  /** How long the rest of the standard error is read once the group is
+  /** How long the rest of the protocol and standard error is read once the group is
    * gone: a program that left the group may hold the pipe open. */
   drain?: number;
 }
@@ -56,6 +50,15 @@ export class Tail {
   }
 }
 
+interface SpawnOptions {
+  cwd: string;
+  env: Record<string, string>;
+  /** Covers startup through registration and the exec receipt. After
+   * that the adapter owns cancellation and graceful protocol shutdown. */
+  signal?: AbortSignal;
+  drain?: number;
+}
+
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /** Whether p settles within ms. */
@@ -69,218 +72,307 @@ async function within(p: Promise<unknown>, ms: number): Promise<boolean> {
   }
 }
 
-/** Sends sig to process group pgid; false when none of it is there. */
-export function signalGroup(pgid: number, sig: NodeJS.Signals | 0): boolean {
-  if (pgid <= 1) return false;
-  try {
-    process.kill(-pgid, sig);
-    return true;
-  } catch {
-    // ESRCH: gone; EPERM: only zombies left (macOS), or no longer ours.
-    return false;
-  }
-}
+/** The adapter owns the byte streams and shutdown. Only the holder can report an exit. */
+export type AgentProcess = Omit<HolderProcess, 'finish'>;
 
-/** A program the host started: its own process group, its pipes, the end
- * of its standard error. Whoever started it ends it with stop, also when it
- * exited by itself: what it left running in its group goes then. */
-export class AgentProcess {
-  /** The program's process id, which is its group's. */
-  readonly pid: number;
-  /** Its standard output, and its standard input (the write end). */
+/** A root remains waitable in the holder until the last group signal. That
+ * pins the PGID throughout shutdown, including after a natural root exit. */
+class HolderProcess {
   readonly stdout: ReadableStream<Uint8Array>;
   readonly stdin: WritableStream<Uint8Array>;
-  /** Settles once the program exited and was waited for. */
   readonly exited: Promise<void>;
-  /** Settles once its standard error was read to its end. */
+  readonly supervisor: number;
+  private readonly done = Promise.withResolvers<void>();
+  private readonly reaped: Promise<void>;
+  private recovery?: Promise<void>;
+  private ownerExited = false;
   private readonly drained: Promise<void>;
   private readonly tail = new Tail(STDERR_KEEP);
-  private exitCode: number | null = null;
-  private exitSignal: NodeJS.Signals | null = null;
-  private hasExited = false;
-  private stopping: Promise<void> | null = null;
+  private result = '';
+  private stopping?: Promise<void>;
+  private readonly control: Writable;
+
   private readonly child: ChildProcess;
+  readonly pid: number;
   private readonly stopped: () => void;
 
-  /** @internal Use AgentProcesses.spawn; stopped is called once stop has
-   * ended the group. */
-  constructor(child: ChildProcess, stopped: () => void = () => {}, earlyExit?: { code: number | null; signal: NodeJS.Signals | null }) {
+  private readonly ledger?: GroupLedger;
+  constructor(child: ChildProcess, pid: number, stopped: () => void, ledger?: GroupLedger, drain = 1000) {
+    this.ledger = ledger;
     this.child = child;
+    this.pid = pid;
     this.stopped = stopped;
-    this.pid = child.pid ?? 0;
-    if (earlyExit || child.exitCode !== null || child.signalCode !== null) {
-      this.hasExited = true;
-      this.exitCode = earlyExit ? earlyExit.code : child.exitCode;
-      this.exitSignal = earlyExit ? earlyExit.signal : child.signalCode;
-      this.exited = Promise.resolve();
-    } else {
-      this.exited = new Promise((resolve) =>
-        child.once('exit', (code, signal) => {
-          this.hasExited = true;
-          this.exitCode = code;
-          this.exitSignal = signal;
-          resolve();
-        }),
-      );
-    }
-    this.drained = new Promise((resolve) => {
-      if (!child.stderr || child.stderr.destroyed || child.stderr.readableEnded) return resolve();
-      child.stderr.on('data', (b: Buffer) => this.tail.write(b));
-      child.stderr.once('close', () => resolve());
-      child.stderr.once('error', () => resolve());
+    this.supervisor = child.pid!;
+    this.control = child.stdio[3] as Writable;
+    this.reaped = new Promise((resolve) => {
+      child.once('exit', (code) => {
+        this.ownerExited = true;
+        if (code !== 0 || !this.gone) {
+          this.closeInput();
+          this.recovery = this.ledger?.lost(this);
+          this.finish('holder exited unexpectedly');
+        }
+        resolve();
+        this.stopped();
+      });
     });
-    child.stdin?.on('error', () => {});
-    child.stdout?.on('error', () => {});
-    this.stdout = Readable.toWeb(child.stdout!) as unknown as ReadableStream<Uint8Array>;
+    const stderr = new Promise<void>((resolve) => {
+      child.stderr!.on('data', (bytes: Buffer) => this.tail.write(bytes));
+      child.stderr!.once('end', resolve);
+      child.stderr!.once('close', resolve);
+      child.stderr!.once('error', () => resolve());
+    });
+    child.stdin!.on('error', () => {});
+    child.stdout!.on('error', () => {});
+    // The exit frame can overtake the agent's last output. Fetch EOF
+    // only after the adapter asks for the next frame, before reporting
+    // exit. An escaped descendant can keep either pipe open indefinitely.
+    const stdout = Promise.withResolvers<void>();
+    const source = child.stdout![Symbol.asyncIterator]();
+    this.stdout = new ReadableStream<Uint8Array>(
+      {
+        async pull(controller) {
+          try {
+            const chunk = await source.next();
+            if (!chunk.done) {
+              controller.enqueue(chunk.value);
+              return;
+            }
+            controller.close();
+          } catch (error) {
+            controller.error(error);
+          }
+          stdout.resolve();
+        },
+        cancel() {
+          child.stdout!.destroy();
+          stdout.resolve();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    this.drained = Promise.all([stdout.promise, stderr]).then(() => {});
+    this.exited = this.done.promise.then(async () => {
+      if (!this.ownerExited) await within(this.drained, drain);
+    });
     this.stdin = Writable.toWeb(child.stdin!) as unknown as WritableStream<Uint8Array>;
   }
 
-  /** Whether the program exited. */
-  get gone(): boolean {
-    return this.hasExited;
+  finish(status: string) {
+    if (this.result) return;
+    this.result = status;
+    this.done.resolve();
   }
 
-  /** The end of what the program wrote to its standard error. */
-  stderr(): string {
+  get gone() {
+    return !!this.result;
+  }
+  stderr() {
     return this.tail.toString();
   }
-
-  /** How the program ended ("exit status 1", "signal: SIGKILL"), once it did;
-   * "" while it runs. */
-  status(): string {
-    if (!this.hasExited) return '';
-    if (this.exitSignal) return `signal: ${this.exitSignal}`;
-    return `exit status ${this.exitCode ?? 0}`;
+  status() {
+    return this.result;
   }
 
-  /** Sends sig to the program's group, falling back to the direct child if
-   * signaling the group fails while the child has not exited yet. */
   signal(sig: NodeJS.Signals): void {
-    const sent = signalGroup(this.pid, sig);
-    if (!sent && !this.hasExited) {
-      try {
-        this.child.kill(sig);
-      } catch {
-        // already gone
-      }
-    }
+    if (!this.ownerExited && this.control.writable && constants.signals[sig]) this.control.write(Buffer.from([constants.signals[sig]]));
   }
 
-  /** Whether a process of the program's group is still there. */
   groupAlive(): boolean {
-    return signalGroup(this.pid, 0);
+    return groupThere(this.pid);
   }
 
-  /** Closes the program's input (its end of stdin). */
   closeInput(): void {
-    this.child.stdin?.end();
-    this.child.stdin?.destroy();
+    if (this.child.stdin?.writable) this.child.stdin.end();
   }
 
-  /** Ends the program's group gracefully, once: its input closes; a program
-   * still there grace later gets SIGTERM, with the rest of its group, and
-   * SIGKILL term after that. A group the program left behind gets the same
-   * from SIGTERM on. The pipes are closed then. Resolves once all of it is
-   * done; every call returns the same promise. */
   stop(t: StopTiming): Promise<void> {
-    this.stopping ??= this.end(t).finally(this.stopped);
-    return this.stopping;
+    return (this.stopping ??= this.end(t).finally(this.stopped));
+  }
+
+  private async descendants(): Promise<boolean> {
+    const groups = await groupMembers([this.pid]);
+    return !groups || !!groups.get(this.pid)?.some((p) => p.pid !== this.pid);
   }
 
   private async end(t: StopTiming): Promise<void> {
     this.closeInput();
-    if (!(await within(this.exited, t.grace))) {
-      this.signal('SIGTERM');
-      if (!(await within(this.exited, t.term))) this.signal('SIGKILL');
-      await this.exited;
-    }
-    // The program is gone; what it started in its group goes too.
-    if (this.groupAlive()) {
+    const exited = await within(this.done.promise, t.grace);
+    if (!this.ownerExited && (!exited || (await this.descendants()))) {
       this.signal('SIGTERM');
       const deadline = Date.now() + t.term;
-      while (this.groupAlive() && Date.now() < deadline) await wait(GROUP_POLL_MS);
-      if (this.groupAlive()) this.signal('SIGKILL');
+      await within(this.done.promise, t.term);
+      while (!this.ownerExited && this.gone && Date.now() < deadline && (await this.descendants())) await wait(GROUP_POLL_MS);
+      if (!this.ownerExited && (!this.gone || (await this.descendants()))) this.signal('SIGKILL');
     }
-    if (!(await within(this.drained, t.drain ?? 1000))) this.child.stderr?.destroy();
+    if ((await within(this.done.promise, 2000)) && this.control.writable) this.control.end(Buffer.from([255]));
+    if (!(await within(this.reaped, 2000))) {
+      // A stuck owner is never permission to signal the agent directly.
+      // Verify and end the owner first. The exit event starts recovery.
+      if (this.ledger?.ownsHolder(this)) this.child.kill('SIGKILL');
+      else this.control.destroy();
+      if (!(await within(this.reaped, 2000))) throw Error('agent holder did not exit');
+    }
+    await this.recovery;
+    this.child.stdin?.destroy();
+    await within(this.drained, t.drain ?? 1000);
     this.child.stdout?.destroy();
     this.child.stderr?.destroy();
   }
 }
 
-/** The processes the host started that have not ended, and the way they
- * are started. With a ledger, each group is on record while it has a
- * process. */
+interface Registry {
+  live: Set<AgentProcess>;
+  closing: AbortController;
+  pending: Set<Promise<AgentProcess>>;
+}
 export class AgentProcesses {
-  private readonly live = new Set<AgentProcess>();
-  private readonly ledger: GroupLedger | null;
+  private readonly registry: Registry;
+  private readonly scope?: SessionScope;
+  private readonly ledger?: GroupLedger;
+  private readonly holder: () => Promise<string>;
 
-  constructor(o: { ledger?: GroupLedger } = {}) {
-    this.ledger = o.ledger ?? null;
+  constructor(o: { ledger?: GroupLedger; holder?: () => Promise<string> } = {}, shared?: { registry: Registry; scope: SessionScope }) {
+    this.registry = shared?.registry ?? { live: new Set(), closing: new AbortController(), pending: new Set() };
+    this.scope = shared?.scope;
+    this.ledger = o.ledger;
+    this.holder = o.holder ?? (async () => developmentHolder());
   }
 
-  /** Runs argv (argv[0] an absolute path) in cwd with env as the whole
-   * environment, in a process group of its own. Rejects when the program
-   * cannot be started. */
-  spawn(argv: string[], o: { cwd: string; env: Record<string, string> }): Promise<AgentProcess> {
-    if (argv.length === 0 || !argv[0]!.startsWith('/')) return Promise.reject(new Error('the program is not an absolute path'));
-    return new Promise((resolve, reject) => {
-      let child: ChildProcess;
-      try {
-        child = spawn(argv[0]!, argv.slice(1), { cwd: o.cwd, env: o.env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
-      } catch (e) {
-        return reject(e as Error);
-      }
-      let settled = false;
-      let earlyExit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        // Kept while its group may hold what it started.
-        const p: AgentProcess = new AgentProcess(child, () => this.settle(p), earlyExit);
-        this.live.add(p);
-        this.ledger?.add(p);
-        void p.exited.then(() => this.settle(p));
-        resolve(p);
-      };
-      // Every error after the start (a signal to a process gone) is passed
-      // over: the process's end is what tells.
-      child.on('error', (e) => {
-        if (settled) return;
-        settled = true;
-        reject(e);
-      });
-      child.once('exit', (code, signal) => {
-        earlyExit = { code, signal };
-        if (!settled && child.pid) finish();
-      });
-      child.once('spawn', finish);
+  forSession(id: string, kind?: string, resume?: string): AgentProcesses {
+    const scope: SessionScope = { session: sessionKey(id) };
+    if (kind && resume) scope.conversation = sessionKey(JSON.stringify([kind, resume]));
+    return new AgentProcesses({ ledger: this.ledger, holder: this.holder }, { registry: this.registry, scope });
+  }
+
+  async bindSession(kind: string, id: string): Promise<void> {
+    if (this.scope && id) await this.ledger?.bind(this.scope, sessionKey(JSON.stringify([kind, id])));
+  }
+
+  async recover(termMs?: number) {
+    await this.ledger?.recover(termMs);
+  }
+
+  spawn(argv: string[], o: SpawnOptions): Promise<AgentProcess> {
+    const closing = this.registry.closing.signal;
+    const signal = o.signal ? AbortSignal.any([closing, o.signal]) : closing;
+    const started = this.start(argv, o, signal);
+    this.registry.pending.add(started);
+    return started.finally(() => this.registry.pending.delete(started));
+  }
+
+  private check(signal: AbortSignal) {
+    signal.throwIfAborted();
+    this.ledger?.check(this.scope);
+  }
+
+  private async start(argv: string[], o: SpawnOptions, signal: AbortSignal): Promise<AgentProcess> {
+    if (!argv[0]?.startsWith('/')) throw new Error('the program is not an absolute path');
+    signal.throwIfAborted();
+    await waitForResult(this.recover(), signal);
+    this.check(signal);
+    const holder = await waitForResult(this.holder(), signal);
+    this.check(signal);
+    const child = spawn(holder, ['--pipe', '--', ...argv], {
+      cwd: o.cwd,
+      env: o.env,
+      stdio: ['pipe', 'pipe', 'pipe', 'pipe', 'pipe'],
+      detached: true,
     });
+    const startup = Promise.withResolvers<AgentProcess>();
+    const control = child.stdio[3] as Writable;
+    const events = child.stdio[4] as Readable;
+    let agent: HolderProcess | undefined;
+    let phase: 'starting' | 'ready' | 'failed' = 'starting';
+    const fail = (error: unknown) => {
+      if (phase === 'failed') return;
+      control?.destroy();
+      if (phase === 'starting') startup.reject(error);
+      phase = 'failed';
+    };
+    const failed = () => phase === 'failed';
+    const abort = () => fail(signal.reason);
+    const reaped = Promise.withResolvers<void>();
+    child.on('error', fail);
+    child.once('close', () => reaped.resolve());
+    child.once('exit', () => {
+      reaped.resolve();
+      if (phase === 'starting') fail(new Error('holder exited before agent ready'));
+    });
+    if (!control || !events) return startup.promise;
+    signal.addEventListener('abort', abort, { once: true });
+    control.on('error', fail);
+    events.on('error', fail);
+    const timer = setTimeout(() => fail(new Error('agent startup timed out')), 10000);
+    void (async () => {
+      for await (const line of createInterface({ input: events })) {
+        if (failed()) return;
+        const [kind, value, signalNumber] = line.split(' ');
+        if (kind === 'pid' && !agent && Number.isSafeInteger(+value) && +value > 1) {
+          const p: HolderProcess = new HolderProcess(child, +value, () => this.settle(p), this.ledger, o.drain);
+          agent = p;
+          this.registry.live.add(p);
+          if (this.ledger) {
+            const committed = this.ledger.add(p, this.scope);
+            if (!committed) throw Error('agent registration failed');
+            await committed;
+          }
+          this.check(signal);
+          if (control.destroyed || !control.writable) throw Error('agent startup interrupted');
+          control.write(Buffer.from([1]));
+        } else if (kind === 'ready' && agent && phase === 'starting') {
+          this.check(signal);
+          phase = 'ready';
+          startup.resolve(agent);
+        } else if (kind === 'exit' && agent) {
+          const name = Object.entries(constants.signals).find(([, number]) => number === +signalNumber)?.[0];
+          agent.finish(name ? 'signal: ' + name : 'exit status ' + value);
+          return;
+        } else throw Error('invalid agent control message');
+      }
+      throw Error('agent control pipe closed');
+    })().catch(fail);
+    try {
+      return await startup.promise;
+    } catch (error) {
+      // Closing the private control channel is the holder's abort. Wait
+      // for its child to be gone before the caller retries this session.
+      child.stdin?.destroy();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      if (!(await within(reaped.promise, 5000)) && agent) await agent.stop({ grace: 0, term: 1000, drain: 0 });
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', abort);
+    }
   }
-
   /** Lets p go once it is gone with its group. */
   private settle(p: AgentProcess): boolean {
     if (!p.gone || p.groupAlive()) return false;
-    this.live.delete(p);
+    this.registry.live.delete(p);
     this.ledger?.remove(p);
     return true;
   }
 
   /** Sends sig to the group of every process started that is not known to
    * be gone with its group. */
-  signal(sig: NodeJS.Signals): void {
-    for (const p of [...this.live]) if (!this.settle(p)) p.signal(sig);
+  signal(sig: NodeJS.Signals, pid?: number): void {
+    for (const p of [...this.registry.live]) if ((pid === undefined || pid === p.pid) && !this.settle(p)) p.signal(sig);
   }
 
   /** The processes not known to be gone with their groups. */
   get size(): number {
-    for (const p of [...this.live]) this.settle(p);
-    return this.live.size;
+    for (const p of [...this.registry.live]) this.settle(p);
+    return this.registry.live.size;
   }
 
   /** The host ends, its agents ended: the records of the groups gone within
    * waitMs go (GroupLedger.close). */
-  async close(waitMs?: number): Promise<void> {
-    for (const p of [...this.live]) this.settle(p);
+  async close(waitMs?: number, timing: StopTiming = { grace: 1000, term: 2000 }): Promise<void> {
+    this.registry.closing.abort(Error('agent registry closed'));
+    await Promise.allSettled([...this.registry.pending]);
+    await Promise.allSettled([...this.registry.live].map((p) => p.stop(timing)));
     await this.ledger?.close(waitMs);
   }
 }

@@ -15,6 +15,7 @@ import { bindSessionReads } from './session';
 import { bindReports, applySnapshot, fetchSnapshot, useUsage } from './state';
 import { UsageStatusItem } from './StatusItem';
 import { UsagePanel } from './UsagePanel';
+import { bindUsageWork } from './work';
 import './usage.css';
 
 function unpricedModelsOf(cost?: CostReport): readonly string[] {
@@ -41,6 +42,7 @@ export const usagePlugin: PluginDef = {
   activate(ctx) {
     bindReports(ctx);
     bindSessionReads(ctx);
+    ctx.onDeactivate(bindUsageWork(ctx.signal));
     const useUnpriced = create<UnpricedModelsState>(() => ({ models: unpricedModelsOf(useUsage.getState().cost) }));
     ctx.onDeactivate(
       useUsage.subscribe((next, prev) => {

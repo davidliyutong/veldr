@@ -18,7 +18,7 @@ const arch = process.env.DESKTOP_ARCH || process.arch;
 if (!['arm64', 'x64'].includes(arch)) throw new Error(`Unsupported architecture: ${arch}`);
 
 // Stage 2 inputs staged in ../dist/desktop-stage by scripts/desktop.sh:
-//   - bin/<slug>[.exe]: the Stage 1 compiled Bun hub executable for this
+//   - bin/<slug>[.exe]: the Stage 1 core executable for this
 //     desktop OS and architecture (placed in Contents/Helpers/<slug> on
 //     macOS so Hardened Runtime signs it with JIT entitlements, and in
 //     resources/bin/ on Linux and Windows);
@@ -65,13 +65,10 @@ function homepage() {
 
 const isMac = process.env.DESKTOP_OS === 'mac' || (!process.env.DESKTOP_OS && process.platform === 'darwin');
 const hasAiRuntime = existsSync(join(__dirname, `${STAGE}/ai-runtime`));
-// The transport helpers of native/ (scripts/desktop.sh stages them beside the
-// hub): on macOS in Contents/Helpers like the hub, elsewhere in resources/bin.
-const macTransportFiles = isMac
-  ? ['rtc', 'quic']
-      .filter((h) => existsSync(join(__dirname, `${STAGE}/bin/${slug}-${h}`)))
-      .map((h) => ({ from: `${STAGE}/bin/${slug}-${h}`, to: `Helpers/${slug}-${h}` }))
-  : [];
+// The core Rust N-API addon built from native/ (scripts/desktop.sh stages it
+// beside the hub as <slug>-native.node): on macOS in Contents/Helpers like the
+// hub, elsewhere in resources/bin.
+const macNativeAddonFile = isMac ? [{ from: `${STAGE}/bin/${slug}-native.node`, to: `Helpers/${slug}-native.node` }] : [];
 const nonMacBinResource = isMac ? [] : [{ from: `${STAGE}/bin`, to: 'bin' }];
 const nonMacAiRuntimeResource = !isMac && hasAiRuntime ? [{ from: `${STAGE}/ai-runtime`, to: 'ai-runtime' }] : [];
 // macOS treats Contents/Helpers/ as a nested code-only directory: every file
@@ -98,6 +95,7 @@ module.exports = {
     'dist/main.cjs',
     'dist/preload.cjs',
     'dist/frames.cjs',
+    'dist/grant.cjs',
     'dist/extension-host.cjs',
     'assets/icon.png',
     'package.json',
@@ -133,8 +131,10 @@ module.exports = {
       'dist/main.cjs',
       'dist/preload.cjs',
       'dist/frames.cjs',
+      'dist/grant.cjs',
       'dist/extension-host.cjs',
       hubFile,
+      `${STAGE}/bin/${slug}-native.node`,
       `${STAGE}/machines/SHA256SUMS`,
       `${STAGE}/licenses/herdr-core/LICENSE`,
       `${STAGE}/ui/index.html`,
@@ -164,7 +164,7 @@ module.exports = {
     entitlementsInherit: 'entitlements.mac.plist',
     extraFiles: [
       { from: `${STAGE}/bin/${slug}`, to: `Helpers/${slug}` },
-      ...macTransportFiles,
+      ...macNativeAddonFile,
       ...macAiRuntimeFile,
       ...(withHelper
         ? [

@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { withTestRoot } from '@workspace/ui/testing/teardown';
 import { trackWindow } from '@workspace/ui/window';
-import { startVisiblePolling, useMinuteClock, useSecondTick } from '@workspace/ui/scheduler';
+import { startKeepAlive, startPeriodicTask, startVisiblePolling, useMinuteClock, useSecondTick } from '@workspace/ui/scheduler';
 
 function setVisibility(state: 'visible' | 'hidden', dispatch = true) {
   Object.defineProperty(document, 'visibilityState', { value: state, configurable: true });
@@ -254,5 +254,182 @@ describe('shared clocks', () => {
     await render(true, true);
     ui.unmount();
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('startKeepAlive', () => {
+  it('continues ticking while hidden, syncs on wake (hidden -> visible), and never overlaps async ticks', async () => {
+    let calls = 0;
+    let release: (() => void) | undefined;
+    const stop = startKeepAlive(1000, () => {
+      calls++;
+      if (calls === 4) {
+        return new Promise<void>((r) => {
+          release = r;
+        });
+      }
+      return undefined;
+    });
+
+    expect(calls).toBe(0);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(calls).toBe(1);
+
+    // Hide page: timer stays armed and keeps firing while hidden.
+    setVisibility('hidden');
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(calls).toBe(3);
+
+    // Wake (hidden -> visible) triggers an immediate wake sync (runOnWake default true).
+    setVisibility('visible');
+    expect(calls).toBe(4);
+    expect(release).toBeDefined();
+
+    // While tick #4 is in-flight, timers and visibility flips never start a concurrent tick.
+    await vi.advanceTimersByTimeAsync(5000);
+    setVisibility('hidden');
+    setVisibility('visible');
+    expect(calls).toBe(4);
+
+    // Completing tick #4 re-arms cleanly at 1000ms.
+    release!();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(calls).toBe(5);
+
+    // Spurious visibilitychange while already visible does not fire an extra wake tick.
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(calls).toBe(5);
+
+    stop();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(calls).toBe(5);
+  });
+
+  it('honors immediate, runOnWake: false, error resilience, and AbortSignal', async () => {
+    const ac = new AbortController();
+    let calls = 0;
+    startKeepAlive(
+      1000,
+      () => {
+        calls++;
+        if (calls === 2) return Promise.reject(new Error('transient'));
+        return undefined;
+      },
+      { immediate: true, runOnWake: false, signal: ac.signal },
+    );
+
+    expect(calls).toBe(1);
+    setVisibility('hidden');
+    setVisibility('visible');
+    // runOnWake: false does not run extra tick on wake.
+    expect(calls).toBe(1);
+
+    // Rejected tick still re-arms next tick.
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(calls).toBe(2);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(calls).toBe(3);
+
+    ac.abort();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(calls).toBe(3);
+
+    // Pre-aborted signal does nothing.
+    const late = vi.fn();
+    startKeepAlive(1000, late, { immediate: true, signal: ac.signal });
+    expect(late).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('startPeriodicTask', () => {
+  it('preserves absolute nextDueAt across hide/show without resetting countdown and fires immediately when overdue', async () => {
+    let calls = 0;
+    const stop = startPeriodicTask(10_000, () => {
+      calls++;
+    });
+
+    // Advance 6s, then hide for 2s (total 8s < 10s deadline).
+    await vi.advanceTimersByTimeAsync(6000);
+    setVisibility('hidden');
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(calls).toBe(0);
+
+    // Show at t=8s: arms ONLY the remaining 2s (not a fresh 10s!).
+    setVisibility('visible');
+    expect(calls).toBe(0);
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(calls).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toBe(1);
+
+    // Next due at t=20s. Hide at t=15s and stay hidden until t=25s (overdue!).
+    await vi.advanceTimersByTimeAsync(5000);
+    setVisibility('hidden');
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(calls).toBe(1);
+
+    // Returning to visible while overdue fires immediately!
+    setVisibility('visible');
+    expect(calls).toBe(2);
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Next run is 10s after the overdue completion (t=35s).
+    await vi.advanceTimersByTimeAsync(9999);
+    expect(calls).toBe(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toBe(3);
+
+    stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('supports pauseWhenHidden: false, non-overlapping async execution, and AbortSignal cancellation', async () => {
+    const ac = new AbortController();
+    let calls = 0;
+    let release: (() => void) | undefined;
+    startPeriodicTask(
+      2000,
+      () => {
+        calls++;
+        if (calls === 2) {
+          return new Promise<void>((r) => {
+            release = r;
+          });
+        }
+        return undefined;
+      },
+      { pauseWhenHidden: false, signal: ac.signal },
+    );
+
+    setVisibility('hidden');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(calls).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(calls).toBe(2);
+
+    // While run #2 is in-flight, advancing time does not overlap.
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(calls).toBe(2);
+
+    release!();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(calls).toBe(3);
+
+    ac.abort();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(calls).toBe(3);
   });
 });

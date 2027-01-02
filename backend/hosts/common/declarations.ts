@@ -17,7 +17,6 @@ import { declarations as plugin_usage } from '../../../plugins/usage/hub/declara
 import { declarations as plugin_vault } from '../../../plugins/vault/hub/declarations.ts';
 import { declarations as plugin_agents } from '../../../plugins/agents/hub/declarations.ts';
 import { declarations as plugin_chat } from '../../../plugins/chat/hub/declarations.ts';
-import { declarations as plugin_history } from '../../../plugins/history/hub/declarations.ts';
 import { declarations as plugin_ai } from '../../../plugins/ai/hub/declarations.ts';
 import { declarations as plugin_whiteboard } from '../../../plugins/whiteboard/hub/declarations.ts';
 import { declarations as plugin_databases } from '../../../plugins/databases/hub/declarations.ts';
@@ -42,7 +41,6 @@ export const declarations: readonly Declarations[] = [
   plugin_vault,
   plugin_agents,
   plugin_chat,
-  plugin_history,
   plugin_ai,
   plugin_whiteboard,
   plugin_databases,

@@ -21,6 +21,7 @@ import { VaultPanel, passStrength } from '../VaultPanel';
 import { VaultDialogs } from '../Transfer';
 import { SetupGuide } from '../SetupGuide';
 import { errorText, isVaultUnlocked, loadVault, unlockVault, useVault, vaultApi, VaultError } from '../api';
+import { vaultWork } from '../work';
 import { mcpCommand, setupSnippets } from '../setup';
 
 interface Call {
@@ -577,5 +578,166 @@ describe('vault', () => {
     } finally {
       platform.dispose();
     }
+  });
+
+  it('never caches revealed plaintext in vaultWork, clears on lock/unmount, discards late reveals, and toasts post-unmount failures', async () => {
+    useStore.setState({ toasts: [] });
+    await ui.renderAsync(inPanel(VaultPanel));
+    await flush();
+    await unlock();
+
+    // Reveal GITHUB_TOKEN while mounted and unlocked: vaultWork NEVER caches plaintext.
+    const revealBtn = () => row('GITHUB_TOKEN').querySelector<HTMLButtonElement>('[data-action="reveal"]')!;
+    await act(async () => revealBtn().click());
+    const ask1 = useDialog.getState().current;
+    await act(async () => {
+      if (ask1?.kind === 'confirm') ask1.resolve(true);
+    });
+    await flush();
+    expect(ui.host.querySelector('.vault-value')?.textContent).toContain('ghp_secret');
+    expect(vaultWork.get('vars:release:reveal:GITHUB_TOKEN')).toBeUndefined();
+    expect(vaultWork.getState()).toEqual({});
+    expect(JSON.stringify(vaultWork.getState())).not.toContain('ghp_secret');
+
+    // Locking the vault clears revealed values immediately.
+    await act(async () => {
+      useVault.setState((s) => ({ status: s.status ? { ...s.status, locked: true } : undefined }));
+    });
+    expect(ui.host.querySelector('.vault-value')).toBeNull();
+
+    // Unlock again and start a reveal that settles AFTER the vault locks -> plaintext discarded.
+    await act(async () => {
+      useVault.setState((s) => ({ status: s.status ? { ...s.status, locked: false } : undefined }));
+    });
+    let resolveLateLock!: (v: { value: string }) => void;
+    const revealSpy = vi.spyOn(vaultApi, 'reveal').mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveLateLock = resolve;
+        }),
+    );
+    await act(async () => revealBtn().click());
+    const ask2 = useDialog.getState().current;
+    await act(async () => {
+      if (ask2?.kind === 'confirm') ask2.resolve(true);
+    });
+    await flush();
+    expect(vaultWork.isRunning('vars:release:reveal:GITHUB_TOKEN')).toBe(true);
+    expect(JSON.stringify(vaultWork.getState())).not.toContain('ghp_late_lock');
+    // Lock before reveal settles.
+    await act(async () => {
+      useVault.setState((s) => ({ status: s.status ? { ...s.status, locked: true } : undefined }));
+    });
+    await act(async () => resolveLateLock({ value: 'ghp_late_lock' }));
+    await flush();
+    expect(ui.host.querySelector('.vault-value')).toBeNull();
+    expect(vaultWork.get('vars:release:reveal:GITHUB_TOKEN')).toBeUndefined();
+    expect(vaultWork.getState()).toEqual({});
+
+    // Unlock again and start a reveal that settles AFTER VaultPanel unmounts -> plaintext discarded.
+    await act(async () => {
+      useVault.setState((s) => ({ status: s.status ? { ...s.status, locked: false } : undefined }));
+    });
+    let resolveLateUnmount!: (v: { value: string }) => void;
+    revealSpy.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveLateUnmount = resolve;
+        }),
+    );
+    await act(async () => revealBtn().click());
+    const ask3 = useDialog.getState().current;
+    await act(async () => {
+      if (ask3?.kind === 'confirm') ask3.resolve(true);
+    });
+    await flush();
+    ui.unmount();
+    await act(async () => resolveLateUnmount({ value: 'ghp_late_unmount' }));
+    await flush();
+    expect(vaultWork.get('vars:release:reveal:GITHUB_TOKEN')).toBeUndefined();
+    expect(vaultWork.getState()).toEqual({});
+
+    // Remounting shows no cached secret value.
+    await ui.renderAsync(inPanel(VaultPanel));
+    await flush();
+    expect(ui.host.querySelector('.vault-value')).toBeNull();
+
+    // A reveal failure after unmount surfaces a localized toast with NO secret text.
+    let rejectReveal!: (err: unknown) => void;
+    revealSpy.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectReveal = reject;
+        }),
+    );
+    useStore.setState({ toasts: [] });
+    await act(async () => revealBtn().click());
+    const ask4 = useDialog.getState().current;
+    await act(async () => {
+      if (ask4?.kind === 'confirm') ask4.resolve(true);
+    });
+    await flush();
+    ui.unmount();
+    await act(async () => rejectReveal(new VaultError('vault_locked', 'NEVER_LEAK_SECRET')));
+    await flush();
+    expect(useStore.getState().toasts).toContainEqual(expect.objectContaining({ msg: t('vault.error.vault_locked'), kind: 'error' }));
+    expect(JSON.stringify(useStore.getState().toasts)).not.toContain('NEVER_LEAK_SECRET');
+    expect(vaultWork.getState()).toEqual({});
+    revealSpy.mockRestore();
+  });
+
+  it('surfaces unlock and variable delete errors via global toast when VaultPanel unmounts mid-flight', async () => {
+    useStore.setState({ toasts: [] });
+    await ui.renderAsync(inPanel(VaultPanel));
+    await flush();
+
+    // Unlock fails after VaultPanel unmounts -> error toast fires.
+    let rejectUnlock!: (err: unknown) => void;
+    const unlockSpy = vi.spyOn(vaultApi, 'unlock').mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectUnlock = reject;
+        }),
+    );
+    const field = ui.host.querySelector<HTMLInputElement>(`.vault-gate input[aria-label="${t('vault.passphrase')}"]`)!;
+    await act(async () => type(field, 'bad-pass'));
+    await act(async () => ui.host.querySelector<HTMLButtonElement>('.vault-gate button[type="submit"]')!.click());
+    await flush();
+    expect(vaultWork.isRunning('gate:unlock')).toBe(true);
+    ui.unmount();
+    await act(async () => rejectUnlock(new VaultError('wrong_passphrase')));
+    await flush();
+    expect(useStore.getState().toasts).toContainEqual(expect.objectContaining({ msg: t('vault.error.wrong_passphrase'), kind: 'error' }));
+    expect(vaultWork.getState()).toEqual({});
+    unlockSpy.mockRestore();
+
+    // Variable delete fails after VaultPanel unmounts -> error toast fires.
+    useStore.setState({ toasts: [] });
+    await ui.renderAsync(inPanel(VaultPanel));
+    await flush();
+    await unlock();
+    let rejectDelete!: (err: unknown) => void;
+    const deleteSpy = vi.spyOn(vaultApi, 'removeMany').mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectDelete = reject;
+        }),
+    );
+    await act(async () => void row('GITHUB_TOKEN').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+    const delItem = (useMenu.getState().menu?.entries ?? []).filter(isItem).find((i) => i.label === t('vault.delete'))!;
+    act(() => useMenu.setState({ menu: undefined }));
+    await act(async () => delItem.run!());
+    const ask = useDialog.getState().current;
+    await act(async () => {
+      if (ask?.kind === 'confirm') ask.resolve(true);
+    });
+    await flush();
+    expect(vaultWork.isRunning('vars:remove')).toBe(true);
+    ui.unmount();
+    await act(async () => rejectDelete(new VaultError('failed')));
+    await flush();
+    expect(useStore.getState().toasts).toContainEqual(expect.objectContaining({ msg: t('vault.error.failed'), kind: 'error' }));
+    expect(vaultWork.getState()).toEqual({});
+    deleteSpy.mockRestore();
   });
 });

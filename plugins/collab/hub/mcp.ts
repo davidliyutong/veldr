@@ -7,7 +7,7 @@ import { Fail } from '../../../backend/plugin-api/errors.ts';
 import type { Client } from '../../../backend/plugin-api/http.ts';
 import { NAME } from '../../../backend/plugin-api/brand.ts';
 import { VERSION } from '../../../backend/plugin-api/agentproto.ts';
-import { COLLAB_MCP_SERVER_NAME, COLLAB_TOOL_NAMES } from '../protocol.ts';
+import { COLLAB_MCP_SERVER_NAME, COLLAB_TOOL_NAMES } from '../../../backend/plugin-api/agents.ts';
 import type { CollabService } from './service.ts';
 import { BROWSER_CDP_ACTIONS, FIRST_WAVE_AGENT_KINDS, MESSAGE_PRIORITIES } from '../shared/types.ts';
 
@@ -386,10 +386,10 @@ export const COLLAB_TOOLS: readonly Tool[] = [
   },
 ];
 
-// Verify at module load that COLLAB_TOOLS stays in lockstep with protocol.ts COLLAB_TOOL_NAMES.
+// Verify at module load that COLLAB_TOOLS stays in lockstep with managedMcp.ts COLLAB_TOOL_NAMES.
 for (const tool of COLLAB_TOOLS) {
   if (!COLLAB_TOOL_NAMES.has(tool.name)) {
-    throw new Error(`collab/mcp: tool '${tool.name}' missing from collab/protocol.ts COLLAB_TOOL_NAMES`);
+    throw new Error(`collab/mcp: tool '${tool.name}' missing from managedMcp.ts COLLAB_TOOL_NAMES`);
   }
 }
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Stage 2: The Electron desktop app on macOS, Windows and Linux.
 #
-# Runs the Stage 1 compiled Bun hub executable (`<slug> desktop`) directly
+# Runs the Stage 1 core executable (`<slug> desktop`) directly
 # and bundles all 6 Stage 1 machine release archives (<slug>-<platform>.tar.gz
 # + SHA256SUMS) into the app (release and dev alike), so Desktop and CLI
 # share the exact same hub runtime and remote deployment binaries. The app
@@ -55,10 +55,6 @@ case "$DESKTOP_ARCH" in
   arm64|x64) ;;
   *) echo "ARCH must be arm64 or x64" >&2; exit 2 ;;
 esac
-if [[ "$os" == win && "$DESKTOP_ARCH" != x64 ]]; then
-  echo "The Windows app is built for x64." >&2
-  exit 2
-fi
 if [[ "$os" != "$host" && "$mode" != build && "$mode" != app ]]; then
   echo "Installers and development runs are built on their own system ($os)." >&2
   exit 2
@@ -128,6 +124,9 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
     cp "$archives_dir/$slug-$k.tar.gz" "$stage/machines/$slug-$k.tar.gz"
   done
 
+  pnpm -C backend install --frozen-lockfile
+  bun backend/scripts/verify-desktop.ts archives
+
   # Extract third-party licenses from a Stage 1 archive so Stage 2 needs no
   # separate backend build when STAGE1_ARCHIVES is supplied.
   ref_pkg="$slug-linux-amd64"
@@ -138,7 +137,7 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
   cp -R "$tmp_lic/$ref_pkg/licenses/encoder" "$stage/licenses/encoder"
   rm -rf "$tmp_lic"
 
-  # Place this desktop target's Stage 1 compiled Bun hub executable.
+  # Place this desktop target's Stage 1 core executable.
   # Unless STAGE1_HUB_EXE is explicitly given, POSIX targets always extract
   # the hub from the selected Stage 1 archive so an older dist/<slug>-<key>
   # from a previous local build cannot be mixed with newer machine archives.
@@ -150,7 +149,7 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
       chmod 755 "$stage/bin/$slug"
     fi
   elif [[ "$os" == win ]]; then
-    cp "dist/$slug-windows-amd64.exe" "$stage/bin/$slug.exe"
+    cp "dist/$slug-windows-$cpu.exe" "$stage/bin/$slug.exe"
   else
     hub_os=$([[ "$os" == mac ]] && echo darwin || echo linux)
     hub_key="$hub_os-$cpu"
@@ -158,32 +157,27 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
     chmod 755 "$stage/bin/$slug"
   fi
 
-  # The WebRTC and QUIC transport helpers built from native/
-  # (native/build.sh), beside the hub as <slug>-rtc[.exe] and
-  # <slug>-quic[.exe], checked against SHA256SUMS of their directory
-  # (STAGE1_NATIVE, default dist/native). Installers need them; app and dev
-  # builds go on without (no Cloud WebRTC, no QUIC to machines).
+  # The core Rust N-API addon built from native/ (native/build.sh), staged
+  # beside the hub as <slug>-native.node and checked against SHA256SUMS of
+  # STAGE1_NATIVE (default dist/native). The private stdio link needs it.
   case "$os" in
-    mac) native_plat="darwin-$cpu"; native_ext="" ;;
-    win) native_plat="windows-$cpu"; native_ext=".exe" ;;
-    *) native_plat="linux-$cpu"; native_ext="" ;;
+    mac) native_plat="darwin-$cpu" ;;
+    win) native_plat="windows-$cpu" ;;
+    *) native_plat="linux-$cpu" ;;
   esac
   native_dir=${STAGE1_NATIVE:-dist/native}
-  for helper in rtc quic; do
-    src="$native_dir/$helper-$native_plat$native_ext"
-    dst="$stage/bin/$slug-$helper$native_ext"
-    want=$(awk -v f="$helper-$native_plat$native_ext" '$2 == f {print $1}' "$native_dir/SHA256SUMS" 2>/dev/null || true)
-    if [[ -f "$src" && -n "$want" && "$(sha256_of "$src")" == "$want" ]]; then
-      echo "==> staging $helper helper from $src"
-      cp "$src" "$dst"
-      [[ "$os" == win ]] || chmod 755 "$dst"
-    elif [[ "$mode" == dist || -n "${STAGE1_NATIVE:-}" ]]; then
-      echo "$src is missing or not the one $native_dir/SHA256SUMS records; run native/build.sh release" >&2
-      exit 2
-    else
-      echo "warning: no $helper helper in $native_dir (run native/build.sh release $helper); the app goes without it" >&2
-    fi
-  done
+  native_file="native-$native_plat.node"
+  src="$native_dir/$native_file"
+  dst="$stage/bin/$slug-native.node"
+  want=$(awk -v f="$native_file" '$2 == f {print $1}' "$native_dir/SHA256SUMS" 2>/dev/null || true)
+  if [[ -f "$src" && -n "$want" && "$(sha256_of "$src")" == "$want" ]]; then
+    echo "==> staging native addon from $src"
+    cp "$src" "$dst"
+    [[ "$os" == win ]] || chmod 755 "$dst"
+  else
+    echo "$src is missing or not the one $native_dir/SHA256SUMS records; run native/build.sh release" >&2
+    exit 2
+  fi
 
   # Hub-only local AI runtime (llama.cpp + sherpa-onnx workers).
   # Precedence (unless SKIP_AI_RUNTIME=1 and STAGE1_AI_RUNTIME is unset):
@@ -231,21 +225,24 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
       echo "==> staging Hub AI runtime from $archives_dir/$slug-ai-runtime-$ai_plat.tar.gz"
       mkdir -p "$stage/ai-runtime"
       tar -xzf "$archives_dir/$slug-ai-runtime-$ai_plat.tar.gz" -C "$stage/ai-runtime"
-    else
+    elif bun -e "import { AI_RUNTIME_PLATFORMS } from './backend/shared/ai-runtime/manifest.ts'; process.exit((AI_RUNTIME_PLATFORMS as readonly string[]).includes(process.argv[1] ?? '') ? 0 : 1)" "$ai_plat"; then
       echo "==> fetching pinned Hub AI runtime ($ai_plat)"
       bun backend/scripts/fetch-deps.ts --only ai-runtime --platform "$ai_plat"
       echo "==> staging Hub AI runtime from dist/deps/ai-runtime/$ai_plat"
       cp -RP "dist/deps/ai-runtime/$ai_plat" "$stage/ai-runtime"
+    else
+      echo "==> skipping Hub AI runtime ($ai_plat not in AI_RUNTIME_PLATFORMS)"
     fi
   fi
 
   # The shell's bundle takes the hub's shared modules (hublink's transports
   # among them), which resolve their packages from backend/node_modules.
-  pnpm -C backend install --frozen-lockfile
   bash scripts/install-client-packages.sh desktop
   pnpm -C desktop install --frozen-lockfile
   pnpm -C desktop build
 fi
+
+bun backend/scripts/verify-desktop.ts stage
 
 # Signing secrets the release workflow passes are empty when they are not
 # set; electron-builder would take an empty CSC_LINK as a path (the current
@@ -261,22 +258,30 @@ case "$mode" in
     hub_bin_var="${env_prefix}HUB_BIN"
     agent_dir_var="${env_prefix}AGENT_DIR"
     ai_runtime_var="${env_prefix}AI_RUNTIME_DIR"
-    rtc_bin_var="${env_prefix}RTC_BIN"
+    native_addon_var="${env_prefix}NATIVE_ADDON"
     hub_exe="$slug$([[ "$os" == win ]] && echo .exe || true)"
-    rtc_exe="$slug-rtc$([[ "$os" == win ]] && echo .exe || true)"
+    native_addon="$slug-native.node"
     export "${hub_bin_var}=${!hub_bin_var:-$PWD/$stage/bin/$hub_exe}"
     export "${agent_dir_var}=${!agent_dir_var:-$PWD/$stage/machines}"
     if [[ -d "$PWD/$stage/ai-runtime" ]]; then
       export "${ai_runtime_var}=${!ai_runtime_var:-$PWD/$stage/ai-runtime}"
     fi
-    if [[ -f "$PWD/$stage/bin/$rtc_exe" ]]; then
-      export "${rtc_bin_var}=${!rtc_bin_var:-$PWD/$stage/bin/$rtc_exe}"
+    if [[ -f "$PWD/$stage/bin/$native_addon" ]]; then
+      export "${native_addon_var}=${!native_addon_var:-$PWD/$stage/bin/$native_addon}"
     fi
     pnpm -C desktop start
     ;;
   app|install) "${builder[@]}" --dir ;;
   dist) "${builder[@]}" ;;
 esac
+if [[ "$mode" == app || "$mode" == install || "$mode" == dist ]]; then
+  unset CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_TEAM_ID APPLE_APP_SPECIFIC_PASSWORD
+  bun backend/scripts/verify-desktop.ts packaged
+  if [[ "$mode" == dist ]]; then
+    app_version=$(node -p "require('./desktop/electron-builder.cjs').extraMetadata.version")
+    bun backend/scripts/verify-desktop.ts installers "$app_version"
+  fi
+fi
 [[ "$mode" == install ]] || exit 0
 
 name=$(sed -n "s/^export const NAME = '\\(.*\\)';$/\\1/p" backend/shared/lib/brand.ts)

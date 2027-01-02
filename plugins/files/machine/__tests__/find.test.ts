@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Pending } from '../../../../backend/shared/lib/wait.ts';
 import type { DirEntry, Kind, TypedFolder } from '../../../../backend/machine/sys/dirnames.ts';
-import { findFiles } from '../find.ts';
+import type { FilterMatch } from '../../protocol.ts';
+import { filterFiles, findFiles, type FilterOptions } from '../find.ts';
 
 const dirs: string[] = [];
 function makeTree(): string {
@@ -34,6 +35,19 @@ function makeTree(): string {
 afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
+
+/** What the explorer's filter tells, as one answer. */
+async function filter({ dir, ...o }: Omit<FilterOptions, 'found'>) {
+  const matches: Array<FilterMatch & { rel: string; name: string }> = [];
+  const end = await filterFiles({
+    dir,
+    ...o,
+    found: async (more) => {
+      for (const m of more) matches.push({ ...m, rel: m.path.slice(dir.length + 1), name: m.path.slice(m.path.lastIndexOf('/') + 1) });
+    },
+  });
+  return { matches, end };
+}
 
 describe('findFiles', () => {
   test('respects .gitignore, skips node_modules/.git/symlinks, and ranks matches', async () => {
@@ -94,45 +108,47 @@ describe('findFiles', () => {
     writeFileSync(join(root, 'a/b/c/deep/.env.local'), '');
 
     // Whole-project substring filename search finds unexpanded deeply nested files,
-    // including gitignored files not excluded by files.exclude, while skipping .git and hidden files by default.
-    const sub = await findFiles({ dir: root, query: 'widget', match: 'name' });
+    // skipping ignored files, .git and hidden files by default.
+    const sub = await filter({ dir: root, query: 'widget' });
     expect(sub.matches.map((m) => m.rel)).toEqual(['a/b/c/deep/Widget12.tsx']);
 
-    const gitignored = await findFiles({ dir: root, query: 'debug.log', match: 'name' });
-    expect(gitignored.matches.map((m) => m.rel)).toEqual(['debug.log']);
+    const gitignored = await filter({ dir: root, query: 'debug.log' });
+    expect(gitignored.matches).toEqual([]);
+    const included = await filter({ dir: root, query: 'debug.log', noIgnore: true });
+    expect(included.matches.map((m) => m.rel)).toEqual(['debug.log']);
 
     // Regex matching on filenames (case-insensitive) and path patterns (when containing /).
-    const rx = await findFiles({ dir: root, query: '^(button.*|widget\\d+)\\.tsx$', match: 'name', regex: true });
+    const rx = await filter({ dir: root, query: '^(button.*|widget\\d+)\\.tsx$', regex: true });
     expect(rx.matches.map((m) => m.rel).sort()).toEqual([
       'a/b/c/deep/Widget12.tsx',
       'src/components/Button.tsx',
       'src/components/ButtonGroup.tsx',
     ]);
 
-    const pathRx = await findFiles({ dir: root, query: 'components/.*\\.tsx$', match: 'name', regex: true });
+    const pathRx = await filter({ dir: root, query: 'components/.*\\.tsx$', regex: true });
     expect(pathRx.matches.map((m) => m.rel).sort()).toEqual(['src/components/Button.tsx', 'src/components/ButtonGroup.tsx']);
 
     // Hidden files are skipped unless hidden: true, and exclude globs filter both files and folders.
-    const noHidden = await findFiles({ dir: root, query: '^\\.env', match: 'name', regex: true, hidden: false });
+    const noHidden = await filter({ dir: root, query: '^\\.env', regex: true, hidden: false });
     expect(noHidden.matches).toEqual([]);
-    const withHidden = await findFiles({ dir: root, query: '^\\.env', match: 'name', regex: true, hidden: true });
+    const withHidden = await filter({ dir: root, query: '^\\.env', regex: true, hidden: true });
     expect(withHidden.matches.map((m) => m.rel)).toEqual(['a/b/c/deep/.env.local']);
 
-    const excludedRes = await findFiles({
+    const excludedRes = await filter({
       dir: root,
       query: '\\.tsx$',
-      match: 'name',
+
       regex: true,
       exclude: ['.git', 'components'],
     });
     expect(excludedRes.matches.map((m) => m.rel)).toEqual(['a/b/c/deep/Widget12.tsx']);
 
     // Symlinks are never followed even in name mode.
-    const links = await findFiles({ dir: root, query: 'link.md', match: 'name' });
+    const links = await filter({ dir: root, query: 'link.md' });
     expect(links.matches).toEqual([]);
 
     // Invalid regex fails with 400 bad_regex.
-    await expect(findFiles({ dir: root, query: '[unclosed', match: 'name', regex: true })).rejects.toMatchObject({
+    await expect(filter({ dir: root, query: '[unclosed', regex: true })).rejects.toMatchObject({
       code: 'bad_regex',
       status: 400,
     });
@@ -143,10 +159,10 @@ describe('findFiles', () => {
     try {
       writeFileSync(join(root, `${'a'.repeat(64)}b`), '');
       const started = performance.now();
-      const res = await findFiles({ dir: root, query: '(a+)+$', match: 'name', regex: true });
+      const res = await filter({ dir: root, query: '(a+)+$', regex: true });
       expect(performance.now() - started).toBeLessThan(1000);
       expect(res.matches).toEqual([]);
-      await expect(findFiles({ dir: root, query: '(?<=a)b', match: 'name', regex: true })).rejects.toMatchObject({
+      await expect(filter({ dir: root, query: '(?<=a)b', regex: true })).rejects.toMatchObject({
         code: 'bad_regex',
       });
     } finally {
@@ -170,7 +186,7 @@ describe('findFiles', () => {
     expect(fuzzy.matches.map((m) => m.name)).toContain(evilFile);
 
     const t1 = performance.now();
-    const named = await findFiles({ dir: root, query: 'aaa', match: 'name', exclude: [evilGlob] });
+    const named = await filter({ dir: root, query: 'aaa', exclude: [evilGlob] });
     expect(performance.now() - t1).toBeLessThan(1000);
     expect(named.matches.map((m) => m.name)).toContain(evilFile);
 
@@ -180,10 +196,10 @@ describe('findFiles', () => {
     writeFileSync(join(root, 'xby'), '');
     writeFileSync(join(root, 'xay'), '');
     writeFileSync(join(root, 'x\\y'), '');
-    const res = await findFiles({
+    const res = await filter({
       dir: root,
       query: 'x',
-      match: 'name',
+
       exclude: ['x[\\]]y', 'x[a\\-z]y', 'x[\\\\]y'],
     });
     expect(res.matches.map((m) => m.name)).toEqual(['xby']);
@@ -215,7 +231,7 @@ describe('bounds', () => {
     // A folder of a million names, made up as they are read.
     const asked: number[] = [];
     const huge = madeUp(asked);
-    const r = await findFiles({ dir: root, query: 'f', match: 'name', maxVisited: 100, opendir: async () => huge });
+    const r = await findFiles({ dir: root, query: 'f', maxVisited: 100, opendir: async () => huge });
     expect(r.truncated).toBe(true);
     // The bound, and the one more name that says there is more.
     expect(asked.reduce((a, b) => a + b, 0)).toBe(101);
@@ -229,13 +245,61 @@ describe('bounds', () => {
     expect([first.matches.map((m) => m.name), first.truncated]).toEqual([['a'], true]);
   });
 
+  test("the explorer's filter tells everything, in batches it waits for, however much there is", async () => {
+    const root = mkdtempSync(join(tmpdir(), 'veldr-find-'));
+    dirs.push(root);
+    const n = 60_000;
+    const names = Array.from({ length: n }, (_, i): [string, Kind] => [`f${i}`, 'file']);
+    const batches: number[] = [];
+    let telling = false;
+    const end = await filterFiles({
+      dir: root,
+      query: 'f',
+      opendir: async () => madeUp([], names),
+      found: async (more) => {
+        expect(telling).toBe(false);
+        telling = true;
+        await Promise.resolve();
+        telling = false;
+        batches.push(more.length);
+      },
+    });
+    expect([end, batches.reduce((a, b) => a + b, 0)]).toEqual(['done', n]);
+    expect(Math.max(...batches)).toBeLessThanOrEqual(256);
+
+    // Folders that wait take memory: past the bound the walk ends, saying so.
+    const wide = Array.from({ length: 50 }, (_, i): [string, Kind] => [`d${i}`, 'dir']);
+    const bounded = await filter({ dir: root, query: 'd', maxBytes: 20 * 400, opendir: async () => madeUp([], wide) });
+    expect([bounded.end, bounded.matches.length]).toEqual(['memory', 21]);
+
+    // Its caller leaves: no further folder is opened.
+    const left = new AbortController();
+    let opened = 0;
+    const cut = await filter({
+      dir: root,
+      query: 'd',
+      signal: left.signal,
+      opendir: async () => {
+        if (++opened === 2) left.abort();
+        return madeUp(
+          [],
+          [
+            ['d1', 'dir'],
+            ['d2', 'dir'],
+          ],
+        );
+      },
+    });
+    expect([cut.end, opened]).toEqual(['timeout', 2]);
+  });
+
   test('a file system that does not say what an entry is: lstat tells, links still not followed', async () => {
     const root = makeTree();
     const seen: string[] = [];
-    const r = await findFiles({
+    const r = await filter({
       dir: root,
       query: 'm',
-      match: 'name',
+
       opendir: async (p) =>
         madeUp(
           [],
@@ -253,7 +317,7 @@ describe('bounds', () => {
       },
     });
     expect(r.matches.map((m) => m.rel)).toEqual(['README.md']);
-    expect(seen.sort()).toEqual([join(root, 'README.md'), join(root, 'gone.md'), join(root, 'link.md')]);
+    expect(seen.sort()).toEqual([join(root, '.gitignore'), join(root, 'README.md'), join(root, 'gone.md'), join(root, 'link.md')]);
   });
 
   test('once stopped it starts no call: not for the folder searched, not for another folder', async () => {
@@ -313,19 +377,23 @@ describe('bounds', () => {
     const late = new Promise<TypedFolder>((r) => (answer = r));
     const pending = new Pending();
     const t0 = performance.now();
-    const r = await findFiles({
+    const r = await filter({
       dir: root,
       query: 'zzz',
-      match: 'name',
+
       timeoutMs: 100,
       pending,
       opendir: async (p) => (p === join(root, 'src') ? late : madeUp([], p === root ? [['src', 'dir']] : [])),
     });
     expect(performance.now() - t0).toBeLessThan(5_000);
-    expect([r.matches, r.truncated]).toEqual([[], true]);
+    expect(r).toEqual({ matches: [], end: 'timeout' });
     expect(pending.count).toBe(1);
     answer(madeUp([]));
     await pending.idle();
     expect(pending.count).toBe(0);
+    // A native walk is counted past its answer, until its threads ended.
+    await findFiles({ dir: root, query: 'zzz', pending });
+    expect(pending.count).toBe(1);
+    await pending.idle();
   });
 });

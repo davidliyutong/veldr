@@ -4,6 +4,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'command.transfers.show': '显示传输',
   'plugins.transfers.title': '上传和下载',
   'plugins.transfers.description': '拖到窗格上的文件和从机器下载的文件，进度显示在状态栏。',
+  'transfers.uploadUnknown': '无法确认上传结果。请先检查目标目录，再决定是否重新上传。',
   'transfers.uploadFailed': '上传失败：{error}',
   'transfers.uploadDirFailed': '无法保存到 {dir}：{error}改为上传到上传目录。',
   'transfers.panel': '传输',

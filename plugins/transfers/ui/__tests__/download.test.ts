@@ -269,7 +269,7 @@ describe('downloads in the status bar’s transfers', () => {
     expect(item()?.textContent).toBe(t('ui.tasks.running', { n: 2 }));
     expect(tasks().map((x) => x.querySelector('.ui-task-title')?.textContent)).toEqual(['a.txt', 'dir']);
     expect(tasks().filter((x) => x.hasAttribute('data-indeterminate'))).toHaveLength(1);
-    expect(tasks()[0].querySelector('.ui-task-fill')?.getAttribute('style')).toContain('width: 25%');
+    expect(tasks()[0].querySelector('.ui-task-fill')?.getAttribute('style')).toContain('transform: scaleX(0.25)');
     act(() => tasks()[1].querySelector<HTMLButtonElement>('[data-action="cancel"]')!.click());
     expect(sent.at(-1)).toEqual({ t: 'download.cancel', id: id(clicked[1]) });
   });

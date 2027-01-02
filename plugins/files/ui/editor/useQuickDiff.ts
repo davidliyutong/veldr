@@ -4,6 +4,7 @@ import { useWindow } from '@workspace/ui/window';
 // from version control's original text.
 
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { useWhenShown } from '@workspace/ui/PanelHeader';
 import { useDecorationVersion } from '../decorations';
 import { lineChanges, quickDiff, type LineChange } from '../quickDiff';
 import type { EditorInstance } from './model';
@@ -11,52 +12,93 @@ import type { EditorInstance } from './model';
 /** How long after a keystroke the quick diff is computed again. */
 const DIFF_DELAY_MS = 250;
 
+const decorationVersionStore = useDecorationVersion;
+
 /** The editor's quick diff: bars in the gutter and the overview ruler
  * where the text (unsaved changes included) differs from version
- * control's, as VS Code shows them; the number of changed places. */
+ * control's, as VS Code shows them; the number of changed places.
+ * While `!shown`, releases `provider.follow` and Monaco listeners while
+ * keeping existing decorations intact, revalidating `provider.original`
+ * once on `shown: false -> true` (recomputing only if original text or
+ * buffer changed) so index-only git changes while hidden are never missed. */
 export function useQuickDiff(
   m: string,
   path: string,
   ed: RefObject<EditorInstance | undefined>,
   ready: boolean,
   editorTick: number,
+  shown = true,
 ): number {
   const window = useWindow();
   const document = window?.document;
 
-  const version = useDecorationVersion((s) => s.v);
+  const version = useWhenShown(decorationVersionStore, (s) => s.v, shown);
   const original = useRef<string | undefined>(undefined);
   const [changes, setChanges] = useState<LineChange[]>([]);
   const timer = useRef<number | undefined>(undefined);
+  const loadedRef = useRef<
+    { provider: ReturnType<typeof quickDiff>; m: string; path: string; editorTick: number; version: number } | undefined
+  >(undefined);
+  const lastComputeRef = useRef<{ versionId?: number; text?: string } | undefined>(undefined);
+  const staleOnShowRef = useRef(false);
 
   const compute = useCallback(() => {
-    const text = ed.current?.editor.getValue();
+    const editor = ed.current?.editor;
+    const text = editor?.getValue();
+    const versionId = editor?.getModel?.()?.getAlternativeVersionId?.();
+    lastComputeRef.current = { versionId, text };
     setChanges(original.current === undefined || text === undefined ? [] : lineChanges(original.current, text));
   }, [ed]);
 
   // Registration changes also advance the decoration version. Follow the
-  // provider itself so a general refresh never churns repository leases.
+  // provider itself while shown so hidden panes release repository leases.
   const provider = quickDiff();
-  useEffect(() => provider?.follow(m, path), [provider, m, path]);
   useEffect(() => {
+    if (!shown) return;
+    return provider?.follow(m, path);
+  }, [provider, m, path, shown]);
+
+  useEffect(() => {
+    if (!shown) {
+      if (loadedRef.current) staleOnShowRef.current = true;
+      return;
+    }
     if (!ready || !ed.current) return;
+    const prev = loadedRef.current;
+    const sameSource = prev && prev.provider === provider && prev.m === m && prev.path === path && prev.editorTick === editorTick;
+    const revalidate = staleOnShowRef.current;
+    if (sameSource && prev.version === version && !revalidate) {
+      const editor = ed.current.editor;
+      const curVer = editor.getModel?.()?.getAlternativeVersionId?.();
+      const last = lastComputeRef.current;
+      const bufferChanged = !last || (curVer !== undefined ? curVer !== last.versionId : editor.getValue() !== last.text);
+      if (bufferChanged) compute();
+      return;
+    }
     let cancelled = false;
-    original.current = undefined;
+    if (!sameSource) original.current = undefined;
     const p = provider?.original(m, path) ?? Promise.resolve(undefined);
     p.catch(() => undefined).then((text) => {
       if (cancelled || provider !== quickDiff()) return;
+      staleOnShowRef.current = false;
+      const prevOriginal = original.current;
+      loadedRef.current = { provider, m, path, editorTick, version };
       original.current = text;
-      compute();
+      const editor = ed.current?.editor;
+      const curVer = editor?.getModel?.()?.getAlternativeVersionId?.();
+      const last = lastComputeRef.current;
+      const bufferChanged = !last || (curVer !== undefined ? curVer !== last.versionId : editor?.getValue() !== last.text);
+      if (!sameSource || prevOriginal !== text || bufferChanged) compute();
     });
     return () => {
       cancelled = true;
     };
-  }, [provider, m, path, ready, editorTick, version, compute, ed]);
+  }, [provider, m, path, ready, shown, editorTick, version, compute, ed]);
 
-  // Again after edits, once typing pauses.
+  // Again after edits, once typing pauses (listener detached while hidden).
   useEffect(() => {
     const e = ed.current?.editor;
-    if (!ready || !e) return;
+    if (!ready || !shown || !e) return;
     const sub = e.onDidChangeModelContent(() => {
       window.clearTimeout(timer.current);
       timer.current = window.setTimeout(compute, DIFF_DELAY_MS);
@@ -65,9 +107,9 @@ export function useQuickDiff(
       sub.dispose();
       window.clearTimeout(timer.current);
     };
-  }, [ready, editorTick, ed, compute]);
+  }, [ready, shown, editorTick, ed, compute, window]);
 
-  // The decorations.
+  // The decorations: kept intact while hidden to avoid flicker on tab switch.
   useEffect(() => {
     const c = ed.current;
     if (!c || !ready || changes.length === 0) return;
@@ -90,7 +132,7 @@ export function useQuickDiff(
       }),
     );
     return () => collection.clear();
-  }, [changes, ready, editorTick, ed]);
+  }, [changes, ready, editorTick, ed, document]);
 
   return changes.length;
 }

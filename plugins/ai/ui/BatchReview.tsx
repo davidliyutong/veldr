@@ -1,7 +1,9 @@
 import { useWindow } from '@workspace/ui/window';
 // Read the Git pane's revisions and probe the cache before paying for any
-// model calls. A jump or a cache confirmation stays bound to that batch.
-import { useLayoutEffect, useReducer, useRef, type ReactNode } from 'react';
+// model calls. A jump or a cache confirmation stays bound to that batch. A
+// batch belongs to its comparison (repoTasks.ts), not to the button: hiding
+// the Git panel leaves it running.
+import { useLayoutEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Database, Sparkles, Square, X } from 'lucide-react';
 import { confirmDialog } from '@workspace/ui/dialogState';
@@ -36,6 +38,7 @@ import { isKnownBinaryPath, type ReviewFileInput } from '../shared/contract.ts';
 import { cachedBadge, ReviewSource } from './DiffReview';
 import { chunkReviewFiles, classifyReviewTexts, extractReviewHunks, hunkKey } from './hunks';
 import { useAiFloat } from './escape';
+import { repoTasks, taskKey } from './repoTasks';
 import { useAi } from './state';
 import { disabledTriggerProps, IconButton, Presence, Tooltip } from '@workspace/ui';
 import { StatusBadge } from '@workspace/ui/Badge';
@@ -83,33 +86,26 @@ type BatchState =
   | { kind: 'confirming' | 'clearing'; result: BatchResult };
 
 type BatchEvent =
-  | { type: 'start'; total: number }
   | { type: 'ready'; result: BatchResult }
   | { type: 'failed'; error: string }
-  | { type: 'progress' | 'cancel' | 'close' | 'confirm' | 'clear' | 'keep' };
+  | { type: 'progress' | 'cancel' | 'confirm' | 'clear' | 'keep' };
 
-function transition(state: BatchState | undefined, event: BatchEvent): BatchState | undefined {
+function transition(state: BatchState, event: BatchEvent): BatchState {
   switch (event.type) {
-    case 'close':
-      return;
-    case 'start':
-      return { kind: 'running', done: 0, total: event.total };
     case 'progress':
-      return state?.kind === 'running' ? { ...state, done: state.done + 1 } : state;
+      return state.kind === 'running' ? { ...state, done: state.done + 1 } : state;
     case 'cancel':
-      return state?.kind === 'running' ? { kind: 'cancelled' } : state;
+      return state.kind === 'running' ? { kind: 'cancelled' } : state;
     case 'confirm':
-      return state?.kind === 'ready' ? { kind: 'confirming', result: state.result } : state;
+      return state.kind === 'ready' ? { kind: 'confirming', result: state.result } : state;
     case 'keep':
     case 'clear':
-      return state?.kind === 'confirming' ? { kind: event.type === 'keep' ? 'ready' : 'clearing', result: state.result } : state;
+      return state.kind === 'confirming' ? { kind: event.type === 'keep' ? 'ready' : 'clearing', result: state.result } : state;
     case 'ready':
-      return state?.kind === 'running' || state?.kind === 'clearing' ? { kind: 'ready', result: event.result } : state;
+      return state.kind === 'running' || state.kind === 'clearing' ? { kind: 'ready', result: event.result } : state;
     case 'failed':
-      if (state?.kind === 'running') return { kind: 'failed', error: event.error };
-      return state?.kind === 'clearing' || state?.kind === 'confirming'
-        ? { kind: 'ready', result: state.result, error: event.error }
-        : state;
+      if (state.kind === 'running') return { kind: 'failed', error: event.error };
+      return state.kind === 'clearing' || state.kind === 'confirming' ? { kind: 'ready', result: state.result, error: event.error } : state;
   }
 }
 
@@ -185,25 +181,29 @@ async function cachedOf(machine: string, repo: string, paths: readonly string[],
   }
 }
 
-export function BatchReviewButton(props: GitBatchReviewProps) {
-  // The Git panel can reuse the button when switching repositories or
-  // commits. Its drawer and confirmations belong to the original diff.
-  const key = JSON.stringify([props.machine, props.repo, props.mode, props.rev, props.rev2, props.parent]);
-  return <BatchReview key={key} {...props} />;
-}
+const batches = repoTasks<BatchState>((s) => s.kind === 'running' || s.kind === 'confirming' || s.kind === 'clearing');
 
-function BatchReview(props: GitBatchReviewProps) {
+export function BatchReviewButton(props: GitBatchReviewProps) {
+  // The changes and the untracked files, shown apart, are both of the working tree.
+  const untracked = props.files.length > 0 && props.files.every((f) => f.untracked);
+  const key = taskKey(
+    props.machine,
+    props.repo,
+    props.mode,
+    props.rev ?? '',
+    props.rev2 ?? '',
+    String(props.parent ?? ''),
+    untracked ? 'untracked' : '',
+  );
+  const dispatch = (event: BatchEvent) => batches.update(key, (s) => transition(s, event));
   const reviewTask = useAi((s) => s.status?.tasks.review);
-  const [batch, dispatch] = useReducer(transition, undefined);
+  const batch = batches.use(key);
   const running = batch?.kind === 'running';
   const clearing = batch?.kind === 'confirming' || batch?.kind === 'clearing';
-  const abortRef = useRef<AbortController | undefined>(undefined);
-
-  useLayoutEffect(() => () => abortRef.current?.abort(), []);
-  const closeDrawer = () => {
-    abortRef.current?.abort();
-    dispatch({ type: 'close' });
-  };
+  const closeDrawer = () => batches.end(key);
+  // A question is the view's: it goes when its comparison is no longer shown.
+  const asking = useRef<AbortController | undefined>(undefined);
+  useLayoutEffect(() => () => asking.current?.abort(), [key]);
 
   const reviewableFiles = props.files.filter((f) => !f.submodule && !f.path.endsWith('/'));
   const ready = reviewTask?.ready ?? false;
@@ -220,8 +220,7 @@ function BatchReview(props: GitBatchReviewProps) {
 
   const runBatch = async () => {
     if (running) {
-      abortRef.current?.abort();
-      abortRef.current = undefined;
+      batches.stop(key);
       dispatch({ type: 'cancel' });
       return;
     }
@@ -231,32 +230,28 @@ function BatchReview(props: GitBatchReviewProps) {
     const target = captureServiceTarget(props.machine, AI_PLUGIN, GitRepoService);
     const permitted = captureWrite();
     if (!target || !permitted()) return;
-    abortRef.current?.abort();
-    const ac = new AbortController();
-    abortRef.current = ac;
+    const targets = reviewableFiles.slice(0, MAX_BATCH_FILES);
+    const signal = batches.start(key, { kind: 'running', done: 0, total: targets.length });
     const current = () => {
-      if (ac.signal.aborted) return false;
+      if (signal.aborted) return false;
       if (target.current() && permitted()) return true;
-      ac.abort();
-      dispatch({ type: 'close' });
+      batches.end(key);
       return false;
     };
-    const targets = reviewableFiles.slice(0, MAX_BATCH_FILES);
     const paths = [...new Set(targets.map((f) => f.path))];
     const lang = locale.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en';
-    dispatch({ type: 'start', total: targets.length });
     try {
-      const git = target.peek() ?? (await target.resolve(ac.signal));
+      const git = target.peek() ?? (await target.resolve(signal));
       if (!current()) return;
       if (!git) {
         dispatch({ type: 'failed', error: t('error.plugin_disabled') });
         return;
       }
-      const session = { signal: ac.signal, current, git };
+      const session = { signal, current, git };
       const meta: Record<string, BatchItemMeta> = {};
       const prepared = await runPool(targets, MAX_BLOB_CONCURRENCY, async (f): Promise<ReviewFileInput | undefined> => {
         if (!current()) return undefined;
-        const pair = await loadBatchBlobPair(props, f, ac.signal, git);
+        const pair = await loadBatchBlobPair(props, f, signal, git);
         if (!current()) return undefined;
         const file = { path: f.path, mode, rev: props.rev, rev2: props.rev2 };
         const item = { orig: f.orig, untracked: f.untracked };
@@ -281,7 +276,7 @@ function BatchReview(props: GitBatchReviewProps) {
         if (!current()) return;
         const probe = await aiApi.runReview(
           { machine: props.machine, repo: props.repo, language: lang, scope: 'batch', cacheOnly: true, files: chunk },
-          ac.signal,
+          signal,
         );
         probeItems.push(...probe.items);
         source = { provider: probe.provider, model: probe.model };
@@ -302,19 +297,19 @@ function BatchReview(props: GitBatchReviewProps) {
         if (!current()) return;
         const res = await aiApi.runReview(
           { machine: props.machine, repo: props.repo, language: lang, scope: 'batch', files: chunk },
-          ac.signal,
+          signal,
         );
         liveItems.push(...res.items);
         source = { provider: res.provider, model: res.model, fallback: !!res.fallbackFrom };
       }
 
       if (!current()) return;
-      const cached = await cachedOf(props.machine, props.repo, paths, ac.signal);
+      const cached = await cachedOf(props.machine, props.repo, paths, signal);
       if (!current()) return;
       dispatch({ type: 'ready', result: { session, paths, items: [...cachedItems, ...liveItems], meta, cached, source } });
     } catch (e) {
       if (!current()) return;
-      ac.abort();
+      batches.stop(key);
       dispatch({ type: 'failed', error: aiErrorText(e) });
     }
   };
@@ -327,6 +322,8 @@ function BatchReview(props: GitBatchReviewProps) {
     if (!current()) return;
     const { paths } = result;
     dispatch({ type: 'confirm' });
+    const question = new AbortController();
+    asking.current = question;
     try {
       // The explanations cost model calls to get back: asked first.
       const ok = await confirmDialog(
@@ -336,7 +333,7 @@ function BatchReview(props: GitBatchReviewProps) {
           confirm: t('ai.review.clearConfirm'),
           danger: true,
         },
-        signal,
+        AbortSignal.any([signal, question.signal]),
       );
       if (!current()) return;
       if (!ok) return dispatch({ type: 'keep' });

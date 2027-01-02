@@ -835,4 +835,101 @@ describe('the chat source', () => {
     expect(ts(got)).toEqual(['info', 'user1', 'user2', 'info', 'user3']);
     release2();
   });
+
+  it('protects an idle source with pending commands past KEEP_MS and reaps it immediately once commands drain', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    hub.auto = false;
+    const { source, release } = holdSource('m', A);
+    hub.open();
+    const { sub } = hub.ops('attach')[0]!;
+    hub.push({ t: 'attached', sub, chat: { id: A, kind: 'claude', state: 'idle' }, first: 1 });
+
+    // Release into the idle pool and advance close to KEEP_MS, then issue a command
+    // whose ACK_TIMEOUT_MS extends past the KEEP_MS timer firing.
+    release();
+    await vi.advanceTimersByTimeAsync(KEEP_MS - 10_000);
+    const sending = source.send([{ type: 'text', text: 'persist' }], 'c-expire');
+    await Promise.resolve();
+    const cmd = hub.ops('command')[0]!;
+    expect(source.hasPendingCommands).toBe(true);
+
+    // KEEP_MS elapses while the command is still awaiting ack: must NOT detach yet.
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(hub.ops('detach')).toEqual([]);
+
+    // The moment the ack arrives, onCommandsIdle fires and immediately drops the expired idle source.
+    hub.push({ t: 'ack', id: cmd.id });
+    await expect(sending).resolves.toBeUndefined();
+    expect(source.hasPendingCommands).toBe(false);
+    expect(hub.ops('detach')).toEqual([{ op: 'detach', sub }]);
+  });
+
+  it('keeps an expired idle source alive if re-acquired before its pending command drains', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    hub.auto = false;
+    const first = holdSource('m', A);
+    hub.open();
+    const { sub } = hub.ops('attach')[0]!;
+    hub.push({ t: 'attached', sub, chat: { id: A, kind: 'claude', state: 'idle' }, first: 1 });
+
+    first.release();
+    await vi.advanceTimersByTimeAsync(KEEP_MS - 10_000);
+    const sending = first.source.send([{ type: 'text', text: 'reopen' }], 'c-reopen');
+    await Promise.resolve();
+    const cmd = hub.ops('command')[0]!;
+
+    // KEEP_MS elapses while pending -> marks expired without dropping.
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(hub.ops('detach')).toEqual([]);
+
+    // User re-opens the pane before the command acks: clears expired and offIdle.
+    const second = holdSource('m', A);
+    expect(second.source).toBe(first.source);
+    hub.push({ t: 'ack', id: cmd.id });
+    await expect(sending).resolves.toBeUndefined();
+    expect(hub.ops('detach')).toEqual([]);
+
+    // Releasing again waits a full KEEP_MS before dropping.
+    second.release();
+    await vi.advanceTimersByTimeAsync(KEEP_MS - 100);
+    expect(hub.ops('detach')).toEqual([]);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(hub.ops('detach')).toEqual([{ op: 'detach', sub }]);
+  });
+
+  it('skips sources with pending commands during KEEP_IDLE capacity eviction and reaps excess immediately on drain', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    hub.auto = false;
+    const total = KEEP_IDLE + 1;
+    const subs: Array<{ id: string; sub: string; cmdId: string; sending: Promise<void> }> = [];
+    for (let i = 0; i < total; i++) {
+      const id = chatId(i + 10);
+      const { source, release } = holdSource('m', id);
+      if (i === 0) hub.open();
+      const sub = hub.ops('attach').at(-1)!.sub as string;
+      hub.push({ t: 'attached', sub, chat: { id, kind: 'claude', state: 'idle' }, first: 1 });
+      const sending = source.send([{ type: 'text', text: `msg-${i}` }], `k-${i}`);
+      await Promise.resolve();
+      const cmdId = hub.ops('command').at(-1)!.id as string;
+      release();
+      subs.push({ id, sub, cmdId, sending });
+    }
+
+    // All KEEP_IDLE + 1 unreferenced sources have pending commands -> none evicted yet!
+    expect(hub.ops('detach')).toEqual([]);
+
+    // The instant the first source's command settles, onCommandsIdle -> reapIdle drops it immediately to restore KEEP_IDLE.
+    hub.push({ t: 'ack', id: subs[0]!.cmdId });
+    await expect(subs[0]!.sending).resolves.toBeUndefined();
+    expect(hub.ops('detach')).toEqual([{ op: 'detach', sub: subs[0]!.sub }]);
+
+    // Settling the remaining KEEP_IDLE sources keeps them alive until KEEP_MS (now at capacity, not over).
+    for (const s of subs.slice(1)) {
+      hub.push({ t: 'ack', id: s.cmdId });
+      await expect(s.sending).resolves.toBeUndefined();
+    }
+    expect(hub.ops('detach')).toEqual([{ op: 'detach', sub: subs[0]!.sub }]);
+    await vi.advanceTimersByTimeAsync(KEEP_MS + 100);
+    expect(hub.ops('detach')).toHaveLength(total);
+  });
 });

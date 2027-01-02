@@ -21,7 +21,7 @@ export interface HostCaps {
   readonly haptics: boolean;
   readonly fileDrop: boolean;
   readonly folderQueue: boolean;
-  readonly fullDiskAccess: boolean;
+  readonly privacy: boolean;
   readonly vaultVerify: boolean;
   readonly speech: boolean;
   readonly browser: boolean;
@@ -55,7 +55,7 @@ export function capsOf(ports: HostPorts): HostCaps {
     haptics: ports.haptics.available,
     fileDrop: ports.fileDrop.available,
     folderQueue: ports.folderQueue.available,
-    fullDiskAccess: ports.fullDiskAccess.available,
+    privacy: ports.privacy.available,
     vaultVerify: ports.vault.available,
     speech: ports.speech.available,
     browser: ports.browser.available,

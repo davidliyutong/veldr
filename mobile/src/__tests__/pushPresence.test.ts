@@ -85,6 +85,8 @@ describe("the phone's presence on its Hub", () => {
     expect(rig.server.foregroundDeviceIds()).toEqual([]);
     expect(rig.server.onlineDeviceIds()).toEqual([device.id]);
 
+    // The server changes its state before the acknowledgement reaches the phone.
+    await waitUntil(() => ops.inFlightCount === 0);
     // Stopped: nothing more is told.
     stop();
     page.show(true);

@@ -32,7 +32,7 @@ rm -f dist/release/*.tar.gz dist/release/*.gz dist/release/*.zip dist/release/SH
 packaged=
 for p in $TARGETS; do
   # Windows ships only in the desktop app.
-  [[ "$p" == windows/amd64 ]] && continue
+  [[ "$p" == windows/* ]] && continue
   packaged=1
   os=${p%/*}; arch=${p#*/}
   name=${SLUG}-${os}-${arch}
@@ -51,8 +51,8 @@ for p in $TARGETS; do
 $SLUG release for $p
 
 $SLUG contains the unmodified herdr-core $HC_VERSION executable of its
-platform (https://github.com/herdrdev/herdr-core, Apache-2.0). The WebRTC
-helper in it is built from native/rtc with Pion (THIRD_PARTY_NOTICES.md).
+platform (https://github.com/herdrdev/herdr-core, Apache-2.0) and the core
+Rust N-API transport addon built from native/rust (THIRD_PARTY_NOTICES.md).
 
 Licenses: LICENSE, THIRD_PARTY_NOTICES.md, licenses/herdr-core/,
 licenses/herdr-detect/, licenses/encoder/.

@@ -118,15 +118,35 @@ export function openChatSource(ops: MobileOpsClient, m: string, chat: string): P
     else if ('seq' in ev && typeof ev.seq === 'number' && !ev.live && ev.seq > last) last = ev.seq;
   });
   let closed = false;
+  let offIdle: (() => void) | undefined;
+  const stop = () => {
+    visit.removeEventListener('abort', stop);
+    offIdle?.();
+    offIdle = undefined;
+    offSeq();
+    if (!closed) {
+      closed = true;
+      cache.save(k, core.snapshotForCache());
+    }
+    core.stop();
+  };
   const close = () => {
     if (closed) return;
     closed = true;
-    visit.removeEventListener('abort', close);
     offSeq();
     cache.save(k, core.snapshotForCache());
-    core.stop();
+    core.detachView();
+    if (!core.hasPendingCommands) {
+      visit.removeEventListener('abort', stop);
+    } else {
+      offIdle = core.onCommandsIdle(() => {
+        offIdle?.();
+        offIdle = undefined;
+        visit.removeEventListener('abort', stop);
+      });
+    }
   };
-  visit.addEventListener('abort', close, { once: true });
+  visit.addEventListener('abort', stop, { once: true });
   return {
     // The composer's draft and input history, and the reading position, are
     // kept by it: in the hub's scope (state/mobileStore.ts).

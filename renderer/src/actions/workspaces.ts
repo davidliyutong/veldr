@@ -8,6 +8,7 @@ import { useStore } from '../state/store';
 import { captureLayoutWrite } from '../workbench/layoutTarget';
 import { lastWorkspaceMachine } from '../state/recentDirs';
 import { t } from '../i18n';
+import { expandPath } from '../lib/paths';
 import { editWorkspaceDialog, newWorkspaceDialog, type NewWorkspace } from '@workspace/ui/dialogState';
 import { clearMulti, wsByMachine } from '../workbench/multiSelect';
 import {
@@ -45,6 +46,8 @@ function workspaceGuard(m: string, list: L.Workspace[]) {
 export interface WorkspaceActionDeps {
   newTab(m?: string, ws?: string, argv?: string[]): Promise<void>;
   undoClose(group?: number): void;
+  selectWorkspace(m: string, ws: string): void;
+  newWorkspace(m?: string, cwd?: string, name?: string): Promise<void>;
   closeWorkspaces(m: string, ids: string[], opts?: CloseOptions): Promise<void>;
 }
 
@@ -98,6 +101,17 @@ export function createWorkspaceActions(self: WorkspaceActionDeps) {
       await commitExtensions?.(m, id);
       const layout = read();
       if (layout && L.hasWorkspace(layout, id)) await self.newTab(m, id);
+    },
+
+    /** Shows machine m's workspace of the folder dir (absolute), or makes one. */
+    async openWorkspace(m: string, dir: string) {
+      const read = await whenLoaded(m);
+      const layout = read();
+      if (!layout) return;
+      const home = useStore.getState().machines[m]?.info?.home ?? '';
+      const open = layout.workspaces.find((w) => w.cwd && expandPath(w.cwd, home) === expandPath(dir, home));
+      if (open) self.selectWorkspace(m, open.id);
+      else await self.newWorkspace(m, dir);
     },
 
     /** Closes a workspace at once: its terminals end the undo time later,

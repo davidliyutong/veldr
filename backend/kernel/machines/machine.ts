@@ -407,6 +407,7 @@ export class Machine {
   }
 
   private scheduleDrain(old: Session): void {
+    old.markDraining();
     const entry = {
       session: old,
       timer: setTimeout(() => {
@@ -703,9 +704,11 @@ export class Machine {
     // upgradeSession() replaces the session at any time, also while a move
     // below dials: current follows it at once.
     let moved = () => {};
+    let onHandoff: (() => void) | null = null;
     this.handoff = (next) => {
       current = next;
       moved();
+      onHandoff?.();
     };
 
     const aborted = new Promise<'aborted'>((r) =>
@@ -748,38 +751,70 @@ export class Machine {
           const st = why === 'reconnect' ? withMachineReconnect(this.st, 'failed') : undefined;
           if (st) this.commit(st);
         };
+        const moveAc = new AbortController();
+        const abortMove = () => moveAc.abort(signal.reason);
+        signal.addEventListener('abort', abortMove, { once: true });
+        let moveActive = true;
+        let watched: Session | null = null;
+        const watchCurrent = () => {
+          if (!moveActive) return;
+          const active = current.session;
+          if (active === watched) return;
+          watched = active;
+          void active.done().then(() => {
+            if (!moveActive || current.session !== active || signal.aborted) return;
+            if (this.session === active) this.session = null;
+            if (this.st.status === 'ready') this.transition({ status: 'connecting' });
+            this.attempt = moveAc;
+          });
+        };
+        onHandoff = watchCurrent;
+        watchCurrent();
         let next: Dialed;
-        try {
-          // The machine stays ready meanwhile: no progress to show.
-          next = await this.deps.dial(this.spec(), signal, () => {});
-        } catch (e) {
-          if (signal.aborted) throw signal.reason;
-          failed(`connecting again failed: ${errorText(e)}`);
-          continue;
-        }
-        if (signal.aborted) {
-          next.session.close();
-          throw signal.reason;
-        }
         let prev: Session;
         try {
-          const rep = await this.hello(next.session, signal);
-          // The session it replaces now, not the one the move began on.
-          prev = current.session;
-          // A Reconnect asked during another move still follows it.
-          current = this.adopt(next, rep, signal, why !== 'reconnect' && this.st.reconnect === 'running' ? 'running' : undefined);
-        } catch (e) {
-          if (!signal.aborted && e instanceof SSHTimeoutError) void next.session.finish(e);
-          else next.session.close();
-          if (signal.aborted) throw signal.reason;
-          failed(`the new node did not answer: ${errorText(e)}`);
-          continue;
+          try {
+            // The machine stays ready meanwhile: no progress to show.
+            next = await this.deps.dial(this.spec(), moveAc.signal, () => {});
+          } catch (e) {
+            if (signal.aborted) throw signal.reason;
+            if (this.paused) return;
+            failed(`connecting again failed: ${errorText(e)}`);
+            continue;
+          }
+          if (signal.aborted) {
+            next.session.close();
+            throw signal.reason;
+          }
+          if (this.paused) {
+            next.session.close();
+            return;
+          }
+          try {
+            const rep = await this.hello(next.session, moveAc.signal);
+            // The session it replaces now, not the one the move began on.
+            prev = current.session;
+            // A Reconnect asked during another move still follows it.
+            current = this.adopt(next, rep, moveAc.signal, why !== 'reconnect' && this.st.reconnect === 'running' ? 'running' : undefined);
+          } catch (e) {
+            if (!signal.aborted && !this.paused && e instanceof SSHTimeoutError) void next.session.finish(e);
+            else next.session.close();
+            if (signal.aborted) throw signal.reason;
+            if (this.paused) return;
+            failed(`the new node did not answer: ${errorText(e)}`);
+            continue;
+          }
+        } finally {
+          moveActive = false;
+          onHandoff = null;
+          signal.removeEventListener('abort', abortMove);
+          if (this.attempt === moveAc) this.attempt = null;
         }
         this.deps.logger(
           `machine ${this.label}: ${why === 'drain' ? 'moved to the node that took over' : why === 'upgrade' ? 'moved to the node of its new build' : 'reconnected'}`,
         );
         prev.suppressLost();
-        this.scheduleDrain(prev);
+        if (!prev.closed) this.scheduleDrain(prev);
         upgraded = next.upgraded ?? never;
       }
     } finally {

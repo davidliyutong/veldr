@@ -63,9 +63,9 @@ async function probeDesktopChannel(page: Page, path: string): Promise<{ opened: 
             finish({ opened: false, closeReason: 'no_port' });
             return;
           }
-          port.onmessage = (e) => {
-            const d = e.data as { t?: string; code?: number; reason?: string } | null;
-            if (d && typeof d === 'object' && d.t === 'open') {
+          const dec = new TextDecoder('utf-8', { ignoreBOM: true });
+          const handleCtrl = (ctrl: { t?: string; code?: number; reason?: string } | null) => {
+            if (ctrl && typeof ctrl === 'object' && ctrl.t === 'open') {
               try {
                 port.postMessage({ t: 'close', code: 1000, reason: '' });
               } catch {
@@ -73,10 +73,50 @@ async function probeDesktopChannel(page: Page, path: string): Promise<{ opened: 
               }
               port.close();
               finish({ opened: true });
-            } else if (d && typeof d === 'object' && d.t === 'close') {
-              port.close();
-              finish({ opened: false, closeCode: d.code, closeReason: d.reason ?? '' });
+              return true;
             }
+            if (ctrl && typeof ctrl === 'object' && ctrl.t === 'close') {
+              port.close();
+              finish({ opened: false, closeCode: ctrl.code, closeReason: ctrl.reason ?? '' });
+              return true;
+            }
+            return false;
+          };
+          port.onmessage = (e) => {
+            const d = e.data as { t?: string; b?: unknown; code?: number; reason?: string } | null;
+            if (d && typeof d === 'object' && d.t === 'raw') {
+              const raw = d.b;
+              const b =
+                raw instanceof ArrayBuffer
+                  ? new Uint8Array(raw)
+                  : ArrayBuffer.isView(raw)
+                    ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+                    : null;
+              if (!b) return;
+              const view = new DataView(b.buffer, b.byteOffset, b.byteLength);
+              let off = 0;
+              while (off + 5 <= b.byteLength) {
+                const aux = b[off]!;
+                const len = view.getUint32(off + 1, true);
+                off += 5;
+                if (off + len > b.byteLength) break;
+                if (aux === 0) {
+                  try {
+                    const ctrl = JSON.parse(dec.decode(b.subarray(off, off + len))) as {
+                      t?: string;
+                      code?: number;
+                      reason?: string;
+                    } | null;
+                    if (handleCtrl(ctrl)) return;
+                  } catch {
+                    // ignore
+                  }
+                }
+                off += len;
+              }
+              return;
+            }
+            handleCtrl(d);
           };
         };
         window.addEventListener('message', onMsg);

@@ -87,6 +87,26 @@ describe('opening files', () => {
     off();
   });
 
+  it('opens a folder a terminal asks for as a workspace, the one it has already', async () => {
+    const off = hub.model.onOpen((m, terminal, files) => void actions.openFromTerminal(m, terminal, files));
+    const shown = () => {
+      const l = hub.model.presented('a')!;
+      return [l.workspaces.map((w) => w.cwd), L.selectedWorkspace(l)!.cwd];
+    };
+    const first = ws().cwd;
+    const files = [{ path: '/srv/app', dir: true }, { path: '/srv/b.go' }];
+    hub.push({ t: 'open', m: 'a', terminal: 's1', files });
+    await vi.waitFor(() => expect(shown()).toEqual([[first, '/srv/app'], '/srv/app']));
+    // The file beside it opened where the command ran.
+    expect(L.pluginViews(ws(), 'files', 'editor').map((v) => v.view.path)).toEqual(['/srv/b.go']);
+
+    actions.selectWorkspace('a', 'w1');
+    await vi.waitFor(() => expect(shown()[1]).toBe(first));
+    hub.push({ t: 'open', m: 'a', terminal: 's1', files: [{ path: '/srv/app', dir: true }] });
+    await vi.waitFor(() => expect(shown()).toEqual([[first, '/srv/app'], '/srv/app']));
+    off();
+  });
+
   it('replaces the side preview for subsequent terminal links and expands directories in the tree', async ({ onTestFinished }) => {
     const { panel } = useStore.getState();
     const before = useTree.getState();

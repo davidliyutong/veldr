@@ -62,6 +62,9 @@ echo "$files" | while IFS= read -r f; do
   ' "$f"
 done
 
+# The holder source directory is also the branded Zig build target.
+mv "native/${old}-holder" "native/${new}-holder"
+
 # Display name (only where it is defined).
 if [[ "$name" != "$new" ]]; then
   perl -pi -e "s/^(export const APP_NAME = )'[^']*'/\$1'\$ENV{NEW_NAME}'/" packages/client-core/src/brand.ts

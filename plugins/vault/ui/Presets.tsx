@@ -5,7 +5,7 @@
 // renames it too), New in the header adds one. The workspaces a preset is
 // linked to are checked in a dialog's list in the selection mode.
 import { MAX_LABEL } from '../shared/contract.ts';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Folder, Layers, Link2, Pencil, Plus, TextCursorInput, Trash2 } from 'lucide-react';
 import { useStore } from '@host/windowState';
 import { actions } from '@host/workspace';
@@ -14,7 +14,8 @@ import * as L from '@host/layout';
 import { resolvePresetSummary, workspaceKey } from './presetsModel';
 import { confirmDialog } from '@workspace/ui/dialogState';
 import { t } from '@host/i18n';
-import { errorText, loadVault, useVault, vaultApi, type VaultPreset } from './api';
+import { loadVault, useVault, vaultApi, type VaultPreset } from './api';
+import { confirmVaultWork, runVaultWork, useVaultVisibility, useVaultWork } from './work';
 import {
   Badge,
   Dialog,
@@ -41,13 +42,22 @@ export function Presets({ unlocked }: { unlocked: boolean }) {
   const workspaceLinks = useVault((s) => s.workspaceLinks);
   const machines = useStore((s) => s.machines);
 
-  const termMachines = useTerms((s) => s.machines);
+  const termLayouts = useTerms((s) => s.layouts);
   const [query, setQuery] = useState('');
   const [editing, setEditing] = useState<VaultPreset | 'new' | undefined>();
   const [renamingPreset, setRenamingPreset] = useState<string>();
   const [linking, setLinking] = useState<VaultPreset | undefined>();
   const [err, setErr] = useState('');
-  const [removing, setRemoving] = useState<string | undefined>();
+  const removeState = useVaultWork('presets:remove');
+  const removing = removeState?.kind === 'running';
+  useVaultVisibility('presets:rename');
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const groupNames = useMemo(() => new Map(groups.map((g) => [g.id, g.name])), [groups]);
   /** Why a preset cannot be changed now. */
@@ -68,7 +78,7 @@ export function Presets({ unlocked }: { unlocked: boolean }) {
   const workspaceLabel = (machine: string, wsId: string): string => {
     const m = machines[machine];
     const mLabel = m?.label ?? machine;
-    const w = termMachines[machine]?.layout?.workspaces.find((x) => x.id === wsId);
+    const w = termLayouts[machine]?.workspaces.find((x) => x.id === wsId);
     const wLabel = w ? L.workspaceTitle(w, m?.info?.home) : wsId;
     return `${mLabel} · ${wLabel}`;
   };
@@ -87,23 +97,26 @@ export function Presets({ unlocked }: { unlocked: boolean }) {
 
   const removePreset = async (preset: VaultPreset) => {
     if (removing) return;
-    const ok = await confirmDialog({
-      title: t('vault.preset.deleteTitle'),
-      message: t('vault.preset.deleteMessage', { name: preset.name }),
-      confirm: t('vault.delete'),
-      danger: true,
-    });
-    if (!ok) return;
-    setErr('');
-    setRemoving(preset.id);
-    try {
-      await vaultApi.deletePreset(preset.id);
-      await loadVault();
-    } catch (e) {
-      setErr(errorText(e));
-    } finally {
-      setRemoving(undefined);
-    }
+    const settled = await confirmVaultWork(
+      'presets:remove',
+      (signal) =>
+        confirmDialog(
+          {
+            title: t('vault.preset.deleteTitle'),
+            message: t('vault.preset.deleteMessage', { name: preset.name }),
+            confirm: t('vault.delete'),
+            danger: true,
+          },
+          signal,
+        ),
+      async () => {
+        await vaultApi.deletePreset(preset.id);
+        await loadVault();
+      },
+    );
+    if (!settled || !mountedRef.current) return;
+    if (settled.kind === 'done') setErr('');
+    else if (settled.kind === 'failed') setErr(settled.error);
   };
 
   /** A preset's menu: what its buttons do, and Rename (F2 on its row). */
@@ -206,12 +219,13 @@ export function Presets({ unlocked }: { unlocked: boolean }) {
                     maxLength={MAX_LABEL}
                     empty="cancel"
                     unchanged="cancel"
-                    commit={(name) =>
-                      vaultApi
-                        .updatePreset(preset.id, { name })
-                        .then(() => loadVault())
-                        .catch((e: unknown) => Promise.reject(new Error(errorText(e))))
-                    }
+                    commit={async (name) => {
+                      const settled = await runVaultWork(`presets:rename:${preset.id}`, async () => {
+                        await vaultApi.updatePreset(preset.id, { name });
+                        await loadVault();
+                      });
+                      if (settled?.kind === 'failed') throw new Error(settled.error);
+                    }}
                     onDone={() => setRenamingPreset(undefined)}
                   />
                 ) : (
@@ -291,7 +305,15 @@ function PresetEditor({ preset, onDone }: { preset?: VaultPreset; onDone(): void
   const [pickedGroups, setPickedGroups] = useState<string[]>(preset?.groups ?? []);
   const [pickedVars, setPickedVars] = useState<string[]>(preset?.variables ?? []);
   const [err, setErr] = useState('');
-  const [busy, setBusy] = useState(false);
+  const editorState = useVaultWork('presets:editor');
+  const busy = editorState?.kind === 'running';
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const groupNames = useMemo(() => new Map(groups.map((g) => [g.id, g.name])), [groups]);
   // Prune externally deleted group IDs so save never submits 404 group_not_found.
@@ -329,54 +351,47 @@ function PresetEditor({ preset, onDone }: { preset?: VaultPreset; onDone(): void
   const nameOk = trimmed.length > 0 && trimmed.length <= MAX_LABEL;
 
   const save = async () => {
-    if (!nameOk) return;
+    if (!nameOk || busy) return;
     setErr('');
-    setBusy(true);
-    try {
-      if (preset) {
-        await vaultApi.updatePreset(preset.id, {
-          name: trimmed,
-          description: description.trim(),
-          variables: pickedVars,
-          groups: effectiveGroups,
-        });
-      } else {
-        await vaultApi.createPreset({
-          name: trimmed,
-          description: description.trim(),
-          variables: pickedVars,
-          groups: effectiveGroups,
-        });
-      }
+    const payload = {
+      name: trimmed,
+      description: description.trim(),
+      variables: pickedVars,
+      groups: effectiveGroups,
+    };
+    const settled = await runVaultWork('presets:editor', async () => {
+      if (preset) await vaultApi.updatePreset(preset.id, payload);
+      else await vaultApi.createPreset(payload);
       await loadVault();
-      onDone();
-    } catch (e) {
-      setErr(errorText(e));
-    } finally {
-      setBusy(false);
-    }
+    });
+    if (!mountedRef.current) return;
+    if (settled?.kind === 'done') onDone();
+    else if (settled?.kind === 'failed') setErr(settled.error);
   };
 
   const remove = async () => {
     if (!preset || busy) return;
-    const ok = await confirmDialog({
-      title: t('vault.preset.deleteTitle'),
-      message: t('vault.preset.deleteMessage', { name: preset.name }),
-      confirm: t('vault.delete'),
-      danger: true,
-    });
-    if (!ok) return;
     setErr('');
-    setBusy(true);
-    try {
-      await vaultApi.deletePreset(preset.id);
-      await loadVault();
-      onDone();
-    } catch (e) {
-      setErr(errorText(e));
-    } finally {
-      setBusy(false);
-    }
+    const settled = await confirmVaultWork(
+      'presets:editor',
+      (signal) =>
+        confirmDialog(
+          {
+            title: t('vault.preset.deleteTitle'),
+            message: t('vault.preset.deleteMessage', { name: preset.name }),
+            confirm: t('vault.delete'),
+            danger: true,
+          },
+          signal,
+        ),
+      async () => {
+        await vaultApi.deletePreset(preset.id);
+        await loadVault();
+      },
+    );
+    if (!mountedRef.current) return;
+    if (settled?.kind === 'done') onDone();
+    else if (settled?.kind === 'failed') setErr(settled.error);
   };
 
   return (
@@ -480,7 +495,7 @@ function LinkWorkspacesDialog({ preset, onDone }: { preset: VaultPreset; onDone(
   const workspaceLinks = useVault((s) => s.workspaceLinks);
   const machines = useStore((s) => s.machines);
   const order = useStore((s) => s.order);
-  const termMachines = useTerms((s) => s.machines);
+  const termLayouts = useTerms((s) => s.layouts);
 
   const initialByWs = useMemo(() => {
     const map = new Map<string, string[]>();
@@ -493,7 +508,7 @@ function LinkWorkspacesDialog({ preset, onDone }: { preset: VaultPreset; onDone(
     const seen = new Set<string>();
     for (const mId of order) {
       const m = machines[mId];
-      const layout = termMachines[mId]?.layout;
+      const layout = termLayouts[mId];
       if (!layout) continue;
       for (const w of layout.workspaces) {
         const key = workspaceKey(mId, w.id);
@@ -520,7 +535,7 @@ function LinkWorkspacesDialog({ preset, onDone }: { preset: VaultPreset; onDone(
       });
     }
     return list;
-  }, [order, machines, termMachines, workspaceLinks, preset.id]);
+  }, [order, machines, termLayouts, workspaceLinks, preset.id]);
 
   const initialSelected = useMemo(
     () =>
@@ -535,7 +550,15 @@ function LinkWorkspacesDialog({ preset, onDone }: { preset: VaultPreset; onDone(
   // external updates or late-loading machine layouts are never reverted on Save.
   const [overrides, setOverrides] = useState<Map<string, boolean>>(() => new Map());
   const [err, setErr] = useState('');
-  const [busy, setBusy] = useState(false);
+  const linkState = useVaultWork('presets:link');
+  const busy = linkState?.kind === 'running';
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const selected = useMemo(() => {
     const out = new Set<string>();
@@ -578,34 +601,40 @@ function LinkWorkspacesDialog({ preset, onDone }: { preset: VaultPreset; onDone(
   });
 
   const save = async () => {
+    if (busy) return;
     if (!changed.length) return onDone();
     setErr('');
-    setBusy(true);
-    let savedAny = false;
-    let refreshed = false;
-    try {
-      for (const r of changed) {
-        const key = workspaceKey(r.machine, r.workspace);
-        const cur = initialByWs.get(key) ?? [];
-        const next = selected.has(key) ? [...new Set([...cur, preset.id])] : cur.filter((id) => id !== preset.id);
-        await vaultApi.setWorkspacePresets(r.machine, r.workspace, next);
-        savedAny = true;
-        setOverrides((curMap) => {
-          if (!curMap.has(key)) return curMap;
-          const copy = new Map(curMap);
-          copy.delete(key);
-          return copy;
-        });
+    const updates = changed.map((r) => {
+      const key = workspaceKey(r.machine, r.workspace);
+      const cur = initialByWs.get(key) ?? [];
+      const next = selected.has(key) ? [...new Set([...cur, preset.id])] : cur.filter((id) => id !== preset.id);
+      return { machine: r.machine, workspace: r.workspace, key, next };
+    });
+    const settled = await runVaultWork('presets:link', async () => {
+      let savedAny = false;
+      let refreshed = false;
+      try {
+        for (const u of updates) {
+          await vaultApi.setWorkspacePresets(u.machine, u.workspace, u.next);
+          savedAny = true;
+          if (mountedRef.current) {
+            setOverrides((curMap) => {
+              if (!curMap.has(u.key)) return curMap;
+              const copy = new Map(curMap);
+              copy.delete(u.key);
+              return copy;
+            });
+          }
+        }
+        await loadVault();
+        refreshed = true;
+      } finally {
+        if (savedAny && !refreshed) await loadVault();
       }
-      await loadVault();
-      refreshed = true;
-      onDone();
-    } catch (e) {
-      setErr(errorText(e));
-    } finally {
-      if (savedAny && !refreshed) await loadVault();
-      setBusy(false);
-    }
+    });
+    if (!mountedRef.current) return;
+    if (settled?.kind === 'done') onDone();
+    else if (settled?.kind === 'failed') setErr(settled.error);
   };
 
   return (

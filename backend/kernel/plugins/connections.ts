@@ -1,4 +1,5 @@
-import type { ChannelHandlers, ChannelOpen } from '../channel.ts';
+import { inheritLink } from '#shared/proto/hublink/streamport.ts';
+import type { Channel, ChannelHandlers, ChannelOpen } from '../channel.ts';
 import { CloseCode } from '../channel.ts';
 import type { AgentStream } from '../machines/transport/session.ts';
 import type { Machines } from '../machines/manager.ts';
@@ -36,7 +37,7 @@ export function ownedChannel(owner: Lifetime, open: ChannelOpen, report: (error:
     void owner.run(() => closed.promise).catch(report);
     let handlers: ChannelHandlers;
     try {
-      handlers = open({
+      const channel: Channel = {
         get buffered() {
           return ch.buffered;
         },
@@ -44,7 +45,9 @@ export function ownedChannel(owner: Lifetime, open: ChannelOpen, report: (error:
           if (owner.active) ch.send(data);
         },
         close: (code, reason) => ch.close(code, reason),
-      });
+      };
+      inheritLink(ch, channel);
+      handlers = open(channel);
     } catch (error) {
       signal.removeEventListener('abort', abort);
       closed.resolve();

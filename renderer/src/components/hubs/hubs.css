@@ -233,6 +233,10 @@
   text-align: center;
   user-select: all;
 }
+html.select-scoped .hub-pair-fingerprint:not([data-select-active], [data-select-active] *) {
+  -webkit-user-select: none;
+  user-select: none;
+}
 
 .hub-pair-stderr,
 .remote-notice-output {

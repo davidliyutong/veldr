@@ -47,12 +47,18 @@ export function sshUnavailable(): string | undefined {
   return probed.reason;
 }
 
+/** Read-only bind mount exposing the single multi-call `e2e-fakes` Linux
+ * binary at `/opt/e2e-bin/e2e-fakes` (symlinked from `/usr/local/bin/{kimi,e2e-xclient,e2e-http}`). */
+export function e2eBinMountArgs(arch: string): string[] {
+  return ['-v', `${paths.linuxBinDir(arch)}:/opt/e2e-bin:ro`];
+}
+
 function probe(): { arch?: string; reason?: string } {
   const info = spawnSync('docker', ['info', '--format', '{{.Architecture}}'], { encoding: 'utf8', timeout: 20_000 });
   if (info.status !== 0) return { reason: 'Docker is not available (SSH machine tests need it)' };
   const arch = { x86_64: 'amd64', amd64: 'amd64', aarch64: 'arm64', arm64: 'arm64' }[info.stdout.trim()];
   if (!arch) return { reason: `no machine build for Docker's architecture ${info.stdout.trim()}` };
-  for (const f of [paths.sshMachineBuild(arch), paths.linuxFake(arch), paths.linuxXClient(arch), paths.linuxHttp(arch)]) {
+  for (const f of [paths.sshMachineBuild(arch), paths.linuxFakes(arch)]) {
     if (!existsSync(f)) return { reason: `${f} is missing: run make e2e with Docker running` };
   }
   if (spawnSync('docker', ['image', 'inspect', IMAGE], { stdio: 'ignore' }).status !== 0) {
@@ -94,15 +100,16 @@ export class SSHMachine {
   /** Whether the hub's own known hosts have the key (an administrator
    * trusted it), as for every test but those of trusting it. */
   private readonly trusted: boolean;
+  private readonly inst: SshHome;
+  private readonly image: string;
+  readonly alias: string;
   port = 0;
   private removed = false;
 
-  private constructor(
-    private inst: SshHome,
-    private image = IMAGE,
-    trusted = true,
-    readonly alias = ALIAS,
-  ) {
+  private constructor(inst: SshHome, image = IMAGE, trusted = true, alias = ALIAS) {
+    this.inst = inst;
+    this.image = image;
+    this.alias = alias;
     this.trusted = trusted;
     const id = randomBytes(4).toString('hex');
     this.container = `${paths.slug}-e2e-${id}`;
@@ -148,6 +155,7 @@ export class SSHMachine {
           `${PID_LABEL}=${process.pid}`,
           '-p',
           `127.0.0.1:${this.port}:22`,
+          ...e2eBinMountArgs(probed!.arch!),
           '-e',
           `E2E_AUTHORIZED_KEY=${pub}`,
           this.image,
@@ -158,11 +166,6 @@ export class SSHMachine {
         if (attempt >= 2 || !/port is already allocated|address already in use/i.test(String(e))) throw e;
       }
     }
-    // The fake coding agent, test X program and loopback HTTP server, in
-    // the PATH of the machine's login shells.
-    await docker('cp', paths.linuxFake(probed!.arch!), `${this.container}:/usr/local/bin/kimi`);
-    await docker('cp', paths.linuxXClient(probed!.arch!), `${this.container}:/usr/local/bin/e2e-xclient`);
-    await docker('cp', paths.linuxHttp(probed!.arch!), `${this.container}:/usr/local/bin/e2e-http`);
     await waitFor(async () => (await this.root('test -f /run/e2e-ready && echo ok')).trim() === 'ok', {
       what: 'sshd in the container',
       timeout: 20_000,

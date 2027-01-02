@@ -19,7 +19,7 @@
 // between. The node's other sessions get the thread between chunks, and
 // the summing yields every few milliseconds.
 import { SerialQueue } from '../../../backend/shared/lib/wait.ts';
-import { randomBytes, createHash, type Hash } from 'node:crypto';
+import { randomBytes, createHash } from 'node:crypto';
 import { readdir, lstat, type FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
 import {
@@ -27,6 +27,7 @@ import {
   advancePrefix,
   mutableFileStamp,
   verifyPrefix,
+  type PrefixHash,
   type ValidationPolicy,
 } from '../../../backend/machine/agents/version.ts';
 import {
@@ -48,7 +49,7 @@ import { piFileId } from '../../../backend/machine/agents/pi.ts';
 import { grokHome } from './grok.ts';
 import { claudeDir, codexHomes } from './limits.ts';
 import { kimiHome } from './kimi.ts';
-import { logStamp, NotRegular, openRegular, readGzLines, readLines, walk } from './logs.ts';
+import { isGone, logStamp, NotRegular, openRegular, readGzLines, readLines, walk, type InlinePrefixHash, type Walked } from './logs.ts';
 import {
   LOG,
   claudeLine,
@@ -143,46 +144,52 @@ export function dedupe(rs: Iterable<Rec>): Rec[] {
 
 /** OpenCode's databases: $OPENCODE_DB (relative to its data directory)
  * when set, else every channel's in the data directory. */
-export async function openCodeDBs(e: UsageEnv): Promise<string[]> {
+export async function openCodeDBs(e: UsageEnv): Promise<Walked> {
   const xdg = getenv(e, 'XDG_DATA_HOME');
   const dir = xdg ? posix.join(expand(e.home, xdg), 'opencode') : posix.join(e.home, '.local/share/opencode');
   const db = getenv(e, 'OPENCODE_DB');
   if (db) {
-    if (db === ':memory:') return [];
-    return [posix.isAbsolute(db) ? db : posix.join(dir, db)];
+    if (db === ':memory:') return { files: [], complete: true };
+    return { files: [posix.isAbsolute(db) ? db : posix.join(dir, db)], complete: true };
   }
   try {
-    return (await readdir(dir, { withFileTypes: true }))
+    const files = (await readdir(dir, { withFileTypes: true }))
       .filter((d) => d.isFile() && (d.name === 'opencode.db' || (d.name.startsWith('opencode-') && d.name.endsWith('.db'))))
       .map((d) => posix.join(dir, d.name))
       .sort();
-  } catch {
-    return [];
+    return { files, complete: true };
+  } catch (err) {
+    return { files: [], complete: isGone(err) };
   }
 }
 
 /** Antigravity's conversation databases (desktop, CLI, IDE). */
-export async function antigravityDBs(e: UsageEnv): Promise<string[]> {
-  const out: string[] = [];
+export async function antigravityDBs(e: UsageEnv): Promise<Walked> {
+  const files: string[] = [];
+  let complete = true;
   for (const sub of ['.gemini/antigravity', '.gemini/antigravity-cli', '.gemini/antigravity-ide']) {
     const dir = posix.join(e.home, sub, 'conversations');
     try {
       for (const d of await readdir(dir, { withFileTypes: true }))
-        if (d.isFile() && d.name.endsWith('.db')) out.push(posix.join(dir, d.name));
-    } catch {
-      // none
+        if (d.isFile() && d.name.endsWith('.db')) files.push(posix.join(dir, d.name));
+    } catch (err) {
+      complete &&= isGone(err);
     }
   }
-  return out.sort();
+  return { files: files.sort(), complete };
 }
 
-/** The logs of the providers o selects. */
-async function costLogs(e: UsageEnv, o: CostOptions): Promise<LogFile[]> {
+/** The logs of the providers o selects, and the providers that may have more
+ * of them than were found. */
+async function costLogs(e: UsageEnv, o: CostOptions): Promise<{ logs: LogFile[]; incomplete: Set<string> }> {
   const want = (p: string) => !o.providers?.length || o.providers.includes(p);
-  const out: LogFile[] = [];
-  const add = async (root: string, kind: string, match: (rel: string) => boolean) => {
-    for (const rel of await walk(root, match, e.signal)) out.push({ path: posix.join(root, rel), kind });
+  const logs: LogFile[] = [];
+  const incomplete = new Set<string>();
+  const found = ({ files, complete }: Walked, kind: string, root = '') => {
+    for (const p of files) logs.push({ path: posix.join(root, p), kind });
+    if (!complete) incomplete.add(providerOf(kind));
   };
+  const add = async (root: string, kind: string, match: (rel: string) => boolean) => found(await walk(root, match, e.signal), kind, root);
   const parts = (p: string) => p.split('/');
   if (want('claude')) {
     const roots = [...new Set([posix.join(claudeDir(e), 'projects'), posix.join(e.home, '.config/claude/projects')])];
@@ -202,15 +209,15 @@ async function costLogs(e: UsageEnv, o: CostOptions): Promise<LogFile[]> {
     await add(posix.join(g, 'sessions'), LOG.grokEvents, (p) => parts(p).length === 3 && parts(p)[2] === 'events.jsonl');
     await add(posix.join(g, 'logs'), LOG.grokLegacy, (p) => !p.includes('/') && p.startsWith('unified.jsonl'));
   }
-  if (want('antigravity')) for (const p of await antigravityDBs(e)) out.push({ path: p, kind: LOG.antigravity });
+  if (want('antigravity')) found(await antigravityDBs(e), LOG.antigravity);
   if (want('kimi')) {
     await add(posix.join(kimiHome(e), 'sessions'), LOG.kimi, (p) => {
       const s = parts(p);
       return (s.length === 5 && s[2] === 'agents' && s[4] === 'wire.jsonl') || (s.length === 3 && s[2] === 'wire.jsonl');
     });
   }
-  if (want('opencode')) for (const p of await openCodeDBs(e)) out.push({ path: p, kind: LOG.opencode });
-  return out;
+  if (want('opencode')) found(await openCodeDBs(e), LOG.opencode);
+  return { logs, incomplete };
 }
 
 /** Per-source cache invalidation and incremental-read policy. */
@@ -318,7 +325,7 @@ export async function readLogLines(
   maxFullPrefixBytes?: number,
 ): Promise<number> {
   let from = 0;
-  let verifiedHash: Hash | undefined;
+  let verifiedHash: PrefixHash | undefined;
   const companionMatches = session !== undefined || ent.companion === old?.companion;
   if (
     old &&
@@ -355,15 +362,13 @@ export async function readLogLines(
       }
     : p.line;
   const maxFull = maxFullPrefixBytes ?? MAX_FULL_PREFIX_BYTES;
-  const inlineHash =
-    ent.size <= maxFull && (from === 0 || verifiedHash !== undefined)
-      ? { h: verifiedHash ?? createHash('sha256'), overflowed: false }
-      : undefined;
+  const inlineHash: InlinePrefixHash | undefined =
+    ent.size <= maxFull && (from === 0 || verifiedHash !== undefined) ? { prior: verifiedHash, overflowed: false } : undefined;
   ent.off = await readLines(fh, from, ent.size, false, line, signal, inlineHash);
   p.done();
   if (ent.off) {
-    if (inlineHash && !inlineHash.overflowed && ent.off <= maxFull) {
-      ent.prefix = { mode: 'full', off: ent.off, sha256: inlineHash.h.digest('hex') };
+    if (inlineHash && !inlineHash.overflowed && inlineHash.digest && ent.off <= maxFull) {
+      ent.prefix = { mode: 'full', off: ent.off, sha256: inlineHash.digest };
     } else {
       ent.prefix = await advancePrefix(fh, from, ent.off, undefined, {
         maxFullPrefixBytes: maxFull,
@@ -552,7 +557,10 @@ export class CostScanner {
     const failed = new Set<string>();
     let read = 0;
     let lastSave = performance.now();
-    const logs = await costLogs(e, o);
+    const { logs, incomplete } = await costLogs(e, o);
+    // A walk cut short looks like one that found less.
+    e.signal.throwIfAborted();
+    for (const provider of incomplete) failed.add(`${provider}:unreadable`);
     // The databases' reads, in a worker of this scan's.
     let driftWarned = false;
     const db: DBRead = {
@@ -598,9 +606,11 @@ export class CostScanner {
       db.worker!.close();
     }
     // Logs that are gone or too old leave the cache; those of providers
-    // not selected stay as they are.
+    // not selected stay as they are, and those of providers not looked
+    // through completely stay and count.
     const slicer = new Slicer();
     for (const [p, ent] of files) {
+      if (incomplete.has(providerOf(ent.kind))) seen.add(p);
       if (!seen.has(p) && (!o.providers?.length || o.providers.includes(providerOf(ent.kind)))) {
         files.delete(p);
         this.changed.delete(p);

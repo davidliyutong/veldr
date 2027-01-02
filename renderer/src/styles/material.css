@@ -33,7 +33,7 @@
 }
 /* A workspace without panes (none yet, a machine starting) is as opaque as
    a terminal would be. */
-:root[data-material] .workspace-body:not(:has(> .tab-panes, > .settings-panel)) {
+:root[data-material] .workspace-body:not(:has(> .tab-panes:not([hidden]), > .settings-panel)) {
   background: color-mix(in srgb, var(--bg) var(--content-alpha), transparent);
 }
 /* Interior split lines are explicit 1px .split-divider elements rather than
@@ -93,6 +93,7 @@
     .hub-switcher-popover,
     .math-popover,
     .monitor-proc-actions,
+    .package-selection,
     .panel-switcher,
     .pdf-view,
     .picker,

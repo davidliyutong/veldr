@@ -98,7 +98,7 @@ async function isolated<T>(
       TMPDIR: root,
     };
     const signal = AbortSignal.any([req.signal, AbortSignal.timeout(120000)]);
-    const proc = await req.procs.spawn([...req.argv, ...FLAGS], { cwd, env });
+    const proc = await req.procs.spawn([...req.argv, ...FLAGS], { cwd, env, signal: req.signal });
     const rpc = new PiRpc(proc, event);
     try {
       const state = await rpc.call('get_state', {}, signal);

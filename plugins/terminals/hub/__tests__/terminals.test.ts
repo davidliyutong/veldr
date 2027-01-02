@@ -60,6 +60,7 @@ describe('protocol', () => {
     expect(await c.until('backend')).toMatchObject({ state: 'ready', version: '9.9.9' });
     const snap = await c.until('snapshot');
     expect(snap.terminals).toEqual([{ address: 't1', state: 'live', cols: 80, rows: 24, future_field: 7 }]);
+    core.event('status', 't1', { status: { state: 'working' }, records: {}, reported: true });
     expect(await c.until('event')).toMatchObject({ type: 'status', terminal: 't1' });
 
     // Calls: allowed ones pass with their errors, the rest is refused.
@@ -96,13 +97,13 @@ describe('protocol', () => {
     expect((await c.until('bin')).data).toBe('echo:ls\r');
     c.bin(sid, FrameKind.Automatic, '\x1b[?1;2c');
     await core.waitFor('6:\x1b[?1;2c');
-    c.send({ t: 'ack', s: sid, n: 5 });
+    c.credit(sid, 5);
     await core.waitFor('1:\x05\x00\x00\x00');
     // Credit is returned for output the client was sent, no more: of 13
     // bytes ("paint", "echo:ls\r") 8 are left, and then none.
-    c.send({ t: 'ack', s: sid, n: 1000 });
+    c.credit(sid, 1000);
     await core.waitFor('1:\x08\x00\x00\x00');
-    c.send({ t: 'ack', s: sid, n: 50 });
+    c.credit(sid, 50);
     c.send({ t: 'resize', s: sid, cols: 120, rows: 40 });
     await core.waitFor('3:\x78\x00\x28\x00');
     expect(core.seen('1:\xe8\x03') || core.seen('1:2\x00')).toBe(false);
@@ -197,7 +198,7 @@ describe('protocol', () => {
     c.send({ t: 'focus', s: sid, focused: true });
     c.send({ t: 'facts', s: sid, display: { bg: '#202020' } });
     // Credit only for the 5 bytes of output sent.
-    c.send({ t: 'ack', s: sid, n: 500 });
+    c.credit(sid, 500);
     await core.waitFor('1:\x05\x00\x00\x00');
     for (const w of ['rm -rf', '3:', '4:', '5:', '1:\xf4\x01']) expect([w, core.seen(w)]).toEqual([w, false]);
     // A watcher looking at a finished turn does not mark it seen.
@@ -329,7 +330,7 @@ test('inventory requests uncached status', async () => {
   const response = await r.tc.request('GET', route);
   expect(response.status).toBe(200);
   expect(response.headers.get('cache-control')).toBe('no-store');
-  expect(r.agent().headers.at(-1)).toMatchObject({ action: 'status', hc_inventory: true });
+  expect(r.agent().headers.at(-1)).toMatchObject({ action: 'status', hc_inventory: 'layout' });
 });
 
 test('offline machine and missing WebSocket upgrade', async () => {
@@ -584,6 +585,11 @@ describe('agents', () => {
     c.send({ t: 'focus', s: sid, focused: true });
     expect((await c.agentData()).agent_status).toBe('idle');
     await waitFor('the seen label', () => JSON.stringify(labels()) === '[{"labels":{"seen":"4"},"terminal":"t1"}]');
+    // A later completion can arrive in a snapshot without the intervening
+    // working event. Focus still sees this turn even though the badge stays idle.
+    r.sim.core!.notify(JSON.stringify({ method: 'missed', params: { seq: 5, terminals: rec(5, { seen: '4' }) } }));
+    expect((await c.until('snapshot')).terminals).toMatchObject([{ agent_status: 'idle' }]);
+    await r.sim.core!.waitFor('"seen":"5"');
     // A done the program does not report itself is never taken for seen.
     ({ c, b } = await begin([{ address: 't1', state: 'live', cols: 80, rows: 24, labels: { seen: '0' } }]));
     b.agents.apply({ terminal: 't1', agent: 'claude', status: 'done' });
@@ -767,7 +773,7 @@ describe('the hub observes a machine', () => {
     release();
     await waitFor('the connection closes', () => r.backend().connection() === null);
     await waitFor('the machine shows no terminal core', () => r.machines.get('x')!.state().hc === undefined);
-    expect(r.sim.openDetects()).toHaveLength(0);
+    await waitFor('the detect stream closes', () => r.sim.openDetects().length === 0);
     await new Promise((res) => setTimeout(res, 0));
     expect(r.ws).toHaveLength(2);
 

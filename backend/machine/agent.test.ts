@@ -1,25 +1,25 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { join, posix } from 'node:path';
-import { PassThrough } from 'node:stream';
+import { join } from 'node:path';
+import { duplexPair, PassThrough } from 'node:stream';
 import { z } from 'zod';
 import { SLUG } from '#shared/lib/brand.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { ChunkWriter, MAX_INLINE, Op, readLine, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
+import { Conn as HCConn } from '#shared/proto/hc/index.ts';
 import { defineProtocol } from '#shared/proto/protocol.ts';
-import { closeStream } from '#shared/proto/yamux.ts';
+import { closeStream, pairDuplex, Session as Yamux } from '#shared/proto/yamux.ts';
+import { loadNativeAddonSync, resolveNativeAddonSync } from '#shared/native/index.ts';
 import { AgentError } from '#kernel/machines/transport/session.ts';
 import { dirsOf, makeDirs } from '#shared/host/hostdirs.ts';
 import { DATA_DIR_NAME } from '#shared/lib/brand.ts';
-import { discard } from '#shared/lib/log.ts';
 import { extended } from '#shared/testdata/extended.ts';
 import { Agent, AgentSession } from './agent.ts';
 import { defineMachine } from './feature.ts';
-import { housekeepOnce } from './housekeeping.ts';
-import { PENDING_DIR } from './pending.ts';
+import { pipeUnix } from './pipe.ts';
+import { FakeCore } from './testdata/fakehc.ts';
 import { rig, tempHome, until, type Rig } from './testing.ts';
 
 let r: Rig | undefined;
@@ -38,121 +38,7 @@ const refusalOf = async (p: Promise<unknown>): Promise<Reply> => {
   throw new Error('not refused');
 };
 
-describe('hello and the run directory', () => {
-  test("the agent tells its host and the ssh session apart; the run directory is the user's alone", async () => {
-    r = await rig({ sshConn: '10.0.0.2 51000 10.0.0.9 22' });
-    const rep = await r.session.request({ op: Op.Hello });
-    expect(rep.info?.os).toBe(process.platform);
-    expect(rep.info?.home).toBe(r.home);
-    expect(rep.info?.data_dir).toBe(r.dirs.base);
-    expect(rep.ssh).toBe('10.0.0.2 51000 10.0.0.9 22');
-    expect(JSON.stringify(rep.info)).not.toContain('51000');
-    expect(statSync(r.dirs.run).mode & 0o777).toBe(0o700);
-  });
-});
-
-describe('file operations', () => {
-  test('an upload, its stat, a ranged read and a listing; a missing path is not_found', async () => {
-    r = await rig();
-    const payload = Buffer.from('0123456789'.repeat(50000));
-    const { conn } = await r.session.open({ op: Op.FsWrite, path: '~/up/data.bin', mkdirs: true });
-    const cw = new ChunkWriter(conn.stream);
-    await cw.write(payload);
-    await cw.finish();
-    const rep = await readLine<Reply>(conn.reader);
-    expect(rep.ok).toBe(true);
-    expect(rep.stat?.size).toBe(payload.length);
-    closeStream(conn.stream);
-
-    const read = await r.session.open({ op: Op.FsRead, path: join(r.home, 'up', 'data.bin'), offset: 7, length: 12, verify_prefix: true });
-    expect(read.reply.prefix_sha256).toBe(createHash('sha256').update(payload.subarray(0, 7)).digest('hex'));
-    const parts: Buffer[] = [];
-    for (let b = await read.conn.reader.chunk(); b; b = await read.conn.reader.chunk()) parts.push(b);
-    expect(Buffer.concat(parts).toString()).toBe('789012345678');
-    expect(read.reply.stat?.size).toBe(payload.length);
-
-    const list = await r.session.request({ op: Op.FsList, path: '~/up' });
-    expect(list.entries?.map((e) => e.name)).toEqual(['data.bin']);
-    const missing = await refusalOf(r.session.request({ op: Op.FsStat, path: '~/missing' }));
-    expect(missing.code).toBe('not_found');
-  });
-
-  test('a unique upload takes a free name, never replacing a file or a link; nothing temporary is left', async () => {
-    r = await rig();
-    const proj = join(r.home, 'proj');
-    mkdirSync(proj);
-    writeFileSync(join(proj, 'shot.png'), 'mine');
-    symlinkSync('/nonexistent', join(proj, 'shot-1.png'));
-    const upload = async (path: string, body: string) => {
-      const { conn } = await r!.session.open({ op: Op.FsWrite, path, unique: true });
-      const cw = new ChunkWriter(conn.stream);
-      await cw.write(Buffer.from(body));
-      await cw.finish();
-      const rep = await readLine<Reply>(conn.reader);
-      closeStream(conn.stream);
-      return rep;
-    };
-    expect((await upload('~/proj/shot.png', 'new')).stat?.path).toBe(join(proj, 'shot-2.png'));
-    expect(readFileSync(join(proj, 'shot.png'), 'utf8')).toBe('mine');
-    expect(readFileSync(join(proj, 'shot-2.png'), 'utf8')).toBe('new');
-    expect((await upload('~/proj/.env', 'x')).stat?.path).toBe(join(proj, '.env'));
-    expect((await upload('~/proj/.env', 'y')).stat?.path).toBe(join(proj, '.env-1'));
-    await expect(r.session.open({ op: Op.FsWrite, path: '~/missing/a.txt' })).rejects.toThrow();
-    expect(readdirSync(proj).filter((n) => n.startsWith(`.${SLUG}-upload-`))).toEqual([]);
-  });
-
-  // While an upload is written, its temporary file beside the target is
-  // noted in the host's directory; a node that ends meanwhile leaves the
-  // note, and housekeeping removes the file once its writer is gone. A hub
-  // that drops an upload midway fails its reply, which ends nothing else
-  // (a rejection nobody handles would end the node).
-  test("an upload's temporary file is noted while it is written, and swept when its writer is gone", async () => {
-    r = await rig();
-    const proj = join(r.home, 'proj');
-    mkdirSync(proj);
-    const pending = join(r.dirs.host, PENDING_DIR);
-    const { conn } = await r.session.open({ op: Op.FsWrite, path: '~/proj/a.bin' });
-    const cw = new ChunkWriter(conn.stream);
-    await cw.write(Buffer.from('part'));
-    // The handshake only returns after publishing the complete note.
-    const names = readdirSync(pending);
-    expect(names).toHaveLength(1);
-    const note = join(pending, names[0]);
-    const record = JSON.parse(readFileSync(note, 'utf8'));
-    const temp = record.path;
-    expect(posix.dirname(temp)).toBe(proj);
-    expect(existsSync(temp)).toBe(true);
-    // Running: the sweep leaves it.
-    await housekeepOnce(r.dirs.base, r.dirs.host, discard);
-    expect(existsSync(temp)).toBe(true);
-    // Its writer gone (another process's number, a start that is not its).
-    writeFileSync(note, JSON.stringify({ ...record, start: 'another' }));
-    await housekeepOnce(r.dirs.base, r.dirs.host, discard);
-    expect([existsSync(temp), existsSync(note)]).toEqual([false, false]);
-    conn.stream.destroy();
-    // An upload that completes leaves no note.
-    const done = await r.session.open({ op: Op.FsWrite, path: '~/proj/b.bin' });
-    const w = new ChunkWriter(done.conn.stream);
-    await w.write(Buffer.from('whole'));
-    await w.finish();
-    expect((await readLine<Reply>(done.conn.reader)).ok).toBe(true);
-    closeStream(done.conn.stream);
-    await until(() => readdirSync(pending).length === 0, 'the note to go');
-    expect(readdirSync(proj).sort()).toEqual(['b.bin']);
-  });
-
-  test('a listing too large for the line follows it', async () => {
-    r = await rig();
-    const dir = join(r.home, 'many');
-    mkdirSync(dir);
-    const pad = 'x'.repeat(160);
-    for (let i = 0; i < 350; i++) writeFileSync(join(dir, `file-${pad}-${String(i).padStart(4, '0')}.txt`), '');
-    const rep = await r.session.request({ op: Op.FsList, path: dir });
-    expect(rep.entries?.length).toBe(350);
-    expect(JSON.stringify(rep.entries).length).toBeGreaterThan(MAX_INLINE);
-    expect(rep.entries?.[0].name).toBe(`file-${pad}-0000.txt`);
-  });
-
+describe('machine sockets', () => {
   test('only sockets in the run directory are dialed', async () => {
     r = await rig();
     const outside = join(r.home, 'x.sock');
@@ -172,6 +58,84 @@ describe('file operations', () => {
       expect((await conn.reader.line(100)).toString()).toBe('inside');
     } finally {
       srv2.close();
+    }
+
+    // Missing socket inside run dir returns an error without leaking or hanging the agent.
+    await expect(r.session.request({ op: Op.DialUnix, path: 'missing.sock' })).rejects.toThrow(/missing\.sock/);
+    expect((await r.session.request({ op: Op.Logs })).ok).toBe(true);
+
+    // Bidirectional streaming + independent half-close + pre-read bytes past header.
+    const echoSock = join(r.dirs.run, 'echo.sock');
+    let echoAccepts = 0;
+    const srv3 = createServer({ allowHalfOpen: true }, (c) => {
+      echoAccepts++;
+      const chunks: Buffer[] = [];
+      c.on('data', (d) => chunks.push(typeof d === 'string' ? Buffer.from(d) : d));
+      c.once('end', () => {
+        c.end(Buffer.concat([Buffer.from('got:'), Buffer.concat(chunks)]));
+      });
+    });
+    await new Promise<void>((res) => srv3.listen(echoSock, res));
+    try {
+      const { conn } = await r.session.open({ op: Op.DialUnix, path: 'echo.sock' }, { body: Buffer.from('preread-') });
+      conn.stream.end('tail');
+      const parts: Buffer[] = [];
+      for (let b = await conn.reader.chunk(); b; b = await conn.reader.chunk()) parts.push(b);
+      expect(Buffer.concat(parts).toString()).toBe('got:preread-tail');
+      expect(echoAccepts).toBe(1);
+
+      // Pipelined header + body + immediate peer FIN (stream enters 'received-fin' before
+      // takeNativeSpliceHandle): pipeUnix must splice on ONE Unix connect (no phantom accept).
+      if (resolveNativeAddonSync()) loadNativeAddonSync();
+      echoAccepts = 0;
+      const [agentEnd, rawClientEnd] = duplexPair();
+      void r.agent.serve(agentEnd, 'pipelined-hub', '');
+      const rawMux = new Yamux(rawClientEnd, true);
+      try {
+        const pipeStream = await rawMux.open();
+        pipeStream.write(JSON.stringify({ op: Op.DialUnix, path: 'echo.sock' }) + '\n');
+        pipeStream.end('hello-pipelined');
+        const pipeReader = new Reader(pipeStream);
+        expect(await readLine<Reply>(pipeReader)).toEqual({ ok: true });
+        const pipedParts: Buffer[] = [];
+        for (let b = await pipeReader.chunk(); b; b = await pipeReader.chunk()) pipedParts.push(b);
+        expect(Buffer.concat(pipedParts).toString()).toBe('got:hello-pipelined');
+        expect(echoAccepts).toBe(1);
+      } finally {
+        rawMux.close();
+        rawClientEnd.destroy();
+      }
+
+      // Fallback path when stream has no native splice handle (plain Duplex).
+      const [hubEnd, nodeEnd] = duplexPair();
+      const nodeReader = new Reader(nodeEnd);
+      const piped = pipeUnix({ stream: nodeEnd, reader: nodeReader }, echoSock);
+      const hubReader = new Reader(hubEnd);
+      expect(await readLine<Reply>(hubReader)).toEqual({ ok: true });
+      hubEnd.end('fallback-body');
+      const fbParts: Buffer[] = [];
+      for (let b = await hubReader.chunk(); b; b = await hubReader.chunk()) fbParts.push(b);
+      expect(Buffer.concat(fbParts).toString()).toBe('got:fallback-body');
+      await piped;
+    } finally {
+      srv3.close();
+    }
+
+    // A framed Unix socket tunnel (pipeUnix native splice <-> FakeCore <-> hc/Conn HcFramer).
+    const core = new FakeCore();
+    await core.listen(join(r.dirs.run, 'hc.sock'));
+    try {
+      const { conn } = await r.session.open({ op: Op.DialUnix, path: 'hc.sock' });
+      const { conn: hc, hello } = await HCConn.dial(pairDuplex(conn.reader.release(), conn.stream), AbortSignal.timeout(5000));
+      expect(hello.framed).toBe(true);
+      const ran = await hc.call<{ address: string }>('terminal.run', { argv: ['/bin/sh'], name: 'splice-test' });
+      expect(ran.address).toBe('t1');
+      const listed = await hc.call<{ terminals: Array<{ name?: string }> }>('terminal.list', {});
+      expect(listed.terminals.map((t) => t.name)).toEqual(['splice-test']);
+      hc.close();
+      await hc.done();
+    } finally {
+      core.close();
     }
   });
 });
@@ -255,7 +219,7 @@ describe('what features see of the sessions', () => {
       srv.close();
     }
 
-    r.agent.drain({ build: 'b', version: 'v', exe_time: 0, pid: 4321 });
+    r.agent.retire({ build: 'b', version: 'v', exe_time: 0, pid: 4321 });
     expect(events).toEqual(['hand over to 4321']);
     await r.agent.close();
     expect(events).toEqual(['hand over to 4321', 'closed']);
@@ -284,6 +248,128 @@ describe('what features see of the sessions', () => {
   });
 });
 
+test('a service shares resources only with admitted sessions and drains after its last withdrawal', async () => {
+  r = await rig({ client: 'first' });
+  const second = r.connect('second');
+  const [a, b] = r.agent.liveSessions();
+  const seen: string[][] = [];
+  let closed = 0;
+  const service = defineMachine(defineProtocol('agents', {}), (env) => ({
+    actions: {},
+    ops: {
+      [Op.Detect]: async (conn, _h, ctx) => {
+        seen.push(
+          env.sessions().map((s) => s.client),
+          ctx.sessions().map((s) => s.client),
+        );
+        await writeLine(conn.stream, { ok: true });
+      },
+    },
+    close() {
+      closed++;
+    },
+  }));
+  const { programs } = r.agent;
+  const start = (s: AgentSession, digest = 'one') => programs.use(s.packages, service, digest, r!.agent.env('agents'));
+  await start(a!);
+  await r.session.request({ op: Op.Detect });
+  expect((await refusalOf(second.request({ op: Op.Detect }))).code).toBe('unknown_plugin');
+  await expect(start(b!, 'two')).rejects.toThrow('conflicting machine service');
+  await start(b!);
+  await second.request({ op: Op.Detect });
+  await programs.release(a!.packages, ['agents']);
+  expect(closed).toBe(0);
+  await second.request({ op: Op.Detect });
+  await programs.release(b!.packages);
+  expect(closed).toBe(1);
+  expect(seen).toEqual([['first'], ['first'], ['first', 'second'], ['first', 'second'], ['second'], ['second']]);
+});
+
+test('withdraw revokes the whole batch before closing and reports every failure', async () => {
+  r = await rig();
+  const { programs } = r.agent;
+  const owner = r.agent.liveSessions()[0]!.packages;
+  const closed: string[] = [];
+  const remaining: string[][] = [];
+  for (const id of ['first', 'second']) {
+    const side = defineMachine(defineProtocol(id, {}), () => ({
+      actions: {},
+      async close() {
+        remaining.push([...owner.services.keys()]);
+        closed.push(id);
+        if (id === 'first') throw Error('failed');
+      },
+    }));
+    await programs.use(owner, side, 'old', r.agent.env(id));
+  }
+  await expect(programs.release(owner)).rejects.toThrow('first: Error: failed');
+  expect(remaining).toEqual([[], []]);
+  expect(closed).toEqual(['first', 'second']);
+  await programs.use(
+    owner,
+    defineMachine(defineProtocol('second', {}), () => ({ actions: {} })),
+    'new',
+    r.agent.env('second'),
+  );
+  expect(owner.services.get('second')?.digest).toBe('new');
+});
+
+test('agent shutdown waits for an in-flight final service cleanup', async () => {
+  r = await rig();
+  const agent = r.agent;
+  const owner = agent.liveSessions()[0]!.packages;
+  const closing = Promise.withResolvers<void>();
+  const done = Promise.withResolvers<void>();
+  const order: string[] = [];
+  await agent.programs.use(
+    owner,
+    defineMachine(defineProtocol('delayed', {}), () => ({
+      actions: {},
+      async close() {
+        closing.resolve();
+        await done.promise;
+        order.push('service');
+      },
+    })),
+    'one',
+    agent.env('delayed'),
+  );
+  const release = agent.programs.release(owner);
+  await closing.promise;
+  const stop = agent.close().then(() => order.push('host'));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  done.resolve();
+  await Promise.all([release, stop]);
+  expect(order).toEqual(['service', 'host']);
+});
+
+extended('log rotation includes services added after startup', async () => {
+  const h = tempHome();
+  const dirs = dirsOf(join(h.home, DATA_DIR_NAME));
+  makeDirs(dirs);
+  const agent = new Agent({ instance: 'dev', dirs, logger: () => {}, features: [], logCheckMs: 25 });
+  const [a, b] = duplexPair();
+  const running = agent.serve(a, 'hub', '');
+  const file = join(dirs.host, 'dynamic.log');
+  try {
+    const owner = agent.liveSessions()[0]!.packages;
+    await agent.programs.use(
+      owner,
+      defineMachine(defineProtocol('dynamic', {}), () => ({ actions: {}, logs: [file] })),
+      'one',
+      agent.env('dynamic'),
+    );
+    writeFileSync(file, Buffer.alloc((1 << 20) + 1));
+    await until(() => statSync(file).size === 0, 'dynamic log rotated');
+    expect(statSync(join(dirs.host, 'dynamic.old.log')).size).toBe(1 << 20);
+  } finally {
+    b.destroy();
+    await agent.close();
+    await running;
+    h.remove();
+  }
+});
+
 describe('ops this build does not serve', () => {
   test('are refused as an unknown plugin is; an unknown op fails', async () => {
     r = await rig();
@@ -298,7 +384,7 @@ describe('ops this build does not serve', () => {
     const rep = await refusalOf(r.session.request({ op: 'nope' as Op }));
     expect(rep.error).toContain('unknown op');
     // The agent still answers.
-    expect((await r.session.request({ op: Op.Hello })).ok).toBe(true);
+    expect((await r.session.request({ op: Op.Logs })).ok).toBe(true);
   });
 });
 
@@ -377,7 +463,7 @@ describe('the plugin op', () => {
     expect((await ask('nope', {})).code).toBe('bad_params');
     expect((await ask('toString', {})).code).toBe('bad_params');
     expect((await refusalOf(r.session.request({ op: Op.Plugin, plugin: 't' }))).code).toBe('bad_params');
-    expect((await r.session.request({ op: Op.Hello })).ok).toBe(true);
+    expect((await r.session.request({ op: Op.Logs })).ok).toBe(true);
   });
 
   test('an action ends when the hub gives up on it; a streaming one goes on after its reply', async () => {
@@ -473,17 +559,8 @@ describe('through the hub', () => {
 });
 
 describe('one thread for every hub', () => {
-  extended('fs.read of a FIFO fails at once, and another session is answered meanwhile', async () => {
+  extended('an archive omits a FIFO without waiting for a writer', async () => {
     r = await rig();
-    const fifo = join(r.home, 'fifo');
-    Bun.spawnSync(['mkfifo', fifo]);
-    const other = r.connect('hub-2');
-    const started = Date.now();
-    const read = await refusalOf(r.session.request({ op: Op.FsRead, path: fifo }, { timeoutMs: 5000 }));
-    expect(read.error).toContain('not a regular file');
-    expect(Date.now() - started).toBeLessThan(2000);
-    expect((await other.request({ op: Op.Hello }, { timeoutMs: 2000 })).ok).toBe(true);
-    // An archive that meets a FIFO leaves it out without waiting for it.
     const dir = join(r.home, 'with-fifo');
     mkdirSync(dir);
     writeFileSync(join(dir, 'a.txt'), 'a');
@@ -492,18 +569,5 @@ describe('one thread for every hub', () => {
     let n = 0;
     for (let b = await conn.reader.chunk(); b; b = await conn.reader.chunk()) n += b.length;
     expect(n).toBeGreaterThan(0);
-  });
-
-  test('a stat that does not return (a mount that stopped answering) holds its own request only', async () => {
-    let stuck = 0;
-    r = await rig({ fs: { lstat: () => (stuck++, new Promise(() => {})) } });
-    const other = r.connect('hub-2');
-    const pending = r.session.request({ op: Op.FsStat, path: '~' }, { timeoutMs: 60_000 });
-    pending.catch(() => {});
-    await until(() => stuck === 1, 'the stat to start');
-    const t0 = Date.now();
-    expect((await other.request({ op: Op.Hello }, { timeoutMs: 2000 })).ok).toBe(true);
-    expect((await r.session.request({ op: Op.Hello }, { timeoutMs: 2000 })).ok).toBe(true);
-    expect(Date.now() - t0).toBeLessThan(1000);
   });
 });

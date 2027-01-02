@@ -16,9 +16,17 @@ export interface StatFS {
   bavail: number;
 }
 
+interface DeadlineEntry {
+  readonly deadline: number;
+  readonly expire: () => void;
+}
+
 /** What runs a sample's reads; one per agent. */
 export class Bounded {
   private readonly pending = new Map<string, Promise<unknown>>();
+  private readonly deadlines = new Set<DeadlineEntry>();
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private timerAt = Infinity;
 
   /** Shares a read of key and its deadline. A timed-out read still blocks
    * a new one until its underlying operation completes. */
@@ -29,10 +37,73 @@ export class Bounded {
       .then(f)
       .catch(() => null)
       .finally(() => this.pending.delete(key));
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const result = Promise.race([p, new Promise<null>((r) => (timer = setTimeout(() => r(null), ms)))]).finally(() => clearTimeout(timer));
+    const result = new Promise<T | null>((resolve) => {
+      let settled = false;
+      const finish = (value: T | null) => {
+        if (settled) return;
+        settled = true;
+        this.removeDeadline(entry);
+        resolve(value);
+      };
+      const delay = Number.isFinite(ms) ? Math.max(0, ms) : 0;
+      const entry: DeadlineEntry = {
+        deadline: performance.now() + delay,
+        expire: () => finish(null),
+      };
+      this.addDeadline(entry);
+      void p.then(finish);
+    });
     this.pending.set(key, result);
     return result;
+  }
+
+  private addDeadline(entry: DeadlineEntry): void {
+    this.deadlines.add(entry);
+    if (entry.deadline < this.timerAt) {
+      this.armTimer(entry.deadline);
+    }
+  }
+
+  private removeDeadline(entry: DeadlineEntry): void {
+    if (!this.deadlines.delete(entry)) return;
+    if (this.deadlines.size === 0) {
+      this.clearTimer();
+    }
+  }
+
+  private clearTimer(): void {
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    this.timerAt = Infinity;
+  }
+
+  private armTimer(targetAt: number, minDelay = 0): void {
+    if (this.timer !== undefined) clearTimeout(this.timer);
+    this.timerAt = targetAt;
+    const delay = Math.max(minDelay, Math.ceil(targetAt - performance.now()));
+    this.timer = setTimeout(() => this.onTimer(), delay);
+  }
+
+  private onTimer(): void {
+    this.timer = undefined;
+    this.timerAt = Infinity;
+    if (this.deadlines.size === 0) return;
+    const now = performance.now();
+    let nextAt = Infinity;
+    const expired: DeadlineEntry[] = [];
+    for (const entry of this.deadlines) {
+      if (entry.deadline <= now) expired.push(entry);
+      else if (entry.deadline < nextAt) nextAt = entry.deadline;
+    }
+    for (const entry of expired) {
+      this.deadlines.delete(entry);
+      entry.expire();
+    }
+    if (this.deadlines.size > 0 && this.timer === undefined && nextAt < Infinity) {
+      this.armTimer(nextAt, 1);
+    }
   }
 
   /** Whether a run of key is pending (a read that did not answer). */

@@ -9,7 +9,6 @@
       "speech": "purpose.ai.speech"
     },
     "reload": false,
-    "defaultOff": true,
     "stateWorker": true,
     "requires": [
       "providers",

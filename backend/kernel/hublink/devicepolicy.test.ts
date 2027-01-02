@@ -17,6 +17,7 @@ afterEach(async () => {
  * behind a hublink server. */
 function rig() {
   const link = testHublink({ specs: [local, gpu] });
+  link.settings.set('plugins.collab.enabled', '', true);
   cleanups.push(link.mount());
   const { identity, devices, server } = link;
   const host = `${identity.hubId}.hub.${SLUG}.localhost`;

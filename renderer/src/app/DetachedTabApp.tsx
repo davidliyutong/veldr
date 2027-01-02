@@ -16,21 +16,24 @@ import * as L from '../core/layout';
 import { isDetachedCommandAllowed, PluginOverlays, useViewsOf } from '../plugin-host/registry';
 import { terms, useTerms } from '../state/terms';
 import { useWindowUI, useStore } from '../state/store';
-import { portalTabs, syncPortal, useDetachedTabs, type PortalTab } from '../workbench/detachedWindow';
+import { portalById, syncPortal, useDetachedTabs, type PortalTab } from '../workbench/detachedWindow';
 
 const Palette = lazy(() => import('../components/Palette').then((m) => ({ default: m.Palette })));
 const Dialogs = lazy(() => import('../components/Dialogs').then((m) => ({ default: m.Dialogs })));
 
 export function DetachedTabs() {
-  useDetachedTabs((s) => s.records);
-  return portalTabs().map((p) => {
-    const content = (
-      <WindowContext.Provider value={p.target}>
-        <DetachedTab portal={p} />
-      </WindowContext.Provider>
-    );
-    return createPortal(content, p.root, p.winId);
-  });
+  const records = useDetachedTabs((s) => s.records);
+  return Object.keys(records)
+    .map((winId) => portalById(winId))
+    .filter((p): p is PortalTab => p !== undefined)
+    .map((p) => {
+      const content = (
+        <WindowContext.Provider value={p.target}>
+          <DetachedTab portal={p} />
+        </WindowContext.Provider>
+      );
+      return createPortal(content, p.root, p.winId);
+    });
 }
 
 function locate(layout: L.Layout | undefined, panes: string[]) {
@@ -112,6 +115,66 @@ function DetachedTab({ portal }: { portal: PortalTab }) {
     portal.panes.map((p) => terms.presentationKey(m, p, portal.winId)),
   );
   useLayoutEffect(() => followWindow(portal), [portal]);
+  // Reveal the hidden detached BrowserWindow once mount() has cloned stylesheets,
+  // all cloned <link rel="stylesheet"> tags have settled, and this portal has
+  // committed its first paint (double-rAF, matching main.tsx).
+  useEffect(() => {
+    let cancelled = false;
+    let raf1 = 0;
+    let raf2 = 0;
+    const win = !target.closed && typeof target.requestAnimationFrame === 'function' ? target : mainWindow();
+    const cleanups: Array<() => void> = [];
+    const signal = () => {
+      if (cancelled) return;
+      portal.ports.window.signalReady();
+    };
+    const scheduleReveal = () => {
+      if (cancelled) return;
+      if (typeof win?.requestAnimationFrame === 'function') {
+        raf1 = win.requestAnimationFrame(() => {
+          raf1 = 0;
+          if (cancelled) return;
+          raf2 = win.requestAnimationFrame(() => {
+            raf2 = 0;
+            signal();
+          });
+        });
+      } else {
+        signal();
+      }
+    };
+    const pendingLinks = target.closed
+      ? []
+      : Array.from(target.document.head.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]')).filter((link) => !link.sheet);
+    if (pendingLinks.length === 0) {
+      scheduleReveal();
+    } else {
+      let remaining = pendingLinks.length;
+      const done = () => {
+        remaining -= 1;
+        if (remaining <= 0) scheduleReveal();
+      };
+      for (const link of pendingLinks) {
+        const onFinish = () => {
+          link.removeEventListener('load', onFinish);
+          link.removeEventListener('error', onFinish);
+          done();
+        };
+        link.addEventListener('load', onFinish, { once: true });
+        link.addEventListener('error', onFinish, { once: true });
+        cleanups.push(() => {
+          link.removeEventListener('load', onFinish);
+          link.removeEventListener('error', onFinish);
+        });
+      }
+    }
+    return () => {
+      cancelled = true;
+      for (const cleanup of cleanups) cleanup();
+      if (raf1 && typeof win?.cancelAnimationFrame === 'function') win.cancelAnimationFrame(raf1);
+      if (raf2 && typeof win?.cancelAnimationFrame === 'function') win.cancelAnimationFrame(raf2);
+    };
+  }, [portal, target]);
   useLayoutEffect(() => {
     if (found) syncPortal(portal, L.tabPanes(found.tab));
   }, [portal, found?.tab]);

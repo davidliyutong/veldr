@@ -2,8 +2,7 @@
 // that a machine's chat host runs headless (#shared/proto/chatproto),
 // relayed to the pages over one WebSocket per page (wire.ts, page.ts) and
 // through the machine side's open action (protocol.ts), which gives a
-// stream to the host's socket and starts the host, a hidden terminal of
-// the machine's terminal core, when asked to. Its settings are in the
+// stream to the host's socket and starts the service when asked to. Its settings are in the
 // section "chat", per machine, and reach each machine's host (settings.ts);
 // its switch is plugins.chat.enabled.
 //
@@ -29,6 +28,7 @@ import { createChatControl } from './control.ts';
 import type { Opener } from './hostconn.ts';
 import { ChatSwitchboard } from './switchboard.ts';
 import { SdkProvision, type CachedSdkStatus, type SdkProvisionOptions } from './sdkprovision.ts';
+import { RuntimeProvision, type RuntimeProvisionOptions } from './runtimeprovision.ts';
 import { chatProtocol } from '../protocol.ts';
 import { routes } from './routes.ts';
 import { Handovers, MemoryHandoverStore, SavedHandoverStore, type HandoverStore } from './handover.ts';
@@ -50,6 +50,9 @@ export interface ChatOptions {
    * (sdkprovision.ts): the operator's directories, offline, the registry,
    * the cache (~/.<slug>/cache/npm by default). */
   sdk?: Partial<SdkProvisionOptions>;
+  /** How machines get the managed JS runtime for standalone chat-host.mjs
+   * (runtimeprovision.ts): seedDirs, offline, cache (~/.<slug>/cache/js-runtime). */
+  runtime?: Partial<RuntimeProvisionOptions>;
   /** Where each user's hidden sessions are kept (hidden.ts). */
   hidden?: HiddenSessions;
   /** Where handed-over read-only chat state is kept (handover.ts). */
@@ -80,6 +83,18 @@ export function chatPlugin(o: ChatOptions = {}): ChatPlugin {
     const transfers = new Handovers(handovers);
     const supersededBy = (m: string, id: string): string | undefined =>
       collaborate()?.supersededBy?.(m, id) ?? transfers.supersededBy(m, id);
+    const runtime = new RuntimeProvision({
+      transport: ctx,
+      signal: ctx.signal,
+      cacheDir: join(userHomeDir(), DATA_DIR_NAME, 'cache', 'js-runtime'),
+      now: o.now,
+      offline: ctx.host.offline,
+      seedDirs: ctx.host.seedDirs,
+      resolveRelease: () => deps.resolve('js-runtime').pin,
+      extraSeedDirs: () => deps.artifactDirs('js-runtime'),
+      ...o.runtime,
+      logger: ctx.logger,
+    });
     const h = new ChatSwitchboard({
       signal: ctx.signal,
       machines: ctx.machines,
@@ -108,7 +123,9 @@ export function chatPlugin(o: ChatOptions = {}): ChatPlugin {
         (async (m, start, signal) => {
           const mc = ctx.machines.get(m);
           if (!mc) throw offline();
-          return (await ctx.open(mc, chatProtocol, 'open', start ? {} : { start: false }, { signal })).conn;
+          const { conn, result } = await ctx.open(mc, chatProtocol, 'open', start ? {} : { start: false }, { signal });
+          if (result.needsRuntime) void runtime.prepare(mc);
+          return conn;
         }),
       version: o.version ?? (() => VERSION),
       sdk: new SdkProvision({
@@ -199,6 +216,7 @@ export function chatPlugin(o: ChatOptions = {}): ChatPlugin {
       transfers.removeMachine(m);
       h.forget(m);
       h.o.sdk.forget(m);
+      runtime.forget(m);
     });
   });
   const onStates = (fn: (m: string, states: readonly chat.ChatState[], o: { full: boolean; stale: boolean }) => void) => {

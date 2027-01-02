@@ -22,7 +22,7 @@ Each window (main or detached) draws every visible terminal on one WebGL2 canvas
 
 ### Output is acknowledged once drawn
 
-Return credit after drawing live changes. Invalidate the visible canvas after page restoration or compositor loss, even when no program bytes arrive.
+Return credit after drawing live changes. While presentation is held, return credit as the emulator consumes output so the program can finish its redraw. Invalidate the visible canvas after page restoration or compositor loss, even when no program bytes arrive.
 
 ### The first paint follows a validated boundary
 
@@ -31,6 +31,8 @@ A stream number is local to a connection. The first frame or even a close can ar
 Ghostty’s [incremental decoder](https://lib.ghostty.org/vt/guide-snapshots.html) validates the active screens and modes at READY. Keep the previous frame until then. FINISH validates the remaining history. A short replay with the same epoch is usable once the core confirms its end. Only herdr-core’s unmarked initial paint needs a quiet interval.
 
 Window measurements request a size. Apply it only in PTY order. A replica never pulls rows from its private scrollback into the active area. If the authoritative resize did, the core supplies the resulting state. Clear therefore affects only local scrollback on these streams.
+
+Some programs respond to a resize by erasing and reprinting their transcript on the primary screen. When the reflowed history disappears, keep the previous frame briefly while the history returns. Restore a reader’s place by text once the redraw settles. Normal output remains live, and input or scrolling takes precedence over the saved place.
 
 ### Saved output from before a restart is untrusted
 
@@ -57,6 +59,10 @@ F6, in any combination, moves between the window's regions ([04](04-layout-and-k
 ### Undo in terminals
 
 [Window Undo](04-layout-and-keyboard.md#closing-and-undo) leaves Ctrl+Z to the foreground program. Command+Z stays with the browser.
+
+### Wrapped links
+
+Terminal soft wraps preserve the program’s own spacing. Programs that break lines themselves leave no wrap marker. A split file location follows the same syntax as a click target. Otherwise, keep a standalone directory and its indented file entries separate while allowing a path after a tool label to continue across rows.
 
 ### The pane belongs to no client
 

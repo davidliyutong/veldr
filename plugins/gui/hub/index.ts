@@ -14,7 +14,6 @@ import { declarations } from './declarations.ts';
 import { defineHubPlugin, type HubPlugin } from '../../../backend/plugin-api/plugin.ts';
 import { manifest } from '../manifest.gen.ts';
 import { cores, launchEnv } from '../../terminals/hub/contract.ts';
-import { launchEnv as chatLaunch } from '../../chat/hub/contract.ts';
 import type { DisplayAgent } from './agent.ts';
 import type { Shells } from './enable.ts';
 import { Manager } from './manager.ts';
@@ -46,6 +45,7 @@ export function guiPlugin(o: GUIOptions = {}): GuiPlugin {
     const now = o.now ?? Date.now;
     const m = new Manager({
       machines: ctx.machines,
+      offline: ctx.host.offline,
       settings: ctx.settings,
       audit: ctx.audit,
       logger: ctx.logger,
@@ -62,12 +62,6 @@ export function guiPlugin(o: GUIOptions = {}): GuiPlugin {
     ctx.contribute(launchEnv, {
       pane: (machine, opts) => m.paneEnv(machine, opts),
       ready: (machine, ready) => m.terminalReady(machine, ready),
-    });
-    ctx.contribute(chatLaunch, {
-      pane: (id) => {
-        const machine = ctx.machines.get(id);
-        return machine ? m.paneEnv(machine) : undefined;
-      },
     });
     routes(ctx, m, { shells: o.shells ?? terminals.shells, now });
     ctx.pages.onOpen((p) => {

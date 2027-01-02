@@ -9,7 +9,7 @@ import tokens from '../../../spec/tokens.json';
 import { highlight, lineTokenizer, type Piece } from '@workspace/session-views/highlight/highlighter';
 import { LANGS, languageByAlias } from '@workspace/session-views/highlight/languages';
 import { ROLES } from '@workspace/session-views/highlight/roles';
-import { extended } from '@workspace/ui/testing/extended';
+declare const process: { env: Record<string, string | undefined> };
 
 const fsModule = 'node:fs';
 const fs = (await import(/* @vite-ignore */ fsModule)) as { readFileSync(p: URL, enc: 'utf8'): string };
@@ -60,34 +60,28 @@ describe('the language table', () => {
   });
 });
 
-// Compiling a large grammar (C++'s) takes seconds on a loaded machine.
-const GRAMMAR_TIMEOUT = 60_000;
 const standardGrammars = new Set(['typescript', 'python', 'shell', 'markdown', 'json']);
-const grammarTest = (id: string) => (standardGrammars.has(id) ? it : extended);
+
+async function checkGrammar(language: (typeof LANGS)[number]) {
+  const mod = await language.grammar();
+  expect(
+    mod.default.some((r) => r.name === nameOf(language)),
+    language.id,
+  ).toBe(true);
+  const lines = await highlight('x', language.id);
+  expect(lines?.length, language.id).toBeGreaterThanOrEqual(1);
+}
 
 describe('the grammars', () => {
-  for (const l of LANGS) {
-    grammarTest(l.id)(
-      `load: ${l.id}`,
-      async () => {
-        const mod = await l.grammar();
-        expect(mod.default.some((r) => r.name === nameOf(l))).toBe(true);
-      },
-      GRAMMAR_TIMEOUT,
-    );
-  }
+  for (const id of standardGrammars) it('loads and tokenizes ' + id, () => checkGrammar(LANGS.find((l) => l.id === id)!), 60_000);
 
-  for (const l of LANGS) {
-    grammarTest(l.id)(
-      `tokenize: ${l.id}`,
-      async () => {
-        const lines = await highlight('x', l.id);
-        expect(lines).toBeDefined();
-        expect(lines?.length).toBeGreaterThanOrEqual(1);
-      },
-      GRAMMAR_TIMEOUT,
-    );
-  }
+  it.runIf(process.env.ALL_GRAMMARS === '1')(
+    'loads and tokenizes every other registered grammar',
+    async () => {
+      for (const language of LANGS) if (!standardGrammars.has(language.id)) await checkGrammar(language);
+    },
+    120_000,
+  );
 
   it('give nothing for a language that is none of ours', async () => {
     expect(await highlight('x', 'nope')).toBeUndefined();

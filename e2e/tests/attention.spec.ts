@@ -289,3 +289,34 @@ test('closing an auxiliary window returns the whole split with a working or wait
   await closeSplit();
   expect(term.agent(addr).agent_status).toBe('blocked');
 });
+
+test('Codex reports work in a hidden terminal without refocusing it', async ({ app, instance, term }) => {
+  writeFileSync(
+    join(instance.work, 'codex'),
+    String.raw`#!/bin/sh
+printf '\033]7501;state=idle:app=codex\007'
+while [ ! -e start ]; do sleep 0.1; done
+printf '\033]7501;state=working:app=codex\007'
+while [ ! -e finish ]; do sleep 0.1; done
+printf '\033]7501;state=done:app=codex\007'
+read -r line
+`,
+    { mode: 0o755 },
+  );
+  await newTerminalTab(app);
+  const addr = await terminalOfPane(term, 1);
+  await cdInTerminal(app, term, addr, instance.work);
+  await app.keyboard.type('./codex');
+  await app.keyboard.press('Enter');
+  await waitFor(() => term.agent(addr).agent === 'codex' && term.agent(addr).agent_status === 'idle', { what: 'Codex ready' });
+  await newTerminalTab(app);
+  const tab = app.getByRole('tab', { name: /^Tab 1/ });
+  const inbox = app.getByRole('group', { name: 'Agents' });
+  await expect(tab).toHaveAttribute('aria-selected', 'false');
+  writeFileSync(join(instance.work, 'start'), '');
+  await waitFor(() => term.agent(addr).agent_status === 'working', { what: 'Codex working in the background' });
+  await expect(inbox).toContainText('1 working');
+  writeFileSync(join(instance.work, 'finish'), '');
+  await expect(inbox).toContainText('Done');
+  await expect(tab).toHaveAttribute('aria-selected', 'false');
+});

@@ -1,3 +1,4 @@
+import { FoldClicks } from '@workspace/ui/selection';
 import { useWindow } from '@workspace/ui/window';
 import {
   machineMenu,
@@ -7,22 +8,29 @@ import {
   startMachineRename,
   removeMachines,
 } from '../plugin-host/machineSidebar';
-import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { Bell, BellOff, ChevronDown, ChevronRight, Ellipsis, FolderPlus, ServerPlus, Settings, X } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { RenameField } from './RenameField';
 import { SIDEBAR_WIDTH, useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
 import * as L from '../core/layout';
 import { actions, attentionList, workspaceStatus, workspaceTitle } from '../actions';
 import { coreVersion, machineCodeText, failureText, machineStatusLabel, shortPath, type MachineState } from '../lib/machine';
-import { useViewsOf, useViewStatusOf, useWorkspaceIndicators } from '../plugin-host/registry';
+import { leafView, useViewsOf, useViewStatusOf, useWorkspaceIndicators } from '../plugin-host/registry';
 import { StatusDot } from '@workspace/session-views/components/StatusDot';
 import { t } from '../i18n';
 import { commandLabel, runCommand } from '../commands/keymap';
 import { APP_NAME } from '@workspace/client-core/brand';
 import { readPersistent, writePersistent } from '@workspace/ui/persistentState';
-import { EmptyState, IconButton, SelectionBar, Tooltip, useContextMenuTrigger, useRegion, type ActionBarItem } from '@workspace/ui';
-import { IconButtonSize } from '@workspace/ui/IconButton';
+import type { ActionBarItem } from '@workspace/ui/ActionBar';
+import { useFloatSurface } from '@workspace/ui/overlay';
+import { SelectionBar } from '@workspace/ui/SelectionBar';
+import { EmptyState } from '@workspace/ui/States';
+import { Tooltip } from '@workspace/ui/Tooltip';
+import { useContextMenuTrigger } from '@workspace/ui/useContextMenuTrigger';
+import { useRegion } from '@workspace/ui/useRegion';
+import { IconButton, IconButtonSize } from '@workspace/ui/IconButton';
 import { HubSwitcher } from './hubs/HubSwitcher';
 import { startMachineDrag, startWorkspaceDrag } from '../workbench/reorderDrag';
 import { openMenu, type MenuEntry } from '@workspace/ui/contextMenu';
@@ -173,7 +181,6 @@ function onRowsKey(e: React.KeyboardEvent<HTMLElement>) {
 
 export const Sidebar = memo(function Sidebar() {
   const order = useStore((s) => s.order);
-  const machines = useStore((s) => s.machines);
   const connected = useStore((s) => s.connected);
   // The local machine while folders from Finder are dragged over the sidebar
   // (desktop app only): dropping them creates workspaces there.
@@ -189,6 +196,7 @@ export const Sidebar = memo(function Sidebar() {
     restored.current = true;
     el.scrollTop = keptScroll();
   }, [order.length]);
+  useEffect(() => syncSidebarTabStop(scroll.current), [order]);
   // A region of F6's (ui/useRegion.ts), entered at the tree's row Tab stops at.
   const region = useRegion(root, {
     label: t('region.sidebar'),
@@ -264,7 +272,9 @@ export const Sidebar = memo(function Sidebar() {
         // menu): New Workspace and Add Machine.
         onContextMenu={(e) => !(e.target as HTMLElement).closest('input, textarea') && openMenu(e, sidebarMenu())}
       >
-        {order.map((id) => machines[id] && <MachineItem key={id} m={machines[id]} />)}
+        {order.map((id) => (
+          <MachineItem key={id} id={id} scroll={scroll} />
+        ))}
         {noMachines && (
           <div className="sidebar-empty" role="none">
             <EmptyState
@@ -292,15 +302,15 @@ function TreeSelectionBar() {
   return kind === 'machine' || kind === 'workspace' ? <TreeSelection kind={kind} /> : null;
 }
 
-/** The bar of a selection of machines or workspaces, read again as they
- * change under it (only while there is one). */
-function TreeSelection({ kind }: { kind: 'machine' | 'workspace' }) {
-  const sel = useMulti((s) => s.sel);
-  useStore((s) => s.machines);
-  useTerms((s) => s.machines);
+function treeSelectionData(
+  kind: 'machine' | 'workspace',
+  sel: ReturnType<typeof useMulti.getState>['sel'],
+  _machines: ReturnType<typeof useStore.getState>['machines'],
+  _termMachines: ReturnType<typeof useTerms.getState>['machines'],
+) {
   const scope = kind === 'machine' ? MACHINES : WORKSPACES;
   const ids = selectedIds(scope, sel);
-  if (ids.length < 2) return null;
+  if (ids.length < 2) return undefined;
   const actionsOf: ActionBarItem[] =
     kind === 'workspace'
       ? workspaceBatch(ids)
@@ -318,14 +328,25 @@ function TreeSelection({ kind }: { kind: 'machine' | 'workspace' }) {
                 },
               ],
         );
+  return { scope, ids, total: rowIds(scope).length, actionsOf };
+}
+
+/** The bar of a selection of machines or workspaces, read again as they
+ * change under it (only while there is one). */
+function TreeSelection({ kind }: { kind: 'machine' | 'workspace' }) {
+  const sel = useMulti((s) => s.sel);
+  const machines = useStore((s) => s.machines);
+  const termMachines = useTerms((s) => s.machines);
+  const data = treeSelectionData(kind, sel, machines, termMachines);
+  if (!data) return null;
   return (
     <SelectionBar
       className="sidebar-selection"
-      count={ids.length}
-      total={rowIds(scope).length}
-      onSelectAll={(all) => (all ? selectAllRows(scope) : clearMulti())}
+      count={data.ids.length}
+      total={data.total}
+      onSelectAll={(all) => (all ? selectAllRows(data.scope) : clearMulti())}
       onClear={clearMulti}
-      actions={actionsOf}
+      actions={data.actionsOf}
     />
   );
 }
@@ -363,9 +384,16 @@ function workspaceBatch(keys: string[]): ActionBarItem[] {
  * (swipe.ts), while the agent or workspace row picked is marked and
  * scrolled into view: which agent or workspace of how many, and how the
  * pick is taken (an agent's finished turn is marked read then). */
-function SidebarSwitcher({ root }: { root: React.RefObject<HTMLElement | null> }) {
-  const { target, ids, index } = useSwipe();
+const SidebarSwitcher = memo(function SidebarSwitcher({ root }: { root: React.RefObject<HTMLElement | null> }) {
+  const active = useSwipe((s) => s.target === 'workspace');
+  return active ? <SidebarSwitcherActive root={root} /> : null;
+});
+
+function SidebarSwitcherActive({ root }: { root: React.RefObject<HTMLElement | null> }) {
+  const ids = useSwipe((s) => s.ids);
+  const index = useSwipe((s) => s.index);
   const picked = useSidebarPick();
+  const floatRef = useFloatSurface<HTMLDivElement>(true);
   useEffect(() => {
     if (!picked) return;
     const agent = agentOfKey(picked);
@@ -375,13 +403,12 @@ function SidebarSwitcher({ root }: { root: React.RefObject<HTMLElement | null> }
       : `.ws-item[data-m="${CSS.escape(m)}"][data-ws-id="${CSS.escape(ws)}"]`;
     root.current?.querySelector<HTMLElement>(row)?.scrollIntoView?.({ block: 'nearest' });
   }, [picked, root]);
-  if (target !== 'workspace') return null;
   const agents = ids.filter((id) => agentOfKey(id)).length;
   const agent = agentOfKey(ids[index]);
   const key = isMac ? '⌘' : 'Alt';
   const done = agent && attentionList().find((i) => i.m === agent.m && i.terminal === agent.pane)?.status === 'done';
   return (
-    <div className="sidebar-switcher" data-float="" role="status">
+    <div ref={floatRef} className="sidebar-switcher" data-float="" role="status">
       <span className="sidebar-switcher-at">
         {agent
           ? t('sidebar.agentSwitcher', { n: index + 1, total: agents })
@@ -413,48 +440,96 @@ function keepScroll(top: number) {
 const SidebarResizer = memo(function SidebarResizer() {
   const window = useWindow();
   const document = window?.document;
+  const cancelActiveRef = useRef<(() => void) | undefined>(undefined);
+  useEffect(() => () => cancelActiveRef.current?.(), []);
 
   const onPointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
     if (ev.button !== 0) return;
     ev.preventDefault();
+    cancelActiveRef.current?.();
     const s = useStore.getState();
+    const pointerId = ev.pointerId;
     const start = ev.clientX;
     const startW = s.sidebarWidth;
-    const appEl = ev.currentTarget.closest<HTMLElement>('.app');
+    const handle = ev.currentTarget;
+    const appEl = handle.closest<HTMLElement>('.app');
     let moved = false;
+    let ended = false;
+    let lastApplied = startW;
+    let pendingW: number | undefined;
+    let raf: number | undefined;
     document.body.classList.add(DragClass.Resizing);
+    handle.setAttribute('data-dragging', '');
     const rawWidth = (e: PointerEvent) => startW + e.clientX - start;
     const clamp = (w: number) => Math.round(Math.min(SIDEBAR_WIDTH.max, Math.max(SIDEBAR_WIDTH.min, w)));
-    const move = (e: PointerEvent) => {
-      moved = true;
-      appEl?.style.setProperty('--sidebar-w', `${clamp(rawWidth(e))}px`);
+    const applyVar = (w: number) => {
+      if (w === lastApplied) return;
+      lastApplied = w;
+      appEl?.style.setProperty('--sidebar-w', `${w}px`);
     };
-    const finish = (e: PointerEvent, commit: boolean) => {
+    const flush = () => {
+      raf = undefined;
+      if (pendingW !== undefined) {
+        const w = pendingW;
+        pendingW = undefined;
+        applyVar(w);
+      }
+    };
+    const move = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+      moved = true;
+      const w = clamp(rawWidth(e));
+      if (w === lastApplied && pendingW === undefined) return;
+      pendingW = w;
+      if (raf === undefined) raf = window.requestAnimationFrame(flush);
+    };
+    const finish = (e: PointerEvent | undefined, commit: boolean) => {
+      if (ended) return;
+      ended = true;
+      if (cancelActiveRef.current === abortDrag) cancelActiveRef.current = undefined;
+      if (raf !== undefined) {
+        window.cancelAnimationFrame(raf);
+        raf = undefined;
+      }
+      pendingW = undefined;
       document.body.classList.remove(DragClass.Resizing);
+      handle.removeAttribute('data-dragging');
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', cancel);
+      window.removeEventListener('blur', abortDrag);
+      window.removeEventListener('pagehide', abortDrag);
       if (!moved) return;
-      if (!commit) {
-        appEl?.style.setProperty('--sidebar-w', `${startW}px`);
+      if (!commit || !e) {
+        applyVar(startW);
         return;
       }
       // Dropped well below the narrowest width: hidden, at the width it had.
       if (rawWidth(e) < SIDEBAR_WIDTH.min - 60) {
-        appEl?.style.setProperty('--sidebar-w', `${startW}px`);
+        applyVar(startW);
         useStore.getState().setSidebarWidth(startW);
         useStore.getState().toggleSidebar();
         return;
       }
       const nextW = clamp(rawWidth(e));
-      appEl?.style.setProperty('--sidebar-w', `${nextW}px`);
+      applyVar(nextW);
       if (nextW !== startW) useStore.getState().setSidebarWidth(nextW);
     };
-    const up = (e: PointerEvent) => finish(e, true);
-    const cancel = (e: PointerEvent) => finish(e, false);
+    const up = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+      finish(e, true);
+    };
+    const cancel = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+      finish(e, false);
+    };
+    const abortDrag = () => finish(undefined, false);
+    cancelActiveRef.current = abortDrag;
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
     window.addEventListener('pointercancel', cancel);
+    window.addEventListener('blur', abortDrag);
+    window.addEventListener('pagehide', abortDrag);
   };
   return (
     <Tooltip content={t('sidebar.resize')} placement="right">
@@ -492,11 +567,24 @@ const WorkspaceItem = memo(function WorkspaceItem({
   picked: boolean;
   swipePicked: boolean;
 }) {
-  const agg = useTerms((s) => workspaceStatus(m.id, w, s.machines[m.id]?.terminals));
-  useViewStatusOf(() => workspaceStatus(m.id, w) ?? '');
-  const name = useTerms(() => workspaceTitle(m.id, w));
+  const hasPlugin = w.tabs.some((tb) => L.leavesOf(tb.root).some(L.isPluginLeaf));
+  const titleLeaf = w.cwd.trim() ? undefined : (L.soleLeaf(w) ?? L.focusedLeaf(w));
+  const titleView = titleLeaf ? leafView(titleLeaf) : undefined;
+  const titleTerm = !titleView && titleLeaf && L.isTerminalLeaf(titleLeaf) ? titleLeaf.terminal : undefined;
+  const { termAgg, termName } = useTerms(
+    useShallow((s) => {
+      const mt = s.machines[m.id];
+      return {
+        termAgg: workspaceStatus(m.id, w, mt?.terminals),
+        termName: titleTerm ? workspaceTitle(m.id, w) : '',
+      };
+    }),
+  );
+  const viewAgg = useViewStatusOf(() => (hasPlugin ? (workspaceStatus(m.id, w) ?? '') : ''));
+  const agg = hasPlugin ? ((viewAgg || undefined) as typeof termAgg) : termAgg;
   // Named after a plugin's pane's directory, which follows its plugin's state.
-  useViewsOf(() => workspaceTitle(m.id, w));
+  const viewName = useViewsOf(() => (titleView ? workspaceTitle(m.id, w) : ''));
+  const name = titleView ? viewName : titleTerm ? termName : workspaceTitle(m.id, w);
   const indicators = useWorkspaceIndicators(m.id, w.id);
   const about = [
     name,
@@ -584,43 +672,62 @@ const WorkspaceItem = memo(function WorkspaceItem({
   );
 });
 
-const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
+function syncSidebarTabStop(el: HTMLElement | null) {
+  const selM = useStore.getState().machineId;
+  ensureTabStop(el, selM ? `.ws-item.selected[data-m="${CSS.escape(selM)}"]` : '.ws-item.selected');
+}
+
+const MachineItem = memo(function MachineItem({ id, scroll }: { id: string; scroll: RefObject<HTMLDivElement | null> }) {
+  const m = useStore((s) => s.machines[id]);
+  const present = !!m;
+  useEffect(() => {
+    if (!present) syncSidebarTabStop(scroll.current);
+  }, [present, scroll]);
+  return m ? <MachineItemBody m={m} scroll={scroll} /> : null;
+});
+
+const MachineItemBody = memo(function MachineItemBody({ m, scroll }: { m: MachineState; scroll: RefObject<HTMLDivElement | null> }) {
   // Disabled machines start folded: their body only holds the Enable button
   // (also in the machine's menu). Disabling folds a machine and enabling
   // unfolds it; clicking the header toggles it in between.
   // A fold the user chose is kept per machine (this browser), so it is as
   // it was after a reload or a hub switch.
   const disabled = m.status === 'disabled';
+  const [clicks] = useState(() => new FoldClicks());
   const [open, setOpen] = useMachineUnfolded(m.id);
   const [wasDisabled, setWasDisabled] = useState(disabled);
   if (disabled !== wasDisabled) {
     setWasDisabled(disabled);
     setOpen(!disabled);
   }
-  const selM = useStore((s) => s.machineId);
+  const isSelected = useStore((s) => s.machineId === m.id);
   const renaming = useStore((s) => (s.renaming?.kind === 'workspace' && s.renaming.m === m.id ? s.renaming : undefined));
   const renamingMachine = useStore((s) => (s.renaming?.kind === 'machine' && s.renaming.m === m.id ? s.renaming : undefined));
-  const layout = useTerms((s) => s.machines[m.id]?.layout);
-  const backend = useTerms((s) => s.machines[m.id]?.backend);
-  const followed = useTerms(() => terms.isSubscribed(m.id));
-  const sel = useMulti((s) => s.sel);
-  const machinePicked = selectedIds(MACHINES, sel).includes(m.id);
-  const picked = new Set(
-    selectedIds(WORKSPACES, sel)
+  const { layout, backend, followed } = useTerms(
+    useShallow((s) => ({
+      layout: s.layouts[m.id],
+      backend: s.machines[m.id]?.backend,
+      followed: terms.isSubscribed(m.id),
+    })),
+  );
+  const machinePicked = useMulti((s) => !!s.sel && s.sel.kind === 'machine' && selectedIds(MACHINES, s.sel).includes(m.id));
+  const pickedKey = useMulti((s) => {
+    if (!s.sel || s.sel.kind !== 'workspace') return '';
+    return selectedIds(WORKSPACES, s.sel)
       .map(ofWsKey)
       .filter(([pm]) => pm === m.id)
-      .map(([, id]) => id),
-  );
-  const swipePick = useSidebarPick();
-  const box = useRef<HTMLDivElement>(null);
+      .map(([, id]) => id)
+      .join('\0');
+  });
+  const picked = useMemo(() => new Set(pickedKey ? pickedKey.split('\0') : []), [pickedKey]);
+  const swipePick = useSwipe((s) => {
+    const p = s.target === 'workspace' && s.open ? s.ids[s.index] : undefined;
+    return p && p.startsWith(`${m.id}\n`) ? p : undefined;
+  });
+  const wsTabStopKey = layout ? `${layout.selected}:${layout.workspaces.map((w) => w.id).join('\0')}` : '';
   // One row of the list is its tab stop: the one the keyboard was on last,
   // else the workspace shown (of the machine shown).
-  useEffect(() =>
-    ensureTabStop(
-      box.current?.closest<HTMLElement>('.sidebar-scroll') ?? null,
-      selM ? `.ws-item.selected[data-m="${CSS.escape(selM)}"]` : '.ws-item.selected',
-    ),
-  );
+  useEffect(() => syncSidebarTabStop(scroll.current), [scroll, m.id, m.status, isSelected, open, followed, wsTabStopKey]);
   const core = m.hc?.kind
     ? t('sidebar.coreLine', {
         core: t(m.hc.kind === 'internal' ? 'core.kind.internal' : 'core.kind.herdrCore'),
@@ -628,7 +735,7 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
       }).trim()
     : '';
   return (
-    <div className="machine" data-machine={m.id} ref={box}>
+    <div className="machine" data-machine={m.id}>
       <div
         className={`machine-head ${machinePicked ? 'multi' : ''}`}
         data-nav={`m:${m.id}`}
@@ -651,18 +758,12 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
             block: selectedGroup(MACHINES, m.id),
           });
         }}
-        // A click folds or unfolds; the second click of a double click
-        // leaves it as the first left it, and the double click renames.
         // With ⌘/Ctrl or Shift it selects instead.
         onClick={(e) => {
           if (renamingMachine || (e.target as HTMLElement).closest('button')) return;
           if (clickRow(e, MACHINES, m.id)) return;
-          if (e.detail < 2) setOpen(!open);
-        }}
-        onDoubleClick={(e) => {
-          if (renamingMachine || (e.target as HTMLElement).closest('button') || e.shiftKey || e.metaKey || e.ctrlKey) return;
-          setOpen((o) => !o);
-          startMachineRename(m.id);
+          setOpen(!open);
+          if (clicks.double(m.id, e)) startMachineRename(m.id);
         }}
         onContextMenu={(e) => {
           e.stopPropagation();
@@ -718,7 +819,7 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
               m={m}
               w={w}
               index={i}
-              selected={selM === m.id && layout.selected === i}
+              selected={isSelected && layout.selected === i}
               editing={renaming?.id === w.id ? renaming : undefined}
               picked={picked.has(w.id)}
               swipePicked={swipePick === workspaceKey(m.id, w.id)}

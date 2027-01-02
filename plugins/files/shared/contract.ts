@@ -122,3 +122,22 @@ export function compileExclude(patterns: readonly string[]): (name: string) => b
     return globs.some((terms) => matches(terms, chars));
   };
 }
+
+/** The most memory a filter may take, on the machine for its walk and in the
+ * window for what it found. */
+export const MAX_FILTER_BYTES = 200 << 20;
+
+/** A file or folder the explorer's filter found. */
+export interface FilterMatch {
+  path: string;
+  is_dir?: boolean;
+}
+
+/** Why a filter ended: everything was searched, it took too long, it would
+ * hold too much memory, or the ignore files hold too many rules to tell what
+ * they name. */
+export const FILTER_ENDS = ['done', 'timeout', 'memory', 'rules'] as const;
+export type FilterEnd = (typeof FILTER_ENDS)[number];
+
+/** A line of a filter's answer: more matches, or its end. */
+export type FilterEvent = { matches: FilterMatch[] } | { end: FilterEnd };

@@ -20,7 +20,7 @@ afterEach(() => {
 });
 
 describe('chat remote recovery', () => {
-  it('pauses chat retries while disabled, shows no_terminal_core as offline during startup, and wakes immediately on reconnect', async () => {
+  it('pauses chat retries while disabled and wakes immediately on reconnect', async () => {
     vi.useFakeTimers();
     const chats = new FakeChatHub();
     chats.auto = false;
@@ -32,11 +32,10 @@ describe('chat remote recovery', () => {
     try {
       chats.open();
       expect(chats.ops('attach')).toHaveLength(1);
-      // Core is still starting right after reboot: no_terminal_core shows as offline, not failed.
       chats.push({
         t: 'detached',
         sub: chats.ops('attach')[0].sub,
-        error: { code: 'no_terminal_core', message: 'terminal core starting' },
+        error: { code: 'offline', message: 'machine offline' },
       });
       expect(useChats.getState().live[liveKey('box', cid)]?.link).toBe('offline');
 

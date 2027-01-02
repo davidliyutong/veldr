@@ -31,11 +31,11 @@ export class TermClient {
   private onReady = () => {};
   private closed = false;
 
+  readonly m: string;
+
   /** A client of the terminals of machine m (the local one by default) over hublink. */
-  constructor(
-    client: Pick<HublinkClient, 'openChannel'>,
-    readonly m = 'local',
-  ) {
+  constructor(client: Pick<HublinkClient, 'openChannel'>, m = 'local') {
+    this.m = m;
     let resolveOpen!: () => void;
     let rejectOpen!: (err: Error) => void;
     this.ready = new Promise((resolve) => (this.onReady = resolve));

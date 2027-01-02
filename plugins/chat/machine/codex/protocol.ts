@@ -24,12 +24,22 @@ export interface CodexTiming extends StopTiming {
   /** How often a turn's usage reaches the host at most; the end of a turn
    * sends it in any case. */
   usageEvery: number;
+  /** Interval for rechecking a background terminal after the turn. */
+  backgroundPollMs: number;
 }
 
 /** The app-server has grace (2 s) to exit once its input is closed before
  * its group gets SIGTERM, term (5 s) more before SIGKILL: Codex killed
  * outright leaves its shell snapshots in ~/.codex/shell_snapshots. */
-export const CODEX_TIMING: CodexTiming = { start: 60_000, interruptGrace: 2000, usageEvery: 5000, grace: 2000, term: 5000, drain: 1000 };
+export const CODEX_TIMING: CodexTiming = {
+  start: 60_000,
+  interruptGrace: 2000,
+  usageEvery: 5000,
+  backgroundPollMs: 2000,
+  grace: 2000,
+  term: 5000,
+  drain: 1000,
+};
 
 /** The prompt that has an approved plan carried out, as Codex's own client
  * words it. */
@@ -97,13 +107,6 @@ export const ACTIVE_WRITER = ['already has an active writer', 'already has a liv
  * nor given its output's increments; a thread forgotten is its own parent. */
 export const MAX_TRACKED = 4096;
 export const MAX_QUEUE = 16;
-export const BACKGROUND_POLL_MS = 2000;
-
-/** Sets k to v in m, the oldest entry going when m holds MAX_TRACKED. */
-export function setBounded<K, V>(m: Map<K, V>, k: K, v: V): void {
-  if (!m.has(k) && m.size >= MAX_TRACKED) m.delete(m.keys().next().value as K);
-  m.set(k, v);
-}
 
 export const perr = (code: string, message: string): ChatProtoError => new ChatProtoError({ code, message });
 export const errEnded = (): ChatProtoError => perr(Code.Ended, 'the session ended');

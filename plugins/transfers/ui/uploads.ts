@@ -295,18 +295,24 @@ function restartLease(lease: Lease, target: readonly MachineBinding[], source?: 
   }
 }
 
-async function resumeOffset(lease: Lease, source: UploadSource, signal: AbortSignal, target: readonly MachineBinding[]): Promise<number> {
-  if (!lease.hash) return 0;
-  const previous = await lease.hash;
-  const fresh = await fingerprintUploadBody(source);
-  lease.hash = Promise.resolve(fresh);
-  if (!targetMatches(target)) throw new UploadCancelled();
-  if (previous && previous !== fresh) {
-    restartLease(lease, target, source);
-    return 0;
-  }
+type ResumePoint = { state: 'committed'; path: string } | { state: 'staged'; offset: number };
+
+async function reconcile(lease: Lease, source: UploadSource, signal: AbortSignal, target: readonly MachineBinding[]): Promise<ResumePoint> {
   const current = await queryUploadLease(lease.base, lease.id, signal);
-  return current && current.offset > 0 && current.offset <= source.size ? current.offset : 0;
+  if (!targetMatches(target)) throw new UploadCancelled();
+  if (current?.commit?.state === 'committed') return current.commit;
+  if (!current || current.commit || current.offset > source.size) throw new Error(t('transfers.uploadUnknown'));
+  if (lease.hash) {
+    const previous = await lease.hash;
+    const fresh = await fingerprintUploadBody(source);
+    lease.hash = Promise.resolve(fresh);
+    if (!targetMatches(target)) throw new UploadCancelled();
+    if (previous && previous !== fresh) {
+      restartLease(lease, target, source);
+      return { state: 'staged', offset: 0 };
+    }
+  }
+  return { state: 'staged', offset: current.offset };
 }
 
 async function runUpload(id: string, file: UploadSource, resume?: FileResume): Promise<string | undefined> {
@@ -357,7 +363,7 @@ async function runUpload(id: string, file: UploadSource, resume?: FileResume): P
           e instanceof UploadDisconnected ||
           !targetMatches(target) ||
           isRetryableUploadError(e) ||
-          (e instanceof ApiError && e.code === 'no_space')
+          !(e instanceof ApiError && ['denied', 'not_found', 'not_dir', 'read_only'].includes(e.code))
         ) {
           throw e;
         }
@@ -386,7 +392,12 @@ async function runUpload(id: string, file: UploadSource, resume?: FileResume): P
         return undefined;
       }
       if (needResolveOffset) {
-        offset = await resumeOffset(lease, file, l.ctl.signal, target);
+        const point = await reconcile(lease, file, l.ctl.signal, target);
+        if (point.state === 'committed') {
+          end(id, { status: 'done', path: point.path });
+          return point.path;
+        }
+        offset = point.offset;
         needResolveOffset = false;
       }
       const path = await runWithFallback(offset);
@@ -406,7 +417,7 @@ async function runUpload(id: string, file: UploadSource, resume?: FileResume): P
         lastProgress = 0;
         continue;
       }
-      if (offset > 0 && !offsetReconciled && e instanceof ApiError && e.code === 'offset_mismatch') {
+      if (!offsetReconciled && e instanceof ApiError && (e.code === 'upload_committed' || (offset > 0 && e.code === 'offset_mismatch'))) {
         // Lease offset drifted (e.g. evicted or truncated between query and POST): reconcile once.
         offsetReconciled = true;
         needResolveOffset = true;
@@ -498,8 +509,14 @@ async function runPlaced(id: string, it: PlacedUpload, resumeFrom?: PlacedResume
     l.lease = lease;
     let fileSent = resumed ? Math.max(0, x.sent - base) : 0;
     try {
-      let offset = resumed && lease.hash ? await resumeOffset(lease, source, l.ctl.signal, target) : 0;
-      if (resumed && lease.hash) fileSent = offset;
+      const point = resumed ? await reconcile(lease, source, l.ctl.signal, target) : undefined;
+      if (point?.state === 'committed') {
+        last = point.path;
+        done += f.size;
+        continue;
+      }
+      let offset = point?.offset ?? 0;
+      if (resumed) fileSent = offset;
       const sendCurrent = (off: number) => {
         if (!targetMatches(target)) throw new UploadCancelled();
         const current = beginAttempt(id, l);
@@ -530,10 +547,16 @@ async function runPlaced(id: string, it: PlacedUpload, resumeFrom?: PlacedResume
           offset = 0;
           fileSent = 0;
           last = await sendCurrent(0);
-        } else if (offset > 0 && lease.hash && sendErr instanceof ApiError && sendErr.code === 'offset_mismatch') {
-          offset = await resumeOffset(lease, source, l.ctl.signal, target);
-          fileSent = offset;
-          last = await sendCurrent(offset);
+        } else if (
+          sendErr instanceof ApiError &&
+          (sendErr.code === 'upload_committed' || (offset > 0 && sendErr.code === 'offset_mismatch'))
+        ) {
+          const point = await reconcile(lease, source, l.ctl.signal, target);
+          if (point.state === 'committed') last = point.path;
+          else {
+            fileSent = point.offset;
+            last = await sendCurrent(point.offset);
+          }
         } else {
           throw sendErr;
         }
@@ -570,7 +593,7 @@ async function runPlaced(id: string, it: PlacedUpload, resumeFrom?: PlacedResume
 
 /** Whether a failed upload still has an in-memory source handle for the same
  * machine target(s) and can be resumed. */
-export function canResumeUpload(id: string): boolean {
+export function canResumeUpload(id: string, _generation?: number): boolean {
   const owner = resumable.get(id);
   if (!owner) return false;
   if (!targetMatches(owner.resume.target)) {

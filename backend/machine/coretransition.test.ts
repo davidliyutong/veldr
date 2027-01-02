@@ -2,23 +2,78 @@ import { expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
-import { closeSync, mkdirSync, lstatSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { makeDirs, dirsOf } from '#shared/host/hostdirs.ts';
-import { CHAT_HOST_NAME, HIDDEN_LABEL, HIDDEN_CHAT_HOST } from '#shared/proto/agentproto/index.ts';
+import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join, posix } from 'node:path';
+import { dirsOf, makeDirs } from '#shared/host/hostdirs.ts';
+import {
+  CHAT_HOST_NAME,
+  HCCode,
+  HIDDEN_LABEL,
+  HIDDEN_CHAT_HOST,
+  Op,
+  readLine,
+  writeLine,
+  type Header,
+  type Reply,
+} from '#shared/proto/agentproto/index.ts';
+import { type Terminal } from '#shared/proto/hc/index.ts';
+import { Reader } from '#shared/lib/streamio.ts';
+import { Session as Yamux, closeStream } from '#shared/proto/yamux.ts';
+import { duplexPair } from 'node:stream';
+import { extended } from '#shared/testdata/extended.ts';
+import { HOLDER_BUILD_TIMEOUT_MS, testHolder, testTermcore } from '#shared/testdata/ptyHolder.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { TerminalCore } from './core.ts';
+import { serveHC } from './coreop.ts';
 import { holdNodeLease, withDrainedNodes } from './corelease.ts';
 import { confirmExit, migrateTerminalCore, type MigrateHooks, type MigrateOptions } from './coremigration.ts';
+import { tryLock } from './sys/fs.ts';
 import { startToken } from './sys/proc.ts';
-import { TermcoreStore, termcoreDbPath } from './termcore/store.ts';
+import { TermcoreFiles } from './termcore/files.ts';
+import { TestDaemon } from './termcore/testdata/daemon.ts';
+import { newPersistedTerminal, TermcoreStore, termcoreDbPath } from './termcore/store.ts';
+import { attachHolderV1, spawnHolderV1 } from './termcore/testdata/holderV1.ts';
 import { FakeCore } from './testdata/fakehc.ts';
-import { dialUnix, listenUnix } from './sockets.ts';
+import { listenUnix } from './sockets.ts';
+import { until } from './testing.ts';
+
+async function callHC(tc: TerminalCore, header: Header, signal = AbortSignal.timeout(10_000)): Promise<Reply> {
+  const [a, b] = duplexPair();
+  const cli = new Yamux(a, true);
+  const srv = new Yamux(b, false);
+  const task = (async () => {
+    const st = await srv.accept();
+    const reader = new Reader(st);
+    try {
+      const h = await readLine<Header>(reader);
+      await serveHC({ stream: st, reader }, h, tc, signal);
+    } finally {
+      reader.release();
+      closeStream(st);
+    }
+  })();
+  try {
+    const st = await cli.open();
+    const reader = new Reader(st);
+    await writeLine(st, header);
+    const rep = await readLine<Reply>(reader);
+    reader.release();
+    closeStream(st);
+    await task;
+    return rep;
+  } catch (e) {
+    await task.catch(() => {});
+    throw e;
+  } finally {
+    cli.close();
+    srv.close();
+  }
+}
 
 function isolatedCore() {
   const dirs = dirsOf(join(tempDir('/tmp/hct-'), '.state'));
   makeDirs(dirs);
-  return new TerminalCore('it', dirs, { ptyHolderBin: process.execPath });
+  return new TerminalCore('it', dirs, { ptyHolderBin: process.execPath, termcoreBin: process.execPath });
 }
 
 async function setupLegacyMigration(layout: unknown) {
@@ -29,6 +84,7 @@ async function setupLegacyMigration(layout: unknown) {
   const options: MigrateOptions = {
     env: {},
     carryPtyHolder: () => ({ digest, gz: gzipSync(exe) }),
+    carryTermcore: () => ({ digest, gz: gzipSync(exe) }),
     carryHC: () => ({ digest, gz: Buffer.alloc(0) }),
   };
   const core = new TerminalCore('it', dirs, options);
@@ -47,52 +103,13 @@ async function setupLegacyMigration(layout: unknown) {
   };
 }
 
-test('an accepting core with an invalid hello still owns its socket', async () => {
-  const core = isolatedCore();
-  const original = await listenUnix(core.socket, (c) => c.end('invalid\n'));
-  try {
-    expect(await core.hello()).toBeNull();
-    await expect(core.internal.start()).rejects.toThrow();
-    expect(lstatSync(core.socket, { bigint: true }).ino).toBe(original.ino);
-    (await dialUnix(core.socket)).destroy();
-  } finally {
-    original.server.close();
-    await core.close();
-  }
-});
-
-test('an unexpected object at the core path survives a start', async () => {
-  const core = isolatedCore();
-  writeFileSync(core.socket, 'unowned');
-  try {
-    await expect(core.internal.start()).rejects.toThrow();
-    expect(readFileSync(core.socket, 'utf8')).toBe('unowned');
-  } finally {
-    await core.close();
-  }
-});
-
-test('an abandoned socket is recoverable and a late publisher cannot replace a live socket', async () => {
-  const core = isolatedCore();
-  const leftover = await listenUnix(core.socket, (c) => c.destroy());
-  await new Promise<void>((resolve) => leftover.server.close(() => resolve()));
-  try {
-    await core.internal.start();
-    const ino = lstatSync(core.socket, { bigint: true }).ino;
-    await expect(listenUnix(core.socket, (c) => c.destroy(), 'exclusive')).rejects.toThrow();
-    expect(lstatSync(core.socket, { bigint: true }).ino).toBe(ino);
-    expect(await core.hello()).toBeTruthy();
-    await core.internal.restart();
-    expect(await core.hello()).toBeTruthy();
-  } finally {
-    await core.close();
-  }
-});
-
 test('an earlier hub cannot select the legacy core on an empty packaged machine', async () => {
   const dirs = dirsOf(join(tempDir('/tmp/hct-'), '.state'));
   makeDirs(dirs);
-  const packaged = new TerminalCore('it', dirs, { carryPtyHolder: () => ({ digest: 'a'.repeat(64), gz: Buffer.alloc(0) }) });
+  const packaged = new TerminalCore('it', dirs, {
+    carryPtyHolder: () => ({ digest: 'a'.repeat(64), gz: Buffer.alloc(0) }),
+    carryTermcore: () => ({ digest: 'b'.repeat(64), gz: Buffer.alloc(0) }),
+  });
   expect(await packaged.choose('herdr-core')).toEqual({ kind: 'internal', running: false });
 });
 
@@ -125,6 +142,7 @@ test('an incomplete or moving source, a live chat host and a failed commit all l
   const options = {
     env: {},
     carryPtyHolder: () => ({ digest: createHash('sha256').update(exe).digest('hex'), gz: gzipSync(exe) }),
+    carryTermcore: () => ({ digest: createHash('sha256').update(exe).digest('hex'), gz: gzipSync(exe) }),
     carryHC: () => ({ digest: createHash('sha256').update(exe).digest('hex'), gz: Buffer.alloc(0) }),
   };
   const core = new TerminalCore('it', dirs, options);
@@ -152,6 +170,7 @@ test('an incomplete or moving source, a live chat host and a failed commit all l
     old.doc = { version: 8, value: layout };
     await expect(migrateTerminalCore('it', dirs, { ...options, carryHC: () => null })).rejects.toThrow('does not match');
     await expect(migrateTerminalCore('it', dirs, { ...options, carryPtyHolder: () => null })).rejects.toThrow('missing verified');
+    await expect(migrateTerminalCore('it', dirs, { ...options, carryTermcore: () => null })).rejects.toThrow('missing verified');
     TermcoreStore.open(path).close();
     const db = new DatabaseSync(path);
     try {
@@ -551,4 +570,212 @@ test('confirmExit rejects on abort when readStartToken returns null and process 
   expect(waits).toBe(3);
   expect(probesBeforeAbort).toBe(3);
   expect(probes).toBe(4);
+});
+
+if (process.platform !== 'win32')
+  extended(
+    'a v1 terminal and its offline exit record are adopted, and the live holder stays readable after detach',
+    async () => {
+      const tmp = mkdtempSync('/tmp/hct-3g-');
+      const dirs = dirsOf(join(tmp, '.state'));
+      makeDirs(dirs);
+      const holderBin = testHolder(tmp);
+      const coreBin = testTermcore(tmp);
+      const dbPath = termcoreDbPath(dirs.base);
+
+      const daemon = new TestDaemon({ dirs, session: 'it', holderBin, coreBin, dbPath });
+      try {
+        const ptyDir = join(dirs.run, 'pty');
+        mkdirSync(ptyDir, { recursive: true, mode: 0o700 });
+        const holderSock = posix.join(ptyDir, 't1.sock');
+        const gen2Holder = await spawnHolderV1(holderBin, {
+          sockPath: holderSock,
+          argv: ['/bin/sh'],
+          cols: 80,
+          rows: 24,
+          cwd: dirs.home,
+          terminal: true,
+        });
+        const shellPid = gen2Holder.info.pid;
+        await gen2Holder.write('echo GEN2_SURVIVES_3GEN\n');
+        await Bun.sleep(150);
+        gen2Holder.disconnect();
+
+        // Also seed a second kept Gen-2 terminal that exited cleanly offline (leaving t2.exit).
+        const exitedSock = posix.join(ptyDir, 't2.sock');
+        const exitedHolder = await spawnHolderV1(holderBin, {
+          sockPath: exitedSock,
+          argv: ['/bin/sh', '-c', 'exit 0'],
+          cols: 80,
+          rows: 24,
+          cwd: dirs.home,
+          terminal: true,
+          exitGraceMs: 50,
+        });
+        const exitedPid = exitedHolder.info.pid;
+        exitedHolder.disconnect();
+        await until(() => existsSync(`${ptyDir}/t2.exit`) && !existsSync(exitedSock), 'gen-2 t2.exit commit', 5000);
+
+        const st = TermcoreStore.open(dbPath);
+        st.ensureNextAddressAbove('t2');
+        st.upsertTerminal(
+          newPersistedTerminal('t1', {
+            name: 'gen2-term',
+            sock_path: holderSock,
+            argv: ['/bin/sh'],
+            cwd: dirs.home,
+            cols: 80,
+            rows: 24,
+            pid: shellPid,
+            keep: true,
+          }),
+        );
+        st.upsertTerminal(
+          newPersistedTerminal('t2', {
+            name: 'gen2-exited',
+            sock_path: exitedSock,
+            argv: ['/bin/sh', '-c', 'exit 0'],
+            cwd: dirs.home,
+            cols: 80,
+            rows: 24,
+            pid: exitedPid,
+            keep: true,
+          }),
+        );
+        st.close();
+
+        await daemon.start();
+        const viewer = await daemon.dial();
+        const rec = await viewer.call<Terminal>('terminal.get', { terminal: 'gen2-term' });
+        expect(rec.address).toBe('t1');
+        expect(rec.pid).toBe(shellPid);
+        expect(rec.state).toBe('live');
+        expect((await viewer.call<{ text: string }>('terminal.read', { terminal: 't1' })).text).toContain('GEN2_SURVIVES_3GEN');
+        const rec2 = await viewer.call<Terminal>('terminal.get', { terminal: 't2' });
+        expect([rec2.state, rec2.reason, rec2.exit_code]).toEqual(['finished', 'exited', 0]);
+
+        await daemon.detach();
+        expect(() => process.kill(shellPid, 0)).not.toThrow();
+
+        const rollbackClient = await attachHolderV1(holderSock, { timeoutMs: 2000 });
+        try {
+          expect(rollbackClient.info.v).toBe(1);
+          expect(rollbackClient.info.pid).toBe(shellPid);
+          let replayed = '';
+          rollbackClient.onData((chunk) => (replayed += Buffer.from(chunk).toString('utf8')));
+          await rollbackClient.replay(0n);
+          expect(replayed).toContain('GEN2_SURVIVES_3GEN');
+          await rollbackClient.stop();
+        } finally {
+          rollbackClient.disconnect();
+        }
+        expect(existsSync(holderSock)).toBe(false);
+      } finally {
+        await daemon.stop().catch(() => {});
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    },
+    HOLDER_BUILD_TIMEOUT_MS + 45_000,
+  );
+
+test('a delegated legacy stop refuses an unknown owner', async () => {
+  const core = isolatedCore();
+  const sockets = new Set<import('node:net').Socket>();
+  const { server } = await listenUnix(core.socket, (s) => {
+    sockets.add(s);
+    s.on('close', () => sockets.delete(s));
+    s.write('not-json\n');
+    s.end();
+  });
+  try {
+    expect(await core.internal.hasHolders()).toBe(false);
+    const rep = await callHC(core, { op: Op.HC, action: 'stop' });
+    expect(rep.ok).toBe(false);
+    expect(rep.code).toBe(HCCode.StopFailed);
+    expect(rep.error).toMatch(/changed/);
+  } finally {
+    for (const s of sockets) s.destroy();
+    await new Promise<void>((r) => server.close(() => r()));
+    rmSync(core.socket, { force: true });
+  }
+});
+
+test('TermcoreFiles rejects symlinks and empty explicit binaries to match Rust O_NOFOLLOW', async () => {
+  const dir = tempDir('/tmp/hct-bin-');
+  const dirs = dirsOf(join(dir, '.state'));
+  makeDirs(dirs);
+  const realBin = join(dir, 'real-bin');
+  const linkBin = join(dir, 'link-bin');
+  const emptyBin = join(dir, 'empty-bin');
+  const nonExecBin = join(dir, 'nonexec-bin');
+  writeFileSync(realBin, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  symlinkSync(realBin, linkBin);
+  writeFileSync(emptyBin, '', { mode: 0o700 });
+  writeFileSync(nonExecBin, '#!/bin/sh\nexit 0\n', { mode: 0o600 });
+
+  expect(await new TermcoreFiles({ dirs, holderBin: realBin, coreBin: realBin }).available()).toBe(true);
+  expect(await new TermcoreFiles({ dirs, holderBin: linkBin, coreBin: realBin }).binary()).toBeNull();
+  expect(await new TermcoreFiles({ dirs, holderBin: realBin, coreBin: linkBin }).coreBinary()).toBeNull();
+  expect(await new TermcoreFiles({ dirs, holderBin: emptyBin, coreBin: realBin }).binary()).toBeNull();
+  expect(await new TermcoreFiles({ dirs, holderBin: nonExecBin, coreBin: realBin }).binary()).toBeNull();
+});
+
+test('serveHC serializes delegated legacy mutations under run/termcore.lock while status does not block', async () => {
+  const dirs = dirsOf(join(tempDir('/tmp/hct-lock-'), '.state'));
+  makeDirs(dirs);
+  const core = new TerminalCore('it', dirs, { ptyHolderBin: process.execPath, termcoreBin: process.execPath });
+  const lockPath = join(dirs.run, 'termcore.lock');
+  const fd = openSync(lockPath, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+  expect(tryLock(fd, 'exclusive')).toBe(true);
+  let closed = false;
+  try {
+    // Passive status must not block on termcore.lock.
+    const statusRep = await callHC(core, { op: Op.HC, action: 'status' });
+    expect(statusRep.ok).toBe(true);
+
+    // Mutating stop blocks on termcore.lock until its abort signal fires.
+    await expect(callHC(core, { op: Op.HC, action: 'stop' }, AbortSignal.timeout(120))).rejects.toThrow();
+
+    // Once termcore.lock is released, stop acquires it, executes, and releases it again.
+    closeSync(fd);
+    closed = true;
+    const stopRep = await callHC(core, { op: Op.HC, action: 'stop' });
+    expect(stopRep.ok).toBe(false);
+    expect(stopRep.code).toBe(HCCode.StopFailed);
+
+    const checkFd = openSync(lockPath, constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
+    try {
+      expect(tryLock(checkFd, 'exclusive')).toBe(true);
+    } finally {
+      closeSync(checkFd);
+    }
+  } finally {
+    if (!closed) closeSync(fd);
+  }
+});
+
+test('migrateTerminalCore rejects orphan sockets in run/pty-exec and ignores non-socket .sock files', async () => {
+  const layout = { version: 2, workspaces: [{ id: 'w', tabs: [{ root: { terminal: 't10' } }] }] };
+  const fx = await setupLegacyMigration(layout);
+  mkdirSync(fx.core.internal.ptyDir, { recursive: true, mode: 0o700 });
+  mkdirSync(fx.core.internal.execDir, { recursive: true, mode: 0o700 });
+  // A regular file named *.sock must not be misclassified as a live holder socket.
+  writeFileSync(join(fx.core.internal.ptyDir, 'stale.sock'), 'not-a-socket');
+  const execSock = join(fx.core.internal.execDir, 'e1.sock');
+  const { server } = await listenUnix(execSock, (s) => s.destroy());
+  let stopCalls = 0;
+  try {
+    await expect(
+      fx.migrate({
+        async stopLegacy() {
+          stopCalls++;
+        },
+      }),
+    ).rejects.toThrow('existing terminal holders');
+    expect(stopCalls).toBe(0);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+    rmSync(execSock, { force: true });
+    fx.old.close();
+  }
 });

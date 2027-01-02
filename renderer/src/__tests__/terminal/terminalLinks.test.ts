@@ -18,6 +18,7 @@ import {
   parseInlineFilePath,
   parseLocation,
   safeUrl,
+  selectedLink,
   type RowText,
 } from '@workspace/terminal/links';
 import { openLink } from '../../terminal/openLink';
@@ -218,6 +219,91 @@ describe('linksAround on narrow screens and wrapped rows', () => {
 
     const prose = [mkRow('  Please check src/app.ts', 28), mkRow('  and verify line 10', 28)];
     expect(linksAround(0, 0, prose.length, (y) => prose[y]).map((l) => l.text)).toEqual(['src/app.ts']);
+  });
+
+  /** The links' texts found from each row. */
+  const perRow = (cols: number, ...lines: string[]) => {
+    const rows = lines.map((l) => mkRow(l, cols));
+    return rows.map((_, y) => linksAround(y, 0, rows.length, (r) => rows[r]).map((l) => l.text));
+  };
+
+  it.each([
+    ['a tool header', 40, ['⏺ Update(/Users/alice/Projects/webherd', '  r/src/links.ts)'], '/Users/alice/Projects/webherdr/src/links.ts'],
+    ['a list item', 32, ['- /Users/alice/Projects/webherd', '  r/src/main.ts'], '/Users/alice/Projects/webherdr/src/main.ts'],
+    ['a hyphen', 40, ['• Edited packages/terminal/src/my-', '  component.ts'], 'packages/terminal/src/my-component.ts'],
+    [
+      'a row without separators',
+      31,
+      ['  /Users/alice/averylongfilen', '  amewithoutanybreakwhatsoeve', '  rhere.ts'],
+      '/Users/alice/averylongfilenamewithoutanybreakwhatsoeverhere.ts',
+    ],
+    ['a last row that is a plain word', 31, ['  /Users/alice/Projects/webher', '  dr'], '/Users/alice/Projects/webherdr'],
+    ['an extension', 14, ['/tmp/one/aa.js', 'on:42'], '/tmp/one/aa.json:42'],
+    ['a line number', 17, ['/tmp/one/aa.ts:12', '3:4'], '/tmp/one/aa.ts:123:4'],
+  ])('joins a path wrapped at %s', (_, cols, lines, path) => {
+    expect(perRow(cols, ...lines)).toEqual(lines.map(() => [path]));
+  });
+
+  it.each([
+    ['in an indented list', 22, ['  src/term/aaa.ts', '  src/term/bbb.ts']],
+    ['that fill the row', 15, ['src/term/aaa.ts', 'src/term/bbb.ts']],
+    ['of standalone filenames', 22, ['conversationHistory.ts', 'conversationView.tsx']],
+    ['from the root', 14, ['/tmp/one/aa.ts', '/tmp/two/bb.ts']],
+    ['of directories', 16, ['  src/term/aaa', '  src/term/bbb']],
+  ])('keeps the paths of successive rows apart %s', (_, cols, lines) => {
+    expect(perRow(cols, ...lines)).toEqual(lines.map((l) => [l.trim()]));
+  });
+
+  it.each([80, 120])('preserves locations split anywhere across a %i-column row', (width) => {
+    const file = 'packages/session-views/src/conversation/Composer.tsx';
+    for (const location of [':123:4-125:8', ':L23C8-L40C10', '#L23C8-L40C10', '(123,4-125,8)']) {
+      for (let i = 0; i < location.length; i++) {
+        const first = (file + location.slice(0, i)).padStart(width);
+        const second = '  ' + location.slice(i) + ' error';
+        expect(perRow(width, first, second), first + '\n' + second).toEqual([[file + location], [file + location]]);
+      }
+    }
+  });
+
+  it('distinguishes a directory listing from a path broken at a slash', () => {
+    const width = 80;
+    const dir = '/Users/alice/Projects/workspace-app/plugins/chat/machine/__tests__/acp/testdata';
+    for (const folder of [dir, dir + 's']) {
+      expect(perRow(width, folder, '  fakeagent.ts')).toEqual([[folder], ['fakeagent.ts']]);
+      expect(perRow(width, folder, '  src/test.ts')).toEqual([[folder], ['src/test.ts']]);
+      expect(perRow(width, folder, '/etc/config.json')).toEqual([[folder], ['/etc/config.json']]);
+      expect(perRow(width, folder, '  is the directory')).toEqual([[folder], []]);
+    }
+    expect(perRow(width, dir + '/', '  fakeagent.ts')).toEqual([[dir + '/fakeagent.ts'], [dir + '/fakeagent.ts']]);
+  });
+
+  it.each(['packages/terminal/tsconfig.json:37', 'https://example.org/views/search?q=terminal&file=abc.ts'])(
+    'reassembles a delimited target with right padding even when it would fit on a fresh row: %s',
+    (target) => {
+      for (let i = target.indexOf('/') + 1; i < target.length; i++) {
+        const first = ('Open(' + target.slice(0, i)).padStart(78);
+        const second = '  ' + target.slice(i) + ')';
+        expect(perRow(80, first, second), first + '\n' + second).toEqual([[target], [target]]);
+      }
+    },
+  );
+
+  it('matches complete bare extensions without turning a filename prefix into a link', () => {
+    expect(perRow(80, 'View.tsx:4 options.jsonc guide.mdx header.hpp view.tsbuildinfo file.ts.bak')).toEqual([
+      ['View.tsx:4', 'options.jsonc', 'guide.mdx', 'header.hpp'],
+    ]);
+  });
+
+  it('does not join prose onto a path that ends its row', () => {
+    expect(perRow(16, '  see src/app.ts', '  and then')).toEqual([['src/app.ts'], []]);
+    expect(perRow(20, '  see src/app.ts.', '  Next thing')).toEqual([['src/app.ts'], []]);
+    expect(perRow(33, '  /Users/alice/Projects/webherdr', '  is the directory')).toEqual([['/Users/alice/Projects/webherdr'], []]);
+  });
+
+  it('drops box borders around a selected link and rejects selections with multiple paths', () => {
+    expect(selectedLink('│ /Users/alice/web │\r\n│ herdr/a.ts       │')?.text).toBe('/Users/alice/webherdr/a.ts');
+    expect(selectedLink('│ src/one.ts │\n│ src/two.ts │')).toBeUndefined();
+    expect(selectedLink('src/one.ts' + ' '.repeat(768) + 'src/two.ts')).toBeUndefined();
   });
 
   it('preserves column-0 spaces on soft-wrapped continuation rows so following words do not glue onto links', () => {

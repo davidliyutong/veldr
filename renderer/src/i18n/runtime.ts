@@ -31,20 +31,28 @@ export function packageLabel(key: string, label: LocalizedLabel, exact = false) 
   };
 }
 
+function packageText(language: Locale, key: MessageKey) {
+  const label = packageLabels.get(key);
+  return label?.[language] ?? label?.en;
+}
+
 function documentLanguage() {
   if (typeof commandWindow()?.document !== 'undefined') commandWindow().document.documentElement.lang = locale;
   return locale;
 }
 
 export function desktopMessages(sources: MessagesByLocale<MessageKey>) {
-  const catalog = messageCatalog<MessageKey>(sources, installMessages);
+  // Session error formatters must see labels added or removed after locale load.
+  const catalog = messageCatalog<MessageKey>(sources, (language, messages) =>
+    installMessages(language, messages, (key) => packageText(language, key as MessageKey)),
+  );
   async function loadLocale(setting: string) {
     await loadKit(setting, catalog.load);
     return documentLanguage();
   }
   const translate = (language: Locale, key: MessageKey, vars?: Record<string, string | number>) => {
-    const label = packageLabels.get(key);
-    return label ? formatMessage(label[language] ?? label.en, vars) : catalog.translate(language, key, vars);
+    const text = packageText(language, key);
+    return text === undefined ? catalog.translate(language, key, vars) : formatMessage(text, vars);
   };
   return {
     loadLocale,

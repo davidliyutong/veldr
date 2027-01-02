@@ -10,6 +10,8 @@ import { createServer, type Server } from 'node:net';
 import { join } from 'node:path';
 import * as chat from '../../../../../backend/shared/proto/chatproto/index.ts';
 import { RecordingSink, tempDir } from '../adapterFixture.ts';
+import { ScriptedAgents } from '../scriptedAgent.ts';
+import { playClaude, selectScript, type Script, type ScriptLine } from './testdata/fakeclaude.ts';
 import { AgentProcesses } from '../../agentproc.ts';
 import { planOption, OPTION_ALLOW_ONCE, OPTION_ALLOW_SESSION, OPTION_REJECT_ONCE } from '../../adapter.ts';
 import type { PermissionAnswer, PermissionRequest, QuestionAnswer, QuestionRequest, Session, StartParams } from '../../adapter.ts';
@@ -39,22 +41,7 @@ export interface FixtureLine {
   msg: Msg;
 }
 
-/** A line of the fake's script (testdata/fakeclaude.ts). */
-export interface ScriptLine {
-  dir: string;
-  msg?: Msg;
-  text?: string;
-  n?: number;
-  code?: number;
-}
-
-export interface Script {
-  lines: ScriptLine[];
-  noConversation?: boolean;
-  canned?: Record<string, unknown>;
-  silent?: string[];
-}
-
+export type { Script, ScriptLine };
 export { tempDir };
 
 /** Gives the test process a temporary home while a test file runs: the SDK
@@ -238,36 +225,55 @@ export class FakeRun {
   readonly dir: string;
   readonly home: string;
   readonly host = new Host();
-  readonly procs = new AgentProcesses();
-  readonly logPath: string;
+  readonly procs: AgentProcesses;
   private readonly signals: Array<{ at: number; written: number }> = [];
   private wake: (() => void) | null = null;
-  private readonly server: Server;
-  private readonly full: boolean;
-  private readonly rewindScript: boolean;
-  private readonly freshScript: boolean;
+  private readonly server?: Server;
+  private readonly captured: Msg[] = [];
+  private readonly files: Record<string, string> = {};
 
-  constructor(sc: Script, full?: Script, extra?: { rewind?: Script; fresh?: Script }) {
-    this.full = !!full;
-    this.rewindScript = !!extra?.rewind;
-    this.freshScript = !!extra?.fresh;
+  constructor(sc: Script, full?: Script, extra?: { rewind?: Script; fresh?: Script; realProcess?: boolean }) {
     this.dir = tempDir('cf');
     this.home = tempDir('ch');
     mkdirSync(join(this.home, '.claude'), { recursive: true });
-    writeFileSync(join(this.dir, 'script.json'), JSON.stringify(sc), { mode: 0o600 });
-    if (full) writeFileSync(join(this.dir, 'full.json'), JSON.stringify(full), { mode: 0o600 });
-    if (extra?.rewind) writeFileSync(join(this.dir, 'rewind.json'), JSON.stringify(extra.rewind), { mode: 0o600 });
-    if (extra?.fresh) writeFileSync(join(this.dir, 'fresh.json'), JSON.stringify(extra.fresh), { mode: 0o600 });
-    this.logPath = join(this.dir, 'log.jsonl');
-    writeFileSync(this.logPath, '', { mode: 0o600 });
+    if (!extra?.realProcess) {
+      this.procs = new ScriptedAgents((io, argv, env, pid) => {
+        const args = argv.slice(2);
+        const script = selectScript(args, sc, { full, ...extra, initialSession: TEST_SESSION });
+        return playClaude(
+          script,
+          io,
+          args,
+          env,
+          pid,
+          (record) => this.captured.push(record),
+          (at, written) => this.notify({ at, written }),
+        );
+      });
+      return;
+    }
+    this.procs = new AgentProcesses();
+    const persist = (name: string, script: Script) => {
+      const path = join(this.dir, name + '.json');
+      writeFileSync(path, JSON.stringify(script), { mode: 0o600 });
+      return path;
+    };
+    this.files = {
+      FAKE_CLAUDE_SCRIPT: persist('script', sc),
+      ...(full && { FAKE_CLAUDE_FULL_SCRIPT: persist('full', full) }),
+      ...(extra.rewind && { FAKE_CLAUDE_REWIND_SCRIPT: persist('rewind', extra.rewind) }),
+      ...(extra.fresh && { FAKE_CLAUDE_FRESH_SCRIPT: persist('fresh', extra.fresh), FAKE_CLAUDE_INITIAL_SESSION: TEST_SESSION }),
+      FAKE_CLAUDE_SOCK: join(this.dir, 's'),
+      FAKE_CLAUDE_LOG: join(this.dir, 'log.jsonl'),
+    };
+    writeFileSync(this.files.FAKE_CLAUDE_LOG!, '', { mode: 0o600 });
     this.server = createServer((c) => {
       let buf = '';
       c.on('data', (b) => {
         buf += b.toString();
         for (let nl = buf.indexOf('\n'); nl >= 0; nl = buf.indexOf('\n')) {
-          this.signals.push(JSON.parse(buf.slice(0, nl)) as { at: number; written: number });
+          this.notify(JSON.parse(buf.slice(0, nl)));
           buf = buf.slice(nl + 1);
-          this.wake?.();
         }
       });
       c.on('error', () => {});
@@ -276,7 +282,7 @@ export class FakeRun {
   }
 
   close(): void {
-    this.server.close();
+    this.server?.close();
     this.procs.signal('SIGKILL');
   }
 
@@ -291,12 +297,7 @@ export class FakeRun {
         NODE_OPTIONS: '--inspect',
         KEEP_ME: '1',
         CLAUDE_CODE_ENTRYPOINT: 'sdk-ts',
-        FAKE_CLAUDE_SCRIPT: join(this.dir, 'script.json'),
-        ...(this.full ? { FAKE_CLAUDE_FULL_SCRIPT: join(this.dir, 'full.json') } : {}),
-        ...(this.rewindScript ? { FAKE_CLAUDE_REWIND_SCRIPT: join(this.dir, 'rewind.json') } : {}),
-        ...(this.freshScript ? { FAKE_CLAUDE_FRESH_SCRIPT: join(this.dir, 'fresh.json'), FAKE_CLAUDE_INITIAL_SESSION: TEST_SESSION } : {}),
-        FAKE_CLAUDE_SOCK: join(this.dir, 's'),
-        FAKE_CLAUDE_LOG: this.logPath,
+        ...this.files,
       },
       cwd: this.dir,
       procs: this.procs,
@@ -311,16 +312,21 @@ export class FakeRun {
     };
   }
 
-  /** The fake's next signal. */
+  private notify(value: { at: number; written: number }) {
+    this.signals.push(value);
+    this.wake?.();
+  }
+
   async signal(ms = 20_000): Promise<{ at: number; written: number }> {
-    const deadline = Date.now() + ms;
-    while (this.signals.length === 0) {
-      if (Date.now() > deadline) throw new Error(`no signal from the fake; its log:\n${this.log()}`);
-      await new Promise<void>((r) => {
-        this.wake = r;
-        setTimeout(r, 50);
+    if (!this.signals.length) {
+      await new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error('no signal from the fake\n' + this.log())), ms);
+        this.wake = () => {
+          clearTimeout(timeout);
+          this.wake = null;
+          resolve();
+        };
       });
-      this.wake = null;
     }
     return this.signals.shift()!;
   }
@@ -336,11 +342,14 @@ export class FakeRun {
   }
 
   log(): string {
-    return readFileSync(this.logPath, 'utf8');
+    return this.files.FAKE_CLAUDE_LOG
+      ? readFileSync(this.files.FAKE_CLAUDE_LOG, 'utf8')
+      : this.captured.map((r) => JSON.stringify(r)).join('\n');
   }
 
   /** The fake's log. */
   records(): Msg[] {
+    if (!this.server) return this.captured;
     return this.log()
       .split('\n')
       .filter((l) => l !== '')
@@ -383,7 +392,7 @@ export async function settle(s: Session, n: number): Promise<void> {
     if (Date.now() > deadline) throw new Error(`the session read ${cs.linesRead} lines, not ${n}`);
     await sleep(2);
   }
-  await sleep(20);
+  await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 /** Waits until no control request of s's waits for its answer. */

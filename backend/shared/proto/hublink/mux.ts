@@ -113,6 +113,26 @@ export interface MuxStream {
   onEnd(fn: () => void): void;
   /** Called once if the stream is cancelled (locally, remotely, overflow, or session close). */
   onCancel(fn: (code: CancelCodeValue, reason: string) => void): void;
+  /** Transfers ownership of an unattached native Rust hublink stream to
+   * `net-splice` for authorized point-to-point raw byte relays. */
+  takeClientEndpoint?(): Promise<import('./bridgewire').ClientEndpoint>;
+  takeNativeSpliceHandle?(): Promise<number | null>;
+  reserveBody?(): import('./bridge/transfer').BodyTransfer;
+  spliceMachine?(channel: number, signal: AbortSignal): Promise<void>;
+}
+
+/** Minimal L1 Multiplexer contract satisfied by both the pure-TS `Multiplexer`
+ * (browser Mobile PWA, socket/ssh/wss) and in-process Rust `NativeHublinkMuxAdapter`. */
+export interface MuxLike {
+  readonly closed: boolean;
+  readonly singlePipe: boolean;
+  readonly peerGoaway: string | undefined;
+  stats(): MuxStats;
+  openStream(opts?: OpenStreamOptions): MuxStream;
+  sendSessionMessage(data: Uint8Array): void;
+  ping(payload?: Uint8Array, timeoutMs?: number): Promise<number>;
+  goaway(code?: number, reason?: string, graceMs?: number): void;
+  close(reason?: string): void;
 }
 
 export interface MuxStats {
@@ -1083,8 +1103,9 @@ export class Multiplexer {
     // mobile PWA) has none and continues in a microtask.
     const immediate = (globalThis as { setImmediate?: (fn: () => void) => unknown }).setImmediate;
     if (typeof immediate === 'function') {
-      const h = immediate(run);
-      (h as { unref?: () => void }).unref?.();
+      // This turn owns pending writes. With an unreferenced immediate,
+      // the event loop can sleep until a timeout instead of sending them.
+      immediate(run);
     } else {
       queueMicrotask(run);
     }

@@ -96,8 +96,6 @@ describe('terminal occupancy', () => {
     instance: 'dev',
     state: 'legacy-occupied',
     live: 0,
-    chatHosts: 1,
-    chatActivity: 'busy',
     layoutVersion: 12,
   };
   const response = (info: unknown) => Response.json({ running: true, kind: 'herdr-core', inventory: info });
@@ -121,13 +119,13 @@ describe('terminal occupancy', () => {
       .fn()
       .mockResolvedValueOnce(response(inventory))
       .mockResolvedValueOnce(response(undefined))
-      .mockResolvedValueOnce(response({ ...inventory, state: 'legacy-empty' }));
+      .mockResolvedValueOnce(response({ ...inventory, state: 'legacy-empty', live: 2 }));
     serveInventory(fetch);
     await render(m);
     expect(fetch).not.toHaveBeenCalled();
     await act(async () => inspect()!.click());
     expect(fetch).toHaveBeenCalledWith('/api/m/gpu/hc?inventory=1', expect.objectContaining({ cache: 'no-store' }));
-    expect(text()).toContain('Chat busy');
+    expect(text()).toContain('Live terminals 0');
     expect(text()).toContain('Host host-id');
     expect(text()).toContain('active programs');
     for (let i = 0; i < 2; i++) {

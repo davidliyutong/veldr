@@ -15,7 +15,18 @@
 // or ends. Signals keep 52's guards: ending one process asks while
 // `monitor.confirmKill` is on (and always for the product's own), else a
 // kill under the pointer is held; ending several is held, or asked.
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import {
   Check,
   ChevronsDownUp,
@@ -66,8 +77,10 @@ import {
   Tooltip,
   Truncate,
   usePanelHeader,
+  usePanelShown,
   usePersistentChoice,
   useSelectionMode,
+  useWhenShown,
   type CollectionTargets,
   type SelectionStore,
   type SortDescriptor,
@@ -75,7 +88,7 @@ import {
   type Tone,
 } from '@workspace/ui';
 import { FileOpenerService, serviceRegistry } from '@host/services';
-import { APP_NAME } from '@workspace/client-core/brand';
+import { APP_NAME, HOLDER_BIN } from '@workspace/client-core/brand';
 import { errorText, type Metrics, type ProcessInfo, type RemovableVolume, type SignalName, type VolumeAction } from './api';
 import {
   branchPids,
@@ -125,7 +138,7 @@ const LEVEL_TONE: Record<ReturnType<typeof metricLevel>, Tone> = { ok: 'neutral'
  * terminals' holders, chat host): ending it ends terminals and agents too. */
 export function ownProcess(proc: Pick<ProcessInfo, 'name' | 'command'>): boolean {
   const text = `${proc.name} ${proc.command ?? ''}`;
-  return text.includes(APP_NAME) || /\bpty-holder\b/.test(text) || /\bherdr-core\b/.test(text);
+  return text.includes(APP_NAME) || text.includes(HOLDER_BIN) || /\btermcore\b/.test(text) || /\bherdr-core\b/.test(text);
 }
 
 /** How many processes a question names before "and N more". */
@@ -166,10 +179,11 @@ function objectCommands(refs: readonly ObjectRef[]): MenuEntry[] {
   return ids.length ? ['sep', ...ids.map((id) => commandItem(id, refs))] : [];
 }
 
-/** Whether an element is at least px wide, as it is resized. */
-function useWide(ref: RefObject<HTMLElement | null>, px: number): boolean {
+/** Whether an element is at least px wide, as it is resized (paused while hidden). */
+function useWide(ref: RefObject<HTMLElement | null>, px: number, shown = true): boolean {
   const [wide, setWide] = useState(false);
   useLayoutEffect(() => {
+    if (!shown) return;
     const el = ref.current;
     if (!el) return;
     const measure = () => setWide(el.getBoundingClientRect().width >= px);
@@ -178,7 +192,7 @@ function useWide(ref: RefObject<HTMLElement | null>, px: number): boolean {
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [ref, px]);
+  }, [ref, px, shown]);
   return wide;
 }
 
@@ -194,18 +208,22 @@ const keyOf = (n: ProcessTreeNode) => String(n.proc.pid);
 /** The column a sort key is, and the way a new column sorts first. */
 const firstDir = (key: SortKey): SortDir => (key === 'name' || key === 'pid' ? 'asc' : 'desc');
 
-export function TaskManagerPanel() {
-  const machines = useStore((s) => s.machines);
+const settingsStore = useSettings;
+const appStore = useStore;
+const monitorStore = useMonitor;
+const termsStore = useTerms;
 
-  const intervalMs = useSettings((s) => refreshMs(s.values['monitor.refreshSeconds']?.value));
-  const confirmKill = useSettings((s) => s.values['monitor.confirmKill']?.value !== false);
+export function TaskManagerPanel() {
+  const shown = usePanelShown();
+  const intervalMs = useWhenShown(settingsStore, (s) => refreshMs(s.values['monitor.refreshSeconds']?.value), shown);
+  const confirmKill = useWhenShown(settingsStore, (s) => s.values['monitor.confirmKill']?.value !== false, shown);
 
   // The machine: this instance's scope (the pane's, or the one pinned).
-  const scope = usePanelScope(PANEL);
-  const m = scope.m && machines[scope.m] ? scope.m : undefined;
-  const machine = m ? machines[m] : undefined;
+  const scope = usePanelScope(PANEL, shown);
+  const machine = useWhenShown(appStore, (s) => (scope.m ? s.machines[scope.m] : undefined), shown);
+  const m = machine ? scope.m : undefined;
 
-  const st = useMonitor((s) => (m ? s.machines[m] : undefined));
+  const st = useWhenShown(monitorStore, (s) => (m ? s.machines[m] : undefined), shown);
   const metrics = st?.metrics;
   const history = st?.history ?? [];
   const procReply = st?.processes;
@@ -218,6 +236,7 @@ export function TaskManagerPanel() {
   const [sortKey, setSortKey] = usePersistentChoice('monitor.sortKey', 'cpu', SORT_KEYS);
   const [sortDir, setSortDir] = usePersistentChoice('monitor.sortDir', 'desc', SORT_DIRECTIONS);
   const [query, setQuery] = useState('');
+  const deferredQuery = useDeferredValue(query);
   const [paused, setPaused] = useState(false);
   const [volumesOpen, setVolumesOpen] = useState(false);
   const [collapsed, setCollapsed] = useState<ReadonlySet<number>>(() => new Set());
@@ -226,13 +245,13 @@ export function TaskManagerPanel() {
   const [selection, setSelection] = useState<SelectionStore['value']>({ selection: [] });
   const mode = useSelectionMode();
   const tree = viewMode === 'tree';
-  const searching = !!query.trim();
+  const searching = !!deferredQuery.trim();
 
   const rootRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const targetKey = `monitor:${useId()}`;
   const rowH = useSize('row');
-  const wide = useWide(rootRef, WIDE_PX);
+  const wide = useWide(rootRef, WIDE_PX, shown);
 
   useFindTarget(
     targetKey,
@@ -247,7 +266,7 @@ export function TaskManagerPanel() {
         if (query) setQuery('');
       },
     },
-    !!m && !!machine,
+    !!m && !!machine && shown,
   );
 
   // Another machine: nothing of the last one stays chosen or folded.
@@ -257,35 +276,35 @@ export function TaskManagerPanel() {
     setCurrent(undefined);
   }, [m]);
 
-  // Poll metrics and processes while mounted, unpaused, and page visible.
+  // Poll metrics and processes while shown, unpaused, and page visible.
   useEffect(() => {
-    if (!m || machine?.status !== 'ready' || paused) return;
+    if (!shown || !m || machine?.status !== 'ready' || paused) return;
     const stopMetrics = subscribeMetrics(m, intervalMs);
     const stopProcesses = subscribeProcesses(m, intervalMs);
     return () => {
       stopMetrics();
       stopProcesses();
     };
-  }, [m, machine?.status, paused, intervalMs]);
+  }, [shown, m, machine?.status, paused, intervalMs]);
 
   // Fetch removable volumes strictly on demand when the drawer is opened.
   useEffect(() => {
-    if (!volumesOpen || !m || machine?.status !== 'ready') return;
+    if (!shown || !volumesOpen || !m || machine?.status !== 'ready') return;
     const ac = new AbortController();
     void fetchVolumes(m, ac.signal);
     return () => ac.abort();
-  }, [volumesOpen, m, machine?.status]);
+  }, [shown, volumesOpen, m, machine?.status]);
 
   const processes = useMemo(() => procReply?.processes ?? [], [procReply]);
   // The machine's terminals: which a process runs in (terminals.ts).
-  const records = useTerms((s) => (m ? s.machines[m]?.terminals : undefined));
+  const records = useWhenShown(termsStore, (s) => (m ? s.machines[m]?.terminals : undefined), shown);
   const terminalOf = useMemo(() => terminalFinder(processes, records), [processes, records]);
 
   const treeRoots = useMemo(() => buildProcessTree(processes, sortKey, sortDir), [processes, sortKey, sortDir]);
-  const search = useMemo(() => searchProcessTree(tree ? treeRoots : [], query), [tree, treeRoots, query]);
+  const search = useMemo(() => searchProcessTree(tree ? treeRoots : [], deferredQuery), [tree, treeRoots, deferredQuery]);
   const flat = useMemo(
-    () => (tree ? [] : buildFlatProcessList(processes, sortKey, sortDir, query)),
-    [tree, processes, sortKey, sortDir, query],
+    () => (tree ? [] : buildFlatProcessList(processes, sortKey, sortDir, deferredQuery)),
+    [tree, processes, sortKey, sortDir, deferredQuery],
   );
   /** The rows: the tree's roots as searched, or the list. */
   const items = useMemo(

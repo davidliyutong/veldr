@@ -6,7 +6,9 @@ import { act, createElement } from 'react';
 import { withTestRoot } from '@test/teardown';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { KnownHosts } from '../KnownHosts';
+import { useSshList } from '../useSshList';
 import { useDialog } from '@workspace/ui/dialogState';
+import { useStore } from '../../../../renderer/src/state/store';
 import { setLocale, t } from '../../../../renderer/src/i18n';
 
 const FP = `SHA256:${'A'.repeat(43)}`;
@@ -77,5 +79,85 @@ describe('known hosts in the settings', () => {
     expect(useDialog.getState().current).toBeUndefined();
     if (prompt?.kind === 'confirm') prompt.resolve(true);
     expect(calls.some(([method]) => method === 'DELETE')).toBe(false);
+  });
+
+  it('still toasts DELETE errors and write notices after Settings unmounts, while suppressing aborted follow-up reads', async () => {
+    useStore.setState({ toasts: [] });
+    let finishDelete!: (res: Response) => void;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        if (init?.method === 'DELETE') {
+          return new Promise<Response>((resolve) => {
+            finishDelete = resolve;
+          });
+        }
+        if (init?.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        return new Response(JSON.stringify({ file: '/home/u/.app/known_hosts', hosts }), { status: 200 });
+      }),
+    );
+
+    // 1. Confirmed DELETE fails after KnownHosts unmounts -> global error toast fires.
+    await ui.renderAsync(createElement(KnownHosts));
+    await flush();
+    await act(async () => ui.host.querySelector<HTMLButtonElement>('[data-known-host] button')!.click());
+    const ask1 = useDialog.getState().current!;
+    await act(async () => {
+      useDialog.setState({ current: undefined });
+      (ask1 as { resolve(ok: boolean): void }).resolve(true);
+    });
+    await ui.renderAsync(null);
+    await act(async () => finishDelete(new Response(JSON.stringify({ error: 'failed' }), { status: 500 })));
+    await flush();
+    expect(useStore.getState().toasts.at(-1)).toMatchObject({ kind: 'error' });
+
+    // 2. Confirmed DELETE succeeds after unmount; aborted readHosts(signal) must NOT emit an error toast.
+    useStore.setState({ toasts: [] });
+    await ui.renderAsync(createElement(KnownHosts));
+    await flush();
+    await act(async () => ui.host.querySelector<HTMLButtonElement>('[data-known-host] button')!.click());
+    const ask2 = useDialog.getState().current!;
+    await act(async () => {
+      useDialog.setState({ current: undefined });
+      (ask2 as { resolve(ok: boolean): void }).resolve(true);
+    });
+    await ui.renderAsync(null);
+    await act(async () => finishDelete(new Response(JSON.stringify({ removed: true }), { status: 200 })));
+    await flush();
+    expect(useStore.getState().toasts).toEqual([]);
+
+    // 3. useSshList write notice still fires after unmount when update resolves.
+    let resolveSecret!: () => void;
+    let triggerRemove!: () => Promise<void>;
+    const read = async () => ['secret-1'];
+    function SecretProbe() {
+      const { remove } = useSshList(read);
+      triggerRemove = () =>
+        remove(
+          { title: 'Forget?', message: 'Proceed?', confirm: 'Forget' },
+          async () => {
+            await new Promise<void>((resolve) => {
+              resolveSecret = resolve;
+            });
+            return [];
+          },
+          'Forgotten SSH secret.',
+        );
+      return null;
+    }
+    await ui.renderAsync(createElement(SecretProbe));
+    await flush();
+    const pending = triggerRemove();
+    const ask3 = useDialog.getState().current!;
+    await act(async () => {
+      useDialog.setState({ current: undefined });
+      (ask3 as { resolve(ok: boolean): void }).resolve(true);
+    });
+    await ui.renderAsync(null);
+    await act(async () => {
+      resolveSecret();
+      await pending;
+    });
+    expect(useStore.getState().toasts).toContainEqual(expect.objectContaining({ msg: 'Forgotten SSH secret.' }));
   });
 });

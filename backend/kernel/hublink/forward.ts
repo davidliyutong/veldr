@@ -1,7 +1,11 @@
 // Hublink owns stream flow control. The plugin that dials the target
 // owns the connection, including cancellation on disable.
+import { ServiceStream } from '#shared/host/network.ts';
+import type { ActivationId } from '../../../packages/hub-contract/src/plugins.ts';
 import type { Readable, Writable } from 'node:stream';
 import { z } from 'zod';
+import { getLoadedNativeAddonSync } from '#shared/native/index.ts';
+import type { NativeSpliceHandoff } from '#shared/proto/mux.ts';
 import { DuplexEndTracker } from '#shared/proto/hublink/duplex.ts';
 import { CancelCode } from '#shared/proto/hublink/frame.ts';
 import type { MuxStream } from '#shared/proto/hublink/mux.ts';
@@ -18,6 +22,9 @@ export interface ForwardTargetStream {
   readonly readable: Readable;
   readonly writable: Writable;
   close(): void;
+  /** Optional zero-copy handoff to Rust `net-splice` when backed by an in-process
+   * native QUIC or Yamux stream. */
+  takeNativeSplice?(): Promise<NativeSpliceHandoff | null>;
 }
 
 /** Dials a TCP port on machine `m`'s loopback via the machine's Node agent. */
@@ -48,7 +55,7 @@ export function parseForwardOpen(payload: Uint8Array): ForwardOpenParams | null 
 
 export type ForwardProvider = { readonly owner: string } & (
   | { error: 'plugin_disabled' | 'plugin_unavailable' | 'plugin_failed' }
-  | { run(serve: (dial: ForwardDialer, signal: AbortSignal) => Promise<void>): Promise<void> }
+  | { binding?: ActivationId; run(serve: (dial: ForwardDialer, signal: AbortSignal) => Promise<void>): Promise<void> }
 );
 
 export interface ServeForwardDeps {
@@ -78,6 +85,15 @@ export async function serveForwardStream(stream: MuxStream, deps: ServeForwardDe
     return;
   }
 
+  if (stream instanceof ServiceStream) {
+    try {
+      if (!provider.binding) throw Error('missing forward owner');
+      await stream.grant(provider.binding, { kind: 'forward' });
+    } catch {
+      stream.cancel(CancelCode.REFUSED, 'forward_unavailable');
+      return;
+    }
+  }
   await provider.run((dial, signal) => relay(stream, deps, target, provider.owner, dial, signal));
 }
 
@@ -168,6 +184,97 @@ async function relay(
   });
 
   const conn = remoteConn;
+
+  if (stream.spliceMachine) {
+    let channel: NativeSpliceHandoff | null | undefined;
+    try {
+      channel = await conn.takeNativeSplice?.();
+      if (channel?.owner !== 'service' || channel.initialReadBytes?.length || tracker.finished || abort.signal.aborted)
+        throw Error('invalid splice');
+      await stream.spliceMachine(channel.handle, abort.signal);
+    } catch {
+      channel?.abort?.();
+      tracker.cancel({ cancelStream: true, reason: 'splice_handoff_failed' });
+    } finally {
+      signal.removeEventListener('abort', onRetire);
+      deps.sessionSignal.removeEventListener('abort', onSessionAbort);
+      abort.abort();
+    }
+    return;
+  }
+
+  // Strictly scoped authorized raw byte splice (`net-splice`): runs ONLY after
+  // hublink Noise IK auth, bulk-lane check, forward payload parse, provider
+  // check, machine dial, and audit logging, and cancels immediately on session
+  // close, revocation, or plugin disable. Falls back to TS relay for non-native
+  // or mock streams.
+  const addon = stream.takeNativeSpliceHandle && conn.takeNativeSplice ? getLoadedNativeAddonSync() : null;
+  if (addon && stream.takeNativeSpliceHandle && conn.takeNativeSplice) {
+    let targetHandoff: NativeSpliceHandoff | null;
+    try {
+      targetHandoff = await conn.takeNativeSplice();
+    } catch {
+      tracker.cancel({ cancelStream: true, code: CancelCode.CANCELLED, reason: 'splice_handoff_failed' });
+      return;
+    }
+    if (targetHandoff?.owner === 'service') {
+      targetHandoff.abort?.();
+      tracker.cancel({ cancelStream: true, code: CancelCode.CANCELLED, reason: 'splice_handoff_failed' });
+      return;
+    }
+    if (targetHandoff) {
+      // Once `targetHandoff` is taken, `conn.stream` is irreversibly detached
+      // from JS: NEVER fall through to the TS relay, and ALWAYS reset/abort
+      // native endpoints and clean up listeners on every exit path.
+      let spliceCompleted = false;
+      let cancelSplice: (() => void) | undefined;
+      try {
+        if (tracker.finished || stream.closed || signal.aborted || deps.sessionSignal.aborted) {
+          return;
+        }
+        const hublinkHandle = await stream.takeNativeSpliceHandle();
+        if (hublinkHandle === null || tracker.finished || stream.closed || signal.aborted || deps.sessionSignal.aborted) {
+          return;
+        }
+        const splice = addon.spliceStreams(hublinkHandle, targetHandoff.handle, targetHandoff.initialReadBytes, MAX_CHUNK_BYTES);
+        cancelSplice = () => splice.cancel();
+        if (tracker.finished || signal.aborted || deps.sessionSignal.aborted) {
+          cancelSplice();
+        } else {
+          signal.addEventListener('abort', cancelSplice, { once: true });
+          deps.sessionSignal.addEventListener('abort', cancelSplice, { once: true });
+        }
+        await splice.wait();
+        spliceCompleted = true;
+      } catch {
+        // Splice or taker failed; finally ensures both endpoints are reset/cancelled.
+      } finally {
+        if (!spliceCompleted) {
+          targetHandoff.abort?.();
+          try {
+            conn.close();
+          } catch {
+            // ignore
+          }
+          if (!stream.closed) {
+            try {
+              stream.cancel(CancelCode.CANCELLED, 'aborted');
+            } catch {
+              // ignore
+            }
+          }
+        }
+        if (cancelSplice) {
+          signal.removeEventListener('abort', cancelSplice);
+          deps.sessionSignal.removeEventListener('abort', cancelSplice);
+        }
+        signal.removeEventListener('abort', onRetire);
+        deps.sessionSignal.removeEventListener('abort', onSessionAbort);
+        abort.abort();
+      }
+      return;
+    }
+  }
 
   // Hublink stream -> machine loopback socket
   stream.onMessage((chunk) => {

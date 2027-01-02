@@ -251,7 +251,7 @@ export const filesPlugin: PluginDef = {
   onMessage(m, data) {
     active?.message(m, data);
   },
-  panels: [{ id: 'files', title: 'files.title', icon: Files, component: FilesPanelShell, command: 'view.panel.files' }],
+  panels: [{ id: 'files', title: 'files.title', icon: Files, component: FilesPanelShell, command: 'view.panel.files', keepMounted: true }],
   overlays: [{ id: 'files.properties', component: FilesPropertiesOverlay }],
   paneViews: {
     [EDITOR_VIEW]: {
@@ -261,6 +261,7 @@ export const filesPlugin: PluginDef = {
       path: (_m, v) => pathOf(v) || undefined,
       directory: (_m, v) => (pathOf(v) ? parentOf(pathOf(v)) : undefined),
       preview: (_m, v) => v.preview === true,
+      pathHistory: true,
       useGone: useEditorGone,
       menu: (m, v) => {
         const path = pathOf(v);
@@ -277,6 +278,7 @@ export const filesPlugin: PluginDef = {
       title: (_m, v) => compareTitle(v),
       path: (_m, v) => (typeof v.right === 'string' && v.right) || undefined,
       directory: (_m, v) => (typeof v.right === 'string' && v.right ? parentOf(v.right) : undefined),
+      keepMounted: () => 'document',
       component: ComparePaneShell,
     },
   },

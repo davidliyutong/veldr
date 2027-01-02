@@ -30,6 +30,16 @@ export function nextProject(work: string, id: string, options: { reload?: boolea
   });
   const file = join(src, 'manifest.json');
   const manifest = JSON.parse(readFileSync(file, 'utf8'));
+  if (manifest.native) {
+    // An exported source project also needs the separately built modules.
+    // Keep the checksum file with them so pack verifies every target.
+    const native = join(repoRoot, 'dist', 'native');
+    cpSync(native, join(src, manifest.native.rust, 'dist'), {
+      recursive: true,
+      filter: (file) =>
+        file === native || basename(file) === 'SHA256SUMS' || (basename(file).startsWith(id + '-') && file.endsWith('.node')),
+    });
+  }
   const [major, minor] = manifest.version.split('.');
   manifest.version = options.compatible ? major + '.' + (Number(minor) + 1) + '.0' : Number(major) + 1 + '.0.0';
   if (options.reload !== undefined) manifest.hub.reload = options.reload;

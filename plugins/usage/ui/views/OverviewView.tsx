@@ -2,7 +2,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { formatAiCost, type AiCostTotals } from '@host/aiCost';
 import { usePersistentChoice } from '@workspace/ui/persistentState';
-import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '@host/windowState';
 import { useSettings } from '@host/settings';
 import { t } from '@host/i18n';
@@ -49,14 +48,34 @@ import {
   shownProviders,
   SpendHead,
 } from './shared';
-import { EmptyState, ErrorState, Segmented, Tooltip } from '@workspace/ui';
+import { EmptyState, ErrorState, Segmented, Tooltip, usePanelShown, useWhenShown } from '@workspace/ui';
 import { openDeepseekKey } from '../DeepseekKey';
 import { DailyBars } from './UsageChart';
 
+const usageStore = useUsage;
+const windowStore = useStore;
+const settingsStore = useSettings;
+
+type SpendSlice = {
+  cost: ReturnType<typeof useUsage.getState>['cost'];
+  costRequest: ReturnType<typeof useUsage.getState>['costRequest'];
+  costDays: ReturnType<typeof useUsage.getState>['costDays'];
+  metric: ReturnType<typeof useUsage.getState>['metric'];
+  snapMachines: NonNullable<ReturnType<typeof useUsage.getState>['snapshot']>['machines'] | undefined;
+};
+
+const sameSpendSlice = (a: SpendSlice, b: SpendSlice) =>
+  a.cost === b.cost &&
+  a.costRequest === b.costRequest &&
+  a.costDays === b.costDays &&
+  a.metric === b.metric &&
+  a.snapMachines === b.snapMachines;
+
 export function OverviewView({ accounts, cost, now }: { accounts: UsageAccount[]; cost?: CostReport; now: number }) {
+  const shown = usePanelShown();
   const ai = usePluginActivation('ai');
-  const snapshot = useUsage((s) => s.snapshot);
-  const deepseekOn = useSettings((s) => s.values['usage.providers.deepseek']?.value !== false);
+  const snapshot = useWhenShown(usageStore, (s) => s.snapshot, shown);
+  const deepseekOn = useWhenShown(settingsStore, (s) => s.values['usage.providers.deepseek']?.value !== false, shown);
   const noDeepseek = deepseekOn && !accounts.some((a) => a.provider === 'deepseek');
   const rows = useMemo(() => previewAccounts(accounts, now, cost), [accounts, now, cost]);
   const shared = useMemo(() => new Set(rows.map((a) => a.provider).filter((p, i, all) => all.indexOf(p) !== i)), [rows]);
@@ -99,7 +118,9 @@ function AccountRow({
   now: number;
   showEmail?: boolean;
 }) {
-  const remaining = useUsage((s) => s.remaining);
+  const panelShown = usePanelShown();
+  const remaining = useWhenShown(usageStore, (s) => s.remaining, panelShown);
+  const thresholds = useWhenShown(settingsStore, (s) => s.values['usage.thresholds']?.value, panelShown);
   const merged = isMergedAccount(a);
   const w = tightestWindow(a, now);
   const usedPct = accountUsedPct(a, now, cost);
@@ -125,7 +146,7 @@ function AccountRow({
   return (
     <Tooltip content={merged ? mergedTooltip(a) : undefined}>
       <button
-        className={`usage-row level-${usedPct !== undefined ? levelPct(usedPct) : 'none'}`}
+        className={`usage-row level-${usedPct !== undefined ? levelPct(usedPct, thresholds) : 'none'}`}
         data-account={a.key}
         style={{ '--brand': providerColor(a.provider) } as React.CSSProperties}
         onClick={() => setView({ tab: a.provider })}
@@ -154,17 +175,21 @@ function AccountRow({
 
 /** The overview's spend: the days chosen, all services. */
 function Spend() {
+  const shown = usePanelShown();
   const pricingOn = usePluginOn('pricing');
-  const { cost, costRequest, costDays, metric, snapMachines } = useUsage(
-    useShallow((s) => ({
+  const { cost, costRequest, costDays, metric, snapMachines } = useWhenShown(
+    usageStore,
+    (s) => ({
       cost: s.cost,
       costRequest: s.costRequest,
       costDays: s.costDays,
       metric: s.metric,
       snapMachines: s.snapshot?.machines,
-    })),
+    }),
+    shown,
+    sameSpendSlice,
   );
-  const machines = useStore((s) => s.machines);
+  const machines = useWhenShown(windowStore, (s) => s.machines, shown);
   const labelOf = (m: string) => machines[m]?.label ?? m;
   const isDisabled = (m: string) => {
     const st = machines[m];
