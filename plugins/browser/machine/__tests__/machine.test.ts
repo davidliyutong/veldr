@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { connect, createServer, type AddressInfo, type Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -12,7 +13,7 @@ import { closeStream } from '../../../../backend/shared/proto/yamux.ts';
 import { call, open } from '../../../../backend/kernel/agent.ts';
 import { AgentError } from '../../../../backend/kernel/machines/transport/session.ts';
 import { rig, machineOf, until, type Rig } from '../../../../backend/machine/testing.ts';
-import { browserMachine } from '../index.ts';
+import { browserMachine, proxyReachable } from '../index.ts';
 import { MAX_PORTS, MAX_PROCS, listeners, parseLsof, processes, reachable, tidy } from '../listening.ts';
 import { browserProtocol, MAX_PROBE_PORTS } from '../../protocol.ts';
 
@@ -216,6 +217,57 @@ describe('dial', () => {
     for (const p of [{ port: 0 }, { port: 65536 }, { port: -1 }, {}, { port: '80' }]) expect(await codeOf(p)).toBe('bad_params');
     const err = await call(machineOf(r.session), browserProtocol, 'dial', { port: free }).catch((e) => e as Fail);
     expect(err.code).toBe('refused');
+  });
+});
+
+describe('connect', () => {
+  test('resolves the host on the machine and carries bytes; the next address serves when the first does not', async () => {
+    const srv = createServer((c) => void c.on('error', () => {}).on('data', (d) => c.write('echo ' + d)));
+    const port = await tryListen(srv, 0, '127.0.0.1');
+    servers.push(srv);
+    const asked: string[] = [];
+    r = await rig({
+      features: [
+        browserMachine({
+          resolve: async (host) => (asked.push(host), ['::1', '127.0.0.1']),
+          reachable: () => true,
+        }),
+      ],
+    });
+    const { conn } = await open(machineOf(r.session), browserProtocol, 'connect', { host: 'service.corp', port });
+    const body = conn.reader.release();
+    conn.stream.write('hi');
+    const [first] = (await once(body, 'data')) as [Buffer];
+    expect([first.toString(), asked]).toEqual(['echo hi', ['service.corp']]);
+    closeStream(conn.stream);
+  });
+
+  test("names that lead to the machine's own loopback or nowhere are refused", async () => {
+    const srv = createServer();
+    const port = await tryListen(srv, 0, '127.0.0.1');
+    servers.push(srv);
+    let hits = 0;
+    srv.on('connection', () => hits++);
+    r = await rig({
+      features: [
+        browserMachine({
+          resolve: async (host) => {
+            if (host === 'nowhere.corp') throw new Error('ENOTFOUND');
+            return ['127.0.0.1', '::ffff:127.0.0.1'];
+          },
+        }),
+      ],
+    });
+    for (const host of ['rebound.corp', 'nowhere.corp']) {
+      const e = await open(machineOf(r.session), browserProtocol, 'connect', { host, port }).catch((e: unknown) => e);
+      expect((e as Fail).code).toBe('refused');
+    }
+    expect(hits).toBe(0);
+    const reached = (a: string) => proxyReachable(a);
+    expect(['10.0.0.5', '8.8.8.8', 'fd00::5', '2001:db8::1'].every(reached)).toBe(true);
+    expect(['127.9.9.9', '0.0.0.0', '169.254.169.254', '::', '::1', 'fe80::1', '::ffff:127.0.0.1', '::ffff:7f00:1'].some(reached)).toBe(
+      false,
+    );
   });
 });
 

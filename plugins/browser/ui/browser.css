@@ -431,3 +431,51 @@
   flex: 1;
   min-width: 0;
 }
+/* ---------- Hosts through a node (ProxyRulesPanel.tsx, BrowserPane.tsx) ---------- */
+.proxy-rules {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  max-height: 40%;
+  min-height: 0;
+  border-top: 1px solid var(--line);
+}
+.proxy-rules > .ports-note {
+  flex: none;
+  padding: 0 8px 8px;
+}
+.proxy-rules-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 2px 4px 2px 8px;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+.proxy-rules-head > .ui-icon-button {
+  margin-left: auto;
+}
+.proxy-rules-list {
+  min-height: 0;
+  overflow-y: auto;
+}
+.proxy-rule {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+.browser-via {
+  flex: 0 1 auto;
+  max-width: 12em;
+  padding: 0 8px;
+  height: var(--ctl-sm);
+  border: 0;
+  background: none;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+}
+.browser-via:hover {
+  color: var(--fg);
+}

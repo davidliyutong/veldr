@@ -19,6 +19,7 @@ export { readDesktopShell } from './bridge';
 
 const noop = () => {};
 const EMPTY_MATERIALS: readonly string[] = Object.freeze([]);
+const UNAVAILABLE_PROXY = { ok: false, error: 'unavailable' } as const;
 const UNAVAILABLE_BROWSER: BrowserViewResult = { ok: false, error: 'unavailable' };
 const EMPTY_HUBS: HubListSnapshot = { activeHubId: 'local', devicePubkey: '', hubs: [] };
 const UNAVAILABLE_PAIR: PairSshResult = { ok: false, error: 'unavailable' };
@@ -290,6 +291,21 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
       },
       onFoundInPage(fn) {
         return shell.browser?.onFoundInPage ? shell.browser.onFoundInPage(fn) : noop;
+      },
+      proxyRules() {
+        return shell.browser?.proxyRules ? shell.browser.proxyRules() : Promise.resolve({ ok: false, rules: [] });
+      },
+      setProxyRule(rule) {
+        return shell.browser?.setProxyRule ? shell.browser.setProxyRule(rule) : Promise.resolve(UNAVAILABLE_PROXY);
+      },
+      enableProxyRule(pattern, enabled) {
+        return shell.browser?.enableProxyRule ? shell.browser.enableProxyRule({ pattern, enabled }) : Promise.resolve(UNAVAILABLE_PROXY);
+      },
+      removeProxyRule(pattern) {
+        return shell.browser?.removeProxyRule ? shell.browser.removeProxyRule(pattern) : Promise.resolve(UNAVAILABLE_PROXY);
+      },
+      onProxyRulesChanged(fn) {
+        return shell.browser?.onProxyRulesChanged ? shell.browser.onProxyRulesChanged(fn) : noop;
       },
     },
 

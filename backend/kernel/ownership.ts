@@ -63,6 +63,7 @@ export const ROUTE_OWNERSHIP = [
   { method: 'POST', path: '/api/m/:id/p/agents/choose', kind: 'http', owner: 'backend', operation: 'attention', machineParam: 'id' },
   { method: 'GET', path: '/api/m/:id/p/agents/resolve', kind: 'http', owner: 'backend', operation: 'attention', machineParam: 'id' },
   { method: 'GET', path: '/api/m/:id/p/agents/tail', kind: 'http', owner: 'backend', operation: 'attention', machineParam: 'id' },
+  { method: 'GET', path: '/api/m/:id/p/browser/connect', kind: 'ws', owner: 'backend', operation: 'forward', machineParam: 'id' },
   { method: 'POST', path: '/api/m/:id/p/browser/forwards', kind: 'http', owner: 'backend', operation: 'forward', machineParam: 'id' },
   {
     method: 'DELETE',

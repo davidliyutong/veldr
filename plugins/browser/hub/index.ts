@@ -23,6 +23,11 @@
 //   - POST   /api/m/:id/p/browser/forwards/:port/disable: ends it and
 //     keeps it disabled until a PUT or POST enables it, audited as
 //     browser.forward_disable, and broadcasts {t:'forwards', rev, stopped};
+//   - GET    /api/m/:id/p/browser/connect?host=&port= (WebSocket): a
+//     connection to a host the machine reaches, for the desktop's proxy
+//     rules (ChannelStream); refused before the upgrade when the machine
+//     cannot connect; audited as browser.proxy without the host, which
+//     would record what the user visits;
 //   - GET    /api/m/:id/p/browser/listening[?probe=1]: the TCP ports the
 //     user's programs listen on, on the machine's loopback or every
 //     address ({ports}); with probe=1, includes detected protocol cached
@@ -51,6 +56,7 @@ import { Fail, offline } from '../../../backend/plugin-api/errors.ts';
 import { readBody } from '../../../backend/plugin-api/http.ts';
 import type { Ctx } from '../../../backend/plugin-api/http.ts';
 import { closeStream } from '../../../backend/plugin-api/machines.ts';
+import { ChannelStream, pipeSocket } from '../../../backend/plugin-api/streams.ts';
 import { Forwards, type ForwardChangeOptions, type ForwardsOptions } from './forwards.ts';
 import { browserProtocol, MAX_PROBE_PORTS, type PortProtocol } from '../protocol.ts';
 import { forwardsDBFile, SavedForwards } from './saved.ts';
@@ -58,6 +64,9 @@ import { DEFAULT_IDLE } from './settings.ts';
 
 /** Bounds a forward's JSON. */
 const MAX_BODY = 4 << 10;
+
+/** Proxied connections at once, of every desktop and machine. */
+export const MAX_PROXIED = 512;
 
 /** How long a machine's listening ports are cached on the hub, in ms. */
 export const LISTENING_CACHE_TTL_MS = 3_000;
@@ -381,6 +390,32 @@ export function browserPlugin(o: BrowserOptions = {}): BrowserPlugin {
       const port = parsePortParam(c.req.param('port'));
       if (!fw.disable(c.var.machine.id, port)) throw new Fail('not_found', 404, 'no such forward');
       return json(c, { ok: true });
+    });
+
+    let proxied = 0;
+    ctx.http.machine.get('/connect', async (c) => {
+      const upgrade = c.env.upgrade;
+      if (!upgrade) throw new Fail('upgrade_required', 426);
+      const port = parsePortParam(c.req.query('port') ?? '');
+      const params = browserProtocol.actions.connect.params.safeParse({ host: c.req.query('host'), port });
+      if (!params.success) throw new Fail('bad_request', 400, 'host and port are required');
+      if (proxied >= MAX_PROXIED) throw new Fail('too_many', 429);
+      proxied++;
+      const m = c.var.machine;
+      const { conn } = await ctx.open(m, browserProtocol, 'connect', params.data, { signal: c.req.raw.signal }).catch((e: unknown) => {
+        proxied--;
+        throw e;
+      });
+      // A client gone before the upgrade never opens the channel: its signal
+      // ends the machine's stream, which alone counts.
+      conn.stream.once('close', () => proxied--);
+      ctx.audit.log(c.var.who, 'browser.proxy', { machine: m.id, port });
+      return upgrade((ch) => {
+        const stream = new ChannelStream({ send: (d) => ch.send(d), close: () => ch.close() });
+        stream.on('error', () => {});
+        void pipeSocket(stream, conn.reader.release(), conn.stream).then(() => closeStream(conn.stream));
+        return { message: (d) => stream.receive(d), close: () => stream.channelClosed() };
+      });
     });
 
     ctx.http.machine.get('/listening', async (c) => {

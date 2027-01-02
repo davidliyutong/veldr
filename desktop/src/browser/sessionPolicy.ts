@@ -27,6 +27,7 @@ export async function clearSiteData(session: Pick<BrowserSessionLike, 'clearStor
 
 export interface BrowserSessionPolicyCallbacks {
   readonly listEntries: () => Iterable<BrowserViewEntry>;
+  readonly requestSent: Parameters<NonNullable<BrowserSessionLike['onSendHeaders']>>[0];
   readonly trackDownload: Parameters<BrowserSessionLike['onWillDownload']>[0];
 }
 
@@ -64,6 +65,8 @@ export class BrowserSessionPolicy {
       return ses;
     }
     this.configuredSessions.add(ses);
+    this.deps.proxy?.attach(ses);
+    if (this.deps.proxy) ses.onSendHeaders?.(this.callbacks.requestSent);
 
     ses.setPermissionRequestHandler((_contents, permission, callback) => {
       callback(allowGuestPermission(permission));

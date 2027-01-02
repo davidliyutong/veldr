@@ -99,6 +99,16 @@ export type {
   BrowserViewFocus,
 } from './contract/browserEvents';
 
+export {
+  isReservedProxyHost,
+  matchProxyRule,
+  proxyPattern,
+  type ProxyRule,
+  type ProxyRuleResult,
+  type ProxyRuleSet,
+  type ProxyRulesSnapshot,
+} from './contract/proxyRules';
+
 export type { VscodeOpenArgs, VscodePlaceArgs, VscodeViewCrash, VscodeViewFocus } from './contract/vscode';
 export { partitionEvidence, type PartitionEvidence, type ShellDiagnosticEntry, type ShellDiagnosticLevel } from './contract/diagnostics';
 

@@ -135,6 +135,7 @@ import {
   type PortGroupId,
   type PortRow,
 } from './ports';
+import { ProxyRules } from './ProxyRulesPanel';
 import { FORWARDS_PANEL } from './view';
 import './browser.css';
 
@@ -1145,6 +1146,7 @@ export function ForwardsPanel() {
           );
         }}
       />
+      <ProxyRules m={machineId} />
     </div>
   );
 }

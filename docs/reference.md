@@ -710,6 +710,7 @@ The standard [plugin](features/27-plugins.md) prefixes are `/api/p/<plugin>/` an
 | `GET /api/p/browser/forwards` | Port forwards to the hub host ([32](features/32-browser-and-ports.md)). |
 | `POST /api/m/{id}/p/browser/forwards`, `PUT /api/m/{id}/p/browser/forwards/{port}`, `DELETE /api/m/{id}/p/browser/forwards/{port}` | Makes, changes or stops the forward of a machine's port. A `PUT` or `POST` enables a disabled one. |
 | `POST /api/m/{id}/p/browser/forwards/{port}/disable` | Disables the forward of a machine's port: it ends and stays kept. |
+| `GET /api/m/{id}/p/browser/connect` | WebSocket: a connection from the machine to the `host` and `port` of the query, for the desktop's [proxy rules](features/32-browser-and-ports.md#hosts-through-a-node). Refused before the upgrade when the machine cannot connect. Binary messages are the bytes; the text messages `+<n>` and `.` return window and end a direction. |
 | `GET /api/m/{id}/p/browser/listening`, `POST /api/m/{id}/p/browser/listening/{port}/stop` | The ports the user's programs listen on; ends the program on one. |
 | `GET /api/m/{id}/p/monitor/metrics`, `GET /api/m/{id}/p/monitor/processes`, `POST /api/m/{id}/p/monitor/signal` | Live figures, the process table, a signal to a process ([34](features/34-system-monitor.md)). |
 | `GET /api/m/{id}/p/monitor/volumes`, `POST /api/m/{id}/p/monitor/volumes/mount`, `POST /api/m/{id}/p/monitor/volumes/unmount`, `POST /api/m/{id}/p/monitor/volumes/eject` | On-demand removable external storage volumes (`machines` operation category, [34](features/34-system-monitor.md)). |
@@ -877,6 +878,7 @@ On the hub host, in `<data>` of the hub's namespace (`--node-instance`):
 - `known_hosts`: the host keys the hub's ssh trusts, apart from the user's ([02](features/02-multi-machine-transport.md)); `ssh_config` beside it on Windows, where there is no control directory.
 - `vault.json`: the variable vault, its values encrypted ([30](features/30-variable-vault.md)).
 - `ai-providers.json`, `ai-credentials.json`: AI provider entries, editable by hand, and their keys ([44](features/44-ai-providers.md)).
+- `browser-proxy.json`: the hosts the desktop app's browser reaches [through a node](features/32-browser-and-ports.md#hosts-through-a-node), which its shell keeps (no hub reads it).
 - `web-apps.json`: the desktop app's [Web Apps](features/45-web-apps.md) and profiles, which its shell keeps (no hub reads it).
 - `databases.json`, `databases-credentials.json`, `databases.key`: the database viewer's connections and their sealed credentials.
 - `hub-identity.json`, `hub-wss.json`, `hub-cloud.json`: the hub's id and key, the WSS endpoint's self-signed certificate, the Cloud's credentials ([46](features/46-remote-mode.md)).

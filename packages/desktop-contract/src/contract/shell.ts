@@ -66,6 +66,11 @@ export interface DesktopBrowser {
   findInPage?: SendMethod<'browser.findInPage'>;
   stopFindInPage?: SendMethod<'browser.stopFindInPage'>;
   onFoundInPage?: EventMethod<'browser.foundInPage'>;
+  proxyRules?: CallMethod<'browser.proxyRules'>;
+  setProxyRule?: CallMethod<'browser.setProxyRule'>;
+  enableProxyRule?: CallMethod<'browser.enableProxyRule'>;
+  removeProxyRule?: CallMethod<'browser.removeProxyRule'>;
+  onProxyRulesChanged?: EventMethod<'browser.proxyRulesChanged'>;
 }
 
 export interface DesktopProfiles {

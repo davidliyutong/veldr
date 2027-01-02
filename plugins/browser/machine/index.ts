@@ -4,7 +4,8 @@
 // Nothing listens on the machine for it: the hub opens a stream per
 // connection.
 import { readdir, readFile, stat } from 'node:fs/promises';
-import { connect, type Socket } from 'node:net';
+import { lookup } from 'node:dns/promises';
+import { BlockList, connect, isIPv6, type Socket } from 'node:net';
 import { posix } from 'node:path';
 import { execa } from '../../../backend/shared/vendor/execa.ts';
 import { HOLDER_BIN, SLUG } from '../../../backend/shared/lib/brand.ts';
@@ -20,6 +21,10 @@ import { probePorts } from './probe.ts';
 export interface BrowserMachineOptions {
   /** Bounds connecting to a service of the machine itself (5 s). */
   dialMs?: number;
+  /** The addresses of a proxied host (tests). */
+  resolve?: (host: string) => Promise<string[]>;
+  /** Whether a proxied connection may go to an address (tests). */
+  reachable?: (address: string) => boolean;
   /** Bounds looking for the listening ports (10 s). */
   listeningMs?: number;
   /** How long a listening-ports scan is reused on the machine (2 s). */
@@ -193,6 +198,27 @@ export async function skipProbePorts(
   return skip;
 }
 
+const PRIVATE_TO_MACHINE = new BlockList();
+PRIVATE_TO_MACHINE.addSubnet('0.0.0.0', 8);
+PRIVATE_TO_MACHINE.addSubnet('127.0.0.0', 8);
+PRIVATE_TO_MACHINE.addSubnet('169.254.0.0', 16);
+PRIVATE_TO_MACHINE.addAddress('::', 'ipv6');
+PRIVATE_TO_MACHINE.addAddress('::1', 'ipv6');
+PRIVATE_TO_MACHINE.addSubnet('fe80::', 10, 'ipv6');
+for (const [net, bits] of [
+  ['::ffff:0.0.0.0', 104],
+  ['::ffff:127.0.0.0', 104],
+  ['::ffff:169.254.0.0', 112],
+] as const)
+  PRIVATE_TO_MACHINE.addSubnet(net, bits, 'ipv6');
+
+export const proxyReachable = (address: string) => !PRIVATE_TO_MACHINE.check(address, isIPv6(address) ? 'ipv6' : 'ipv4');
+
+const resolveHost = async (host: string) => (await lookup(host, { all: true })).map((a) => a.address);
+
+/** The addresses tried for one proxied connection. */
+const MAX_ADDRESSES = 4;
+
 /** Connects to port of host within timeoutMs. */
 function dialTCP(host: string, port: number, timeoutMs: number, signal: AbortSignal): Promise<Socket> {
   signal.throwIfAborted();
@@ -215,6 +241,30 @@ function dialTCP(host: string, port: number, timeoutMs: number, signal: AbortSig
       resolve(c);
     });
   });
+}
+
+type ActionStream = Parameters<typeof pipe>[0] & { reply(): Promise<unknown> };
+
+/** Answers, then carries bytes both ways until both sides finish or signal aborts. */
+async function carry(s: ActionStream, sock: Socket, signal: AbortSignal): Promise<void> {
+  sock.on('error', () => {});
+  try {
+    await s.reply();
+  } catch {
+    sock.destroy();
+    return;
+  }
+  const end = () => {
+    sock.destroy();
+    closeStream(s.stream);
+  };
+  if (signal.aborted) return end();
+  signal.addEventListener('abort', end, { once: true });
+  try {
+    await pipe(s, sock);
+  } finally {
+    signal.removeEventListener('abort', end);
+  }
 }
 
 export function browserMachine(o: BrowserMachineOptions = {}) {
@@ -247,28 +297,28 @@ export function browserMachine(o: BrowserMachineOptions = {}) {
             const said = (last as Error).message;
             throw new Fail('refused', 502, `nothing answers on port ${p.port} of the machine: ${said}`, { detail: said });
           }
-          const sock = c;
-          sock.on('error', () => {});
+          await carry(s, c, ctx.signal);
+        },
+        connect: async (p, ctx, s) => {
+          let sock: Socket | undefined;
+          let said = 'no address may be reached';
           try {
-            await s.reply();
-          } catch {
-            sock.destroy();
-            return;
+            const addresses = (await (o.resolve ?? resolveHost)(p.host)).filter(o.reachable ?? proxyReachable);
+            for (const address of addresses.slice(0, MAX_ADDRESSES)) {
+              try {
+                sock = await dialTCP(address, p.port, o.dialMs ?? 4000, ctx.signal);
+                break;
+              } catch (e) {
+                ctx.signal.throwIfAborted();
+                said = (e as Error).message;
+              }
+            }
+          } catch (e) {
+            ctx.signal.throwIfAborted();
+            said = (e as Error).message;
           }
-          const end = () => {
-            sock.destroy();
-            closeStream(s.stream);
-          };
-          if (ctx.signal.aborted) {
-            end();
-            return;
-          }
-          ctx.signal.addEventListener('abort', end, { once: true });
-          try {
-            await pipe(s, sock);
-          } finally {
-            ctx.signal.removeEventListener('abort', end);
-          }
+          if (!sock) throw new Fail('refused', 502, 'the machine cannot connect to the host', { detail: said });
+          await carry(s, sock, ctx.signal);
         },
         listening: async (_, ctx) => {
           const ports = await listeningCache.get('listening', { signal: ctx.signal, timeoutMs: o.listeningMs ?? 10_000 }, async (signal) =>

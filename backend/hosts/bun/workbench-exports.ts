@@ -165,6 +165,7 @@ export const workbenchExports: ReadonlySet<string> = new Set([
   '@workspace/desktop-contract/contract/inspection',
   '@workspace/desktop-contract/contract/inspectionRpc',
   '@workspace/desktop-contract/contract/notifications',
+  '@workspace/desktop-contract/contract/proxyRules',
   '@workspace/desktop-contract/contract/schema',
   '@workspace/desktop-contract/contract/shell',
   '@workspace/desktop-contract/contract/vscode',

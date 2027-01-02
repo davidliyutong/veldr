@@ -271,6 +271,7 @@ test('browser switches disable FedCM + macOS passkeys', () => {
     },
     'darwin',
   );
+  assert.equal(switches.get('blink-settings'), 'dnsPrefetchingEnabled=false');
   assert.equal(mergedMac, 'ExistingFeature,FedCm,WebAuthenticationMacOsPasskeys,WebAuthenticationTouchIdAuthenticator');
 });
 

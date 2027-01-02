@@ -33,6 +33,16 @@ export const browserProtocol = defineProtocol('browser', {
    * then carries the connection's bytes both ways on the stream until
    * both directions finish. */
   dial: { transfer: 'loopback', params: z.object({ port: z.int().min(1).max(65535) }), result: z.object({}), stream: true },
+  /** Connects to a host the machine reaches, resolving its name there,
+   * answers, and then carries bytes both ways. The machine's own loopback
+   * and link-local addresses are refused, also when a name resolves to them:
+   * a site could otherwise point its name at the machine's private services. */
+  connect: {
+    params: z.object({ host: z.string().min(1).max(253), port: z.int().min(1).max(65535) }),
+    result: z.object({}),
+    stream: true,
+    timeoutMs: 20_000,
+  },
   /** The listening ports, sorted, one entry per port, at most 200; the
    * agent looks for at most 10 s. Only these members reach the page. */
   listening: {
@@ -78,4 +88,5 @@ export const ERROR_CODES = [
   'stale',
   'too_many',
   'unknown_machine',
+  'upgrade_required',
 ] as const;

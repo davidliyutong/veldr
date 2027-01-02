@@ -74,6 +74,7 @@ import { DEFAULT_LOCAL_HUB_ID, VscodeHost } from '../vscodeHost';
 import { electronIconFetcher, WebAppIcons } from '../webAppIcons';
 import { FaviconCache, ProfileWhitelist } from '../webApps';
 import { WebAppsCatalog } from '../webAppsCatalog';
+import { BrowserProxy, BROWSER_PROXY_FILE } from '../browser/proxy';
 import { helloFor, helloKeysFor } from '../windowsHello';
 import { buildAppMenu } from './menu';
 import {
@@ -91,6 +92,7 @@ import {
 import { ensureRemoteHubRouter, installWindowPermissions, openExternal } from './protocol';
 import {
   broadcastAppIcon,
+  broadcastProxyRules,
   broadcastWebAppsCatalog,
   broadcastDiagnostic,
   broadcastForwardsChanged,
@@ -142,6 +144,7 @@ function disposeRuntimeServices(state: MainState): void {
   state.desktopBrowserBridge?.dispose();
   state.browserCdp?.dispose();
   state.remoteForwards?.closeAll();
+  state.browserProxy?.close();
   state.remoteHubs?.dispose();
   state.browserHost?.dispose();
   state.vscodeHost?.dispose();
@@ -544,6 +547,7 @@ export async function bootApp(
       state.remoteVault?.invalidate(hubId);
       state.downloads?.forgetHub(hubId);
       state.remoteForwards?.onHubRemoved(hubId);
+      state.browserProxy?.forgetHub(hubId);
       state.remoteBrowserLinks?.disconnect(hubId);
       for (const entry of liveWindows(state)) {
         if (entry.kind === 'detached' && entry.hubId === hubId) entry.win.destroy();
@@ -659,10 +663,31 @@ export async function bootApp(
       if (!part.ok || !state.browserHost) return undefined;
       state.browserHost.configureSession(part.partition);
       const partSes = session.fromPartition(part.partition);
-      return electronIconFetcher((o) => net.request({ ...o, session: partSes }));
+      const fetchIcon = electronIconFetcher((o) => net.request({ ...o, session: partSes }));
+      return async (url, init) => {
+        await state.browserHost?.proxyReady(part.partition);
+        return fetchIcon(url, init);
+      };
     },
     onIcon: (update) => broadcastAppIcon(state, update),
   });
+
+  const browserProxy = new BrowserProxy({
+    path: join(home, dataDir(nodeInstance(instance)), BROWSER_PROXY_FILE),
+    open: (hubId, path, on) => {
+      if (hubId === DEFAULT_LOCAL_HUB_ID) return host.channel(path, on);
+      const router = ensureRemoteHubRouter(state, hubId);
+      if (!router) throw new Error('unknown hub');
+      return router.channel(path, on);
+    },
+    systemProxy: (url) => app.resolveProxy(url),
+    onChange: (moved) => {
+      state.browserHost?.applyProxy(moved);
+      broadcastProxyRules(state);
+    },
+    log: (message) => state.diagnostics.record({ channel: 'shell:browser', level: 'warn', code: 'proxy_rules', message }),
+  });
+  state.browserProxy = browserProxy;
 
   const browserHost = new BrowserHost({
     origin,
@@ -677,6 +702,7 @@ export async function bootApp(
       else state.presence?.noteViewInput(windowId);
     },
     profiles,
+    proxy: browserProxy,
     favicons,
     getWindow: (windowId) => adapters.getHostWindow(state, windowId),
     getSession: (part) => adapters.adaptBrowserSession(session.fromPartition(part)),

@@ -74,6 +74,9 @@ export class ElectronAdapters {
         isDevToolsOpened: () => !wc.isDestroyed() && wc.isDevToolsOpened(),
         debugger: wc.debugger,
         loadURL: (url) => wc.loadURL(url),
+        setProxiedOnly: (on) => {
+          if (!wc.isDestroyed()) wc.setWebRTCIPHandlingPolicy(on ? 'disable_non_proxied_udp' : 'default');
+        },
         getURL: () => (wc.isDestroyed() ? '' : wc.getURL()),
         getTitle: () => (wc.isDestroyed() ? '' : wc.getTitle()),
         canGoBack: () => !wc.isDestroyed() && wc.navigationHistory.canGoBack(),
@@ -138,6 +141,10 @@ export class ElectronAdapters {
         setUserAgent: (ua) => ses.setUserAgent(ua),
         setPermissionRequestHandler: (handler) => ses.setPermissionRequestHandler(handler),
         setPermissionCheckHandler: (handler) => ses.setPermissionCheckHandler(handler),
+        onSendHeaders: (listener) =>
+          ses.webRequest.onSendHeaders(({ url, resourceType, referrer, webContents: wc }) =>
+            listener({ url, resourceType, referrer, ...(wc && !wc.isDestroyed() ? { webContents: this.adaptBrowserContents(wc) } : {}) }),
+          ),
         onHeadersReceived: (listener) => ses.webRequest.onHeadersReceived((details, callback) => listener(details, callback)),
         onWillDownload: (listener) => {
           ses.on('will-download', (_ev, item, wc) => listener(item, this.adaptBrowserContents(wc)));
@@ -145,6 +152,7 @@ export class ElectronAdapters {
         fetch: (url, init) => ses.fetch(url, init),
         clearStorageData: () => ses.clearStorageData(),
         clearCache: () => ses.clearCache(),
+        setProxy: (config) => ses.setProxy(config),
       };
       this.browserSessionAdapters.set(ses, adapted);
     }

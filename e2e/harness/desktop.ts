@@ -202,6 +202,8 @@ export function desktopUnavailable(): string | undefined {
 }
 
 export interface DesktopOptions {
+  /** Names Chromium resolves to this computer's loopback. */
+  loopbackNames?: string;
   /** POSIX test only. Playwright otherwise replaces stdin with /dev/null. */
   layoutPipe?: 'stdio' | 'mcp';
   /** The instance's settings besides BASE_SETTINGS and English. */
@@ -366,6 +368,7 @@ export class Desktop {
       const xauthority = privateDisplay ? privateDisplay.xauthority : display ? process.env.XAUTHORITY || undefined : undefined;
       const bin = electronBinary();
       const args = ['-r', readyGatePath, desktopDir, `--user-data-dir=${join(home.dir, 'profile')}`, '--use-mock-keychain', '--lang=en-US'];
+      if (o.loopbackNames) args.push(`--host-resolver-rules=MAP ${o.loopbackNames} 127.0.0.1`);
       if (screenshotMode) {
         args.push('--screenshot-mode', `--force-device-scale-factor=${o.scaleFactor ?? 1}`);
       }

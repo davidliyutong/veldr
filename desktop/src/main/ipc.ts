@@ -1,4 +1,6 @@
 // Registration of all allowlisted desktopShell IPC endpoints via createIpcRouter.
+import type { ProxyRuleResult } from '@workspace/desktop-contract';
+import type { BrowserProxy } from '../browser/proxy';
 import { app, ipcMain, shell, type WebContents } from 'electron';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -270,6 +272,24 @@ export function registerMainIpc(
   );
   // Detected Web App icons (webAppIcons.ts): raster data URLs of at most 32 KiB only.
   ipc.handle('profiles.appIcons', () => ({ icons: (state.webAppIcons?.list() ?? []).filter((u) => isWebAppIcon(u.icon)) }));
+
+  // The hosts browser pages reach through a node (browser/proxy.ts).
+  const noProxy = { ok: false, error: 'unavailable' } as const;
+  ipc.handle('browser.proxyRules', (ctx) => ({
+    ok: !!state.browserProxy,
+    hubId: hubIdOf(state, ctx),
+    rules: state.browserProxy?.list() ?? [],
+  }));
+  // Answered once the sessions have the routes: the page reloads then.
+  const changeProxy = async (change: (proxy: BrowserProxy) => ProxyRuleResult) => {
+    if (!state.browserProxy) return noProxy;
+    const result = change(state.browserProxy);
+    const applied = await state.browserProxy.settled();
+    return result.ok && !applied ? ({ ok: false, error: 'apply' } as const) : result;
+  };
+  ipc.handle('browser.setProxyRule', (ctx, rule) => changeProxy((p) => p.set(hubIdOf(state, ctx), rule)));
+  ipc.handle('browser.enableProxyRule', (_ctx, { pattern, enabled }) => changeProxy((p) => p.enable(pattern, enabled)));
+  ipc.handle('browser.removeProxyRule', (_ctx, pattern) => changeProxy((p) => p.remove(pattern)));
 
   // Isolated-origin VS Code WebContentsView endpoints (vscodeHost.ts)
   ipc.handle('vscode.open', (ctx, opts) =>

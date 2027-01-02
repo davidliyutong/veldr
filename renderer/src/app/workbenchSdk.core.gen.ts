@@ -111,6 +111,7 @@ export * as '@workspace/desktop-contract/contract/hubs' from '@workspace/desktop
 export * as '@workspace/desktop-contract/contract/inspection' from '@workspace/desktop-contract/contract/inspection';
 export * as '@workspace/desktop-contract/contract/inspectionRpc' from '@workspace/desktop-contract/contract/inspectionRpc';
 export * as '@workspace/desktop-contract/contract/notifications' from '@workspace/desktop-contract/contract/notifications';
+export * as '@workspace/desktop-contract/contract/proxyRules' from '@workspace/desktop-contract/contract/proxyRules';
 export * as '@workspace/desktop-contract/contract/schema' from '@workspace/desktop-contract/contract/schema';
 export * as '@workspace/desktop-contract/contract/vscode' from '@workspace/desktop-contract/contract/vscode';
 export * as '@workspace/desktop-contract/contract/window' from '@workspace/desktop-contract/contract/window';

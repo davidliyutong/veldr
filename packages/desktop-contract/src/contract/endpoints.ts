@@ -10,6 +10,7 @@ import { FORWARD_ENDPOINTS } from './forwards';
 import { HUB_PAIR_ENDPOINTS } from './hubPairing';
 import { HUB_CORE_ENDPOINTS } from './hubs';
 import { NOTIFICATION_ENDPOINTS } from './notifications';
+import { PROXY_ENDPOINTS } from './proxyRules';
 import type * as z from 'zod/mini';
 import type { DecodeResult, EndpointSpec, HostMode, HostPlatform, HostWindow } from './schema';
 import { VSCODE_ENDPOINTS } from './vscode';
@@ -24,6 +25,7 @@ export const HOST_ENDPOINTS = {
   ...AUTH_ENDPOINTS,
   ...BROWSER_CORE_ENDPOINTS,
   ...BROWSER_EVENT_ENDPOINTS,
+  ...PROXY_ENDPOINTS,
   ...VSCODE_ENDPOINTS,
   ...HUB_CORE_ENDPOINTS,
   ...HUB_PAIR_ENDPOINTS,

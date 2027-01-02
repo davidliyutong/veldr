@@ -416,5 +416,9 @@ export function applyBrowserSwitches(commandLine: CommandLineLike, platform: str
   }
   const value = merged.join(',');
   commandLine.appendSwitch('disable-features', value);
+  // A page's dns-prefetch hints ask this computer's DNS even for a host a
+  // proxy rule sends through a node (browser/proxy.ts).
+  const blink = commandLine.getSwitchValue('blink-settings');
+  commandLine.appendSwitch('blink-settings', (blink ? blink + ',' : '') + 'dnsPrefetchingEnabled=false');
   return value;
 }

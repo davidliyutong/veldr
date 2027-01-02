@@ -94,6 +94,13 @@ export const channels = {
   browserStopFindInPage: HOST_ENDPOINTS['browser.stopFindInPage'].channel,
   /** shell → page: match count update pushed from Electron's found-in-page event. */
   browserFoundInPage: HOST_ENDPOINTS['browser.foundInPage'].channel,
+  /** page → shell, answered: the hosts reached through a node, and their changes. */
+  browserProxyRules: HOST_ENDPOINTS['browser.proxyRules'].channel,
+  browserSetProxyRule: HOST_ENDPOINTS['browser.setProxyRule'].channel,
+  browserEnableProxyRule: HOST_ENDPOINTS['browser.enableProxyRule'].channel,
+  browserRemoveProxyRule: HOST_ENDPOINTS['browser.removeProxyRule'].channel,
+  /** shell → page: read the rules again. */
+  browserProxyRulesChanged: HOST_ENDPOINTS['browser.proxyRulesChanged'].channel,
   /** page → shell (main only), answered: clear and remove a deleted profile's partition. */
   profilesDeletePartition: HOST_ENDPOINTS['profiles.deletePartition'].channel,
   /** main page → shell, answered: clear a profile's site data ('' the Default one). */

@@ -93,7 +93,7 @@
 编辑章节时，可以选择编译原主文件，把未保存的修改一并纳入，也可以单独编译该章节。
 检测到被引用的 TeX 文件有修改或被替换后，需要重新编译才能继续在源码和 PDF 之间跳转。
 窄窗中可用“显示源码”和“显示 LaTeX Studio”来回切换，编辑时保留 PDF 和缩放。
-- **浏览器与端口转发**：浏览器标签页通过打开时才建立的端口转发显示机器 `localhost` 上的服务，还有固定在侧栏的 Web Apps 和相互隔离的身份（[32](docs/features/32-browser-and-ports.md)、[45](docs/features/45-web-apps.md)）。
+- **浏览器与端口转发**：浏览器标签页通过打开时才建立的端口转发显示机器 `localhost` 上的服务，也可以让你指定的主机经某台机器的网络访问，还有固定在侧栏的 Web Apps 和相互隔离的身份（[32](docs/features/32-browser-and-ports.md)、[45](docs/features/45-web-apps.md)）。
 - **系统监控与任务管理器**：每台机器的 CPU、内存、GPU、网络、磁盘和进程树（[34](docs/features/34-system-monitor.md)）。
 - **白板**：标签页中的 Excalidraw 白板，边画边由 Hub 保存（[51](docs/features/51-whiteboard.md)）。
   所有窗口实时显示同一块板，同一时间只有一个窗口能画：同一个应用的其他窗口直接画就接管；正在画的窗口里这块板失去焦点后，另一台设备可以直接画，否则点**在这里画**接管。

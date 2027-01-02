@@ -9,6 +9,9 @@ import type {
   BrowserStopFindAction,
   BrowserViewFocus,
   BrowserViewResult,
+  ProxyRuleResult,
+  ProxyRuleSet,
+  ProxyRulesSnapshot,
   SwipeKey,
   ViewRect,
 } from '@workspace/desktop-contract';
@@ -66,4 +69,12 @@ export interface BrowserHostPort {
   onShortcut(fn: (shortcut: BrowserShortcutEvent) => void): () => void;
   /** Subscribes to find-in-page match counts pushed by native browser views. */
   onFoundInPage(fn: (result: BrowserFoundInPageEvent) => void): () => void;
+  /** The hosts this computer's browser views reach through a node. */
+  proxyRules(): Promise<ProxyRulesSnapshot>;
+  /** Adds or changes a rule for a machine of this window's hub. */
+  setProxyRule(rule: ProxyRuleSet): Promise<ProxyRuleResult>;
+  enableProxyRule(pattern: string, enabled: boolean): Promise<ProxyRuleResult>;
+  removeProxyRule(pattern: string): Promise<ProxyRuleResult>;
+  /** Subscribes to the rules changing, in any window. */
+  onProxyRulesChanged(fn: () => void): () => void;
 }

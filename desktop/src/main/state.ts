@@ -46,6 +46,7 @@ import type { WebAppIcons } from '../webAppIcons';
 import type { ProfileWhitelist } from '../webApps';
 import type { Updates } from '../updates';
 import type { WebAppsCatalog } from '../webAppsCatalog';
+import type { BrowserProxy } from '../browser/proxy';
 import type { ElectronAdapters } from './adapters';
 
 export const MAIN_WINDOW_ID = 'main';
@@ -96,6 +97,7 @@ export interface MainState {
   extensions?: LocalExtensions;
   hub?: HubHost;
   webAppsCatalog?: WebAppsCatalog;
+  browserProxy?: BrowserProxy;
   profileWhitelist?: ProfileWhitelist;
   webAppIcons?: WebAppIcons;
   browserHost?: BrowserHost;
@@ -363,6 +365,11 @@ export function broadcastForwardsChanged(
 /** Every window of every hub reloads the Web Apps catalog at revision rev. */
 export function broadcastWebAppsCatalog(state: MainState, rev: number): void {
   broadcast(state, channels.profilesCatalogChanged, rev);
+}
+
+/** Every window of every hub reads the proxy rules again. */
+export function broadcastProxyRules(state: MainState): void {
+  broadcast(state, channels.browserProxyRulesChanged, undefined);
 }
 
 export function broadcastAppIcon(state: MainState, update: WebAppIconUpdate): void {

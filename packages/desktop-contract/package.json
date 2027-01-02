@@ -18,6 +18,7 @@
     "./contract/hubPairing": "./src/contract/hubPairing.ts",
     "./contract/browserEvents": "./src/contract/browserEvents.ts",
     "./contract/inspection": "./src/contract/inspection.ts",
+    "./contract/proxyRules": "./src/contract/proxyRules.ts",
     "./contract/webApps": "./src/contract/webApps.ts",
     "./contract/browser": "./src/contract/browser.ts",
     "./contract/hubs": "./src/contract/hubs.ts",

@@ -244,6 +244,11 @@ function bridgeFor(id?: string) {
       findInPage: (args: EndpointParams<'browser.findInPage'>) => sendValidated('browser.findInPage', args),
       stopFindInPage: (args: EndpointParams<'browser.stopFindInPage'>) => sendValidated('browser.stopFindInPage', args),
       onFoundInPage: (fn: (result: EndpointParams<'browser.foundInPage'>) => void) => listenEndpoint('browser.foundInPage', fn),
+      proxyRules: () => invokeVoid('browser.proxyRules'),
+      setProxyRule: (rule: EndpointParams<'browser.setProxyRule'>) => invokeValidated('browser.setProxyRule', rule),
+      enableProxyRule: (args: EndpointParams<'browser.enableProxyRule'>) => invokeValidated('browser.enableProxyRule', args),
+      removeProxyRule: (pattern: string) => invokeValidated('browser.removeProxyRule', pattern),
+      onProxyRulesChanged: (fn: () => void) => listenEndpoint('browser.proxyRulesChanged', fn),
     },
     profilesMain: {
       deletePartition: (receipt: { profileId: string; removalId: string }) => invokeValidated('profiles.deletePartition', receipt),

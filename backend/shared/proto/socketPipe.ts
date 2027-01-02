@@ -1,11 +1,10 @@
-import type { Socket } from 'node:net';
-import type { Readable, Writable } from 'node:stream';
+import type { Duplex, Readable, Writable } from 'node:stream';
 import { DuplexEndTracker } from './hublink/duplex.ts';
 import { defaultConfig } from './yamux.ts';
 
 /** Reader.release may have split the read side from the underlying mux
  * stream. A finished read side can close while writes are still in flight. */
-export function pipeSocket(socket: Socket, readable: Readable, writable: Writable, onData?: () => void): Promise<void> {
+export function pipeSocket(socket: Duplex, readable: Readable, writable: Writable, onData?: () => void): Promise<void> {
   return new Promise((resolve) => {
     let timer: NodeJS.Timeout | undefined;
     const ends = new DuplexEndTracker((outcome) => {

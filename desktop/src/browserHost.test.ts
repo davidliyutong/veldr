@@ -117,6 +117,7 @@ class FakeSession implements BrowserSessionLike {
     details: { resourceType: string; responseHeaders?: Record<string, string[]> },
     callback: (res: { responseHeaders?: Record<string, string[]> }) => void,
   ) => void;
+  sent?: Parameters<NonNullable<BrowserSessionLike['onSendHeaders']>>[0];
   readonly userAgentsSet: string[] = [];
   willDownloadHandler?: (item: BrowserDownloadItemLike, wc: BrowserWebContentsLike) => void;
   storageCleared = 0;
@@ -144,6 +145,9 @@ class FakeSession implements BrowserSessionLike {
   ) {
     this.headersReceived = listener;
   }
+  onSendHeaders(listener: NonNullable<FakeSession['sent']>) {
+    this.sent = listener;
+  }
   onWillDownload(listener: (item: BrowserDownloadItemLike, wc: BrowserWebContentsLike) => void) {
     this.willDownloadHandler = listener;
   }
@@ -162,6 +166,7 @@ interface FixtureOptions {
   apps?: Array<Record<string, unknown>>;
   blockWebAuthn?: boolean;
   onAppFavicon?: (app: string, dataUrl: string) => void;
+  proxy?: ConstructorParameters<typeof BrowserHost>[0]['proxy'];
 }
 
 async function createFixture(initialProfiles: string[] = ['work', 'personal'], o: FixtureOptions = {}) {
@@ -195,6 +200,7 @@ async function createFixture(initialProfiles: string[] = ['work', 'personal'], o
   const favicons = new FaviconCache({ now: deps.now });
 
   const host = new BrowserHost({
+    ...(o.proxy ? { proxy: o.proxy } : {}),
     origin: APP_ORIGIN,
     appName: NAME,
     appSlug: SLUG,
@@ -819,6 +825,76 @@ test("an embedded Web App's profile has Electron's token (never the app's name) 
   // A sync without a change sets nothing.
   f.profiles.sync();
   assert.deepEqual(work.userAgentsSet, [EMBEDDED_UA, STANDARD_UA]);
+});
+
+test('a view loads and reloads only once its session has the proxy routes, and not at all without them', async () => {
+  let routes = Promise.withResolvers<void>();
+  const f = await createFixture(['work'], { proxy: { active: true, attach() {}, ready: () => routes.promise } });
+  f.host.create('main', { viewId: 'a|p1', url: 'https://git.corp.com/' });
+  f.host.place('main', 'a|p1', { x: 0, y: 0, width: 500, height: 400 });
+  const wc = f.createdViews[0]!.webContents;
+  const turn = () => new Promise((r) => setImmediate(r));
+  await turn();
+  assert.deepEqual(wc.loadedUrls, []);
+  // An address replaced while waiting is never requested.
+  f.host.navigate('main', 'a|p1', 'https://wiki.corp.com/');
+  routes.resolve();
+  await turn();
+  assert.deepEqual(wc.loadedUrls, ['https://wiki.corp.com/']);
+  routes = Promise.withResolvers<void>();
+  f.host.reload('main', 'a|p1');
+  await turn();
+  assert.equal(wc.reloadCount, 0);
+  routes.reject(new Error('no routes'));
+  await turn();
+  assert.equal(wc.reloadCount, 0);
+  const shown = f.windows.get('main')!.sent.at(-1)?.payload as { loading: boolean; error?: { code: number; url: string } };
+  assert.deepEqual([shown.loading, shown.error?.code, shown.error?.url], [false, -130, 'https://wiki.corp.com/']);
+  // Retrying requests the address, which reload() would not know.
+  routes = Promise.withResolvers<void>();
+  routes.resolve();
+  f.host.reload('main', 'a|p1');
+  await turn();
+  assert.deepEqual(wc.loadedUrls, ['https://wiki.corp.com/', 'https://wiki.corp.com/']);
+});
+
+test('a route that moved ends the connections of every page that used the host, and of no other', async () => {
+  const f = await createFixture([], { proxy: { active: true, attach() {}, ready: () => undefined } });
+  const open = (viewId: string, url: string) => {
+    f.host.create('main', { viewId, url });
+    f.host.place('main', viewId, { x: 0, y: 0, width: 500, height: 400 });
+    return f.createdViews.at(-1)!.webContents;
+  };
+  const [app, , other, sw] = [
+    open('app', 'https://app.example/'),
+    open('hidden', 'https://api.corp.com/'),
+    open('other', 'https://other.example/'),
+    open('sw', 'https://pwa.example/'),
+  ];
+  f.host.place('main', 'hidden', null);
+  const { sent } = f.sessions.get(BROWSER_PARTITION)!;
+  const ask = (webContents: FakeWebContents | undefined, url: string, resourceType = 'xhr', referrer?: string) =>
+    sent!({ url, resourceType, referrer, ...(webContents ? { webContents } : {}) });
+  ask(app, 'https://app.example/', 'mainFrame');
+  app!.emit('did-navigate', {}, 'https://app.example/');
+  ask(app, 'wss://api.corp.com/live', 'webSocket');
+  // A page that went elsewhere no longer holds what the last one opened.
+  ask(other, 'https://api.corp.com/');
+  ask(other, 'https://other.example/', 'mainFrame');
+  other!.emit('did-navigate', {}, 'https://other.example/');
+  // A worker's request names its site only.
+  ask(sw, 'https://pwa.example/', 'mainFrame');
+  ask(undefined, 'https://api.corp.com/events', 'xhr', 'https://pwa.example/sw.js');
+  f.host.applyProxy((h) => h === 'api.corp.com');
+  assert.deepEqual([app!.reloadCount, other!.reloadCount, sw!.reloadCount], [1, 0, 1]);
+  assert.equal(f.host.inspect('hidden')?.state, 'unloaded');
+  // The page cannot keep its old connections by refusing to unload.
+  let unloads = 0;
+  const leave = { preventDefault: () => void unloads++ };
+  app!.emit('will-prevent-unload', leave);
+  app!.emit('did-stop-loading');
+  app!.emit('will-prevent-unload', leave);
+  assert.equal(unloads, 1);
 });
 
 test('WebAuthn: documents (only) get the deny Permissions-Policy when the host asks for it', async () => {

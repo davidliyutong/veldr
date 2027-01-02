@@ -243,6 +243,13 @@ export class RemoteWindowRouter {
     }
   }
 
+  /** The shell's own channel to this hub at path; rejects while it is out of reach. */
+  async channel(path: string, on: Parameters<typeof openBridgeChannel>[2]) {
+    const link = await this.backendConnection();
+    if ('status' in link) throw new Error(link.error);
+    return openHublinkChannel(link.session, path, on);
+  }
+
   /** Endpoint view for `VscodeHost.getHub(hubId)`: isolated VS Code views
    * tunnel strictly through the remote Hub's hublink session. */
   asVscodeHubEndpoint(): { request(req: Request, origin: string | undefined): Promise<Response> } {

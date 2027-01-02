@@ -26,6 +26,7 @@ import {
   type TrackedBrowserViewHandle,
   type TrackedBrowserViewSummary,
 } from './browser/hostTypes';
+import { PageHosts } from './browser/pageHosts';
 import { BrowserSessionPolicy } from './browser/sessionPolicy';
 import { pushNavState, wireBrowserWebContents, type BrowserViewWiringContext } from './browser/viewWiring';
 import {
@@ -57,6 +58,9 @@ export {
   type TrackedBrowserViewSummary,
 };
 
+/** Chromium's error of a proxy it cannot use, for a load that was not tried. */
+const NO_ROUTES = { code: -130, text: 'ERR_PROXY_CONNECTION_FAILED' };
+
 /** Manages native browser WebContentsViews across the main and detached windows. */
 export class BrowserHost extends NativeViewHost<BrowserWebContentsViewLike, BrowserHostWindowLike, BrowserViewEntry> {
   /** Per-window app shortcuts intercepted from `before-input-event` (max 64). */
@@ -66,12 +70,14 @@ export class BrowserHost extends NativeViewHost<BrowserWebContentsViewLike, Brow
   /** Observers notified of tracked view input, DevTools, and destruction events (for P9 takeover). */
   private readonly automationListeners = new Set<(ev: BrowserHostAutomationEvent) => void>();
   private readonly sessions: BrowserSessionPolicy;
+  private readonly hosts = new PageHosts();
   private popupSeq = 0;
 
   constructor(private readonly deps: BrowserHostDeps) {
     super(deps, MAX_BROWSER_VIEWS_PER_WINDOW);
     this.sessions = new BrowserSessionPolicy(deps, {
       listEntries: () => this.byViewId.values(),
+      requestSent: (request) => this.hosts.sent(request),
       trackDownload: this.trackDownload,
     });
   }
@@ -95,6 +101,29 @@ export class BrowserHost extends NativeViewHost<BrowserWebContentsViewLike, Brow
   /** Applies the profiles' user agents after a whitelist sync (a Web App's option changed). */
   applyUserAgentModes(): void {
     this.sessions.applyUserAgentModes();
+  }
+
+  /** The proxy rules changed, and `moved` tells the hosts with another route.
+   * A page connected to one is loaded again: what it holds open would stay on
+   * the old route. A hidden one is unloaded until it is shown. */
+  applyProxy(moved: (host: string) => boolean): void {
+    for (const entry of [...this.byViewId.values()]) {
+      const wc = entry.life.view?.webContents;
+      if (!wc || wc.isDestroyed()) continue;
+      wc.setProxiedOnly?.(!!this.deps.proxy?.active);
+      if (!entry.unrouted && !moved(URL.parse(entry.url)?.hostname ?? '') && !this.hosts.some(wc, moved)) continue;
+      if (entry.life.kind !== 'visible') {
+        this.release(entry, 'unload');
+        continue;
+      }
+      entry.rerouting = true;
+      this.reloadEntry(entry, wc);
+    }
+  }
+
+  /** Settles once the partition's session has the current proxy routes. */
+  proxyReady(partition: string): Promise<void> | undefined {
+    return this.deps.proxy?.ready(this.configureSession(partition));
   }
 
   disableProfile(profileId: string): void {
@@ -215,16 +244,18 @@ export class BrowserHost extends NativeViewHost<BrowserWebContentsViewLike, Brow
   }
 
   goBack(windowId: string, viewId: string): boolean {
+    const entry = this.owned(windowId, viewId);
     const wc = this.liveContents(windowId, viewId);
-    if (!wc || !wc.canGoBack()) return false;
-    wc.goBack();
+    if (!entry || !wc || !wc.canGoBack()) return false;
+    this.whenRouted(entry, wc, () => wc.goBack());
     return true;
   }
 
   goForward(windowId: string, viewId: string): boolean {
+    const entry = this.owned(windowId, viewId);
     const wc = this.liveContents(windowId, viewId);
-    if (!wc || !wc.canGoForward()) return false;
-    wc.goForward();
+    if (!entry || !wc || !wc.canGoForward()) return false;
+    this.whenRouted(entry, wc, () => wc.goForward());
     return true;
   }
 
@@ -234,7 +265,7 @@ export class BrowserHost extends NativeViewHost<BrowserWebContentsViewLike, Brow
     const wc = this.liveContents(windowId, viewId);
     if (!wc) return false;
     if (entry.life.kind === 'frozen') void this.unfreezeEntry(entry);
-    wc.reload();
+    this.reloadEntry(entry, wc);
     return true;
   }
 
@@ -425,6 +456,7 @@ export class BrowserHost extends NativeViewHost<BrowserWebContentsViewLike, Brow
       sweepLifecycle: () => {
         this.sweepLifecycle();
       },
+      navigated: (wc) => this.hosts.navigated(wc),
     };
   }
 
@@ -446,6 +478,7 @@ export class BrowserHost extends NativeViewHost<BrowserWebContentsViewLike, Brow
       ...(popup?.adoptWebContents !== undefined ? { adoptWebContents: popup.adoptWebContents } : {}),
       ...(popup?.openerWebPreferences !== undefined ? { openerWebPreferences: popup.openerWebPreferences } : {}),
     });
+    if (this.deps.proxy?.active) view.webContents.setProxiedOnly?.(true);
     this.mount(entry, view, win, () => wireBrowserWebContents(this.wiringContext(), entry, view.webContents));
     // For popups created via `setWindowOpenHandler.createWindow`, Chromium performs
     // the `window.open` navigation on the returned WebContents itself.
@@ -458,7 +491,39 @@ export class BrowserHost extends NativeViewHost<BrowserWebContentsViewLike, Brow
   private loadEntryUrl(entry: BrowserViewEntry, url: string): void {
     const wc = entry.life.view?.webContents;
     if (!wc || wc.isDestroyed()) return;
-    void Promise.resolve(wc.loadURL(url)).catch(() => {});
+    this.whenRouted(entry, wc, () => {
+      if (entry.url === url) void Promise.resolve(wc.loadURL(url)).catch(() => {});
+    });
+  }
+
+  private reloadEntry(entry: BrowserViewEntry, wc: BrowserWebContentsLike): void {
+    // An address that was never requested is not what reload() would load.
+    if (entry.unrouted) this.loadEntryUrl(entry, entry.url);
+    else this.whenRouted(entry, wc, () => wc.reload());
+  }
+
+  /** Loads a view once its session has the current proxy routes: before
+   * that it would connect directly, and without them it loads nothing and
+   * says so. */
+  private whenRouted(entry: BrowserViewEntry, wc: BrowserWebContentsLike, load: () => void): void {
+    const ready = this.proxyReady(entry.partition);
+    if (!ready) return load();
+    const live = () => entry.life.view?.webContents === wc && !wc.isDestroyed();
+    void ready.then(
+      () => {
+        if (!live()) return;
+        entry.unrouted = undefined;
+        load();
+      },
+      () => {
+        if (!live()) return;
+        entry.unrouted = true;
+        entry.rerouting = undefined;
+        entry.loading = false;
+        entry.error = { ...NO_ROUTES, url: entry.url };
+        pushNavState(this.deps, entry);
+      },
+    );
   }
 
   private refocusOpener(windowId: string, openerViewId: string | undefined): void {

@@ -10,6 +10,7 @@ import { bindForwardsWork } from './forwardsWork';
 import { focusBrowserAddress, frameKey, reloadPage, useFrames } from './frames';
 import { browserManifest, focusedBrowser } from './manifest';
 import { browserPaneMenu } from './paneMenu';
+import { bindProxyRules } from './proxyRules';
 import { BROWSER_VIEW, BrowserCommand } from './view';
 
 export const browserPlugin: PluginDef = {
@@ -18,6 +19,7 @@ export const browserPlugin: PluginDef = {
   activate(ctx) {
     ctx.onDeactivate(bindForwardReads(ctx.signal));
     bindForwardsWork(ctx.signal);
+    bindProxyRules(ctx.signal);
     ctx.services.provide(BrowserFramesService, { title: (m, id) => useFrames.getState().nav[frameKey(m, id)]?.title });
     ctx.onDeactivate(destroyLiveFrames);
   },
