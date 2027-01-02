@@ -25,18 +25,23 @@ export const en = {
   'terminals.math.title': 'Formula',
   'terminals.math.copy': 'Copy LaTeX',
   'command.app.fullDiskAccess': 'Open Full Disk Access Settings…',
+  'command.app.accessibility': 'Open Accessibility Settings…',
+  'accessibility.title': 'Accessibility',
+  'accessibility.desc':
+    'Without it, macOS keeps programs in terminals, coding agents among them, from controlling other apps with the pointer and keyboard.',
+  'accessibility.app': 'App and VS Code',
   'fda.title': 'Full Disk Access',
   'fda.desc':
     'Without it, macOS keeps terminals and the file browser out of other apps’ data and asks before they open Desktop, Documents, Downloads or external disks.',
-  'fda.terminals': 'Terminals',
+  'permissions.terminals': 'Terminals',
   'fda.files': 'File browser and VS Code',
-  'fda.granted': 'Granted',
-  'fda.denied': 'Not granted',
-  'fda.unknown': 'Unknown',
-  'fda.open': 'Open System Settings…',
-  'fda.reveal': 'Show {program} in Finder',
-  'fda.howTo':
-    'In the list, turn on {app}. Terminals run in {program}, which macOS treats as an app of its own: add it with + or drag it into the list from Finder.',
+  'permissions.granted': 'Granted',
+  'permissions.denied': 'Not granted',
+  'permissions.unknown': 'Unknown',
+  'permissions.grant': 'Grant Access…',
+  'permissions.howTo':
+    'System Settings opens with a panel of the programs to drag into its list. Terminals run in a program of their own, which macOS treats as a separate app.',
+  'permissions.open': 'Open System Settings…',
   'fda.afterTerminals':
     'Once {program} is on, restart the terminal service and open new terminals: terminals opened before keep running without it until you close them.',
   'fda.afterFiles': 'Once {app} is on, quit and reopen it; your terminals keep running.',

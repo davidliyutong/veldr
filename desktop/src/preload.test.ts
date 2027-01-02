@@ -86,7 +86,7 @@ test('the page gets its channels and the desktopShell bridge, with these functio
   assert.deepEqual(Object.keys(desktopShellFor('darwin')).sort(), [...common, 'haptic', 'privacy', 'titlebar'].sort());
   for (const platform of ['win32', 'linux']) assert.deepEqual(Object.keys(desktopShellFor(platform)).sort(), common);
 
-  // Remote mode disables local-only folderQueue (onOpenFolders) & fullDiskAccess (privacy),
+  // Remote mode disables local-only folderQueue (onOpenFolders) & privacy,
   // exposes remote loopback forwards, and keeps hubs + verifyUser.
   assert.deepEqual(
     Object.keys(desktopShellFor('darwin', false, '15.5.0', 'remote')).sort(),
@@ -129,18 +129,19 @@ test("integrated title bar is macOS's: reports geometry and boolean full-screen 
   sent.length = 0;
 });
 
-test("Full Disk Access is macOS's: three requests on their own channels, carrying from the page only which core's program to show", () => {
+test("the privacy permissions are macOS's: the page names a permission and programs of a fixed set, never a path or URL", () => {
   const privacy = desktopShellFor('darwin').privacy!;
-  assert.deepEqual(Object.keys(privacy).sort(), ['openFullDiskAccess', 'relaunch', 'revealTerminalCore']);
+  assert.deepEqual(Object.keys(privacy).sort(), ['grant', 'relaunch']);
   sent.length = 0;
   const anything = privacy as unknown as Record<string, (arg: unknown) => void>;
-  anything.openFullDiskAccess('https://example.com');
-  anything.revealTerminalCore('/etc/passwd');
-  anything.revealTerminalCore('internal');
+  anything.grant('https://example.com');
+  anything.grant({ permission: 'accessibility', programs: ['/etc/passwd'] });
+  anything.grant({ permission: 'camera', programs: [] });
+  const request = { permission: 'accessibility', programs: ['internal', 'app'] };
+  anything.grant(request);
   anything.relaunch('--inspect');
   assert.deepEqual(sent, [
-    { channel: channels.openFullDiskAccess, value: undefined },
-    { channel: channels.revealTerminalCore, value: 'internal' },
+    { channel: channels.grantPrivacy, value: request },
     { channel: channels.relaunch, value: undefined },
   ]);
   sent.length = 0;

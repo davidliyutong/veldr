@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { HOLDER_BIN, SLUG } from '../../backend/shared/lib/brand';
-import { bundleOf, FULL_DISK_ACCESS_URL, privacyActions, reopenCommand, terminalCoreExecutable, type PrivacyOptions } from './privacy';
+import { bundleOf, PERMISSION_URLS, privacyActions, reopenCommand, terminalCoreExecutable, type PrivacyOptions } from './privacy';
 
 const exe = `/Users/u/.${SLUG}-desktop/hosts/mac-1/hc/herdr-core`;
 const holder = `/Users/u/.${SLUG}-desktop/hosts/mac-1/${HOLDER_BIN}`;
@@ -21,7 +21,7 @@ function actions(over: Partial<PrivacyOptions> = {}, exists = true) {
     },
     {
       openExternal: (url) => done.push(`openExternal ${url}`),
-      showItemInFolder: (path) => done.push(`showItemInFolder ${path}`),
+      showPanel: (permission, paths) => done.push(`showPanel ${permission} ${paths.join(' ')}`),
       exists: () => exists,
       spawnDetached: (file, args) => done.push(`spawn ${file} ${args.join(' ')}`),
       relaunch: () => done.push('relaunch'),
@@ -31,22 +31,31 @@ function actions(over: Partial<PrivacyOptions> = {}, exists = true) {
   return { a, done };
 }
 
-test('System Settings opens at Full Disk Access, the only URL, on macOS only', () => {
-  assert.equal(FULL_DISK_ACCESS_URL, 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles');
+test('System Settings opens at the permission with the programs that lack it, on macOS only', () => {
   const { a, done } = actions();
-  a.openFullDiskAccess();
-  assert.deepEqual(done, [`openExternal ${FULL_DISK_ACCESS_URL}`]);
+  a.grant({ permission: 'accessibility', programs: ['internal', 'app', 'app'] });
+  a.grant({ permission: 'fullDiskAccess', programs: [] });
+  assert.deepEqual(done, [
+    `showPanel accessibility ${holder} ${app}`,
+    `openExternal ${PERMISSION_URLS.accessibility}`,
+    `openExternal ${PERMISSION_URLS.fullDiskAccess}`,
+  ]);
+  // Nothing to drag: an unpackaged app, a program not installed.
+  const bare = [actions({ bundle: '' }), actions({}, false)];
+  for (const { a, done } of bare) {
+    a.grant({ permission: 'fullDiskAccess', programs: ['app'] });
+    assert.deepEqual(done, [`openExternal ${PERMISSION_URLS.fullDiskAccess}`]);
+  }
   for (const platform of ['win32', 'linux'] as const) {
     const other = actions({ platform });
-    other.a.openFullDiskAccess();
-    other.a.revealTerminalCore('internal');
+    other.a.grant({ permission: 'accessibility', programs: ['internal'] });
     other.a.relaunch();
     assert.deepEqual(other.done, [], platform);
   }
 });
 
 test(
-  'Finder shows the program of the kind of core the hub reports, when it is installed',
+  "the terminals' program is that of the kind of core the hub reports",
   { skip: process.platform === 'win32' && 'POSIX paths: macOS only' },
   () => {
     // The newest host directory's executable (a renamed Mac has two).
@@ -79,15 +88,6 @@ test(
     assert.equal(terminalCoreExecutable('/Users/u', 'pty', 'internal', fs), `/Users/u/.${SLUG}-pty/hosts/mac-1/${HOLDER_BIN}`);
     assert.equal(terminalCoreExecutable('/Users/u', 'pty', 'herdr-core', fs), `/Users/u/.${SLUG}-pty/hosts/mac-1/hc/herdr-core`);
     assert.equal(terminalCoreExecutable('/Users/u', 'desktop', 'internal', fs), '');
-    const { a, done } = actions();
-    a.revealTerminalCore('herdr-core');
-    a.revealTerminalCore('internal');
-    // Anything else from the page: nothing.
-    a.revealTerminalCore('/etc/passwd' as never);
-    assert.deepEqual(done, [`showItemInFolder ${exe}`, `showItemInFolder ${holder}`]);
-    const missing = actions({}, false);
-    missing.a.revealTerminalCore('internal');
-    assert.deepEqual(missing.done, []);
   },
 );
 
@@ -120,9 +120,8 @@ test(
 test('a smoke test sees what would open, and nothing opens or quits', () => {
   const lines: string[] = [];
   const { a, done } = actions({ dev: true, log: (line) => lines.push(line) });
-  a.openFullDiskAccess();
-  a.revealTerminalCore('herdr-core');
+  a.grant({ permission: 'fullDiskAccess', programs: ['herdr-core'] });
   a.relaunch();
   assert.deepEqual(done, []);
-  assert.deepEqual(lines, [`open ${FULL_DISK_ACCESS_URL}`, `reveal ${exe}`, 'relaunch']);
+  assert.deepEqual(lines, [`grant ${PERMISSION_URLS.fullDiskAccess} ${exe}`, 'relaunch']);
 });

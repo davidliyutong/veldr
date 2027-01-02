@@ -60,6 +60,10 @@ F6, in any combination, moves between the window's regions ([04](04-layout-and-k
 
 [Window Undo](04-layout-and-keyboard.md#closing-and-undo) leaves Ctrl+Z to the foreground program. Command+Z stays with the browser.
 
+### Wrapped links
+
+Terminal soft wraps preserve the program’s own spacing. Programs that break lines themselves leave no wrap marker. A split file location follows the same syntax as a click target. Otherwise, keep a standalone directory and its indented file entries separate while allowing a path after a tool label to continue across rows.
+
 ### The pane belongs to no client
 
 The terminal package ships its emulator, fonts and renderers together so both clients use the same binary and key encodings. The emulator, its pane and its renderers import nothing of the desktop app. What a pane needs from its client (the context menu, opening links, programs' clipboard writes) comes through `packages/terminal/src/vt/host.ts`, which the desktop app fills at start; a client that fills nothing gets the browser's menu, web links opened as the browser does, and clipboard writes ignored. The Mobile PWA ([53](53-mobile-pwa.md)) uses the same pane, which can also leave sizing to another client (attaching at 0 × 0 and showing the size the terminal has), take history on demand, and take keys, wheel and selections from the page's own controls.

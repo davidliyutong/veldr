@@ -2,11 +2,14 @@
 export const manifest = {
   id: 'terminals',
   order: 4,
-  messageNamespaces: ['fda', 'terms', 'history'],
+  messageNamespaces: ['fda', 'accessibility', 'permissions', 'terms', 'history'],
   ui: 'core',
   hub: { toggle: false, provides: ['cores', 'layouts'] },
   operation: 'terminal',
-  shortcuts: [{ id: 'app.fullDiskAccess', section: 'app', before: 'app.undo', order: 2 }],
+  shortcuts: [
+    { id: 'app.fullDiskAccess', section: 'app', before: 'app.undo', order: 2 },
+    { id: 'app.accessibility', section: 'app', before: 'app.undo', order: 3 },
+  ],
   exports: { hub: ['hub/contract.ts'] },
   machine: true,
   machineOrder: 140,

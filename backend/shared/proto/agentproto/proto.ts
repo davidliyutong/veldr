@@ -315,9 +315,12 @@ export interface TermEnvStaged {
 export const Access = { Granted: 'granted', Denied: 'denied', Unknown: 'unknown' } as const;
 
 export interface PrivacyStatus {
+  /** Full Disk Access of the node's own process, and of the terminals. */
   files: string;
   terminals: string;
-  /** The program the terminals' Full Disk Access is granted to: the
+  /** Accessibility of the same two. */
+  accessibility: { app: string; terminals: string };
+  /** The program the terminals' permissions are granted to: the
    * veldr-holder of the node's own core, or herdr-core's executable. */
   hc: string;
   /** The core it belongs to; absent from nodes of earlier releases

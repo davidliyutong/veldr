@@ -209,12 +209,12 @@ export function terminalsPlugin(o: TerminalsOptions = {}): TerminalsPlugin {
       });
     });
 
-    // What macOS's Full Disk Access lets the machine's processes do:
-    // files, for the agent's own process (on the local machine the
+    // What macOS's Full Disk Access (files and terminals) and
+    // Accessibility let the machine's processes do: files, for the agent's own process (on the local machine the
     // hub's), and terminals, for the terminal core's; each granted,
     // denied or unknown, with the terminal core's executable, which a
     // grant for terminals names. The agent only opens and closes
-    // protected folders, and in a terminal core that runs; it starts none.
+    // protected folders and asks the system, and in a terminal core that runs; it starts none.
     api.get('/m/:id/privacy', async (c) => {
       const m = c.var.machine;
       mustBeOnline(m);

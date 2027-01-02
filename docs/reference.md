@@ -355,6 +355,7 @@ Keys are changed in **Settings → Keyboard Shortcuts** or in `keybindings.json`
 | `app.agentAttention` | `terminal` | `cmd+shift+a` | `ctrl+shift+a` | `ctrl+shift+a` |
 | `app.addMachine` | `terminal` | – | – | – |
 | `app.fullDiskAccess` | `terminal` | – | – | – |
+| `app.accessibility` | `terminal` | – | – | – |
 | `ai.pushToTalk` | `always` | `alt` | `alt` | `alt` |
 | `app.undo` | `editor` | `cmd+z` | `ctrl+z` | `ctrl+z` |
 | `app.undoHistory` | `terminal` | – | – | – |
@@ -653,7 +654,7 @@ If the persistent machine registry is unavailable, removal and replacement retur
 | `GET /api/machines/known-hosts`, `DELETE /api/machines/known-hosts/{id}` | The host keys the hub's ssh trusts; removes one. |
 | `GET /api/m/{id}/auth/secret`, `DELETE /api/m/{id}/auth/secret` | GET returns the vault state and a `secrets` array with the kind and date of each saved sign-in. DELETE forgets all or the one named by `?kind=password\|passphrase`. |
 | `GET /api/m/{id}/hc`, `POST /api/m/{id}/hc/{action}` | The terminal core’s state and its `start`, `stop` and `restart` actions. Request a read-only occupancy snapshot with `GET /api/m/{id}/hc?inventory=1`. Treat missing inventory on an earlier node and offline machines as unknown. |
-| `GET /api/m/{id}/privacy` | macOS Full Disk Access of the node and the terminal core. |
+| `GET /api/m/{id}/privacy` | macOS Full Disk Access and Accessibility of the node and the terminal core. |
 
 ### Files
 
@@ -856,7 +857,7 @@ The [pricing plugin](features/57-model-pricing.md) supplies rates and context li
 The desktop app in development ([16](features/16-desktop-packaging.md)):
 
 - `VELDR_DESKTOP_DEV`: a development instance, `1` for `dev` or a name (not `desktop`), with its own Electron profile; an unpackaged app is always one.
-- `VELDR_DESKTOP_NO_OPEN`, `VELDR_DESKTOP_DIALOGS=leave`: for tests: Full Disk Access buttons print what they would open; the shell's questions are answered Leave.
+- `VELDR_DESKTOP_NO_OPEN`, `VELDR_DESKTOP_DIALOGS=leave`: for tests: the macOS permission buttons print what they would open; the shell's questions are answered Leave.
 - `VELDR_HUB_BIN`, `VELDR_DESKTOP_PAYLOAD`, `VELDR_UI_DIR`, `VELDR_AGENT_DIR`, `VELDR_SEED_DIR`: the hub executable, payload directory, built UI, machine builds and code-server seed a development instance uses.
 - `--user-data-dir=<dir>`: another Electron profile and single-instance lock.
 

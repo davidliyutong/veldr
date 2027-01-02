@@ -369,7 +369,7 @@ tar -xzf "$name.tar.gz"
 
 - **macOS**：把 DMG 里的应用拖入 Applications。
   如果 macOS 提示无法检查该应用是否包含恶意软件，按住 Control 点按应用并选择「打开」（macOS 15 及以后：在“系统设置 → 隐私与安全性”中选择「仍要打开」）。
-  要让终端打开桌面、文稿、下载或外置磁盘，请在「设置 › 终端」中授予完全磁盘访问权限；采用临时签名（ad hoc）的版本每次更新后都需要重新授予。
+  要让终端打开桌面、文稿、下载或外置磁盘，请在「设置 › 终端」中授予完全磁盘访问权限（要控制其他应用的程序还需要辅助功能权限）；采用临时签名（ad hoc）的版本每次更新后都需要重新授予。
 - **Windows**：运行 x64 或 ARM64 安装程序；SmartScreen 提示时点「更多信息」→「仍要运行」。
   应用只能使用 SSH 机器（没有本机终端），经由 Windows 的 OpenSSH 客户端连接，且无法用密码登录：先用 `Push-Location "$env:USERPROFILE\.veldr"; ssh -F ssh_config <目标>; Pop-Location` 接受每台机器的主机密钥（应用的已知主机与你自己的分开），再把密钥加入 ssh agent（`ssh-add`）。
   Windows ARM64 版本暂不包含内置本地 AI 运行时，需等待上游 `veldr-ai-runtime` 发布对应架构包。

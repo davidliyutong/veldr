@@ -57,6 +57,11 @@ export const shellEn = {
   'desktop.verify.register': 'turn on Touch ID for the variable vault',
   'desktop.verify.win.session': 'Confirm to open the variable vault.',
   'desktop.verify.win.register': 'Confirm to turn on Windows Hello for the variable vault.',
+  // The panel with the programs to drag into a list of System Settings
+  // (desktop/src/grantPage.ts).
+  'desktop.grant.fullDiskAccess': 'Drag into the Full Disk Access list, then turn it on',
+  'desktop.grant.accessibility': 'Drag into the Accessibility list, then turn it on',
+  'desktop.grant.close': 'Close',
   // The app's updates (desktop/src/updates.ts).
   'desktop.update.available': '{app} {version} is available',
   'desktop.update.current': 'You have {current}.',

@@ -306,6 +306,11 @@
       "when": "terminal"
     },
     {
+      "id": "app.accessibility",
+      "section": "app",
+      "when": "terminal"
+    },
+    {
       "id": "ai.pushToTalk",
       "section": "app",
       "when": "always",
@@ -806,6 +811,7 @@
     "command.agent.handTo",
     "command.agents.preview.cycle",
     "command.ai.pushToTalk",
+    "command.app.accessibility",
     "command.app.addMachine",
     "command.app.agentAttention",
     "command.app.commandPalette",

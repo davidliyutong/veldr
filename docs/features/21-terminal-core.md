@@ -86,4 +86,4 @@ Preserve hc generation 1 interoperability, the [holder wire protocol and exit fo
 
 ## Security
 
-A core or holder socket gives access to the user's shell. Require private directories, owner-only sockets, checked peer identities and a bounded set of signals. Verify carried executables before launch. Install the holder as `veldr-holder` on every machine so the process is recognizable. Its path must stay stable for [macOS disk access](16-desktop-packaging.md#full-disk-access-macos). See [migration safeguards](../../SECURITY.md#embedded-herdr-core).
+A core or holder socket gives access to the user's shell. Require private directories, owner-only sockets, checked peer identities and a bounded set of signals. Verify carried executables before launch. Install the holder as `veldr-holder` on every machine so the process is recognizable. Its path must stay stable for [macOS disk access](16-desktop-packaging.md#full-disk-access-and-accessibility-macos). See [migration safeguards](../../SECURITY.md#embedded-herdr-core).

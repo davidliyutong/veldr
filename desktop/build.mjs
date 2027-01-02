@@ -20,6 +20,7 @@ await build({
 for (const [entry, out] of [
   ['src/preload.ts', 'dist/preload.cjs'],
   ['src/framePreload.ts', 'dist/frames.cjs'],
+  ['src/grantPreload.ts', 'dist/grant.cjs'],
   ['src/extensionHost.ts', 'dist/extension-host.cjs'],
 ]) {
   await build({

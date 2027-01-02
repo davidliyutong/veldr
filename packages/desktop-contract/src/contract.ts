@@ -64,7 +64,7 @@ export {
   type InspectionRequest,
   type InspectionResult,
 } from './contract/inspection';
-export type { DesktopEnroll, DesktopUnlock, VerifyKind } from './contract/auth';
+export type { DesktopEnroll, DesktopUnlock, PrivacyGrant, VerifyKind } from './contract/auth';
 
 export {
   isWebAppIcon,

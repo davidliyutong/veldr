@@ -56,9 +56,11 @@ A hub switch replaces the opener and its children together. One question covers 
 
 On Ubuntu 24.04+ AppArmor keeps Chromium's sandbox from starting in an AppImage, so a deb (which installs the AppArmor profile) ships beside it. `--no-sandbox` was rejected: it would turn off the renderer sandbox for everything the hub serves.
 
-### Full Disk Access (macOS)
+### Full Disk Access and Accessibility (macOS)
 
-macOS grants Full Disk Access to the process it holds responsible, which children inherit. Files and VS Code reach the disk through the hub, the app's child, and so as **the app**. Terminals reach it as their terminal core's program, which disclaims inherited responsibility ([21](21-terminal-core.md)): each terminal's `veldr-holder` at its fixed path per host, or herdr-core's executable where it still runs; that file needs the grant too. Running the terminal core as the app's child was rejected: its programs disclaim responsibility anyway, and terminals must outlive the app. **Quit and Reopen** relaunches through Launch Services so the new app is its own responsible process; `app.relaunch()` would make it the old app's child. An ad hoc signature ties a grant to one build; a Developer ID keeps it across updates.
+macOS grants both to the process it holds responsible, which children inherit. Files and VS Code reach the disk through the hub, the app's child, and so as **the app**. Terminals reach it as their terminal core's program, which disclaims inherited responsibility ([21](21-terminal-core.md)): each terminal's `veldr-holder` at its fixed path per host, or herdr-core's executable where it still runs; that file needs the grant too. Running the terminal core as the app's child was rejected: its programs disclaim responsibility anyway, and terminals must outlive the app. **Quit and Reopen** relaunches through Launch Services so the new app is its own responsible process; `app.relaunch()` would make it the old app's child. An ad hoc signature ties a grant to one build; a Developer ID keeps it across updates.
+
+An app can neither grant itself these permissions nor add another program to their lists, so the user drags the programs there. They are in a small panel of the shell that floats over System Settings and never takes the focus. Dragging them out of the settings page was rejected: System Settings covers it, and a press on it would cover System Settings. So was showing the programs in Finder, one more window to arrange, where the terminals' program is among files the user has no use for.
 
 ### Signing and installer verification
 
@@ -79,5 +81,6 @@ Following [Electron's security guidance](https://www.electronjs.org/docs/latest/
 - Navigation stays on the app's origin; external links open only credential-free HTTP(S). Permissions are limited to notifications, clipboard, File System Access, local fonts, and audio-only microphone capture for the app's top frame ([43](43-ai-assistant.md)).
 - The UI's files go only to a page of the window's own origin or a navigation the shell starts; a path names a file only when it resolves to a regular file below the UI's root.
 - The shell has no listener. The [hub](46-remote-mode.md) listens on TCP only when published. A local window uses the shell’s private channel. Paired devices authenticate over hublink.
-- Full Disk Access actions carry nothing from the page, and the shell signs the vault's presence proofs with a per-launch key only after the system's prompt (Touch ID, Windows Hello), whose text comes from the hub, never the page ([30](30-variable-vault.md)).
+- A permission request names a permission and programs of a fixed set, never a path or URL. The panel's page has no script, and its preload can only start the drag of a program the shell chose, or close it.
+- The shell signs the vault's presence proofs with a per-launch key only after the system's prompt (Touch ID, Windows Hello), whose text comes from the hub, never the page ([30](30-variable-vault.md)).
 - Packaged builds refuse the remote-debugging switches and ignore the development overrides; unpackaged development builds bind the debugging port to loopback only.

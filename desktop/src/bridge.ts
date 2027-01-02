@@ -17,13 +17,11 @@ export const channels = {
   /** page → shell: the commands that cannot run now, whose menu items are
    * disabled. */
   menuState: HOST_ENDPOINTS['menu.setDisabled'].channel,
-  /** page → shell (macOS): open System Settings at Full Disk Access. */
-  openFullDiskAccess: HOST_ENDPOINTS['fullDiskAccess.open'].channel,
-  /** page → shell (macOS): show the local terminal core's executable in
-   * Finder. */
-  revealTerminalCore: HOST_ENDPOINTS['fullDiskAccess.revealTerminalCore'].channel,
+  /** page → shell (macOS): open System Settings at a permission's list, with
+   * the programs to drag into it. */
+  grantPrivacy: HOST_ENDPOINTS['privacy.grant'].channel,
   /** page → shell (macOS): quit and open the app again. */
-  relaunch: HOST_ENDPOINTS['fullDiskAccess.relaunch'].channel,
+  relaunch: HOST_ENDPOINTS['privacy.relaunch'].channel,
   /** page → shell (macOS): one tick of the trackpad's haptic feedback, a
    * step of a swipe through the sidebar's tools or the tabs (haptics.ts). */
   haptic: HOST_ENDPOINTS['haptics.tick'].channel,

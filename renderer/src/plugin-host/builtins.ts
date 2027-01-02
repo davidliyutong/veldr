@@ -3,6 +3,7 @@ import type { PluginDef } from './api';
 export const builtinCommandOwners: Readonly<Record<string, string>> = {
   'app.addMachine': 'machines',
   'app.fullDiskAccess': 'terminals',
+  'app.accessibility': 'terminals',
   'transfers.show': 'transfers',
   'code.open': 'vscode',
   'code.diff': 'vscode',

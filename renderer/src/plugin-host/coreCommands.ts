@@ -5,4 +5,5 @@ import { commands as commands_terminals } from '../../../plugins/terminals/ui/co
 export const corePackageCommands: Record<string, CommandDef> = {
   'app.addMachine': commands_machines['app.addMachine'],
   'app.fullDiskAccess': commands_terminals['app.fullDiskAccess'],
+  'app.accessibility': commands_terminals['app.accessibility'],
 };

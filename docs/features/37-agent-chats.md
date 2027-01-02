@@ -80,6 +80,8 @@ Store each named draft under its own browser storage key (`<slug>.composerDraft.
 
 ### Interaction constraints
 
+The browser groups text edits for Undo and Redo. When a text edit also changes file references or attachments, replay those changes with the text in the same field. Keep independent attachment choices intact. Replacing or sending the draft ends that history so an old edit cannot attach a file to a new message.
+
 Show refusal first but preserve the agent's number keys. Focus the card and disable [wheel stepping](52-ui-components.md#wheel-stepping) to avoid accidental approval. Keep terminal excerpts visible and editable because they may contain secrets. Wait for active turns before archiving since Undo cannot restore interrupted work. A chat can need [attention](53-mobile-pwa.md#notifications) without an open pane.
 
 Only navigate from a diff with established line numbers. Preserve Unicode names in both ZIP headers and compare extracted paths after normalization because Apple's unzip can misdisplay a name it extracts correctly.

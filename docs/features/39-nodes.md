@@ -16,7 +16,7 @@ The native package store validates the catalog and retains each session’s sele
 
 A detached Rust node listens on a private Unix socket. The hub reaches it [locally or over SSH](02-multi-machine-transport.md). The native `node dial` checks the running generation and hands the stream on without loading Bun. On a miss, it can start the node even when SSH socket forwarding is disabled. Probing a listener never starts a stopped terminal core. A node owned by one client would leave other hubs stranded when that client exited.
 
-One node listens per namespace and host. [Idle shutdown](10-remote-resource-lifecycle.md#process-ownership) releases the node while terminal programs survive in detached holders or an existing herdr-core. A successor adopts them without changing the program responsible for [macOS disk access](16-desktop-packaging.md#full-disk-access-macos).
+One node listens per namespace and host. [Idle shutdown](10-remote-resource-lifecycle.md#process-ownership) releases the node while terminal programs survive in detached holders or an existing herdr-core. A successor adopts them without changing the program responsible for [macOS disk access](16-desktop-packaging.md#full-disk-access-and-accessibility-macos).
 
 ### Namespaces
 

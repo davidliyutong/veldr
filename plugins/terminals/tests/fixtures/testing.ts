@@ -266,7 +266,12 @@ export class AgentSim {
   running = true;
   version = '9.9.9';
   core: FakeHC | null = new FakeHC();
-  privacy: PrivacyStatus = { files: 'unknown', terminals: 'unknown', hc: '/home/u/.veldr/hc/herdr-core' };
+  privacy: PrivacyStatus = {
+    files: 'unknown',
+    terminals: 'unknown',
+    accessibility: { app: 'unknown', terminals: 'unknown' },
+    hc: '/home/u/.veldr/hc/herdr-core',
+  };
   /** The lines a detect stream starts with, for its header. */
   onDetect: (h: Header) => object[] = () => [];
   readonly detects: DetectStream[] = [];

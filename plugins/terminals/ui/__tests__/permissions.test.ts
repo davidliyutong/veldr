@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
-// Full Disk Access in the settings: shown only in the desktop app on macOS,
+// The macOS permissions in the settings: shown only in the desktop app on macOS,
 // in the user's Terminal page (and its search), with the state the hub
 // reports for terminals and for the app, read again when the window comes
 // back to the front; its buttons ask the shell, and what to restart comes
-// with the matching action after asking. The command opens System Settings
+// with the matching action after asking. The commands open System Settings
 // and the row.
 import { APP_NAME, APP_SLUG, HOLDER_BIN } from '@workspace/client-core/brand';
 import { fillInput } from '@workspace/ui/testing/input';
@@ -22,11 +22,9 @@ import { SettingsPage } from '../../../../renderer/src/components/SettingsPage';
 import { builtinDefaults, useSettings, type SettingDef, type SettingState } from '@host/settings';
 import { useStore } from '../../../../renderer/src/state/store';
 import { useDialog } from '@workspace/ui/dialogState';
-import { useKeys } from '../../../../renderer/src/commands/keybindings';
 import { commandEnabled, commandShown, runCommand } from '../../../../renderer/src/commands/keymap';
 import '../../../../renderer/src/commands/commands';
 import type { MachineState } from '@host/machine';
-import type { PrivacyState } from '../privacyApi';
 import { mountResidents } from '../../../../renderer/src/plugin-host/platform/resident';
 
 beforeAll(() => mountResidents(installMachineSidebar, installTerminals));
@@ -44,8 +42,7 @@ const asked: string[] = [];
 const mac: DesktopShell = {
   ...base,
   privacy: {
-    openFullDiskAccess: () => asked.push('open'),
-    revealTerminalCore: (kind) => asked.push(`reveal ${kind}`),
+    grant: ({ permission, programs }) => asked.push(['grant', permission, ...programs].join(' ')),
     relaunch: () => asked.push('relaunch'),
   },
 };
@@ -83,12 +80,24 @@ const machines: MachineState[] = [
 
 const ui = withTestRoot();
 let requests: { method: string; url: string }[];
-let privacy: PrivacyState;
+let privacy: {
+  files: string;
+  terminals: string;
+  accessibility: { app: string; terminals: string };
+  hc: string;
+  kind?: string;
+};
 
 beforeEach(async () => {
   asked.length = 0;
   requests = [];
-  privacy = { files: 'granted', terminals: 'denied', hc: '/Users/u/.veldr-desktop/hc/herdr-core', kind: 'herdr-core' };
+  privacy = {
+    files: 'granted',
+    terminals: 'denied',
+    accessibility: { app: 'denied', terminals: 'denied' },
+    hc: '/Users/u/.veldr-desktop/hc/herdr-core',
+    kind: 'herdr-core',
+  };
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
     requests.push({ method: init?.method ?? 'GET', url: String(url) });
     if (String(url) === '/api/m/local/privacy') return new Response(JSON.stringify(privacy), { status: 200 });
@@ -126,8 +135,12 @@ afterEach(async () => {
 const q = (sel: string) => ui.host.querySelector<HTMLElement>(sel);
 const qa = (sel: string) => [...ui.host.querySelectorAll<HTMLElement>(sel)];
 const row = () => q('.setting[data-key="fullDiskAccess"]');
-const button = (text: string) => [...(row()?.querySelectorAll('button') ?? [])].find((b) => b.textContent === text);
-const states = () => qa('.fda-access .fda-state').map((s) => s.getAttribute('data-access'));
+const accessibility = () => q('.setting[data-key="accessibility"]');
+const button = (text: string, of = row()) => [...(of?.querySelectorAll('button') ?? [])].find((b) => b.textContent === text);
+const states = (of = row()) =>
+  [...(of?.querySelectorAll('.permission-access .permission-state') ?? [])].map((s) => s.getAttribute('data-access'));
+const programs = () => [...row()!.querySelectorAll('.permission-access code')].map((c) => c.textContent);
+const labels = () => [...row()!.querySelectorAll('.permission-state')].map((s) => s.textContent);
 const privacyReads = () => requests.filter((r) => r.url === '/api/m/local/privacy').length;
 const open = async (view: Parameters<ReturnType<typeof useStore.getState>['openSettings']>[0]) => {
   await act(async () => useStore.getState().openSettings(view));
@@ -144,7 +157,7 @@ const reply = async (ok: boolean) => {
   return req.title;
 };
 
-describe('Full Disk Access in the settings', () => {
+describe('macOS permissions in the settings', () => {
   it('is not shown in a browser, nor in the desktop app on Windows and Linux', async () => {
     for (const shell of [undefined, base]) {
       bridge.shell = shell;
@@ -165,9 +178,9 @@ describe('Full Disk Access in the settings', () => {
     expect(qa('.settings-group').map((h) => h.textContent)).toEqual(['Text', 'Cursor', 'Permissions']);
     expect(row()?.querySelector('.setting-title')?.textContent).toBe('Full Disk Access');
     expect(row()?.textContent).toContain('other apps’ data');
-    expect(qa('.fda-access code').map((c) => c.textContent)).toEqual(['herdr-core', 'veldr']);
+    expect(programs()).toEqual(['herdr-core', 'veldr']);
     expect(states()).toEqual(['denied', 'granted']);
-    expect(qa('.fda-state').map((s) => s.textContent)).toEqual(['Not granted', 'Granted']);
+    expect(labels()).toEqual(['Not granted', 'Granted']);
     expect(commandShown('app.fullDiskAccess')).toBe(true);
     // Not in a machine's scope, nor on another page.
     await open({ machine: 'local', page: 'codeServer' });
@@ -180,16 +193,20 @@ describe('Full Disk Access in the settings', () => {
     bridge.shell = mac;
     privacy = { ...privacy, hc: `/Users/u/.${APP_SLUG}-desktop/hosts/mac-1/${HOLDER_BIN}`, kind: 'internal' };
     await open({ page: 'terminal' });
-    expect(qa('.fda-access code').map((c) => c.textContent)).toEqual([HOLDER_BIN, APP_NAME]);
-    expect(button(`Show ${HOLDER_BIN} in Finder`)).toBeDefined();
+    expect(programs()).toEqual([HOLDER_BIN, APP_NAME]);
+    await act(async () => button('Grant Access…')!.click());
+    expect(asked).toEqual(['grant fullDiskAccess internal']);
   });
 
-  it('asks the shell to open System Settings and to show herdr-core in Finder', async () => {
+  it('asks the shell for each permission with the programs that lack it', async () => {
     bridge.shell = mac;
     await open({ page: 'terminal' });
-    await act(async () => button('Open System Settings…')!.click());
-    await act(async () => button('Show herdr-core in Finder')!.click());
-    expect(asked).toEqual(['open', 'reveal herdr-core']);
+    await act(async () => button('Grant Access…')!.click());
+    expect(states(accessibility())).toEqual(['denied', 'denied']);
+    await act(async () => button('Grant Access…', accessibility())!.click());
+    expect(asked).toEqual(['grant fullDiskAccess herdr-core', 'grant accessibility herdr-core app']);
+    // It applies to running programs: nothing to restart.
+    expect(accessibility()?.querySelector('.permission-after')).toBeNull();
   });
 
   it('reads the state again when the window comes back, and says what to restart while one lacks it', async () => {
@@ -210,7 +227,6 @@ describe('Full Disk Access in the settings', () => {
     expect(await reply(true)).toBe('Restart the terminal service of mac?');
     await vi.waitFor(() => expect(requests.some((r) => r.method === 'POST' && r.url === '/api/m/local/hc/restart')).toBe(true));
     await vi.waitFor(() => expect(states()).toEqual(['granted', 'denied']));
-    expect(button('Show herdr-core in Finder')).toBeUndefined();
     expect(button('Restart Terminal Service…')).toBeUndefined();
 
     // Quitting and reopening the app is asked first.
@@ -249,17 +265,19 @@ describe('Full Disk Access in the settings', () => {
     await open({ page: 'terminal' });
     expect(states()).toEqual(['granted', 'granted']);
     expect([...row()!.querySelectorAll('button')].map((b) => b.textContent)).toEqual(['Open System Settings…']);
-    expect(row()?.textContent).not.toContain('In the list');
+    expect(row()?.textContent).not.toContain('drag into its list');
+    await act(async () => button('Open System Settings…')!.click());
+    expect(asked).toEqual(['grant fullDiskAccess']);
   });
 
   it('shows unknown when the hub cannot tell, and nothing to restart', async () => {
     bridge.shell = mac;
-    privacy = { files: 'unknown', terminals: 'unknown', hc: '' };
+    privacy = { files: 'unknown', terminals: 'unknown', accessibility: { app: 'unknown', terminals: 'unknown' }, hc: '' };
     await open({ page: 'terminal' });
     expect(states()).toEqual(['unknown', 'unknown']);
-    expect(qa('.fda-state').map((s) => s.textContent)).toEqual(['Unknown', 'Unknown']);
-    expect(row()?.querySelectorAll('.fda-after').length).toBe(0);
-    expect(button('Open System Settings…')).toBeDefined();
+    expect(labels()).toEqual(['Unknown', 'Unknown']);
+    expect(row()?.querySelectorAll('.permission-after').length).toBe(0);
+    expect(button('Grant Access…')).toBeDefined();
   });
 
   it('is found by a search of the user settings', async () => {
@@ -272,15 +290,20 @@ describe('Full Disk Access in the settings', () => {
     expect(ui.host.textContent).not.toContain('No settings match');
   });
 
-  it('opens from the command, which macOS alone offers', async () => {
+  it('opens from the commands, which macOS alone offers', async () => {
     bridge.shell = mac;
-    useKeys.setState({ commands: [...useKeys.getState().commands] });
-    expect(commandEnabled('app.fullDiskAccess')).toBe(true);
-    await act(async () => {
-      runCommand('app.fullDiskAccess');
-    });
-    expect(asked).toEqual(['open']);
-    expect(useStore.getState().settingsTab).toEqual({ view: { page: 'terminal', row: 'fullDiskAccess' }, active: true });
-    expect(row()).not.toBeNull();
+    for (const [command, permission, programs] of [
+      ['app.fullDiskAccess', 'fullDiskAccess', 'herdr-core'],
+      ['app.accessibility', 'accessibility', 'herdr-core app'],
+    ]) {
+      asked.length = 0;
+      expect(commandEnabled(command)).toBe(true);
+      await act(async () => {
+        runCommand(command);
+      });
+      await vi.waitFor(() => expect(asked).toEqual([`grant ${permission} ${programs}`]));
+      expect(useStore.getState().settingsTab).toEqual({ view: { page: 'terminal', row: permission }, active: true });
+      expect(q(`.setting[data-key="${permission}"]`)).not.toBeNull();
+    }
   });
 });

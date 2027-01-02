@@ -96,9 +96,8 @@ export interface DesktopVerifyUser {
 }
 
 export interface DesktopPrivacy {
-  openFullDiskAccess: SendMethod<'fullDiskAccess.open'>;
-  revealTerminalCore: SendMethod<'fullDiskAccess.revealTerminalCore'>;
-  relaunch: SendMethod<'fullDiskAccess.relaunch'>;
+  grant: SendMethod<'privacy.grant'>;
+  relaunch: SendMethod<'privacy.relaunch'>;
 }
 
 export interface DesktopTitlebar extends DesktopTitlebarMeta {

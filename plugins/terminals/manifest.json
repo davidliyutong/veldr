@@ -3,6 +3,8 @@
   "order": 4,
   "messageNamespaces": [
     "fda",
+    "accessibility",
+    "permissions",
     "terms",
     "history"
   ],
@@ -21,6 +23,12 @@
       "section": "app",
       "before": "app.undo",
       "order": 2
+    },
+    {
+      "id": "app.accessibility",
+      "section": "app",
+      "before": "app.undo",
+      "order": 3
     }
   ],
   "exports": {

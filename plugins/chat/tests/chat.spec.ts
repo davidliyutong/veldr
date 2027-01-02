@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, expect } from '../../../e2e/harness/fixtures';
 import { AGENT, chatPane, chats, log, newChat, onlyChat, send } from '../../../e2e/harness/chat';
@@ -77,6 +77,78 @@ test('a chat streams answers and asks before it writes', async ({ app, instance 
   const chat = await onlyChat(instance);
   expect(chat.title).toBe('hello there');
   expect(await chats(instance)).toHaveLength(1);
+});
+
+test('undo in the composer takes back typing and the edits the page makes, and redo brings them back', async ({ app }) => {
+  const pane = await newChat(app);
+  await send(pane, 'earlier prompt');
+  await expect(log(pane)).toContainText('Echo #1: earlier prompt');
+  const box = pane.getByRole('textbox', { name: `Message to ${AGENT}` });
+  await expect(box).toHaveValue('');
+  await box.click();
+  await app.keyboard.type('- item');
+
+  // A list continued, bold on and off, then an earlier prompt recalled from
+  // the start.
+  await app.keyboard.press('Shift+Enter');
+  await expect(box).toHaveValue('- item\n- ');
+  await app.keyboard.press('ControlOrMeta+b');
+  await expect(box).toHaveValue('- item\n- ****');
+  await app.keyboard.press('ControlOrMeta+b');
+  await expect(box).toHaveValue('- item\n- ');
+  await box.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(0, 0));
+  await app.keyboard.press('ArrowUp');
+  await expect(box).toHaveValue('earlier prompt');
+
+  for (const before of ['- item\n- ', '- item\n- ****', '- item\n- ', '- item']) {
+    await app.keyboard.press('ControlOrMeta+z');
+    await expect(box).toHaveValue(before);
+  }
+  // How much typing one Undo takes back is the browser's.
+  await app.keyboard.press('ControlOrMeta+z');
+  await expect(box).not.toHaveValue('- item');
+  await app.keyboard.press('ControlOrMeta+Shift+z');
+  await expect(box).toHaveValue('- item');
+  await app.keyboard.press('ControlOrMeta+Shift+z');
+  await expect(box).toHaveValue('- item\n- ');
+});
+
+test('undo in the composer keeps file references in step with the text sent to the agent', async ({ app, instance }) => {
+  for (const dir of [instance.home, instance.work]) {
+    writeFileSync(join(dir, 'inline-notes.ts'), '');
+    writeFileSync(join(dir, 'chip notes.ts'), '');
+  }
+  const pane = await newChat(app);
+  const box = pane.getByRole('textbox', { name: `Message to ${AGENT}` });
+  const option = app.getByRole('listbox', { name: 'Mentions' }).getByRole('option').first();
+  await box.pressSequentially('read @inline-no');
+  await expect(option).toContainText('inline-notes.ts');
+  await box.press('Tab');
+  await expect(box).toHaveValue('read @inline-notes.ts ');
+  await box.press('ControlOrMeta+z');
+  await expect(box).toHaveValue('read @inline-no');
+  await box.press('ControlOrMeta+Shift+z');
+  await expect(box).toHaveValue('read @inline-notes.ts ');
+
+  await box.pressSequentially('@chip');
+  await expect(option).toContainText('chip notes.ts');
+  await box.press('Tab');
+  const chip = pane.locator('.conv-file-chip');
+  await expect(chip).toHaveText('chip notes.ts');
+  await box.press('ControlOrMeta+z');
+  await expect(box).toHaveValue('read @inline-notes.ts @chip');
+  await expect(chip).toHaveCount(0);
+  await box.press('ControlOrMeta+Shift+z');
+  await expect(chip).toHaveText('chip notes.ts');
+  // A separate removal survives both directions of the text edit.
+  await chip.getByRole('button').click();
+  await box.press('ControlOrMeta+z');
+  await expect(box).toHaveValue('read @inline-notes.ts @chip');
+  await box.press('ControlOrMeta+Shift+z');
+  await expect(box).toHaveValue('read @inline-notes.ts ');
+  await expect(chip).toHaveCount(0);
+  await box.press('Enter');
+  await expect(log(pane).locator('.conv-chips')).toHaveText('inline-notes.ts');
 });
 
 // Scrolled up from the end while the answer keeps coming a word at a time,

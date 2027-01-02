@@ -1,6 +1,6 @@
-/* Full Disk Access (FullDiskAccess.tsx): who has it, what to do,
+/* The macOS permissions (Permissions.tsx): who has it, what to do,
    then what to restart once it is on, with the actions. */
-.fda-access {
+.permission-access {
   display: grid;
   grid-template-columns: max-content max-content max-content;
   gap: 4px 14px;
@@ -8,18 +8,18 @@
   margin: 6px 0 8px;
   font-size: var(--fs-md);
 }
-.fda-access code {
+.permission-access code {
   color: var(--fg-dim);
 }
-.fda-state {
+.permission-state {
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
-.fda-after {
+.permission-after {
   margin-top: 12px;
 }
-.fda-actions {
+.permission-actions {
   display: flex;
   align-items: center;
   gap: 8px;

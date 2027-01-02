@@ -31,8 +31,7 @@ function fullShell(overrides: Partial<DesktopShell> = {}): DesktopShell {
       onFullScreen: () => () => {},
     },
     privacy: {
-      openFullDiskAccess: () => {},
-      revealTerminalCore: () => {},
+      grant: () => {},
       relaunch: () => {},
     },
     notifications: {
@@ -137,7 +136,7 @@ describe('host adapter layer', () => {
       haptics: false,
       fileDrop: false,
       folderQueue: false,
-      fullDiskAccess: false,
+      privacy: false,
       vaultVerify: false,
       speech: true,
       browser: false,
@@ -188,9 +187,8 @@ describe('host adapter layer', () => {
       h.notifications.onClick(() => {})();
       h.haptics.tick();
       h.folderQueue.onOpenFolders(() => {})();
-      h.fullDiskAccess.openFullDiskAccess();
-      h.fullDiskAccess.revealTerminalCore('internal');
-      h.fullDiskAccess.relaunch();
+      h.privacy.grant({ permission: 'accessibility', programs: ['app'] });
+      h.privacy.relaunch();
       h.browser.place('v1', null);
       h.browser.goBack('v1');
       h.browser.goForward('v1');
@@ -231,9 +229,8 @@ describe('host adapter layer', () => {
       haptic: () => void calls.push('haptic'),
       onOpenFolders: (fn) => ((folderCb = fn), () => (folderCb = undefined)),
       privacy: {
-        openFullDiskAccess: () => calls.push('fda:open'),
-        revealTerminalCore: () => calls.push('fda:reveal'),
-        relaunch: () => calls.push('fda:relaunch'),
+        grant: ({ permission, programs }) => calls.push(`grant:${permission}:${programs.join()}`),
+        relaunch: () => calls.push('relaunch'),
       },
       windows: {
         openTab: async (opts) => (calls.push(`openTab:${opts.m}:${opts.pane}`), 'token'),
@@ -262,7 +259,7 @@ describe('host adapter layer', () => {
       haptics: true,
       fileDrop: true,
       folderQueue: true,
-      fullDiskAccess: true,
+      privacy: true,
       vaultVerify: true,
       speech: true,
       browser: true,
@@ -292,9 +289,8 @@ describe('host adapter layer', () => {
     h.closeConfirm.setUnsaved(2);
     h.closeConfirm.answerClose('asking');
     h.haptics.tick();
-    h.fullDiskAccess.openFullDiskAccess();
-    h.fullDiskAccess.revealTerminalCore('internal');
-    h.fullDiskAccess.relaunch();
+    h.privacy.grant({ permission: 'accessibility', programs: ['app'] });
+    h.privacy.relaunch();
     expect(h.fileDrop.pathForFile(new File(['x'], 'doc.md'))).toBe('/disk/doc.md');
     expect(h.window.canTrackPresence).toBe(true);
     const seenPresence: unknown[] = [];
@@ -325,9 +321,8 @@ describe('host adapter layer', () => {
       'unsaved:2',
       'close:asking',
       'haptic',
-      'fda:open',
-      'fda:reveal',
-      'fda:relaunch',
+      'grant:accessibility:app',
+      'relaunch',
       'openTab:local:t1',
       'dock',
       'over:10,20',
@@ -336,10 +331,10 @@ describe('host adapter layer', () => {
   });
 
   it('disables local-only ports in remote mode while keeping vault verifyUser, hubs, remote forwards, and local-hub speech', async () => {
-    const fdaSpy = vi.fn();
+    const privacySpy = vi.fn();
     g.desktopShell = fullShell({
       mode: 'remote',
-      privacy: { openFullDiskAccess: fdaSpy, revealTerminalCore: fdaSpy, relaunch: fdaSpy },
+      privacy: { grant: privacySpy, relaunch: privacySpy },
       forwards: {
         open: async () => ({
           ok: true,
@@ -361,7 +356,7 @@ describe('host adapter layer', () => {
     expect(caps.mode).toBe('remote');
     expect(caps.fileDrop).toBe(false);
     expect(caps.folderQueue).toBe(false);
-    expect(caps.fullDiskAccess).toBe(false);
+    expect(caps.privacy).toBe(false);
     expect(caps.hubs).toBe(true);
     expect(caps.forwards).toBe(true);
     expect(caps.vaultVerify).toBe(true);
@@ -374,10 +369,9 @@ describe('host adapter layer', () => {
     });
 
     expect(h.fileDrop.pathForFile(new File(['a'], 'a.txt'))).toBe('');
-    h.fullDiskAccess.openFullDiskAccess();
-    h.fullDiskAccess.revealTerminalCore('internal');
-    h.fullDiskAccess.relaunch();
-    expect(fdaSpy).not.toHaveBeenCalled();
+    h.privacy.grant({ permission: 'accessibility', programs: ['app'] });
+    h.privacy.relaunch();
+    expect(privacySpy).not.toHaveBeenCalled();
   });
 
   it('reports narrow capabilities for detached desktop windows', () => {
@@ -426,7 +420,7 @@ describe('host adapter layer', () => {
     expect(caps.notifications).toBe(false);
     expect(caps.badge).toBe(false);
     expect(caps.folderQueue).toBe(false);
-    expect(caps.fullDiskAccess).toBe(false);
+    expect(caps.privacy).toBe(false);
     expect(caps.vaultVerify).toBe(false);
     expect(caps.metrics).toBe(false);
     expect(caps.haptics).toBe(false);

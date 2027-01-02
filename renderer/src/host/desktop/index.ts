@@ -34,7 +34,7 @@ const UNAVAILABLE_FORWARD_LIST: RemoteForwardListResult = {
 
 /** Adapts an Electron preload DesktopShell bridge into domain-split HostPorts.
  * In `remote` mode, local-machine-only ports (fileDrop, folderQueue,
- * fullDiskAccess) report unavailable while speech, native browser views,
+ * privacy) report unavailable while speech, native browser views,
  * identity profiles, and isolated VS Code views continue delegating cleanly. */
 export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts {
   const modeOf = (): HostMode => (shell.mode === 'remote' ? 'remote' : 'local');
@@ -184,15 +184,12 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
       },
     },
 
-    fullDiskAccess: {
+    privacy: {
       get available() {
         return isLocal() && Boolean(shell.privacy);
       },
-      openFullDiskAccess() {
-        if (isLocal()) shell.privacy?.openFullDiskAccess();
-      },
-      revealTerminalCore(kind) {
-        if (isLocal()) shell.privacy?.revealTerminalCore(kind);
+      grant(request) {
+        if (isLocal()) shell.privacy?.grant(request);
       },
       relaunch() {
         if (isLocal()) shell.privacy?.relaunch();

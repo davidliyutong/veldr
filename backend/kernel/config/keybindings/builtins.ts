@@ -39,6 +39,12 @@ export const builtinCommands = [
     before: 'app.undo',
     command: { id: 'app.fullDiskAccess', section: 'app', when: 'terminal', defaults: [] },
   },
+  {
+    order: 3,
+    owner: 'terminals',
+    before: 'app.undo',
+    command: { id: 'app.accessibility', section: 'app', when: 'terminal', defaults: [] },
+  },
   { order: 130, owner: 'transfers', command: { id: 'transfers.show', section: 'view', when: 'terminal', defaults: [] } },
   { order: 10, owner: 'vscode', command: { id: 'code.open', section: 'code', when: 'terminal', defaults: [] } },
   { order: 20, owner: 'vscode', command: { id: 'code.diff', section: 'code', when: 'terminal', defaults: [] } },

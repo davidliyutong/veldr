@@ -457,13 +457,7 @@ test('IPC endpoint table defines valid window, mode, platform, and schema rules 
     assert.ok(ep.modes.length > 0, ep.name);
   }
   // Local-only endpoints never allow remote mode.
-  for (const name of [
-    'folderQueue.open',
-    'folderQueue.wanted',
-    'fullDiskAccess.open',
-    'fullDiskAccess.revealTerminalCore',
-    'fullDiskAccess.relaunch',
-  ] as const) {
+  for (const name of ['folderQueue.open', 'folderQueue.wanted', 'privacy.grant', 'privacy.relaunch'] as const) {
     assert.deepEqual(HOST_ENDPOINTS[name].modes, ['local'], name);
   }
   // Detached-only endpoint excludes main window.
@@ -492,7 +486,7 @@ test('IPC validation checks sender top-level frame, window allowlist, mode, and 
   // Main-only endpoints reject detached windows.
   for (const [ch, kind, args] of [
     [channels.foldersWanted, 'send', [true]],
-    [channels.openFullDiskAccess, 'send', []],
+    [channels.grantPrivacy, 'send', [{ permission: 'accessibility', programs: [] }]],
     [channels.haptic, 'send', []],
     [channels.notifySupported, 'call', []],
     [channels.notifyShow, 'call', [{ title: 'hi' }]],
@@ -524,8 +518,7 @@ test('IPC validation checks sender top-level frame, window allowlist, mode, and 
   const remote = ipcFixture({ mode: 'remote', platform: 'darwin' });
   for (const [ch, args] of [
     [channels.foldersWanted, [true]],
-    [channels.openFullDiskAccess, []],
-    [channels.revealTerminalCore, ['internal']],
+    [channels.grantPrivacy, [{ permission: 'accessibility', programs: [] }]],
     [channels.relaunch, []],
   ] as const) {
     assert.deepEqual(validateIpcCall(ch, 'send', remote.mainEvent, [...args], remote.policy), { ok: false, code: 'mode_not_allowed' }, ch);
@@ -539,13 +532,7 @@ test('IPC validation checks sender top-level frame, window allowlist, mode, and 
   // Platform restrictions deny macOS-only channels on Linux and Windows.
   for (const plat of ['linux', 'win32'] as const) {
     const nonMac = ipcFixture({ mode: 'local', platform: plat });
-    for (const ch of [
-      channels.haptic,
-      channels.openFullDiskAccess,
-      channels.revealTerminalCore,
-      channels.relaunch,
-      channels.fullScreenQuery,
-    ]) {
+    for (const ch of [channels.haptic, channels.grantPrivacy, channels.relaunch, channels.fullScreenQuery]) {
       assert.deepEqual(
         validateIpcCall(ch, 'send', nonMac.mainEvent, [], nonMac.policy),
         { ok: false, code: 'platform_not_allowed' },

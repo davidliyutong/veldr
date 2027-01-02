@@ -51,6 +51,9 @@ export const shellZhCN: Record<keyof typeof shellEn, string> = {
   'desktop.verify.win.session': '请确认以打开变量库。',
   'desktop.verify.win.register': '请确认以为变量库启用 Windows Hello。',
   // Dialogs and notifications the shell shows itself.
+  'desktop.grant.fullDiskAccess': '拖到“完全磁盘访问权限”列表中，然后打开开关',
+  'desktop.grant.accessibility': '拖到“辅助功能”列表中，然后打开开关',
+  'desktop.grant.close': '关闭',
   'desktop.update.available': '{app} {version} 已发布',
   'desktop.update.current': '当前版本为 {current}。',
   'desktop.update.hubs': '以下 hub 在同样更新之前，可能会拒绝新版本的连接：{hubs}',

@@ -27,7 +27,7 @@ import { cleanEnv } from './env.ts';
 import { TerminalCore } from './core.ts';
 import { housekeepOnce, pruneHosts, pruneOlder, pruneStaged, pruneTermcoreDBs } from './housekeeping.ts';
 import { pruneTempSockets } from './sockets.ts';
-import { FDA_SCRIPT, accessOf, filesAccess, privacyStatus, terminalsAccess } from './privacy.ts';
+import { accessOf, childAccess, FDA_SCRIPT, filesAccess, privacyStatus, terminalsAccess } from './privacy.ts';
 import { FakeCore } from './testdata/fakehc.ts';
 import { tempHome } from './testing.ts';
 
@@ -304,19 +304,26 @@ describe('Full Disk Access', () => {
     expect(run(join(h.home, 'none'))).toBe(3);
   });
 
+  test("the app's side tells a probe's answer from one that did not run", async () => {
+    expect(await childAccess(['/bin/sh', '-c', 'exit 0'])).toBe(Access.Granted);
+    expect(await childAccess(['/bin/sh', '-c', 'exit 1'])).toBe(Access.Denied);
+    expect(await childAccess(['/bin/sh', '-c', 'exit 2'])).toBe(Access.Unknown);
+    expect(await childAccess([join(h.home, 'none')])).toBe(Access.Unknown);
+  });
+
   test("the terminals' side runs in the terminal core; without one it is unknown; other systems are unknown", async () => {
     const sock = join(h.home, 'fda.sock');
-    expect(await terminalsAccess(sock, [h.home])).toBe(Access.Unknown);
+    expect(await terminalsAccess(sock, ['probe', h.home])).toBe(Access.Unknown);
     const core = new FakeCore();
     await core.listen(sock);
     try {
       core.exec = { code: 1 };
-      expect(await terminalsAccess(sock, [h.home])).toBe(Access.Denied);
+      expect(await terminalsAccess(sock, ['probe', h.home])).toBe(Access.Denied);
       core.exec = { code: 0 };
-      expect(await terminalsAccess(sock, [h.home])).toBe(Access.Granted);
+      expect(await terminalsAccess(sock, ['probe', h.home])).toBe(Access.Granted);
       core.exec = { code: null, timed_out: true };
-      expect(await terminalsAccess(sock, [h.home])).toBe(Access.Unknown);
-      expect(core.calls.at(-1)?.params.argv).toEqual(['/bin/sh', '-c', FDA_SCRIPT, 'sh', h.home]);
+      expect(await terminalsAccess(sock, ['probe', h.home])).toBe(Access.Unknown);
+      expect(core.calls.at(-1)?.params.argv).toEqual(['probe', h.home]);
     } finally {
       core.close();
     }
@@ -324,6 +331,7 @@ describe('Full Disk Access', () => {
     expect(await privacyStatus(h.home, hc, undefined, 'linux')).toEqual({
       files: Access.Unknown,
       terminals: Access.Unknown,
+      accessibility: { app: Access.Unknown, terminals: Access.Unknown },
       hc: hc.herdr.bin,
       kind: 'herdr-core',
     });

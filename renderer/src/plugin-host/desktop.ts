@@ -12,7 +12,7 @@ export {
   type BrowserViewError,
   type DesktopPluginBridge,
   type DownloadSaved,
-  type FullDiskAccessPort,
+  type PrivacyPort,
   type ProcessUsage,
   type RemoteForwardsChangedEvent,
   type ShellDiagnosticEntry,

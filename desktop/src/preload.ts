@@ -428,11 +428,10 @@ export function desktopShellFor(
     notifications: shared.notifications,
     verifyUser: shared.verifyUser,
     materials,
-    ...(permits('fullDiskAccess.open') && {
+    ...(permits('privacy.grant') && {
       privacy: {
-        openFullDiskAccess: () => ipcRenderer.send(HOST_ENDPOINTS['fullDiskAccess.open'].channel),
-        revealTerminalCore: (kind) => sendValidated('fullDiskAccess.revealTerminalCore', kind),
-        relaunch: () => ipcRenderer.send(HOST_ENDPOINTS['fullDiskAccess.relaunch'].channel),
+        grant: (request) => sendValidated('privacy.grant', request),
+        relaunch: () => ipcRenderer.send(HOST_ENDPOINTS['privacy.relaunch'].channel),
       },
     }),
     ...(permits('haptics.tick') && {

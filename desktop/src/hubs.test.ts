@@ -1743,10 +1743,10 @@ test('RemoteWindowRouter & serveRemoteHub route ui routes/WS to local Hub, backe
 });
 
 // ---------------------------------------------------------------------------
-// 6. Mode-gated IPC ports (folderQueue & fullDiskAccess blocked in remote mode,
+// 6. Mode-gated IPC ports (folderQueue & privacy blocked in remote mode,
 //    forwards blocked in local mode, hubs blocked in detached windows)
 // ---------------------------------------------------------------------------
-test('createIpcRouter enforces remote-mode port gating for folderQueue, fullDiskAccess, forwards, and hubs', async () => {
+test('createIpcRouter enforces remote-mode port gating for folderQueue, privacy, forwards, and hubs', async () => {
   const remoteOrigin = remoteHubOrigin('prod-hub');
   const localMainSender: IpcWebContentsLike = { mainFrame: { origin: APP_ORIGIN, url: `${APP_ORIGIN}/` } };
   const remoteMainSender: IpcWebContentsLike = { mainFrame: { origin: remoteOrigin, url: `${remoteOrigin}/` } };
@@ -1773,7 +1773,7 @@ test('createIpcRouter enforces remote-mode port gating for folderQueue, fullDisk
 
   const called: string[] = [];
   router.on('folderQueue.wanted', () => called.push('folderQueue.wanted'));
-  router.on('fullDiskAccess.open', () => called.push('fullDiskAccess.open'));
+  router.on('privacy.grant', () => called.push('privacy.grant'));
   router.handle('forwards.list', async () => {
     called.push('forwards.list');
     return { ok: true, available: true, rev: 1, forwards: [] };
@@ -1785,22 +1785,28 @@ test('createIpcRouter enforces remote-mode port gating for folderQueue, fullDisk
 
   const ev = (sender: IpcWebContentsLike): IpcEventLike => ({ sender, senderFrame: sender.mainFrame });
 
-  // Local main: folderQueue & fullDiskAccess allowed; forwards.list BLOCKED!
+  // Local main: folderQueue & privacy allowed; forwards.list BLOCKED!
   const localFolder = await router.dispatch(channels.foldersWanted, 'send', ev(localMainSender), true);
   assert.equal(localFolder.allowed, true);
-  const localFda = await router.dispatch(channels.openFullDiskAccess, 'send', ev(localMainSender));
-  assert.equal(localFda.allowed, true);
+  const localPrivacy = await router.dispatch(channels.grantPrivacy, 'send', ev(localMainSender), {
+    permission: 'accessibility',
+    programs: [],
+  });
+  assert.equal(localPrivacy.allowed, true);
   const localForwards = await router.dispatch(channels.forwardsList, 'call', ev(localMainSender));
   assert.equal(localForwards.allowed, false);
   assert.equal(localForwards.code, 'mode_not_allowed');
 
-  // Remote main: folderQueue & fullDiskAccess BLOCKED; forwards.list & hubs.list ALLOWED!
+  // Remote main: folderQueue & privacy BLOCKED; forwards.list & hubs.list ALLOWED!
   const remoteFolder = await router.dispatch(channels.foldersWanted, 'send', ev(remoteMainSender), true);
   assert.equal(remoteFolder.allowed, false);
   assert.equal(remoteFolder.code, 'mode_not_allowed');
-  const remoteFda = await router.dispatch(channels.openFullDiskAccess, 'send', ev(remoteMainSender));
-  assert.equal(remoteFda.allowed, false);
-  assert.equal(remoteFda.code, 'mode_not_allowed');
+  const remotePrivacy = await router.dispatch(channels.grantPrivacy, 'send', ev(remoteMainSender), {
+    permission: 'accessibility',
+    programs: [],
+  });
+  assert.equal(remotePrivacy.allowed, false);
+  assert.equal(remotePrivacy.code, 'mode_not_allowed');
   const remoteForwards = await router.dispatch(channels.forwardsList, 'call', ev(remoteMainSender));
   assert.equal(remoteForwards.allowed, true);
   const remoteHubs = await router.dispatch(channels.hubsList, 'call', ev(remoteMainSender));
