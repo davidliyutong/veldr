@@ -46,6 +46,11 @@ export async function handleSiteRequest(request: Request, env: SiteEnv, installS
     return withSecurityHeaders(Response.redirect(url.toString(), 308));
   }
 
+  if (url.pathname === '/plugin') {
+    url.pathname = '/plugins';
+    return withSecurityHeaders(Response.redirect(url.toString(), 308));
+  }
+
   if (url.pathname === '/plugins' || url.pathname.startsWith('/plugins/')) {
     const page = await directory(request, env);
     return withSecurityHeaders(

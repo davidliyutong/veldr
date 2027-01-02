@@ -127,6 +127,13 @@ describe(`${DOMAIN} worker routes`, () => {
     expect(renderInstallScript(rawInstall, 'bad/../repo')).toBe(rawInstall);
   });
 
+  test('redirects /plugin to the directory with its search query', async () => {
+    const response = await handleSiteRequest(new Request(`https://${DOMAIN}/plugin?q=chat`), fakeEnv(), rawInstall);
+    expect(response.status).toBe(308);
+    expect(response.headers.get('Location')).toBe(`https://${DOMAIN}/plugins?q=chat`);
+    expectAllSecurityHeaders(response);
+  });
+
   test('redirects www.<domain> on / and /cli/install.sh to apex with security headers', async () => {
     for (const path of ['/', '/cli/install.sh?x=1']) {
       const redir = await handleSiteRequest(new Request(`https://www.${DOMAIN}${path}`), fakeEnv(), rawInstall);

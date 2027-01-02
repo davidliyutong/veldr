@@ -32,6 +32,8 @@ The terminals the product starts find `~/.veldr[-<instance>]/bin` first in `PATH
 
 ## Plugin packages
 
+The public plugin directory is at [`/plugins`](https://veldr.app/plugins). The short link `/plugin` redirects there and preserves search parameters.
+
 Use the executable or `bun scripts/dev.ts plugin` from a checkout. See the [standalone example](../CONTRIBUTING.md#standalone-packages) and [deployment instructions](deployment.md#installing-plugins).
 
 | Command | Effect |
