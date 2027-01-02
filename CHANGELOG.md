@@ -9,6 +9,73 @@ theirs under Added, Changed and Fixed, after
 
 ## [Unreleased]
 
+## [0.10.0] - 2027-01-03
+
+- **Breaking:** update the hub, desktop apps and Mobile PWA together
+  for Hub API 7, then reload open PWA tabs. Paired devices keep their
+  keys. Save work in VS Code's integrated terminals before restarting
+  the hub. If upgrading from 0.8 or earlier, review your paired devices
+  first. Each now has full access and per-user grants are gone.
+  Update pricing integrations to use `/api/p/pricing`.
+
+- **Breaking:** install Chat, VS Code, Agent Collaboration and other
+  optional features separately in **Settings → Plugin marketplace**.
+  Terminal history is part of Terminals. The AI assistant is now on
+  by default. Turn it off in **Plugin management**.
+
+- **Breaking:** replace `--code-server-install` and `--code-server-path`
+  in startup scripts with the `codeServer.install` and `codeServer.path`
+  settings on each machine that needs them.
+
+- Browse the [signed plugin directory](https://veldr.app/plugins)
+  or add a local folder of ZIPs for offline use. Select several plugins
+  to review and install their dependencies together. Uninstalling a group
+  keeps its settings. The hub stops loading revoked packages. On the
+  command line, use `veldr plugin install ID --source registry`.
+
+- Windows on ARM now has a native desktop installer. It connects to
+  machines over SSH and does not include the local AI runtime.
+
+- On macOS, **Settings → Terminal → Permissions** shows which programs
+  have Full Disk Access and Accessibility access. Choose **Grant Access…**
+  and drag the programs into System Settings. Grant Full Disk Access
+  again if you granted it to the previous terminal helper.
+
+- Browser tabs and Web Apps can reach private sites through a machine
+  that can resolve and connect to them. Rules apply across profiles on
+  this computer. Save edits before changing a rule because affected
+  pages reload.
+
+- Run `veldr .` in a terminal to open its current folder as a workspace.
+  Naming a folder that already has a workspace brings it to the front.
+
+- The file explorer streams matching names as it searches instead of
+  stopping at a fixed count. Project search skips ignored files by
+  default and lets you page through large result sets.
+
+- If another device moves or deletes a file you are editing, saving
+  recreates it at the original path. A new file there raises a conflict.
+  If the folder is gone, use **Save As** to keep the draft elsewhere.
+
+- Git can ask for an SSH key passphrase, a password or confirmation
+  of a new host key when you fetch, pull, push or delete a remote
+  branch or tag.
+
+- Update the Claude Agent SDK once or turn on automatic updates in
+  **Settings → Dependencies**. Rolling back to the version tested
+  with this release also turns off automatic updates.
+
+- Commit message generation and batch reviews continue when you hide
+  their panel. Background agents report their status more reliably.
+
+- Switching panels, resizing busy terminals and scrolling through long
+  chats are smoother. Terminal history keeps the previous frame
+  visible while it redraws after a resize. Terminal programs that
+  subscribe to color scheme changes now receive them.
+
+- Cloud registration failures now show the reason. Interacting with
+  the desktop app cancels pending phone notifications.
+
 ## [0.9.1] - 2026-12-22
 
 - The command line is a single file again: `veldr` contains the WebRTC
